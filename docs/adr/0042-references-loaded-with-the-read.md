@@ -34,7 +34,10 @@ the obvious one, without giving up what 0034 decided: no hidden queries on attri
   `read_only()`, collations and every other setting work as without it. A cancelled read of a
   batch's references keeps the batch, as a cancelled read of a cursor does. `first()` and
   `one()` read the document and its references with one `aggregate` instead (a `$lookup` for
-  each path), which saves a round trip. A query with `join()` looks up its `fetch()` paths in
+  each path), which saves a round trip; a result the server refuses for holding more than the
+  16 MiB of a document (`BSONObjectTooLarge`, 10334) is read again as `all()` reads it, the
+  document, then its targets; in a transaction, which that refusal aborts, they read so from the
+  start. A query with `join()` looks up its `fetch()` paths in
   the same `aggregate`. A path whose target is in another database, or whose `repository=` class
   changes `find()` (soft deletes), which a `$lookup` cannot follow, is read with `batch_get()`
   after the read in every case, so that a path loads the same whichever read it goes with.
@@ -143,6 +146,9 @@ version of the shared loader encoded each id four times in Python (`fetch_refs()
   whose ids may be text is refused (`ValueError`). Comparing the ids exactly inside the pipeline
   (byte lengths and `$indexOfBytes`, through arrays of references and document ids) was left
   for later.
+* A query with `join()` puts each document's joined targets in one result, which the server
+  holds to 16 MiB: a path of many large targets fails its reads (`BSONObjectTooLarge`), and is
+  loaded with `fetch()` instead.
 * A document whose reference is still a DBRef (before its upgrade is saved) is loaded by `fetch()`
   but not found by `join()`, whose `$lookup` compares stored values.
 * `RawBatch.split()` is a new decoder entry point, fed malformed input by

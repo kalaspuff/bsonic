@@ -187,6 +187,52 @@ async def test_first_and_one_with_fetch_read_once(models: bsonic.Client) -> None
     assert pin.board.value is None
 
 
+class Blob(bsonic.Model, collection="qr_blobs"):
+    id: Attr[int] = bsonic.id_field()
+    data: Attr[str] = field(default="")
+
+
+class Bundle(bsonic.Model, collection="qr_bundles"):
+    number: Attr[int] = field(default=0)
+    blobs: Attr[list[Ref[Blob]]] = field(default_factory=list)
+    main: Attr[Ref[Blob] | None] = field(default=None)
+
+
+async def test_first_and_one_with_fetch_read_targets_over_16_mib_as_all_does(
+    models: bsonic.Client, topology: str
+) -> None:
+    # One aggregate would put every target in one result, over the 16 MiB a server's document
+    # holds: first() and one() read the document, then its targets, as all() does.
+    await models.model(Blob).batch_create(Blob(id=number, data="x" * 200_000) for number in range(100))
+    await Bundle.create(models, number=1, blobs=[Ref(Blob, number) for number in range(100)], main=Ref(Blob, 0))
+    query = Bundle.find(models).fetch(Bundle.blobs, Bundle.main)
+    for read in ((await query.all())[0], await query.first(), await query.one()):
+        assert read is not None
+        assert [blob.value.id for blob in read.blobs if blob.value is not None] == list(range(100))
+        assert read.main is not None
+        assert read.main.value is not None
+        assert read.main.value.id == 0
+    # In a transaction, which a refused command aborts, they read as all() does from the start.
+    if topology != "standalone":
+
+        async def read(session: bsonic.Session) -> None:
+            in_transaction = Bundle.find(session).fetch(Bundle.blobs).filter(Bundle.number == 1)
+            with bsonic.collect() as calls:
+                for found in (await in_transaction.first(), await in_transaction.one()):
+                    assert found is not None
+                    assert len([blob for blob in found.blobs if blob.value is not None]) == 100
+            assert "aggregate" not in _commands(calls)  # finds of the documents and of their targets
+
+        await models.run_transaction(read, timeout=30)
+    # A document with few targets still reads with one aggregate.
+    await Bundle.create(models, number=2, blobs=[Ref(Blob, 1)])
+    with bsonic.collect() as calls:
+        small = await query.filter(Bundle.number == 2).first()
+    assert _commands(calls) == ["aggregate"]
+    assert small is not None
+    assert [blob.value for blob in small.blobs] == [await models.model(Blob).get(1)]
+
+
 class Slug(bsonic.Model, collection="qr_slugs"):
     slug: Attr[str] = bsonic.id_field()
     label: Attr[str] = field(default="")
@@ -523,6 +569,39 @@ class Entry(bsonic.Model, collection="qr_entries"):
     day: Attr[Ref[Day] | None] = field(default=None)
     price: Attr[Ref[Price] | None] = field(default=None)
     digests: Attr[list[Ref[Digest]]] = field(default_factory=list)
+
+
+async def test_decimal_ids_of_another_exponent_load_the_document_they_match(models: bsonic.Client) -> None:
+    # MongoDB compares Decimal128 values as numbers: Decimal("1.5") finds the document of 1.50, and
+    # 0 that of -0, so the loaded references and batch_get() take them for the same id.
+    price = await Price.create(models, amount=Decimal("1.50"))
+    zero = await Price.create(models, amount=Decimal("-0"))
+    entry = await Entry.create(models, number=1, price=Ref(Price, Decimal("1.5")))
+    free = await Entry.create(models, number=2, price=Ref(Price, Decimal("0E+3")))
+    await bsonic.fetch_refs([entry.price, free.price], client=models)
+    assert entry.price is not None
+    assert free.price is not None
+    assert (entry.price.value, free.price.value) == (price, zero)
+    query = Entry.find(models).sort(Entry.number)
+    for read in (query.fetch(Entry.price), query.join(Entry.price), query.join(Entry.price, Price.amount >= 0)):
+        assert [(found.price.value if found.price else None) for found in await read.all()] == [price, zero]
+        first = await read.first()
+        assert first is not None
+        assert first.price is not None
+        assert first.price.value == price
+    prices = models.model(Price)
+    assert await prices.batch_get([Decimal("1.500"), Decimal(0), Decimal(2)]) == [price, zero]
+    hundred = await Price.create(models, amount=Decimal(100))  # stored as 100, read back as 1E+2 normalized
+    assert await prices.batch_get([100, Decimal("100.0")]) == [hundred, hundred]
+    top = await Price.create(models, amount=Decimal("10E+6111"))  # the largest exponent: kept, not 1E+6112
+    assert await prices.batch_get([Decimal("10E+6111"), Decimal("100E+6110")]) == [top, top]
+    # Ids are checked as given, before they are normalized.
+    with pytest.raises(bsonic.ValidationError):
+        await prices.batch_get([Decimal("1" * 39)])
+    with pytest.raises(bsonic.ValidationError):
+        await prices.batch_get([Decimal("1E+7000")])
+    owner = await Owner.create(models, name="Ann")
+    assert await models.model(Owner).batch_get([str(owner.id)]) == [owner]  # an ObjectId's text
 
 
 async def test_fetch_loads_targets_whose_ids_are_stored_in_another_form(models: bsonic.Client) -> None:

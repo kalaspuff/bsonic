@@ -154,7 +154,9 @@ many = await users.batch_get([id1, id2, id3])  # in the order given; missing one
 
 An id is checked by the id field's type, and sent as `{"_id": {"$eq": id}}`, whatever the field's
 name (`sku: Attr[str] = bsonic.id_field()` makes `users.get("lamp")` read the document whose
-`_id` is `"lamp"`; [The id](modeling.md#the-id)). `batch_get()` sends `$in` for every thousand ids. A sharded model takes the values of its shard key as keywords, so
+`_id` is `"lamp"`; [The id](modeling.md#the-id)). `batch_get()` sends `$in` for every thousand ids. MongoDB compares `Decimal` ids as numbers, so
+`batch_get([Decimal("1.5")])` returns the document stored as `Decimal("1.50")`, and so do
+references to it (`fetch()`, `join()`, `fetch_refs()`). A sharded model takes the values of its shard key as keywords, so
 that the read goes to one shard: `orders.get(order_id, customer_id=customer_id)`
 ([Shard keys](modeling.md#shard-keys)).
 
@@ -187,7 +189,7 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `await query.one()` | The only instance; `DocumentNotFoundError` for none, `ValueError` for several |
 | `await query.all()` | A list of every instance |
 | `await query.count()` | How many documents match (`countDocuments`: exact; `skip` and `limit` apply) |
-| `await query.exists()` | Whether any document matches |
+| `await query.exists()` | Whether any document matches (after those `skip()` passes over, as `count()` counts) |
 | `await query.distinct(User.city)` | The distinct values of a field among the documents that match ([below](#distinct-values-and-ids)) |
 | `await query.ids()` | The ids of the documents the query finds, in its order ([below](#distinct-values-and-ids)) |
 | `await query.explain(verbosity)` | The server's plan of the query, a `bsonic.QueryPlan` or `bsonic.ExecutionPlan` ([below](#collations-disk-use-read-preferences-and-plans)) |
@@ -422,7 +424,10 @@ checkers see the instances as the query's model, and `house.owner.value` as `Own
   with one `batch_get()` for each model (a `$in` of the ids, as `bsonic.fetch_refs()` does), so
   `all()` of 100 houses with two fields of references to `Owner` and one to `Tag` sends three
   `find`s. `first()` and `one()` read the document and its references with one `aggregate`
-  (a `$lookup` for each path), which saves a round trip. Instances that point to the same
+  (a `$lookup` for each path), which saves a round trip; when the server refuses that result for
+  holding more than the 16 MiB of a document (`BSONObjectTooLarge`: a list of many large targets),
+  they read again as `all()` does, the document, then its targets. In a transaction, which such a
+  refusal would abort, they read that way from the start. Instances that point to the same
   document share one instance of it; a polymorphic target is read as the subclass its document
   is, and a reference to a subclass (`Ref[Dog]`) finds only that subclass's documents.
 - **Everything else stays.** Order, `skip()`, `limit()`, pages and their cursors, `only()` and
