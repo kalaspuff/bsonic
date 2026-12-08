@@ -280,13 +280,12 @@ use. What it lacks:
   tests of those functions run on a server (`@pytest.mark.server`), and the guide says which
   functions the in-memory MongoDB refuses.
 
-* **Pipeline updates**: `Update::parse` refuses an array with `NotImplemented`. The work is a
-  `Kind::Pipeline` of the stages an update takes (`$addFields`/`$set`, `$project`, `$unset`,
-  `$replaceRoot`/`$replaceWith`), which reuses the pipeline module's parsing and application of
-  those stages, with the server's checks (`_id` unchanged, no other stage, the resulting document
-  valid) and upserts, which apply the stages to the document made of the filter's equalities.
-  Differential cases (an `update/pipeline` group of `tests/mql_differential`) check it against
-  MongoDB 7.0 and 8.0, and the parity logs are written again.
+* **Pipeline updates** (built with the third pull request below): a `Kind::Pipeline` of the stages
+  an update takes (`$addFields`/`$set`, `$project`, `$unset`, `$replaceRoot`/`$replaceWith`), which
+  reuses the pipeline module's parsing and application of those stages, with the server's checks
+  (`_id` unchanged, no other stage, the lite parse of the stages a command error) and upserts, which
+  apply the stages to the document made of the filter's equalities. The `update/pipeline` group of
+  `tests/mql_differential` checks it against MongoDB 7.0 and 8.0.
 
 ## Cost on the hot paths
 
