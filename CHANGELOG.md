@@ -26,6 +26,16 @@ what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
   that is not `runtime_checkable`) is refused when the hook is registered
   ([#251](https://github.com/kalaspuff/bsonic/issues/251)).
 
+### Bug fixes
+
+- **The hooks of a client keep no model class alive**: the classes whose hooks a client looked up
+  stayed alive as long as the client did; a model class made in a function (a test's, a plugin's)
+  is now collected once nothing else holds it.
+- **A GridFS upload whose abort fails says what it left**: the note on the error names the chunks
+  collection and the files id they keep (the id itself when bsonic made it), and how to delete
+  them: `bucket.delete(id)`, or a delete of the chunks by `files_id`
+  ([#254](https://github.com/kalaspuff/bsonic/issues/254)).
+
 ### Performance
 
 - **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
