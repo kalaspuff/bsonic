@@ -785,3 +785,24 @@ def test_upper_lower_and_substr_of_a_missing_string_are_empty(client: bsonic.Cli
     kept.group(bsonic.expr.lower(Order.lines.sku)).into(Named)
     with pytest.raises(TypeError, match="cannot hold None"):
         kept.project(Line, sku=Order.lines.sku + "!", qty=Order.lines.qty.if_null(0))
+
+
+class Unpushed(bsonic.Document):
+    key: Attr[str | None] = field(stored_name="_id")
+    values: Attr[int]
+
+
+def test_lookups_and_unwinds_keep_what_pushes_of_expressions_may_add(client: bsonic.Client) -> None:
+    users = client.model(User).aggregate()
+    pushed = users.group(F("email"), values=bsonic.push(User.age + 1))
+    joined = pushed.lookup(Order, local=F("_id"), foreign=Order.customer_id, into="orders")
+    with pytest.raises(TypeError, match="whose elements cannot be None"):
+        joined.into(Pushed)
+    # A lookup into the field replaces the list.
+    pushed.lookup(Order, local=F("_id"), foreign=Order.customer_id, into="values").into(Pushed)
+    # Unwound, the list's None is the field's.
+    with pytest.raises(TypeError, match=r"Unpushed.values is int, which cannot hold None, and an element of 'values'"):
+        pushed.unwind(F("values")).into(Unpushed)
+    with pytest.raises(TypeError, match="whose elements cannot be None"):
+        pushed.unwind(F("tags"), include_index="position").into(Pushed)
+    pushed.unwind(F("tags"), include_index="values").into(Unpushed)  # the index replaces the list

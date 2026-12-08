@@ -1074,19 +1074,27 @@ class Aggregation[R]:
         preserved = {*self._preserved, key} if preserve_empty else self._preserved - {key}
         fields = self._fields
         names = dict(fields.names) if fields is not None else None
+        nulls = dict(fields.nulls) if fields is not None else {}
+        element_nulls = dict(fields.element_nulls) if fields is not None else {}
         if names is not None:
             top = key.split(".", 1)[0]
             if top in names:
                 names[top] = None  # an element now: not what the field's type says
+            # A list that may hold None (a push() of an expression) has elements that may be None.
+            reason = element_nulls.pop(top, None)
+            if reason is not None and top == key:
+                nulls[top] = f"an element of {top!r} may be None ({reason})"
         if include_index is not None:
             index = stage["includeArrayIndex"] = _name(include_index, "unwind(include_index=...)")
             unwound = _overwritten(unwound, index)
             if names is not None:
                 names[index] = None
+            nulls.pop(index, None)
+            element_nulls.pop(index, None)
         made = (
             None
             if fields is None or names is None
-            else _Fields(names, f"unwind({path!r})", exact=fields.exact, nulls=fields.nulls)
+            else _Fields(names, f"unwind({path!r})", exact=fields.exact, nulls=nulls, element_nulls=element_nulls)
         )
         return self._then(
             {"$unwind": stage},
@@ -1178,7 +1186,12 @@ class Aggregation[R]:
         fields = self._fields
         if fields is not None:
             names = {**fields.names, name: None}
-            fields = _Fields(names, f"lookup({model.__name__})", exact=fields.exact, nulls=fields.nulls)
+            # The documents the lookup added replace what the field held.
+            nulls = {key: reason for key, reason in fields.nulls.items() if key != name}
+            element_nulls = {key: reason for key, reason in fields.element_nulls.items() if key != name}
+            fields = _Fields(
+                names, f"lookup({model.__name__})", exact=fields.exact, nulls=nulls, element_nulls=element_nulls
+            )
         # A model looked up twice: its paths are ambiguous.
         twice = any(issubclass(known, model) or issubclass(model, known) for known, _ in self._joined)
         joined = (*self._joined, (model, None if twice else name))
