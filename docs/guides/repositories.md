@@ -982,8 +982,10 @@ Each write of an instance takes a client or a session first, as the classmethods
 in the session and its transaction, and bind the instance to it, exactly as
 `session.model(User).save(user)` does. That is how an instance read before a transaction is
 written in it: without the session, its write runs outside the transaction, with no error. A
-model's own `delete()` that overrides the instance method keeps the client first and adds its
-own keywords after the `*`: `async def delete(self, client=None, /, *, soft=False, **options)`.
+model's own `delete()`, `save()` or `refresh()` that overrides the instance method keeps the client
+first, passes it on, and adds its own keywords after the `*`:
+`async def delete(self, client=None, /, *, soft=False, **options)`; an override of `update()` takes
+it as the first of its positional arguments (`async def update(self, *args, **options)`).
 
 ## Hooks
 

@@ -348,6 +348,22 @@ class Audited(bsonic.Model, collection="audited"):
         return await super().delete(client, **options)
 
 
+class Touched(bsonic.Model, collection="touched"):
+    # save() and refresh() overrides keep the client first too.
+    touched: Attr[int] = field(default=0)
+
+    @override
+    async def save(
+        self, client: bsonic.Client | bsonic.Session | None = None, /, *, condition: Condition | bool | None = None
+    ) -> Self:
+        self.touched += 1
+        return await super().save(client, condition=condition)
+
+    @override
+    async def refresh(self, client: bsonic.Client | bsonic.Session | None = None, /) -> Self:
+        return await super().refresh(client)
+
+
 class Dropped(bsonic.Model, collection="dropped"):
     async def delete(self) -> None:  # type: ignore[override]
         await self.save()

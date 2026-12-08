@@ -774,7 +774,8 @@ async with client.transaction() as tx:  # sent when the block ends; a block that
   `Account.get(session, id)`, `session.model(Account)`, `collection.find_one(..., session=session)`,
   and first to the writes of an instance read outside it (`await account.save(session)`, `put`,
   `update(session, ...)`, `delete`, `refresh`), which otherwise run outside the transaction. A
-  model's own `delete()` keeps that client first: `async def delete(self, client=None, /, *, soft=False, **options)`.
+  model's own `delete()`, `save()` or `refresh()` keeps that client first and passes it on:
+  `async def delete(self, client=None, /, *, soft=False, **options)`.
 - `client.start_session()` gives causally consistent sessions; `start_session(snapshot=True)` reads
   one point in time. A session runs one operation at a time: give each concurrent task its own.
 - Transactions, snapshot reads and change streams raise `UnsupportedTopologyError` on a standalone

@@ -11,10 +11,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 **Upgrading from 0.4.0.** Check these (details below, under "Changes in behaviour"):
 
 - **Instance writes take a client or a session first**
-  ([#321](https://github.com/kalaspuff/bsonic/issues/321)): a model's own `delete()` that overrides
-  the instance method adds `client: bsonic.Client | bsonic.Session | None = None, /` before its other
-  parameters (`async def delete(self, client=None, /, *, soft=False, **options)`), or type checkers
-  refuse the override; and `put` is a name of the model API, which a field cannot take (keep its
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)): a model's own `delete()`, `save()`,
+  `update()` or `refresh()` that overrides the instance method adds `client: bsonic.Client |
+  bsonic.Session | None = None, /` before its other parameters (`async def delete(self, client=None,
+  /, *, soft=False, **options)`; `update(self, *actions, ...)` takes the client as its first action,
+  `async def update(self, *args, **options)`) and passes it on, or type checkers refuse the override
+  and `await order.save(session)` raises `TypeError` from it; and `put` is a name of the model API, which a field cannot take (keep its
   stored name with `bsonic.StoredName("put")` on a field of another name).
 
 ### Features
@@ -58,9 +60,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changes in behaviour
 
-- **A model's `delete()` override keeps the client first, and `put` is reserved**: since instance
-  writes take a client or a session as their first argument, an override of `delete()` written
-  without it no longer type-checks as an override, and a field named `put` is refused when the class
+- **A model's override of an instance write keeps the client first, and `put` is reserved**: since
+  instance writes take a client or a session as their first argument, an override of `delete()`,
+  `save()`, `update()` or `refresh()` written without it no longer type-checks as an override (and a
+  call with a session raises `TypeError` from it), and a field named `put` is refused when the class
   is created, as other names of the model API are
   ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
 
