@@ -930,3 +930,50 @@ async def test_models_without_lint_give_no_warnings() -> None:
             warnings.simplefilter("error")
             report = await client.ensure_indexes(Clean)
         assert report.warnings == ()
+
+
+async def test_unrelated_models_on_one_collection_have_all_their_indexes_ensured() -> None:
+    # Issue #308: the second model of a collection was skipped, its indexes neither planned nor created.
+    class Order(bsonic.Model, collection="shared_records"):
+        number: Attr[int]
+        by_number = bsonic.Index("number")
+        by_day = bsonic.Index("day")
+        day: Attr[int] = field(default=0)
+
+    class Invoice(bsonic.Model, collection="shared_records"):
+        total: Attr[int]
+        day: Attr[int] = field(default=0)
+        by_total = bsonic.Index("total")
+        by_day = bsonic.Index("day")  # the same index as Order's: created once
+
+    async with bsonic.testing.memory_client() as client:
+        plan = await client.plan_indexes(Order, Invoice)
+        assert sorted(entry.name for entry in plan.created) == ["day_1", "number_1", "total_1"]
+        report = await client.ensure_indexes(Invoice, Order)
+        assert sorted(entry.name for entry in report.created) == ["day_1", "number_1", "total_1"]
+        names = {index["name"] for index in await client.model(Order).collection.list_indexes()}
+        assert names == {"_id_", "day_1", "number_1", "total_1"}
+        # Either model alone does not call the other's indexes undeclared.
+        again = await client.ensure_indexes(Order, Invoice)
+        assert (again.created, again.undeclared) == ((), ())
+        assert sorted(entry.name for entry in again.unchanged) == ["day_1", "number_1", "total_1"]
+        assert (await client.verify_indexes(Order, Invoice)).undeclared == ()
+
+
+async def test_unrelated_models_on_one_collection_must_agree_on_an_index_name() -> None:
+    class Ticket(bsonic.Model, collection="shared_tickets"):
+        code: Attr[str]
+        lookup = bsonic.Index("code", name="lookup")
+
+    class Pass(bsonic.Model, collection="shared_tickets"):
+        holder: Attr[str]
+        lookup = bsonic.Index("holder", name="lookup")
+
+    async with bsonic.testing.memory_client() as client:
+        message = (
+            "Pass.lookup: the index lookup of test.shared_tickets is declared twice (also by Ticket.lookup) with other"
+        )
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.plan_indexes(Ticket, Pass)
+        names = {index["name"] for index in await client.model(Ticket).collection.list_indexes()}
+        assert names <= {"_id_"}  # refused before anything is created

@@ -1049,19 +1049,25 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
     """
     from bsonic.errors import IndexConflictError
 
-    seen: set[str] = set()
-    plans: list[_CollectionPlan] = []
+    # The models of each collection, one of each hierarchy: a subclass's indexes are its root's
+    # (model_indexes() of either has them all), and unrelated models may share a collection.
+    groups: dict[str, tuple[Collection, list[type]]] = {}
     for model in models:
         collection = client.model(model).collection
-        if collection.full_name in seen:
-            continue
-        seen.add(collection.full_name)
-        declared = model_indexes(model)
+        _, group = groups.setdefault(collection.full_name, (collection, []))
+        if all(collection_root(other) is not collection_root(model) for other in group):
+            group.append(model)
+    # Every declaration is read and checked before anything is listed or created.
+    declarations = [(collection, group, _merged(collection.full_name, group)) for collection, group in groups.values()]
+    plans: list[_CollectionPlan] = []
+    for collection, group, declared in declarations:
         existing = {index["name"]: index for index in await collection.list_indexes()}
-        lint = lint_indexes(collection.full_name, declared, _shard_keys(model))
-        lint.extend(lint_rules(collection.full_name, model, declared))
+        shard_keys = next((keys for model in group if (keys := _shard_keys(model))), ())
+        lint = lint_indexes(collection.full_name, declared, shard_keys)
+        for model in group:
+            lint.extend(lint_rules(collection.full_name, model, declared))
         plan = _CollectionPlan(collection, [], [], [], [], [], lint)
-        if type.__getattribute__(model, "__bsonic_options__").change_stream_images:
+        if any(type.__getattribute__(model, "__bsonic_options__").change_stream_images for model in group):
             info = await _collection_info(collection)
             plan.exists = info is not None
             options = (info or {}).get("options") or {}
@@ -1109,6 +1115,38 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
                 plan.undeclared.append(_entry(collection, name, other.get("key") or {}))
         plans.append(plan)
     return plans
+
+
+def _merged(collection: str, models: Sequence[type]) -> tuple[DeclaredIndex, ...]:
+    """The indexes that the models of one collection declare, from unrelated hierarchies.
+
+    An index that two of them declare alike is one index; one name with other keys or options is
+    refused, as two indexes of one name in a hierarchy are when its classes are created.
+
+    Raises:
+        TypeError: Two declarations of one name that differ, or more indexes than MongoDB allows.
+    """
+    if len(models) == 1:
+        return model_indexes(models[0])
+    names: dict[str, DeclaredIndex] = {}
+    for model in models:
+        for index in model_indexes(model):
+            other = names.get(index.name)
+            if other is None:
+                names[index.name] = index
+            elif replace(other, fields=(), declared_by="") != replace(index, fields=(), declared_by=""):
+                raise TypeError(
+                    f"{index.declared_by}: the index {index.name} of {collection} is declared twice (also by "
+                    f"{other.declared_by}) with other keys or options; declare it alike in both models, or give "
+                    "one another name="
+                )
+    if len(names) + 1 > MAX_INDEXES:
+        shown = ", ".join(model.__name__ for model in models)
+        raise TypeError(
+            f"{shown}: {len(names)} indexes are declared on their collection {collection}; MongoDB allows "
+            f"{MAX_INDEXES} with the _id index"
+        )
+    return tuple(names.values())
 
 
 def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:

@@ -735,3 +735,23 @@ async def test_verify_indexes_refuses_one_misspelled_module_among_several(models
     with pytest.raises(bsonic.ConfigurationError, match=r"no models found in module 'tests\.nowhere'") as raised:
         await models.verify_indexes(module=[__name__, "tests.nowhere"])
     assert __name__ not in str(raised.value)
+
+
+class Shipment(bsonic.Model, collection="shared_logistics"):
+    tracking: Attr[str]
+    day: Attr[int] = field(default=0)
+    by_day = bsonic.Index("day")
+
+
+class Return(bsonic.Model, collection="shared_logistics"):
+    reason: Attr[str] = field(index=True)
+    day: Attr[int] = field(default=0)
+    by_day = bsonic.Index("day")
+
+
+async def test_unrelated_models_of_one_collection_have_their_indexes_ensured_together(models: bsonic.Client) -> None:
+    report = await models.ensure_indexes(Shipment, Return)
+    assert names(report.created) == {"day_1", "reason_1"}
+    assert set(await indexes(models, Shipment)) == {"_id_", "day_1", "reason_1"}
+    again = await models.ensure_indexes(Return, Shipment)
+    assert (names(again.created), names(again.unchanged), again.undeclared) == (set(), {"day_1", "reason_1"}, ())
