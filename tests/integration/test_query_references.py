@@ -495,6 +495,28 @@ class Entry(bsonic.Model, collection="qr_entries"):
     digests: Attr[list[Ref[Digest]]] = field(default_factory=list)
 
 
+async def test_decimal_ids_of_another_exponent_load_the_document_they_match(models: bsonic.Client) -> None:
+    # MongoDB compares Decimal128 values as numbers: Decimal("1.5") finds the document of 1.50, and
+    # 0 that of -0, so the loaded references and batch_get() take them for the same id.
+    price = await Price.create(models, amount=Decimal("1.50"))
+    zero = await Price.create(models, amount=Decimal("-0"))
+    entry = await Entry.create(models, number=1, price=Ref(Price, Decimal("1.5")))
+    free = await Entry.create(models, number=2, price=Ref(Price, Decimal("0E+3")))
+    await bsonic.fetch_refs([entry.price, free.price], client=models)
+    assert entry.price is not None
+    assert free.price is not None
+    assert (entry.price.value, free.price.value) == (price, zero)
+    query = Entry.find(models).sort(Entry.number)
+    for read in (query.fetch(Entry.price), query.join(Entry.price), query.join(Entry.price, Price.amount >= 0)):
+        assert [(found.price.value if found.price else None) for found in await read.all()] == [price, zero]
+        first = await read.first()
+        assert first is not None
+        assert first.price is not None
+        assert first.price.value == price
+    prices = models.model(Price)
+    assert await prices.batch_get([Decimal("1.500"), Decimal("0"), Decimal("2")]) == [price, zero]
+
+
 async def test_fetch_loads_targets_whose_ids_are_stored_in_another_form(models: bsonic.Client) -> None:
     day = await Day.create(models, day=datetime(2026, 1, 2, tzinfo=UTC), label="d")
     price = await Price.create(models, amount=Decimal("1.50"))
