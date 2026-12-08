@@ -8,6 +8,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **Typed aggregation expressions** ([ADR 0049](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0049-typed-aggregation-expressions.md)):
+  arithmetic of paths builds a `bsonic.Expression[T]` (`Order.price * Order.qty` is an
+  `Expression[float]`), `path.if_null(default)` is `$ifNull`, and `bsonic.expr` holds `cond()`,
+  date parts and date arithmetic, string and number functions, `mod()`, `size()` and `now()`.
+  pyright, mypy and pyrefly follow the value types (numbers stay numbers, `str + int` is refused,
+  a nullable operand makes a nullable result), every constant is a `$literal`, and
+  `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
+
 bsonic 0.4.0 bounds what a delete rule may delete (`max_cascade=`, 10,000 documents by default), lets
 the hooks of the client attach to a mixin, adds `bsonic ensure-indexes` as the deployment step of
 indexes and `get_or_raise()` on the model class, and refuses calls that would have skipped delete

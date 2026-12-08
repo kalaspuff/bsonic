@@ -938,6 +938,30 @@ conditions. Its contents are sent as given: none of the rules above apply to it,
 so wherever it appears. `bsonic.raw_update({...})` and `bsonic.raw_pipeline([...])` are the same
 escape hatch for updates and pipelines. Code reviews can search for `raw_`.
 
+### 4.5 Aggregation expressions
+
+Arithmetic of paths builds a typed aggregation expression, `bsonic.Expression[T]`, and the
+functions of `bsonic.expr` build the other operators ([expressions.md](expressions.md),
+[ADR 0049](../adr/0049-typed-aggregation-expressions.md)):
+
+| Python | MongoDB expression |
+| --- | --- |
+| `Order.price * Order.qty` (an `Expression[float]`), `+`, `-`, `/` | `{"$multiply": ["$price", "$qty"]}`, `$add`, `$subtract`, `$divide` |
+| `Order.name + " " + Order.name` | `{"$concat": ["$name", {"$literal": " "}, "$name"]}` |
+| `Order.paid_at + timedelta(days=1)`, `Order.shipped_at - Order.paid_at` | `$add` of milliseconds; `$subtract`, a `timedelta` |
+| `Order.discount.if_null(0)` | `{"$ifNull": ["$discount", {"$literal": 0.0}]}` |
+| `expr.cond(Order.qty >= 100, then="bulk", otherwise="single")` | `$cond`, its condition as a filter means it |
+| `expr.year(d, timezone=...)`, ..., `expr.date_add()`, `expr.date_diff()`, `expr.date_trunc()`, `expr.now()` | `$year`, ..., `$dateAdd`, `$dateDiff`, `$dateTrunc`, `$$NOW` |
+| `expr.lower()`, `upper()`, `trim()`, `concat()`, `substr()`, `str_len()` | `$toLower`, `$toUpper`, `$trim`, `$concat`, `$substrCP`, `$strLenCP` |
+| `expr.abs()`, `floor()`, `ceil()`, `round()`, `mod()`, `size()` | `$abs`, `$floor`, `$ceil`, `$round`, `$mod`, `$size` |
+
+- Every constant is a `$literal` of what the value beside it stores (rule 5 of section 4.2);
+  field paths come from paths, and paths through arrays, positions and relative paths are refused.
+- The value type follows the operands: numbers stay numbers, a nullable operand makes a nullable
+  result until `if_null()`, and `str + int`, `str * 2` and `datetime * 2` are refused by pyright,
+  mypy and pyrefly, and by bsonic when the expression is built.
+- `expression.to_expression()` is the compiled form, as `condition.to_filter()` is a filter's.
+
 ## 5. Reads
 
 ### 5.1 Clients, repositories and models

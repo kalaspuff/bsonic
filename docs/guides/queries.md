@@ -221,6 +221,85 @@ same one: `User.find(client, User.email == "ADA@example.com").collation({"locale
 "strength": 2})`, and `explain()` shows whether the server read through the index
 ([Collations, disk use, read preferences and plans](repositories.md#collations-disk-use-read-preferences-and-plans)).
 
+## Expressions
+
+Arithmetic of paths builds an expression: what MongoDB computes from a document's fields, with the
+value type type checkers follow. `bsonic.expr` holds the other operators as functions, so that a
+field named like one (`Car.specs.year`) stays a field. `expression.to_expression()` gives the
+compiled form.
+
+<!-- check -->
+```python
+from datetime import datetime, timedelta
+
+from bsonic import expr
+
+
+class Order(bsonic.Model, collection="orders"):
+    price: Attr[float]
+    qty: Attr[int]
+    discount: Attr[float | None] = field(default=None)
+    name: Attr[str] = field(default="")
+    paid_at: Attr[datetime]
+    shipped_at: Attr[datetime | None] = field(default=None)
+
+
+total = Order.price * Order.qty  # Expression[float]
+total.to_expression()
+# {"$multiply": ["$price", "$qty"]}
+(Order.price - Order.discount.if_null(0)).to_expression()
+# {"$subtract": ["$price", {"$ifNull": ["$discount", {"$literal": 0.0}]}]}
+(Order.paid_at + timedelta(days=30)).to_expression()
+# {"$add": ["$paid_at", {"$literal": 2592000000}]}
+expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
+# {"$cond": {"if": {"$gte": ["$qty", {"$literal": 100}]}, "then": {"$literal": "bulk"}, "else": {"$literal": "single"}}}
+```
+
+| Python | MongoDB | Type |
+| --- | --- | --- |
+| `Order.price * Order.qty`, `+`, `-`, `/` | `$multiply`, `$add`, `$subtract`, `$divide` | numbers stay numbers: `int * int` is an `int`, `float * int` a `float`, `/` a `float` (a `Decimal` of `Decimal` values) |
+| `Order.name + " " + Order.name` | `$concat` | `str` |
+| `Order.paid_at + timedelta(days=1)`, `Order.paid_at - Order.window` | `$add`, `$subtract` | `datetime` |
+| `Order.shipped_at - Order.paid_at` | `$subtract` | `timedelta` (MongoDB's milliseconds, as a `timedelta` field stores them) |
+| `Order.discount.if_null(0)` | `$ifNull` | the default takes `None` out of the type |
+| `expr.cond(condition, then=..., otherwise=...)` | `$cond` | the branches' type |
+| `expr.year(d)`, `month()`, `day()`, `hour()`, `minute()`, `second()`, `millisecond()`, `day_of_week()`, `day_of_year()`, `week()`, each with `timezone=` | `$year`, `$month`, `$dayOfMonth`, ... | `int` |
+| `expr.date_add(d, 30, "day")`, `expr.date_trunc(d, "week", start_of_week="monday")` | `$dateAdd`, `$dateTrunc` | `datetime` |
+| `expr.date_diff(start, end, "day")` | `$dateDiff`: the unit boundaries between them | `int` |
+| `expr.now()` | `$$NOW` | `datetime` |
+| `expr.lower(s)`, `expr.upper(s)` | `$toLower`, `$toUpper`: `""` for null | `str` |
+| `expr.trim(s)`, `expr.concat(*parts)`, `expr.substr(s, start, length)`, `expr.str_len(s)` | `$trim`, `$concat`, `$substrCP`, `$strLenCP` | `str`, `int` |
+| `expr.abs(n)`, `expr.floor(n)`, `expr.ceil(n)`, `expr.round(n, places)` | `$abs`, `$floor`, `$ceil`, `$round` | the number's type |
+| `expr.mod(a, b)` | `$mod`: the sign of the dividend (`-7` mod `3` is `-1`, unlike Python's `%`) | the numbers' type |
+| `expr.size(Order.lines)` | `$size`, 0 where the array is null or missing | `int` |
+
+* **Null spreads, and the type says so.** A null or missing operand makes `$add`, `$subtract` and
+  most operators give null, so `Order.price - Order.discount` is an `Expression[float | None]`;
+  `if_null()` gives the default instead. `lower()` and `upper()` give `""`, and `str_len()` refuses
+  a string that may be null (give it `if_null("")`).
+* **Type checkers follow the values.** pyright, mypy and pyrefly refuse `Order.name + 1`,
+  `Order.name * 2` and `expr.year(Order.name)`; bsonic refuses the same, and arithmetic of bools,
+  of `None` and of fields with a codec, when the expression is built. (pyrefly accepts an
+  `if_null()` default of another type, which bsonic refuses when it is built.) Paths of embedded
+  documents are `Path[Any]` to type checkers, so their expressions are `Expression[Any]`.
+* **A divisor of zero fails the command.** `$divide` by zero (error 2) and `$mod` (16610) fail the
+  whole read or write, not one document. A constant zero divisor is refused when the expression is
+  built; for a field that may be zero, divide in a branch that MongoDB takes only when it is not:
+  `expr.cond(Order.qty != 0, then=Order.price / Order.qty, otherwise=0.0)`.
+* **Conditions in `cond()` keep their meaning.** `expr.cond()` takes a condition, which compiles
+  as an expression with the meaning it has in a filter: `Order.discount < 5` holds for no null or
+  missing `discount` (an expression's own `$lt` would put null first), and `== None` matches null
+  and missing. Comparisons, `is_in()`, `not_in()`, `exists()` and `not_exists()` of fields that
+  are not arrays, combined with `&`, `|` and `~`, translate; others (`contains()`, sizes,
+  patterns, `elem_match()`) raise `TypeError`.
+* **Paths through arrays are refused** (`Order.lines.qty + 1`): an expression reads them as the
+  list of the elements' values. So are positions (`Order.tags[0]`) and paths relative to an
+  embedded document class.
+* **The in-memory MongoDB** evaluates arithmetic, `if_null()`, `cond()`, the comparisons,
+  `concat()`, `lower()`, `upper()`, `str_len()`, `abs()`, `floor()`, `ceil()`, `mod()`, `size()`
+  and `now()`. It refuses the date functions, `trim()`, `substr()` and `round()` by name, as it
+  refuses what it does not implement: tests of them run on a server.
+
 ## Values from user input
 
 * **Equality is always `$eq`**, the form MongoDB advises for user input.
@@ -233,6 +312,9 @@ same one: `User.find(client, User.email == "ADA@example.com").collation({"locale
   `bsonic.path(User, params["sort"], allow=(User.email, User.age))` returns the allowed path of
   that name, or raises `ValueError`. Fields declared `secret=True` cannot be allowed, nor
   embedded documents that hold one at any depth.
+* **Constants in expressions are `$literal`s**, encoded as the value beside them is stored, so
+  `Order.name + "$where"` concatenates the text `$where`, and a `timezone=` from a request is never
+  a field path.
 * **Raw MongoDB is marked as such.** `bsonic.raw_filter({...})` is a filter in MongoDB's
   language, which combines with conditions; `bsonic.raw_update({...})` and
   `bsonic.raw_pipeline([...])` are the same for updates. Their contents are sent as given, none
