@@ -21,6 +21,14 @@ class Order(bsonic.Model, collection="orders"):
     total: Attr[int]
 
 
+class Auditable:
+    audited_by: str | None = None
+
+
+class Invoice(bsonic.Model, Auditable, collection="invoices"):
+    total: Attr[int]
+
+
 class Note(bsonic.PydanticModel, collection="notes"):
     text: str
 
@@ -60,6 +68,14 @@ def decorators(client: Client) -> None:
     def promote(admin: User, context: HookContext) -> None:  # a hook of a base model takes its subclasses
         assert_type(admin, User)
 
+    # A hook of a mixin takes its instances: the models that inherit it.
+    @client.hook("before_save", Auditable)
+    def stamp(instance: Auditable, context: HookContext) -> None:
+        instance.audited_by = "system"
+
+    @client.hook("before_save", Auditable)  # type: ignore[arg-type]
+    def not_a_mixin_hook(invoice: Invoice, context: HookContext) -> None: ...
+
     # The instance is the model's: a hook of another model is refused.
     @client.hook("after_save", User)  # type: ignore[arg-type]
     def wrong_model(order: Order, context: HookContext) -> None: ...
@@ -85,3 +101,8 @@ def calls(client: Client) -> None:
     assert_type(client.hook("after_delete", None, anything), Callable[[], None])
     assert_type(client.hook("after_load", None, lambda instance, context: None, name="log"), Callable[[], None])
     client.hook("after_save", Order, audit)  # type: ignore[call-overload]
+
+    def stamp(instance: Auditable, context: HookContext) -> None: ...
+
+    assert_type(client.hook("before_save", Auditable, stamp), Callable[[], None])
+    client.hook("before_save", Invoice, stamp)  # a hook of the mixin takes the models that inherit it

@@ -72,6 +72,24 @@ class Summary(bsonic.Model, collection="client_hook_summaries"):
     email: Attr[str]
 
 
+class Auditable:
+    """A mixin of models: a hook of the client for it runs for every model that inherits it."""
+
+    __slots__ = ()
+
+
+class Vehicle(bsonic.Model, collection="client_hook_vehicles"):
+    plate: Attr[str]
+
+
+class Truck(Vehicle, Auditable, entity="truck"):
+    load: Attr[int] = field(default=0)
+
+
+class Invoice(bsonic.Model, Auditable, collection="client_hook_invoices"):
+    total: Attr[int]
+
+
 class Outbox(bsonic.Model, collection="client_hook_outbox"):
     event: Attr[str]
     account: Attr[bsonic.ObjectId]
@@ -229,6 +247,45 @@ async def test_a_hook_of_a_model_runs_for_it_and_its_subclasses_and_one_without_
     assert sorted(loaded) == ["fido", "rex"]
     assert await models.model(Cat).find().all()
     assert sorted(loaded) == ["fido", "rex"]
+
+
+async def test_a_hook_of_a_mixin_runs_for_every_model_that_inherits_it(models: bsonic.Client) -> None:
+    vehicles, invoices = models.model(Vehicle), models.model(Invoice)
+    audited: list[tuple[str, str, str]] = []
+
+    @models.hook("after_save", Auditable)
+    def audit(instance: Auditable, context: bsonic.HookContext) -> None:
+        audited.append((context.operation, type(instance).__name__, context.model.__name__))
+
+    @models.hook("after_load", Auditable)
+    def loaded(instance: Auditable, context: bsonic.HookContext) -> None:
+        audited.append(("load", type(instance).__name__, context.model.__name__))
+
+    await vehicles.create(Vehicle(plate="ABC 123"))  # Vehicle does not inherit Auditable
+    truck = Truck(plate="TRK 001")
+    await vehicles.create(truck)  # through the base's repository
+    await models.model(Truck).create(Truck(plate="TRK 002", load=3))
+    invoice = await invoices.create(Invoice(total=100))
+    assert audited == [
+        ("create", "Truck", "Vehicle"),
+        ("create", "Truck", "Truck"),
+        ("create", "Invoice", "Invoice"),
+    ]
+    # The base's repository reads trucks: hooks of the mixin run on them, and on no other vehicle.
+    audited.clear()
+    assert len(await vehicles.find().all()) == 3
+    assert sorted(audited) == [("load", "Truck", "Vehicle"), ("load", "Truck", "Vehicle")]
+    audited.clear()
+    await vehicles.get(truck.id)
+    await invoices.get(invoice.id)
+    assert audited == [("load", "Truck", "Vehicle"), ("load", "Invoice", "Invoice")]
+    # without_hooks() knows the mixin's hooks by name, on the base's repository too.
+    audited.clear()
+    truck.load = 5
+    await vehicles.without_hooks("audit").save(truck)
+    truck.load = 6
+    await vehicles.save(truck)
+    assert audited == [("save", "Truck", "Vehicle")]
 
 
 async def test_a_before_hook_that_raises_aborts_the_write(
@@ -583,10 +640,10 @@ async def test_registration_refuses_what_is_no_hook(models: bsonic.Client) -> No
         models.hook("before_create", Account, hook)  # type: ignore[call-overload]
     with pytest.raises(ValueError, match="unknown hook point"):
         models.hook("after_saved")  # type: ignore[call-overload]
-    with pytest.raises(TypeError, match="model takes a model class"):
-        models.hook("after_save", dict, hook)  # type: ignore[call-overload]
-    with pytest.raises(TypeError, match="model takes a model class"):
-        models.hook("after_save", bsonic.Document, hook)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="model takes a class"):
+        models.hook("after_save", "Account", hook)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="bool is final, so no model inherits it"):
+        models.hook("after_save", bool, hook)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="a hook is a function of"):
         models.hook("after_save", Account, "audit")  # type: ignore[call-overload]
     with pytest.raises(ValueError, match="name takes a non-empty string"):

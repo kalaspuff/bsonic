@@ -3,7 +3,8 @@
 A model's own hooks are its methods (:func:`bsonic.before_save` and the other decorators). A
 client's hooks run for one model (and its subclasses) or for every model, without touching the
 model classes: auditing, cache eviction, outbox writes and metrics per model are concerns of the
-application, not of each model::
+application, not of each model. A hook's class may be a mixin that models inherit (``Auditable``):
+it runs for every model that inherits it::
 
     @client.hook("after_save", User)
     async def audit(user: User, context: bsonic.HookContext) -> None:
@@ -89,7 +90,8 @@ class _Hook:
     point: HookPoint
     function: Callable[[Any, HookContext], Any]
     name: str
-    #: The model class it runs for (and its subclasses), or ``None``: every model.
+    #: The class whose models it runs for (a model class, its subclasses too, or a mixin: the models
+    #: that inherit it), or ``None``: every model.
     model: type | None
 
 
@@ -98,9 +100,10 @@ class _ClientHooks:
 
     ``points`` names the points that have hooks, so that a write checks one set when a client has
     none. The hooks that apply to a class are found once per point and class, and found again
-    after hooks are added or removed. Adding or removing a hook replaces the tuples and the cache
-    as a whole (under a lock), so that a write running meanwhile sees the hooks before or after the
-    change, never part of it.
+    after hooks are added or removed; whether hooks reach the reads of a repository also after a
+    model class is created (a subclass that inherits a hook's mixin). Adding or removing a hook
+    replaces the tuples and the cache as a whole (under a lock), so that a write running meanwhile
+    sees the hooks before or after the change, never part of it.
     """
 
     __slots__ = ("_lock", "_matches", "_reaches", "hooks", "points")
@@ -111,7 +114,9 @@ class _ClientHooks:
         #: The points that have at least one hook.
         self.points: frozenset[str] = frozenset()
         self._matches: dict[tuple[str, type], tuple[_Hook, ...]] = {}
-        self._reaches: dict[tuple[str, type], bool] = {}
+        #: Whether hooks of a point reach the reads of a model, and the token of the model classes
+        #: that existed when that was found (``bsonic._delete_rules._generation``).
+        self._reaches: dict[tuple[str, type], tuple[object, bool]] = {}
 
     def add(self, hook: _Hook) -> Callable[[], None]:
         """Registers ``hook``, and returns the function that removes it (removing it twice does nothing)."""
@@ -140,49 +145,85 @@ class _ClientHooks:
         if found is None:
             from bsonic.models import _Persistence
 
-            # Hooks of every model run for models: not for the documents or pydantic classes that
-            # a projection reads into.
-            model = issubclass(cls, _Persistence)
-            found = matches[(point, cls)] = tuple(
-                hook
-                for hook in self.hooks
-                if hook.point == point and (model if hook.model is None else issubclass(cls, hook.model))
+            # Hooks run for models: not for the documents or pydantic classes that a projection
+            # reads into, even those that inherit a hook's mixin.
+            found = matches[(point, cls)] = (
+                tuple(
+                    hook
+                    for hook in self.hooks
+                    if hook.point == point and (hook.model is None or issubclass(cls, hook.model))
+                )
+                if issubclass(cls, _Persistence)
+                else ()
             )
         return found
 
     def reaches(self, point: str, model: type) -> bool:
         """Whether hooks of ``point`` may run on what a repository of ``model`` reads (it, or its subclasses)."""
+        from bsonic import _delete_rules
+
+        generation = _delete_rules._generation  # read first: a class created meanwhile makes the answer stale
         reaches = self._reaches
         found = reaches.get((point, model))
-        if found is None:
-            found = reaches[(point, model)] = any(
-                hook.point == point
-                and (hook.model is None or issubclass(model, hook.model) or issubclass(hook.model, model))
-                for hook in self.hooks
+        if found is None or found[0] is not generation:
+            from bsonic._schema import subclasses
+
+            hierarchy = (model, *subclasses(model))
+            found = reaches[(point, model)] = (
+                generation,
+                any(
+                    hook.point == point
+                    and (hook.model is None or any(issubclass(klass, hook.model) for klass in hierarchy))
+                    for hook in self.hooks
+                ),
             )
-        return found
+        return found[1]
 
 
 def check_target(point: object, model: object, name: object) -> None:
-    """Refuses a point, a model or a name that :meth:`Client.hook` does not take.
+    """Refuses a point, a class or a name that :meth:`Client.hook` does not take.
 
     Raises:
         ValueError: ``point`` is no hook point, or ``name`` is an empty string.
-        TypeError: ``model`` is no model class, or ``name`` is no string.
+        TypeError: ``model`` is no class, or one that no model can inherit or ``issubclass()`` cannot
+            test (a final class that is no model, a protocol that is not ``runtime_checkable``), or
+            ``name`` is no string.
     """
-    from bsonic.models import _Persistence
-
     if point not in HOOK_POINTS:
         raise ValueError(f"client.hook({point!r}): unknown hook point; use one of {', '.join(HOOK_POINTS)}")
-    if model is not None and not (isinstance(model, type) and issubclass(model, _Persistence)):
-        raise TypeError(
-            f"client.hook({point!r}, model): model takes a model class (bsonic.Model or bsonic.PydanticModel) or "
-            f"None for every model, got {model!r}"
-        )
+    if model is not None:
+        _check_class(point, model)
     if name is not None and (not isinstance(name, str) or not name):
         raise (TypeError if not isinstance(name, str) else ValueError)(
             f"client.hook({point!r}, ..., name=...): name takes a non-empty string, got {name!r}"
         )
+
+
+#: ``Py_TPFLAGS_BASETYPE``: the class can be subclassed (``bool``, ``NoneType`` and ``@final`` classes of C cannot).
+_BASETYPE: Final = 1 << 10
+
+
+def _check_class(point: object, model: object) -> None:
+    """Refuses a target of :meth:`Client.hook` that is no class, or a class whose hooks would never run."""
+    from bsonic.models import _Persistence
+
+    usage = (
+        f"client.hook({point!r}, model): model takes a class: a model class (its subclasses too), a mixin that "
+        "models inherit (the models that inherit it), or None for every model"
+    )
+    if not isinstance(model, type):
+        raise TypeError(f"{usage}; got {model!r}")
+    try:
+        issubclass(_Persistence, model)
+    except TypeError as error:  # a protocol that is not runtime_checkable, or that has data members
+        raise TypeError(
+            f"{usage}; {model.__name__} cannot be checked with issubclass() ({error}): make it a plain class "
+            "that the models inherit"
+        ) from None
+    # A final model is a target of its own; a final class that is no model never matches one.
+    final = not model.__flags__ & _BASETYPE or getattr(model, "__final__", False) is True
+    if final and not issubclass(model, _Persistence):
+        raise TypeError(f"{usage}; {model.__name__} is final, so no model inherits it")
 
 
 def check_hook(point: HookPoint, model: type | None, function: object, name: str | None) -> _Hook:
