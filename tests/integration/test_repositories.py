@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import functools
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -60,7 +60,7 @@ def calls(client: bsonic.Client, operation: str) -> int:
 async def test_create_sets_the_automatic_fields_and_binds_the_instance(models: bsonic.Client) -> None:
     users = models.model(User)
     assert models.model(User) is users
-    before = datetime.now(UTC).replace(microsecond=0)
+    before = datetime.now(UTC) - timedelta(seconds=1)  # room for clocks that disagree (#205)
     ada = await users.create(User(email="ada@example.com", name="Ada"))
     assert ada.is_loaded
     assert ada.created_at == ada.updated_at
@@ -781,6 +781,10 @@ async def test_queries_read_in_the_order_given(models: bsonic.Client) -> None:
     assert [user.id for user in await adults.skip(2).limit(3).all()] == [user.id for user in found[2:5]]
     assert await adults.exists()
     assert not await users.find(User.age > 100).exists()
+    # skip() applies, as it does to count(): whether a document follows the skipped ones.
+    assert await adults.skip(len(found) - 1).exists()
+    assert not await adults.skip(len(found)).exists()
+    assert await adults.skip(len(found)).count() == 0
     assert await users.find(User.age > 100).first() is None
     only = await users.find(User.email == "001@example.com").one()
     assert only.email == "001@example.com"

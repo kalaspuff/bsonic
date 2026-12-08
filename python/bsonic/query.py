@@ -23,6 +23,7 @@ from bsonic._utils import count, seconds
 from bsonic.concerns import read_preference_argument
 from bsonic.errors import (
     BsonicError,
+    CommandError,
     DocumentDecodeError,
     DocumentNotFoundError,
     FieldError,
@@ -74,6 +75,9 @@ DEFAULT_PAGE_SIZE: Final = 100
 
 # A page cursor holds sort values; one longer than this is no cursor bsonic wrote for a sane page.
 _MAX_CURSOR: Final = 65_536
+#: The codes of a server's refusal of a result over the 16 MiB of a document: BSONObjectTooLarge,
+#: and the $lookup stage's own (older servers).
+_TOO_LARGE: Final = frozenset({10334, 4568})
 
 # What raw() reads into: the documents as RawDocuments, not decoded.
 _RAW: Final[Any] = object()
@@ -327,6 +331,9 @@ class Query[M: _Persistence]:
 
         Raises:
             TypeError: ``collation`` is not a mapping with a ``locale``.
+            ValueError: The query has :meth:`join` conditions on a model whose ids may be text,
+                which ``$lookup`` would compare with the collation (a collation other than
+                ``{"locale": "simple"}``).
         """
         if not isinstance(collation, Mapping):
             raise TypeError(
@@ -337,7 +344,9 @@ class Query[M: _Persistence]:
             raise TypeError(
                 f"collation() needs the locale of the comparison ({{'locale': 'en'}}), got {dict(collation)!r}"
             )
-        return self._replace(_collation=dict(collation))
+        query = self._replace(_collation=dict(collation))
+        _joins.check_collation(query)
+        return query
 
     def allow_disk_use(self, allow: bool = True) -> Self:
         """Lets the server's sort write temporary files when it needs more than its memory limit (``find``).
@@ -543,11 +552,12 @@ class Query[M: _Persistence]:
         it holds with one ``batch_get()`` per model they point to, as :func:`bsonic.fetch_refs`
         does (through the query's session or client, with its read preference), and
         :meth:`first` and :meth:`one` read the document and its references with one ``aggregate``
-        (a ``$lookup`` of each path). A reference whose document does not exist has the value
-        ``None``; a polymorphic target is read as the subclass its document is. Instances that
-        point to the same document share its instance. Order, pages, cursors, projections and
-        every other setting apply as without ``fetch()``; counts, ids and distinct values
-        ignore it.
+        (a ``$lookup`` of each path), or, in a transaction or when the server refuses that result as
+        larger than 16 MiB, the document and then its references as :meth:`all` does. A
+        reference whose document does not exist has the value ``None``; a polymorphic target is
+        read as the subclass its document is. Instances that point to the same document share its
+        instance. Order, pages, cursors, projections and every other setting apply as without
+        ``fetch()``; counts, ids and distinct values ignore it.
 
         Raises:
             TypeError: A path is not a field of references of the model, or names elements
@@ -596,7 +606,9 @@ class Query[M: _Persistence]:
             TypeError: ``path`` is not a field of references of the model (as :meth:`fetch`), its
                 target is in another database (``$lookup`` reads the query's database), a
                 condition is not on the target model, or the path is joined already.
-            ValueError: The query reads another class (:meth:`project`, :meth:`raw`).
+            ValueError: The query reads another class (:meth:`project`, :meth:`raw`), or has a
+                :meth:`collation` other than ``{"locale": "simple"}`` and the conditions are on a
+                model whose ids may be text, which ``$lookup`` would compare with it.
         """
         model = self._repository.model_class
         found = _joins.reference(model, path, "join")
@@ -616,6 +628,7 @@ class Query[M: _Persistence]:
             raise ValueError("join() loads the references of the model's instances: call it before project() or raw()")
         query = self._replace(_joins=(*self._joins, _joins.Join(found, checked)), _lookup=True)
         query._check_fields(query._fields)
+        _joins.check_collation(query)
         return query
 
     def _check_fields(self, fields: tuple[bool, frozenset[str]] | None) -> None:
@@ -755,11 +768,30 @@ class Query[M: _Persistence]:
         return instances
 
     def _one_read(self) -> Self:
-        """A read of one or two documents: with ``fetch()``, one aggregate that loads the references too."""
+        """A read of one or two documents: with ``fetch()``, one aggregate that loads the references too.
+
+        Not in a transaction: a result the server refuses as too large aborts it, so that no read
+        could follow (:meth:`_one_documents`); the read there is the document, then its targets.
+        """
         fetch = self._fetch
-        if fetch and not self._lookup and not _joins.fetched_apart(self):
+        if fetch and not self._lookup and not _joins.fetched_apart(self) and not self._repository._in_transaction():
             return self._replace(_lookup=True)
         return self
+
+    async def _one_documents(self, limit: int) -> tuple[Self, list[bytes]]:
+        """The first ``limit`` documents of :meth:`_one_read`'s read, and the query that read them.
+
+        The aggregate of ``fetch()`` puts the targets in each result: one whose targets take more
+        than the 16 MiB of a document (``BSONObjectTooLarge``) is read again as :meth:`all`
+        reads it, the documents first, then their targets.
+        """
+        query = self._one_read()
+        try:
+            return query, await query._documents(limit)
+        except CommandError as error:
+            if query is self or error.code not in _TOO_LARGE:
+                raise
+        return self, await self._documents(limit)
 
     def _load_one(self, data: bytes) -> Any:
         """One document as what the query reads (``DocumentDecodeError`` when it does not fit)."""
@@ -915,7 +947,7 @@ class Query[M: _Persistence]:
             return None
         query = self._one_read()
         if query._lookup:
-            documents = await query._documents(1)
+            query, documents = await self._one_documents(1)  # without the lookup if it took too much
             data = documents[0] if documents else None
         else:
             data = await query._repository.collection._find_one_raw(
@@ -965,9 +997,8 @@ class Query[M: _Persistence]:
         model = repository.model_class
         if self._empty():
             raise DocumentNotFoundError(f"no {model.__name__} matches the query: its limit is 0", model=model)
-        query = self._one_read()
         with repository.client._model_span(model, "find"):
-            documents = await query._documents(2)
+            query, documents = await self._one_documents(2)
             try:
                 found = query._decode(_core.RawBatch.from_documents(documents), "raise") if documents else []
             except DocumentDecodeError:
@@ -1271,7 +1302,11 @@ class Query[M: _Persistence]:
         return ids
 
     async def exists(self) -> bool:
-        """Whether any document matches (``False`` for ``limit(0)``, without a request)."""
+        """Whether a document matches, after those ``skip()`` passes over (``False`` for ``limit(0)``: no request).
+
+        ``skip()`` applies as it does to :meth:`count`: ``query.skip(n).exists()`` says whether more
+        than ``n`` documents match.
+        """
         if self._empty():
             return False
         if self._filtering():
@@ -1284,6 +1319,7 @@ class Query[M: _Persistence]:
         data = await self._repository.collection._find_one_raw(
             self._filter(),
             projection={"_id": 1},
+            skip=self._skip,  # a document after the skipped ones, as count() counts them
             hint=self._hint,
             max_time=self._max_time,
             collation=self._collation,

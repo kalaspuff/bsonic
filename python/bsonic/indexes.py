@@ -518,9 +518,37 @@ def _stored(cls: type, dotted: str, where: str) -> tuple[str, Any]:
 
 #: The forms of types stored as BSON arrays (``TypeSpec.form``).
 _ARRAY_FORMS: Final = frozenset({"list", "tuple", "set", "frozenset"})
+#: The BSON types of a value whose type is not known (``Any``, a codec's stored value): every type
+#: but null and undefined, which a unique index takes for a missing value.
+_VALUE_TYPES: Final = (
+    "array",
+    "binData",
+    "bool",
+    "date",
+    "dbPointer",
+    "decimal",
+    "double",
+    "int",
+    "javascript",
+    "javascriptWithScope",
+    "long",
+    "maxKey",
+    "minKey",
+    "object",
+    "objectId",
+    "regex",
+    "string",
+    "symbol",
+    "timestamp",
+)
+#: What :func:`_types_when_absent` returns for an array whose elements' types are not known: its
+#: elements may be arrays themselves (a codec that stores a list), which no ``$type`` but ``array``
+#: matches, and ``array`` matches an empty array too. Its index takes the documents whose array
+#: has a first element (``{"tags.0": {"$exists": true}}``), and ``contains()`` adds that condition.
+NON_EMPTY: Final = "non-empty"
 
 
-def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
+def _types_when_absent(cls: type, dotted: str) -> list[str] | str | None:
     """The BSON types of a unique key's values, when a document of the model can have none at its path.
 
     A unique index takes a document without a value at the path (the field missing or null, or
@@ -530,9 +558,12 @@ def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
     The partial filter ``{path: {"$type": types}}`` leaves those documents out of the index;
     for an array, the types are its elements', which the index holds.
 
+    A value whose types are not known (``Any``, or the value a codec stores) can be of any type
+    but null: the filter names every other type (:data:`_VALUE_TYPES`). The elements of an array
+    whose elements' types are not known may be arrays themselves: :data:`NON_EMPTY`.
+
     Returns:
-        The types, or ``None`` when every document has a value, or the types are not known
-        (``Any``).
+        The types, :data:`NON_EMPTY`, or ``None`` when every document has a value.
     """
     names = dotted.split(".")
     path: Any = type.__getattribute__(cls, "__bsonic_paths__")[names[0]]
@@ -542,19 +573,20 @@ def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
         absent = absent or parent is None or parent.nullable or _base(parent).form != "document"
         path = getattr(path, name)
     spec = path._type()
-    if spec is None:
-        return None
-    absent = absent or spec.nullable
-    base = _base(spec)
-    if base.form in _ARRAY_FORMS:
-        absent = True
-        spec = base.element
-        if spec is None:
-            return None
+    elements = False
+    if spec is not None:
+        base = _base(spec)
+        absent = absent or spec.nullable or base.form == "any"  # Any holds None too
+        elements = base.form in _ARRAY_FORMS
+        if elements:
+            absent = True
+            spec = base.element
     if not absent:
         return None
+    if spec is None or "*" in spec.bson:
+        return NON_EMPTY if elements else list(_VALUE_TYPES)
     kinds = sorted(spec.bson - {"null"})
-    return kinds if kinds and "*" not in kinds else None
+    return kinds or None
 
 
 def _stored_as_millis(cls: type, dotted: str) -> bool:
@@ -589,7 +621,11 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
         keys.append((stored, kind))
         fields.append(field)
         kinds = _types_when_absent(cls, field) if index.unique else None
-        if kinds:
+        if kinds == NON_EMPTY:
+            # An array of elements of any type, arrays too: index the documents with a first element.
+            partial[f"{stored}.0"] = {"$exists": True}
+            types[stored] = NON_EMPTY
+        elif kinds:
             # A unique index takes a document without a value for null, once: index those with one.
             partial[stored] = {"$type": kinds[0] if len(kinds) == 1 else kinds}
             types[stored] = partial[stored]["$type"]

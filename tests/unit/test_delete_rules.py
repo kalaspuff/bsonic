@@ -5,6 +5,7 @@ What the rules do on a server is in tests/integration/test_delete_rules.py.
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import subprocess
 import sys
@@ -625,3 +626,82 @@ async def test_a_rule_that_fails_on_a_settled_delete_says_the_document_was_delet
             "deleted by an earlier delete whose outcome was unknown, and its delete rules" in note
             for note in raised.value.__notes__
         )
+
+
+async def test_an_atomic_false_delete_by_filter_whose_answer_was_lost_says_its_rules_were_not_applied() -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    ada = await writers.create(Writer(name="Ada"))
+    await client.model(Note).create(Note(writer=Ref(ada)))
+    bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+    with pytest.raises(bsonic.WriteOutcomeUnknownError) as many:
+        await writers.delete_many(Writer.name == "Ada", atomic=False)
+    notes = getattr(many.value, "__notes__", [])
+    assert any(
+        "atomic=False: the delete of 1 Writer documents may have been applied (its outcome is unknown), and the "
+        "delete rules of their references were not applied: the references" in note
+        for note in notes
+    ), notes
+    bsonic.testing.clear_faults(client)
+    bob = await writers.create(Writer(name="Bob"))
+    await client.model(Note).create(Note(writer=Ref(bob)))
+    bsonic.testing.inject_fault(client, commands="findAndModify", lose_response=True, times=None)
+    with pytest.raises(bsonic.WriteOutcomeUnknownError) as one:
+        await writers.find_one_and_delete(Writer.name == "Bob", atomic=False)
+    notes = getattr(one.value, "__notes__", [])
+    assert any(
+        f"atomic=False: the delete of the Writer document with the id {bob.id!r} may have been applied (its outcome "
+        "is unknown), and its delete rules were not applied" in note
+        for note in notes
+    ), notes
+
+
+async def test_an_atomic_false_delete_by_filter_applied_or_cancelled_after_other_chunks_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    for name in ("Ada", "Bo"):
+        await client.model(Note).create(Note(writer=Ref(await writers.create(Writer(name=name)))))
+    monkeypatch.setattr(bsonic._delete_rules, "_CHUNK", 1)  # a delete of each document
+    # The second delete applied, not acknowledged as the write concern asks.
+    bsonic.testing.inject_fault(client, commands="delete", skip=1, write_concern_error=64)
+    with pytest.raises(bsonic.WriteConcernError) as applied:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert any(
+        "the delete of 1 Writer documents was applied (not acknowledged as the write concern asks), and the delete "
+        "rules of their references were not applied, nor those of the 1 deleted before" in note
+        for note in applied.value.__notes__
+    ), applied.value.__notes__
+    bsonic.testing.clear_faults(client)
+    # A delete cancelled once sent.
+    cy = await writers.create(Writer(name="Cy"))
+    bsonic.testing.inject_fault(client, commands="delete", latency=1)
+    task = asyncio.ensure_future(writers.delete_many(Writer.name == "Cy", atomic=False))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as cancelled:
+        await task
+    assert any(
+        "the delete of 1 Writer documents may have been applied (it was cancelled once sent)" in note
+        for note in getattr(cancelled.value, "__notes__", [])
+    )
+    bsonic.testing.clear_faults(client)
+    assert cy.id is not None
+
+
+async def test_find_one_and_delete_in_a_transaction_of_the_application_leaves_its_outcome_to_the_commit() -> None:
+    async with memory_client() as client:
+        writers = client.model(Writer)
+        await writers.create(Writer(name="Ada"))
+        bsonic.testing.inject_fault(client, commands="findAndModify", latency=1)
+        async with client.start_session() as session:
+            await session.start_transaction()
+            # Cancelled once sent: the transaction's commit, or its abort, settles what it did.
+            task = asyncio.ensure_future(session.model(Writer).find_one_and_delete(Writer.name == "Ada", atomic=False))
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as raised:
+                await task
+            assert not any("atomic=False" in note for note in getattr(raised.value, "__notes__", []))
+        bsonic.testing.clear_faults(client)

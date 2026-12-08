@@ -494,7 +494,8 @@ What the old ODM did implicitly becomes one explicit call:
 
 - **Loading on read** becomes a `fetch()` of the fields the code reads through, on the query that
   reads (`.fetch(Invoice.customer, Invoice.lines.product)`: one more query for each target model
-  per batch, or none for `first()` and `one()`, which read with one `aggregate`), and each dotted
+  per batch, or none for `first()` and `one()`, which read with one `aggregate` outside a
+  transaction while the document and its references fit in 16 MiB), and each dotted
   read `invoice.customer.name` becomes `invoice.customer.value.name`
   ([Reading and writing](repositories.md#references-loaded-with-the-read)). For instances read
   before, `await ref.fetch()` reads one, and `bsonic.fetch_refs()` a list. Resolvers that read
