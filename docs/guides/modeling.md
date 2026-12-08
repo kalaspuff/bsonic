@@ -1134,6 +1134,11 @@ class Invoice(bsonic.Model, collection="invoices"):
     total: Attr[Money] = field(codec=MoneyCodec())
 ```
 
+A stored value that `decode()` cannot read, whatever it raises (the `KeyError` of a document
+without `cents` here, or a `ValueError`), is a document that does not fit its field: the read
+raises `DocumentDecodeError`, naming the field, the codec and the exception's type, or does what
+its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
 
