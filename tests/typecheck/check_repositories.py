@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, assert_type
+from typing import Any, Literal, Self, assert_type, overload, override
 
 import bsonic
-from bsonic import Attr, Page, Query, QueryCursor, Repository, UpdateResult, field
+from bsonic import Attr, Condition, Page, Query, QueryCursor, Repository, UpdateResult, field
 from bsonic.query import ProjectedQuery
 
 
@@ -213,9 +213,7 @@ async def queries(client: bsonic.Client) -> None:
 async def models(client: bsonic.Client, user_id: Any) -> None:
     assert_type(await User.get(client, user_id), User | None)
     assert_type(await User.get_or_raise(client, user_id), User)
-    assert_type(await User.delete(client, user_id), User | None)
-    assert_type(await User.delete(client, user_id, condition=User.age == 1, rules=False, atomic=False), User | None)
-    assert_type(await User.delete(client, user_id, returning=False), bool)
+    await User.delete(client, user_id)  # type: ignore[call-overload]
     assert_type(User.find(client, User.age >= 18), Query[User])
     await client.model(User).create(email="a@example.com")  # type: ignore[call-arg]
     assert_type(await User.create(client, email="a@example.com", age=3), User)
@@ -251,9 +249,6 @@ async def models_without_client(client: bsonic.Client, session: bsonic.Session, 
     assert_type(await User.get(session, user_id), User | None)
     assert_type(await User.get_or_raise(user_id), User)
     assert_type(await User.get_or_raise(session, user_id), User)
-    assert_type(await User.delete(user_id), User | None)
-    assert_type(await User.delete(user_id, returning=False), bool)
-    assert_type(await User.delete(session, user_id), User | None)
     assert_type(User.find(), Query[User])
     assert_type(User.find(User.age >= 18), Query[User])
     assert_type(User.find(User.age >= 18, User.visits > 3), Query[User])
@@ -274,9 +269,61 @@ async def models_without_client(client: bsonic.Client, session: bsonic.Session, 
     await User.get(client, user_id, user_id)  # type: ignore[call-overload]
     await User.get_or_raise()  # type: ignore[call-overload]
     await User.get_or_raise("client", user_id)  # type: ignore[call-overload]
-    await User.delete()  # type: ignore[call-overload]
-    await User.delete("client", user_id)  # type: ignore[call-overload]
-    await User.delete(client, user_id, user_id)  # type: ignore[call-overload]
     User.find(None)  # type: ignore[call-overload]
     User.find("age > 3")  # type: ignore[call-overload]
     User.find(client, client)  # type: ignore[call-overload]
+
+
+# A model's own delete() (a soft delete) overrides the instance method as any method does: with its
+# overloads, or passing the keywords on. One signature with the union of the results, or one that
+# drops the keywords, is refused by every checker, as for any base method.
+class SoftDeleted(bsonic.Model, collection="soft_deleted"):
+    deleted_at: Attr[datetime | None] = field(default=None)
+
+    @overload
+    async def delete(
+        self,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[True] = True,
+    ) -> Self | None: ...
+    @overload
+    async def delete(
+        self,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[False],
+    ) -> bool: ...
+    @override
+    async def delete(
+        self,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: bool = True,
+    ) -> Self | bool | None:
+        self.deleted_at = datetime.now(UTC)
+        await self.save(condition=condition)
+        return self if returning else True
+
+
+class Audited(bsonic.Model, collection="audited"):
+    @override
+    async def delete(self, **options: Any) -> Any:
+        return await super().delete(**options)
+
+
+class Dropped(bsonic.Model, collection="dropped"):
+    async def delete(self) -> None:  # type: ignore[override]
+        await self.save()
+
+
+async def overridden_deletes(soft: SoftDeleted, audited: Audited) -> None:
+    assert_type(await soft.delete(), SoftDeleted | None)
+    assert_type(await soft.delete(returning=False), bool)
+    await audited.delete(rules=False)
