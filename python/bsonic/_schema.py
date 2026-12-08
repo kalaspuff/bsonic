@@ -1234,12 +1234,33 @@ def refuse_none_default(where: str, spec: TypeSpec, default: Any, annotation: An
     Raises:
         TypeError: The default is ``None`` and the field does not allow it.
     """
-    if default is None and spec.form == "codec":
-        shown = getattr(annotation, "__name__", None) or repr(annotation)
+    if default is None and spec.form == "codec" and _bare(annotation) not in (Any, object):
+        shown = _annotation_text(_bare(annotation))
         raise TypeError(
             f"{where}: the default is None, but the field does not allow None: declare it "
             f"{spelled.format(shown + ' | None')} to store None as null, or give it another default"
         )
+
+
+def _bare(annotation: Any) -> Any:
+    """An annotation without its ``Annotated`` metadata and type aliases (``Annotated[Any, ...]`` is ``Any``)."""
+    while True:
+        if isinstance(annotation, typing.TypeAliasType):
+            annotation = annotation.__value__
+        elif typing.get_origin(annotation) is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+        else:
+            return annotation
+
+
+def _annotation_text(annotation: Any) -> str:
+    """An annotation as a class statement writes it: ``Box[int]``, ``list[Money]``, ``Money``."""
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is not None and arguments:
+        shown = ", ".join("..." if item is Ellipsis else _annotation_text(item) for item in arguments)
+        return f"{_annotation_text(origin)}[{shown}]"
+    return getattr(annotation, "__name__", None) or repr(annotation)
 
 
 def check_time_codec(where: str, what: str, info: FieldInfo, spelled: str) -> None:
