@@ -173,6 +173,7 @@ from bsonic.expressions import (
     Path,
     RawPipeline,
     SortKey,
+    TextScore,
     UpdateAction,
     and_,
     attr,
@@ -182,6 +183,8 @@ from bsonic.expressions import (
     raw_filter,
     raw_pipeline,
     raw_update,
+    text_score,
+    text_search,
 )
 from bsonic.gridfs import GridFSBucket, GridFSCursor, GridFSDownload, GridFSFile, GridFSUpload
 from bsonic.hooks import HookContext
@@ -376,6 +379,7 @@ __all__ = [
     "Stored",
     "StoredName",
     "Telemetry",
+    "TextScore",
     "Timestamp",
     "Transaction",
     "TransactionCanceledError",
@@ -438,6 +442,8 @@ __all__ = [
     "set_default_client",
     "stored",
     "text",
+    "text_score",
+    "text_search",
     "ttl",
     "undeclared",
     "updated_at",

@@ -51,6 +51,7 @@ from bsonic.expressions import (
     Path,
     RawPipeline,
     SortKey,
+    TextScore,
     _compile,
     _condition,
     _Context,
@@ -59,6 +60,7 @@ from bsonic.expressions import (
     _unwrap,
     _Value,
     and_,
+    searches,
 )
 from bsonic.indexes import Index, declared_index
 from bsonic.query import DecodeErrorPolicy, _check_policy, _ReadAhead
@@ -728,6 +730,7 @@ class Aggregation[R]:
         "_read_preference",
         "_repository",
         "_result",
+        "_searched",
         "_shape",
         "_stages",
         "_unwound",
@@ -737,6 +740,8 @@ class Aggregation[R]:
         model = repository.model_class
         self._repository = repository
         self._stages: tuple[dict[str, Any], ...] = ()
+        # Whether the first stage is a $match with a text search, whose scores later stages may read.
+        self._searched = False
         self._shape: type | None = model
         # The models that lookups added to the documents, and the fields they are in.
         self._joined: tuple[tuple[type, str | None], ...] = ()
@@ -792,21 +797,45 @@ class Aggregation[R]:
         """
         if not conditions:
             raise TypeError("match() takes at least one condition (User.active == True)")
-        compiled = _compile(_condition(and_(*conditions)), self._context())
-        return cast("Self", self._then({"$match": compiled}))
+        condition = _condition(and_(*conditions))
+        text, near = searches((condition,))
+        if near:
+            raise TypeError(
+                "MongoDB refuses near() in an aggregation's $match: use within_distance() (or a $geoNear stage, "
+                "first, with stage(bsonic.raw_pipeline([...])))"
+            )
+        if text and self._stages:
+            raise TypeError(
+                "match(bsonic.text_search(...)) is the first stage of an aggregation, as MongoDB requires: "
+                "call it first"
+            )
+        if text and self._hint is not None:
+            raise TypeError("MongoDB takes no hint() in a pipeline with bsonic.text_search(), which uses the text index")
+        compiled = _compile(condition, self._context())
+        return cast("Self", self._then({"$match": compiled}, _searched=self._searched or text))
 
-    def sort(self, *keys: SortKey | Path[Any]) -> Self:
+    def sort(self, *keys: SortKey | Path[Any] | TextScore) -> Self:
         """Sorts the documents (``$sort``): ``sort(User.age.desc(), User.name)``; a bare path sorts ascending.
 
+        ``bsonic.text_score()`` sorts by the score of the first stage's ``bsonic.text_search()``,
+        best first.
+
         Raises:
-            TypeError: No key, or a path that does not name a field of the documents here.
+            TypeError: No key, a path that does not name a field of the documents here, or
+                ``text_score()`` without a text search.
             ValueError: A path is given twice.
         """
         if not keys:
             raise TypeError("sort() takes at least one path or sort key (User.name, User.age.desc())")
         context = self._context()
-        document: dict[str, int] = {}
+        document: dict[str, Any] = {}
         for key in keys:
+            if isinstance(key, TextScore):
+                self._check_searched("sort(bsonic.text_score())")
+                if key.key in document:
+                    raise ValueError("sort(): bsonic.text_score() is given twice")
+                document[key.key] = key._compile()
+                continue
             if not isinstance(key, (SortKey, Path)):
                 raise TypeError(f"sort() takes paths and sort keys (User.age.desc()), got {type(key).__name__}")
             sort_key = key if isinstance(key, SortKey) else SortKey(key, 1)
@@ -815,6 +844,12 @@ class Aggregation[R]:
                 raise ValueError(f"sort(): {sort_key.path!r} is given twice")
             document[name] = sort_key.direction
         return cast("Self", self._then({"$sort": document}))
+
+    def _check_searched(self, what: str) -> None:
+        if not self._searched:
+            raise TypeError(
+                f"{what} reads the score of a text search: start the aggregation with match(bsonic.text_search(...))"
+            )
 
     def skip(self, skip: int) -> Self:
         """Skips the first ``skip`` documents (``$skip``)."""
@@ -909,9 +944,11 @@ class Aggregation[R]:
         schema = schema_of(cls)
         context = self._context()
         document: dict[str, Any] = {}
-        for name in fields:
+        for name, value in fields.items():
             if name not in schema.fields:
                 raise TypeError(f"project(): {cls.__name__} has no field {name!r}")
+            if isinstance(value, TextScore):
+                self._check_searched(f"project({cls.__name__}, {name}=bsonic.text_score())")
         _check_fit(cls, self._fields, fields, f"project({cls.__name__})", keeps=False)
         for spec in schema.fields.values():
             if spec.name in fields:
@@ -1148,6 +1185,8 @@ class Aggregation[R]:
             TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
         """
         model = self._repository.model_class
+        if self._searched:
+            raise TypeError("MongoDB takes no hint() in a pipeline with bsonic.text_search(), which uses the text index")
         if isinstance(index, Index):
             declared = declared_index(model, index)
             if declared is None:
@@ -1358,6 +1397,11 @@ class Aggregation[R]:
 def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type, preserved: frozenset[str]) -> Any:
     """What ``$project`` computes for a field of the result model: a path's value, or a constant."""
     what = f"project({cls.__name__}, {spec.name}=...)"
+    if isinstance(value, TextScore):
+        base = _unwrap(spec.type)
+        if base is not None and base.form != "any" and base.name != "float":
+            raise TypeError(f"{what}: the text score is a float, and {cls.__name__}.{spec.name} is {spec.type.name}")
+        return value._compile()
     if isinstance(value, Path):
         operand = _expression_path(value, context, what)
         null = _optional_on(value, context, preserved)

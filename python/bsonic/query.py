@@ -36,6 +36,7 @@ from bsonic.expressions import (
     Condition,
     Path,
     SortKey,
+    TextScore,
     _compile,
     _Context,
     _plain,
@@ -46,6 +47,7 @@ from bsonic.expressions import (
     and_,
     compile_filter,
     compile_sort,
+    searches,
 )
 from bsonic.indexes import Index, declared_index
 from bsonic.models import _PARTIAL, _READ_ONLY, Document, _Persistence
@@ -82,6 +84,12 @@ _TOO_LARGE: Final = frozenset({10334, 4568})
 
 # What raw() reads into: the documents as RawDocuments, not decoded.
 _RAW: Final[Any] = object()
+
+#: Why a query with near() takes no join(): the join's read is an aggregate.
+_NEAR_JOINED: Final = (
+    "join() reads through an aggregation, where MongoDB refuses near(): use within_distance() (and sort by "
+    "the documents' distance in Python), or aggregate()"
+)
 
 # BSON types that MongoDB sorts as one (numbers compare by value, whatever their type).
 _SORTS_AS: Final = {"int": "number", "long": "number", "double": "number", "decimal": "number"}
@@ -171,7 +179,7 @@ class Query[M: _Persistence]:
         self._conditions: tuple[dict[str, Any], ...] = ()
         #: The conditions as given, for the repr.
         self._given: tuple[Condition, ...] = ()
-        self._sort: tuple[SortKey, ...] = ()
+        self._sort: tuple[SortKey | TextScore, ...] = ()
         self._limit: int | None = None
         self._skip: int | None = None
         self._batch_size: int | None = None
@@ -231,19 +239,27 @@ class Query[M: _Persistence]:
             return self
         condition = and_(*conditions)
         compiled = compile_filter(condition, self._repository.model_class)
-        return self._replace(_conditions=(*self._conditions, compiled), _given=(*self._given, condition))
+        given = (*self._given, condition)
+        text, near = searches(given)
+        if text and self._hint is not None:
+            raise TypeError("MongoDB takes no hint() in a query with bsonic.text_search(), which uses the text index")
+        if near and self._joins:
+            raise TypeError(_NEAR_JOINED)
+        return self._replace(_conditions=(*self._conditions, compiled), _given=given)
 
-    def sort(self, *keys: SortKey | Path[Any]) -> Self:
+    def sort(self, *keys: SortKey | Path[Any] | TextScore) -> Self:
         """The query in this order (``User.name``, ``User.age.desc()``), replacing any order given before.
 
         On a :class:`bsonic.PydanticModel`, type checkers see a class attribute as the field's value
         (``str``): pass ``bsonic.attr(Task.title)`` (or ``bsonic.attr(Task.title).desc()``).
+        ``bsonic.text_score()`` orders by the score of the query's ``bsonic.text_search()``, best
+        first; such an order takes no pages.
 
         Raises:
             TypeError: A key is a path of another model, or names elements (``each()``).
             ValueError: A path is given twice.
         """
-        normalized = tuple(key if isinstance(key, SortKey) else SortKey(key, 1) for key in keys)
+        normalized = tuple(key if isinstance(key, (SortKey, TextScore)) else SortKey(key, 1) for key in keys)
         model = self._repository.model_class
         try:
             compile_sort(normalized, model)
@@ -251,7 +267,8 @@ class Query[M: _Persistence]:
             others = [
                 key.path._model
                 for key in normalized
-                if isinstance(key.path, Path) and key.path._root == _ABSOLUTE and key.path._model is not None
+                if isinstance(key, SortKey)
+                and isinstance(key.path, Path) and key.path._root == _ABSOLUTE and key.path._model is not None
             ]
             if any(not (issubclass(other, model) or issubclass(model, other)) for other in others):
                 raise TypeError(
@@ -293,6 +310,8 @@ class Query[M: _Persistence]:
         Raises:
             TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
         """
+        if searches(self._given)[0]:
+            raise TypeError("MongoDB takes no hint() in a query with bsonic.text_search(), which uses the text index")
         if isinstance(index, Index):
             declared = declared_index(self._repository.model_class, index)
             if declared is None:
@@ -615,6 +634,8 @@ class Query[M: _Persistence]:
                 model whose ids may be text, which ``$lookup`` would compare with it.
         """
         model = self._repository.model_class
+        if searches(self._given)[1]:
+            raise TypeError(_NEAR_JOINED)
         found = _joins.reference(model, path, "join")
         if any(known.reference.key == found.key for known in self._joins):
             raise TypeError(
@@ -778,7 +799,13 @@ class Query[M: _Persistence]:
         could follow (:meth:`_one_documents`); the read there is the document, then its targets.
         """
         fetch = self._fetch
-        if fetch and not self._lookup and not _joins.fetched_apart(self) and not self._repository._in_transaction():
+        if (
+            fetch
+            and not self._lookup
+            and not _joins.fetched_apart(self)
+            and not self._repository._in_transaction()
+            and not searches(self._given)[1]  # $near is refused in an aggregate's $match
+        ):
             return self._replace(_lookup=True)
         return self
 
@@ -826,11 +853,16 @@ class Query[M: _Persistence]:
             document = {"$and": parts}
         return self._repository._scoped(document)
 
-    def _sort_document(self, *, keyset: bool = False) -> dict[str, int] | None:
+    def _sort_document(self, *, keyset: bool = False) -> dict[str, Any] | None:
         if keyset or self._after is not None:  # the order of pages, which after()'s filter follows
             return {name: direction for name, direction, _ in self._keyset()}
         if not self._sort:
             return None
+        if any(isinstance(key, TextScore) for key in self._sort) and not searches(self._given)[0]:
+            raise TypeError(
+                "sort(bsonic.text_score()) orders by the score of a text search: add "
+                "filter(bsonic.text_search(...)) to the query"
+            )
         return compile_sort(self._sort, self._repository.model_class)
 
     def _keyset(self) -> list[tuple[str, int, Path[Any] | None]]:
@@ -842,6 +874,11 @@ class Query[M: _Persistence]:
         model = self._repository.model_class
         keys: list[tuple[str, int, Path[Any] | None]] = []
         for key in self._sort:
+            if isinstance(key, TextScore):
+                raise TypeError(
+                    "pages follow the order of fields, from a cursor of the last document's values: an order by "
+                    "bsonic.text_score() takes limit() and skip() instead"
+                )
             path = key.path
             _check_page_path(path, model.__name__)
             (name,) = compile_sort((key,), model)
@@ -1038,7 +1075,17 @@ class Query[M: _Persistence]:
                 return [instance async for instance in cursor]
 
     async def count(self) -> int:
-        """How many documents match (``countDocuments``: exact; ``skip`` and ``limit`` apply)."""
+        """How many documents match (``countDocuments``: exact; ``skip`` and ``limit`` apply).
+
+        Raises:
+            TypeError: The query has a ``near()``, which MongoDB refuses in the aggregation that
+                counts: count with ``within_distance()``.
+        """
+        if searches(self._given)[1]:
+            raise TypeError(
+                "count() counts through an aggregation, where MongoDB refuses near(): count the same documents "
+                "with within_distance(center, max_distance)"
+            )
         if self._empty():
             return 0
         repository = self._repository
