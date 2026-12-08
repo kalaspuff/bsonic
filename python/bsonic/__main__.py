@@ -8,6 +8,7 @@ import io
 import os
 import platform
 import sys
+import traceback
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
@@ -208,8 +209,12 @@ async def ensure_indexes(
 
     try:
         models = bsonic.import_models(*modules)
-    except (ImportError, ConfigurationError) as error:
+    except (ImportError, ConfigurationError) as error:  # a module that is not there, or defines no models
         print(f"bsonic ensure-indexes: {type(error).__name__}: {error}", file=err)
+        return FAILED
+    except Exception as error:  # a module that raised as it imported: its traceback says where
+        traceback.print_exception(error, file=err)
+        print(f"bsonic ensure-indexes: importing the models raised {type(error).__name__}: {error}", file=err)
         return FAILED
     try:
         with warnings.catch_warnings():

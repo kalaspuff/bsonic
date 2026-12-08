@@ -133,6 +133,19 @@ async def test_a_module_that_cannot_be_imported_or_defines_no_models_fails(modul
         status, _, err = await run(client, f"{module}.empty")
         assert status == FAILED
         assert "defines no models" in err
+        # A module that raises as it imports: the command could not run, which is no difference.
+        for broken, line in (
+            ("raising", "raise RuntimeError('set MYAPP_SETTINGS first')"),
+            ("misspelt", "undefined_name"),
+            ("invalid", "def ("),
+        ):
+            Path(sys.modules[module].__file__ or "").with_name(f"{broken}.py").write_text(line + "\n")
+            status, lines, err = await run(client, f"{module}.{broken}")
+            assert (status, lines) == (FAILED, [])
+            assert "Traceback (most recent call last)" in err or "SyntaxError" in err
+        assert err.endswith("importing the models raised SyntaxError: invalid syntax (invalid.py, line 1)\n")
+        status, _, err = await run(client, f"{module}.raising")
+        assert err.endswith("importing the models raised RuntimeError: set MYAPP_SETTINGS first\n")
 
 
 def test_the_command_needs_a_connection_string_and_options_that_go_together(
