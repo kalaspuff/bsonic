@@ -10,6 +10,29 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
+  bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
+  compared and planned by `ensure_indexes()`, `plan_indexes()` and `bsonic ensure-indexes` like other
+  indexes, with `weights=`, `default_language=` and `language_override=`; what MongoDB would refuse (a
+  second text index on a collection, text keys apart, a weight out of range, an unknown language, a
+  language field that may hold another value, a 2dsphere key on a field that holds no geometries) is
+  refused when the class is created. `bsonic.geo` holds `Point`, `MultiPoint`, `LineString`,
+  `MultiLineString`, `Polygon`, `MultiPolygon` and `Geometry`: immutable values checked as they are made
+  (ranges, closed rings), stored as GeoJSON objects and read back equal, in models, pydantic models and
+  documents without a model. The in-memory MongoDB creates text and 2dsphere indexes and refuses the
+  documents a server would refuse for them. Typed conditions search them: `bsonic.text_search("flat white
+  -decaf", language=..., case_sensitive=..., diacritic_sensitive=...)` with `sort(bsonic.text_score())` and
+  an aggregation's `project(Hit, score=bsonic.text_score())`, and `near(point, min_distance=, max_distance=)`,
+  `within(polygon)`, `within_distance(point, meters)` and `intersects(geometry)` on `bsonic.geo` fields; what
+  MongoDB refuses (two text searches, a text search under `~` or with `hint()`, `near()` under `|`, in a
+  `count()` or an aggregation, ...) is refused when the query is built. The in-memory MongoDB answers
+  `within()`, `within_distance()` and `intersects()` on fields of points as a server does (great-circle
+  edges, held to MongoDB 7.0 and 8.0 by differential tests; a polygon the server refuses, such as a ring that
+  crosses itself, fails with the server's error), and refuses text search and `near()` by name
+  ([queries guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#text-search-and-places),
+  [modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md#text-and-geospatial-indexes),
+  [ADR 0048](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0048-text-and-geospatial-indexes-on-models.md),
+  [#146](https://github.com/kalaspuff/bsonic/issues/146)).
 - **Typed aggregation expressions** ([ADR 0049](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0049-typed-aggregation-expressions.md)):
   arithmetic of paths builds a `bsonic.Expression[T]` (`Order.price * Order.qty` is an
   `Expression[float]`), `path.if_null(default)` is `$ifNull`, and `bsonic.expr` holds `cond()`,
@@ -31,6 +54,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the values (type checkers and bsonic refuse a float into an `int` field, or a value that may be
   `None` into a required one), and its bounds become guards. The in-memory MongoDB runs
   pipeline-style updates. See [Computed updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#computed-updates).
+
+## [0.4.0] - 2026-12-08
 
 bsonic 0.4.0 bounds what a delete rule may delete (`max_cascade=`, 10,000 documents by default), lets
 the hooks of the client attach to a mixin, adds `bsonic ensure-indexes` as the deployment step of

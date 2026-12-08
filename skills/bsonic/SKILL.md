@@ -154,5 +154,5 @@ async def test_emails_are_unique() -> None:  # a fresh in-memory MongoDB for eac
 `client.ensure_indexes()` with no models takes every model defined so far.
 
 The in-memory MongoDB refuses what it does not implement (change streams, collations,
-`$lookup` with a pipeline, text and geospatial queries, ...) with `UnsupportedFeatureError`:
+`$lookup` with a pipeline, text search, `near()`, ...) with `UnsupportedFeatureError`:
 test those against a server.

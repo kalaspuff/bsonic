@@ -846,7 +846,7 @@ and queries with keyword lookups (`age__gte=18`). The plan above applies with th
 | `run_in_transaction()` | `client.transaction()` or `client.run_transaction(fn)` ([Transactions](transactions-and-sessions.md)) |
 | `query_counter()` | `with client.collect() as seen:` |
 | `FileField`, `ImageField` (GridFS) | A GridFS bucket (`client.gridfs("images")`) stores the file, and an `ObjectId` field keeps its id; deleting the document does not delete the file, and no thumbnails are made ([files](gridfs.md)). Files MongoEngine stored are read as they are |
-| `PointField`, `near`, `within_polygon`, `search_text` | Geo and text indexes are created with `Collection.create_indexes()`, and the queries are raw filters (`bsonic.raw_filter({"$text": {"$search": "coffee"}})`); the in-memory MongoDB refuses them |
+| `PointField`, `near`, `within_polygon`, `search_text` | `geo.Point` fields (`from bsonic import geo`) with `bsonic.Index(bsonic.geosphere("location"))`, and `bsonic.Index(bsonic.text("title"))`; the conditions `Place.location.near(point, max_distance=...)`, `.within(polygon)`, `.within_distance(point, meters)`, `bsonic.text_search("coffee")` and `sort(bsonic.text_score())` ([Text search and places](queries.md#text-search-and-places)); the in-memory MongoDB refuses them |
 | `map_reduce`, `exec_js` | Not supported; use an aggregation |
 
 ### Inheritance and `_cls`

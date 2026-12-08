@@ -62,6 +62,11 @@ Repositories take conditions, sort keys and update actions
 | `User.tags.elem_match(lambda tag: (tag >= "a") & (tag < "b"))` | `{"tags": {"$elemMatch": {"$gte": "a", "$lt": "b"}}}` |
 | `User.email.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)` | `$regex` of the escaped text ([text](#text)) |
 | `User.email.regex("^ada", ignore_case=True)` | `{"email": {"$regex": "^ada", "$options": "i"}}` |
+| `bsonic.text_search("flat white -decaf")` | `{"$text": {"$search": "flat white -decaf"}}` ([text search](#text-search-and-places)) |
+| `Cafe.location.near(point, max_distance=500)` | `{"location": {"$near": {"$geometry": <point>, "$maxDistance": 500.0}}}`: nearest first |
+| `Cafe.location.within(area)` (a `geo.Polygon` or `geo.MultiPolygon`) | `{"location": {"$geoWithin": {"$geometry": <area>}}}` |
+| `Cafe.location.within_distance(point, 500)` | `{"location": {"$geoWithin": {"$centerSphere": [[lon, lat], 500 / 6378100]}}}` |
+| `Cafe.area.intersects(geometry)` | `{"area": {"$geoIntersects": {"$geometry": <geometry>}}}` |
 | `a & b`, `bsonic.and_(a, b)` | `{"$and": [a, b]}` |
 | `a \| b`, `bsonic.or_(a, b)` | `{"$or": [a, b]}` |
 | `~(User.age > 3)`, `bsonic.not_(...)` | `{"age": {"$not": {"$gt": 3}}}`, which also matches a missing key |
@@ -220,6 +225,78 @@ case-insensitive equality and order, declare the index with a collation and give
 same one: `User.find(client, User.email == "ADA@example.com").collation({"locale": "en",
 "strength": 2})`, and `explain()` shows whether the server read through the index
 ([Collations, disk use, read preferences and plans](repositories.md#collations-disk-use-read-preferences-and-plans)).
+
+## Text search and places
+
+A model with a text index ([Text and geospatial indexes](modeling.md#text-and-geospatial-indexes))
+is searched with `bsonic.text_search()`, and its matches ordered by `bsonic.text_score()`, best
+first; the fields of [GeoJSON values](modeling.md#geojson-values) take `near()`, `within()`,
+`within_distance()` and `intersects()`:
+
+<!-- check-setup
+from bsonic import Attr, field, geo
+-->
+<!-- check: alone, server -->
+```python
+class Cafe(bsonic.Model, collection="cafes"):
+    name: Attr[str]
+    about: Attr[str] = field(default="")
+    location: Attr[geo.Point]
+
+    search = bsonic.Index(bsonic.text("name"), bsonic.text("about"), weights={"name": 5})
+    nearby = bsonic.Index(bsonic.geosphere("location"))
+
+
+class Hit(bsonic.Document):
+    name: Attr[str]
+    score: Attr[float]
+
+
+await client.ensure_indexes(Cafe)
+here = geo.Point(10.75, 59.91)  # longitude, latitude
+await Cafe.create(client, name="Coffee lab", about="coffee and cake", location=geo.Point(10.76, 59.91))
+await Cafe.create(client, name="Tea house", about="tea", location=geo.Point(10.80, 59.91))
+
+found = await Cafe.find(client, bsonic.text_search("coffee")).sort(bsonic.text_score()).all()
+closest = await Cafe.find(client, Cafe.location.near(here, max_distance=1000)).all()  # nearest first
+nearby = await Cafe.find(client, Cafe.location.within_distance(here, 5000)).count()  # within 5 km
+hits = await (
+    client.model(Cafe).aggregate().match(bsonic.text_search("cake")).project(Hit, score=bsonic.text_score()).all()
+)
+assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hits[0].score > 0
+```
+
+- **The search is a value.** `text_search(text)` takes what a user types: words (any of them
+  matches, stemmed in the index's language and without its stop words), `"phrases in quotes"`
+  (each must match) and `-words` (none may), never read as operators. `language=` stems the search
+  in another language (`"none"` for no stemming), and `case_sensitive=True` and
+  `diacritic_sensitive=True` match the case and the accents too.
+- **MongoDB's rules, checked when the query is built.** A query has one text search, never under
+  `~` (exclude words with `-word` instead), inside `elem_match()`, beside `near()` or with
+  `hint()`. `sort(bsonic.text_score())` needs a text search, and an order by it takes `limit()`
+  and `skip()` rather than pages. In an aggregation, `match(bsonic.text_search(...))` is the first
+  stage, and `project(Hit, score=bsonic.text_score())` puts each match's score in a `float` field.
+- **`near()` orders by distance**, in meters, with `min_distance=` and `max_distance=`, and needs a
+  2dsphere index. A query has one, at the top of its filter or under `&`: never under `|` or `~`,
+  inside `elem_match()`, in `count()`, in a `join()` (the query's or the join's own conditions,
+  which refuse `text_search()` too), in an aggregation's `match()`, where MongoDB refuses it, or in
+  pages without a `sort()` (which replaces its order). On a field of points,
+  `within_distance(center, meters)` finds the same documents as `max_distance=` without the order,
+  and goes everywhere: `count()`, `|`, `~` and aggregations. For `min_distance=`, use
+  `(Cafe.location != None) & ~Cafe.location.within_distance(center, meters)`: `~` alone also
+  finds the documents without a location, which `near()` never does. On lines and polygons it does not: `near()` finds a shape that
+  comes within the distance, `within_distance()` only one that lies entirely inside the circle.
+  Count or aggregate those with a `$geoNear` stage first:
+  `aggregate().stage(bsonic.raw_pipeline([{"$geoNear": {"near": point.to_geojson(), "key": "area",
+  "distanceField": "distance", "maxDistance": 500}}, {"$count": "n"}]))`.
+- **`within(area)` and `intersects(geometry)`** find the geometries entirely inside a polygon (or
+  a multipolygon), and those that share a point with any geometry. Edges are great circles on
+  the sphere, as MongoDB reads them, and neither needs an index, though a 2dsphere index makes
+  them fast. Distances use MongoDB's radius of the earth, 6,378.1 km (`geo.EARTH_RADIUS`).
+
+The in-memory MongoDB answers `within()`, `within_distance()` and `intersects()` on fields of
+points (`geo.Point`, `geo.MultiPoint`) as a server does, and refuses `text_search()`, `near()` and
+the others (`UnsupportedFeatureError`), whose tests need a server ([Testing](testing.md#what-it-refuses)).
 
 ## Expressions
 

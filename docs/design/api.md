@@ -634,11 +634,12 @@ class Place(bsonic.Model, collection="places"):
   equality, `$exists: true`, `$gt`, `$gte`, `$lt`, `$lte`, `$type`, `$and`, `$or` and `$in`
   ([partial indexes][partial-indexes]). Hashed indexes are never unique. bsonic offers no
   `sparse=`, since partial indexes do more, and MongoDB refuses the two together.
-- **Text, 2dsphere and wildcard** indexes are not declared on models yet: they are created with
-  `Collection.create_indexes()`, and queried with `raw_filter()` (`$text`, `$near`,
-  `$geoWithin`). Later, `bsonic.TextIndex(...)` and `bsonic.GeoIndex(...)` declarations with
-  typed conditions (`bsonic.text_search(...)`, `near()`, `within()`, `intersects()`,
-  [2dsphere][geo-2dsphere]). MongoDB recommends its Search indexes over text indexes where they
+- **Text and 2dsphere** keys are declared with `bsonic.text("title")` and
+  `bsonic.geosphere("place")` in a `bsonic.Index`, which takes `weights=`, `default_language=` and
+  `language_override=` for text indexes ([ADR 0048](../adr/0048-text-and-geospatial-indexes-on-models.md)):
+  text keys on `str` fields (or lists of them), side by side, one text index per collection;
+  2dsphere keys on `bsonic.geo` fields ([2dsphere][geo-2dsphere]); never unique, TTL or
+  collated. `2d` and wildcard indexes are created with `Collection.create_indexes()`. MongoDB recommends its Search indexes over text indexes where they
   are available ([text indexes][text-indexes]); those are reached through raw pipelines
   ([section 9](#9-aggregation)).
 
@@ -848,9 +849,10 @@ since `and` or `if` with a condition is always a mistake.
 | `User.tags.elem_match(lambda tag: (tag >= "a") & (tag < "b"))` | `{"tags": {"$elemMatch": {"$gte": "a", "$lt": "b"}}}` |
 | `User.name.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)` | `$regex` of the escaped text, anchored at the start, at the end, or not; `ignore_case=True` adds `"$options": "i"` |
 | `User.name.regex("lov", ignore_case=True)` | `{"name": {"$regex": "lov", "$options": "i"}}` |
-| `bsonic.text_search("ada lovelace")` (later) | `{"$text": {"$search": "ada lovelace"}}` |
-| `Place.location.near(bsonic.geo.Point(10.75, 59.91), max_distance=1000)` (later) | `$near` with a `$geometry` |
-| `Place.location.within(area)`, `.intersects(area)` (later) | `$geoWithin`, `$geoIntersects` |
+| `bsonic.text_search("ada lovelace")` | `{"$text": {"$search": "ada lovelace"}}`; `bsonic.text_score()` sorts by its score ([ADR 0048](../adr/0048-text-and-geospatial-indexes-on-models.md)) |
+| `Place.location.near(bsonic.geo.Point(10.75, 59.91), max_distance=1000)` | `$near` with a `$geometry`, in meters |
+| `Place.location.within(area)`, `.intersects(area)` | `$geoWithin`, `$geoIntersects` with a `$geometry` |
+| `Place.location.within_distance(point, 1000)` | `$geoWithin` with a `$centerSphere`, in meters |
 | `a & b` | `{"$and": [a, b]}` |
 | `a \| b` | `{"$or": [a, b]}` |
 | `~(User.age > 3)` | `{"age": {"$not": {"$gt": 3}}}` |
