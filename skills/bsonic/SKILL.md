@@ -73,7 +73,9 @@ ship in the package too: `bsonic guide patterns`, `bsonic guide errors`, and
     async iterator of its bytes (`await bucket.upload(name, source)`) and stream downloads
     (`async for chunk in bucket.download(file_id)`) rather than holding whole files; a model keeps
     the id in an `Attr[bsonic.ObjectId]` field, and the code that deletes the document deletes the
-    file too (nothing cascades).
+    file too, after it. Hooks (`after_delete`, `client.hook()`) run for writes of instances only:
+    never for writes by id or filter, nor for the documents a delete rule (`on_delete="cascade"`)
+    deletes, so read their file ids before such a delete (`bsonic guide gridfs#files-and-models`).
 
 ## Skeleton
 

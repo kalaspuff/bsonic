@@ -1138,8 +1138,11 @@ class Money:
     cents: int
     currency: str
 -->
-<!-- check: alone -->
+<!-- check: alone, strict -->
 ```python
+from typing import Any, cast
+
+
 class MoneyCodec(bsonic.Codec[Money]):
     def validate(self, value: object) -> Money:
         if not isinstance(value, Money):
@@ -1152,12 +1155,17 @@ class MoneyCodec(bsonic.Codec[Money]):
     def decode(self, value: object) -> Money:
         if not isinstance(value, dict):
             raise ValueError("expected a document")
-        return Money(value["cents"], value["currency"])
+        document = cast("dict[str, Any]", value)  # isinstance() leaves its keys and values unknown
+        return Money(document["cents"], document["currency"])
 
 
 class Invoice(bsonic.Model, collection="invoices"):
     total: Attr[Money] = field(codec=MoneyCodec())
 ```
+
+`isinstance(value, dict)` narrows `object` to a `dict` of unknown keys and values, which pyright's
+strict mode refuses to pass on (`reportUnknownArgumentType`): the `cast()` says what the codec
+reads, and the codecs of this page pass strict mode as they are.
 
 A stored value that `decode()` cannot read, whatever it raises (the `KeyError` of a document
 without `cents` here, or a `ValueError`), is a document that does not fit its field: the read
@@ -1175,7 +1183,7 @@ A type that many fields hold (a timestamp class, a money type, an id wrapper) de
 once, rather than on each field. A class of the application's own declares it on itself, as
 `__bsonic_codec__`:
 
-<!-- check: script -->
+<!-- check: script, strict -->
 ```python
 import asyncio
 from typing import ClassVar
@@ -1239,10 +1247,11 @@ asyncio.run(main())
 A class the application does not own (a library's, the standard library's) is registered instead,
 with `bsonic.register_codec(cls, codec)`, as the application starts:
 
-<!-- check: script -->
+<!-- check: script, strict -->
 ```python
 import asyncio
 from fractions import Fraction
+from typing import cast
 
 import bsonic
 from bsonic import Attr
@@ -1258,9 +1267,10 @@ class FractionCodec(bsonic.Codec[Fraction]):
         return [value.numerator, value.denominator]
 
     def decode(self, value: object) -> Fraction:
-        if not isinstance(value, list) or len(value) != 2:
+        if not isinstance(value, list):
             raise ValueError("expected [numerator, denominator]")
-        return Fraction(value[0], value[1])
+        numerator, denominator = cast("list[int]", value)  # a ValueError unless there are two
+        return Fraction(numerator, denominator)
 
 
 bsonic.register_codec(Fraction, FractionCodec())  # before the model classes that hold Fraction
