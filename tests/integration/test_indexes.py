@@ -821,6 +821,15 @@ async def test_an_optional_language_field_leaves_none_out_of_the_document(models
     assert (await Translated.get(models, note.id)) == note
 
 
+async def test_the_language_of_documents_on_a_text_key_path_is_checked(collection: bsonic.Collection) -> None:
+    # Why bsonic checks the language fields of embedded documents along a text key's path.
+    await collection.create_indexes([bsonic.Index(bsonic.text("comments.body"))])
+    with pytest.raises(bsonic.WriteError, match="language override unsupported: en-US") as raised:
+        await collection.insert_one({"comments": [{"body": "x", "language": "en-US"}]})
+    assert raised.value.code == 17262
+    await collection.insert_one({"notes": [{"body": "x", "language": "en-US"}], "comments": [{"body": "y"}]})
+
+
 async def test_documents_a_text_or_2dsphere_index_cannot_hold_are_refused(models: bsonic.Client) -> None:
     await models.ensure_indexes(Note)
     collection = models.model(Note).collection

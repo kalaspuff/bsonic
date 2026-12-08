@@ -69,6 +69,25 @@ def test_geometries_refuse_what_mongodb_would(make: Any, message: str) -> None:
         make()
 
 
+def test_huge_numbers_are_refused_as_values_out_of_range() -> None:
+    huge = 10**400  # a JSON body may hold an integer of any length
+    with pytest.raises(ValueError, match="the longitude of the point must be from -180 to 180"):
+        geo.Point(huge, 0)
+    with pytest.raises(ValueError, match="must be from -90 to 90"):
+        geo.Geometry.from_geojson({"type": "Point", "coordinates": [0, -huge]})
+    with pytest.raises(bsonic.ValidationError, match="must be from -180 to 180"):
+        Place(name="x", location={"type": "Point", "coordinates": [huge, 0]})  # type: ignore[arg-type]
+    with pytest.raises(bsonic.ValidationError, match="must be from -180 to 180"):
+        _ = Place.location == {"type": "Point", "coordinates": [huge, 0]}  # type: ignore[comparison-overlap]
+    pydantic = pytest.importorskip("pydantic")
+
+    class Body(pydantic.BaseModel):
+        location: geo.Point
+
+    with pytest.raises(pydantic.ValidationError, match="must be from -180 to 180"):  # FastAPI: a 422
+        Body.model_validate({"location": {"type": "Point", "coordinates": [huge, 0]}})
+
+
 def test_geometries_are_immutable_values() -> None:
     polygon = geo.Polygon(SQUARE, HOLE)
     assert polygon == geo.Polygon([geo.Point(*position) for position in SQUARE], HOLE)
@@ -105,7 +124,7 @@ def test_each_geometry_reads_back_from_its_geojson_repr_and_pickle(geometry: geo
     ("value", "message"),
     [
         ({"type": "Point"}, "a GeoJSON geometry needs its type and coordinates"),
-        ({"type": "Point", "coordinates": [1, 2], "crs": {}}, "has the keys type and coordinates, not crs"),
+        ({"type": "Point", "coordinates": [1, 2], "crs": {}}, "has the keys type, coordinates and bbox, not crs"),
         ({"type": "point", "coordinates": [1, 2]}, "the type of a GeoJSON geometry is one of Point, "),
         ({"type": "Polygon", "coordinates": []}, "a Polygon needs its exterior ring"),
         ({"type": "Point", "coordinates": [1, 200]}, "the latitude of the coordinates of a Point must be from -90"),
@@ -115,6 +134,20 @@ def test_each_geometry_reads_back_from_its_geojson_repr_and_pickle(geometry: geo
 def test_from_geojson_refuses_what_is_not_a_geojson_geometry(value: Any, message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         geo.Geometry.from_geojson(value)
+
+
+async def test_geojson_with_a_bounding_box_reads_without_it() -> None:
+    # Other tools write a bbox member; MongoDB ignores it, and so does bsonic: the value leaves it out.
+    square = geo.Polygon([(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)])
+    boxed = {**square.to_geojson(), "bbox": [0, 0, 2, 2]}
+    assert geo.Geometry.from_geojson(boxed) == square
+    async with memory_client() as client:
+        await client.model(Place).collection.insert_one(
+            {"name": "boxed", "location": {"type": "Point", "coordinates": [1, 2], "bbox": [1, 2, 1, 2]}, "area": boxed}
+        )
+        read = await Place.find(client).one()
+        assert read.location == geo.Point(1, 2)
+        assert read.area == square
 
 
 def test_from_geojson_of_a_class_takes_only_its_type() -> None:

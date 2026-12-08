@@ -233,7 +233,8 @@ class Shop(bsonic.Model, collection="shops"):
 
 
 square = geo.Polygon([(10.7, 59.9), (10.8, 59.9), (10.8, 60.0), (10.7, 60.0), (10.7, 59.9)])
-shop = await Shop.create(client, name="corner", location=geo.Point(10.75, 59.91), area=square)
+oslo = geo.Point(longitude=10.75, latitude=59.91)  # keywords: a swapped pair would still validate
+shop = await Shop.create(client, name="corner", location=oslo, area=square)
 assert shop.location.longitude == 10.75
 assert geo.Geometry.from_geojson({"type": "Point", "coordinates": [10.75, 59.91]}) == shop.location
 geo.Polygon([(0, 0), (1, 0), (1, 1)])  # ValueError: the exterior ring needs at least 4 positions, got 3
@@ -246,7 +247,8 @@ more, three of them different and the last the same as the first (its holes foll
 ring: `geo.Polygon(exterior, *holes)`).
 Fields take a geometry or its GeoJSON object as a mapping, and a field of `geo.Point` refuses other
 geometries; a read checks the stored value the same way. Positions have two coordinates: an
-altitude is refused, since MongoDB's queries ignore it. MongoDB also checks a polygon's edges on
+altitude is refused, since MongoDB's queries ignore it. A `bbox` member, which other tools write
+and MongoDB ignores, is read and left out: a write of the value stores none. MongoDB also checks a polygon's edges on
 a sphere as it stores one in a 2dsphere index, and refuses edges that cross each other: bsonic does
 not, and such a write raises the server's error.
 
@@ -1143,7 +1145,10 @@ assert [entry.name for entry in report.created] == ["title_text_body_text_tags_t
   (`language_override=` names another): MongoDB refuses to store a document whose value there is no
   language it knows (`"en-US"`, a number or null), so a model field stored there must be a `Literal`
   of MongoDB's languages, as `language` above, and an optional one must leave `None` out of the
-  document (`field(default=None, store_none=False)`).
+  document (`field(default=None, store_none=False)`). MongoDB reads the same field of the embedded
+  documents on a text key's path (the `Comment`s of `bsonic.text("comments.body")`), and the
+  index holds the documents of the subclasses that share the collection: their fields stored there
+  are checked too.
 - **A 2dsphere key** is on a field of `bsonic.geo` values (`geo.Point`, `geo.Geometry`, ...), and
   MongoDB refuses to store a document whose value there is no GeoJSON geometry. A list of them is
   refused: MongoDB would read an array there as one legacy pair of coordinates. A model that stores

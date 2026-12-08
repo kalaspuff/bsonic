@@ -1083,6 +1083,61 @@ def test_a_field_where_mongodb_reads_the_language_holds_only_its_languages() -> 
             search = bsonic.Index(bsonic.text("title"))
 
 
+def test_the_language_field_of_a_subclass_sharing_the_collection_is_checked() -> None:
+    class Post(bsonic.Model, collection="text_language_polymorphic"):
+        title: Attr[str]
+        search = bsonic.Index(bsonic.text("title"))
+
+    message = "Translated.language is stored as 'language', the text index's language_override"
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class Translated(Post, entity="translated"):
+            language: Attr[str] = field(default="en-US")
+
+    class Fine(Post, entity="fine"):
+        language: Attr[Literal["english", "french"]] = field(default="english")
+
+    assert declared(Fine)["Post.search"].language_override is None
+
+
+def test_the_language_field_of_documents_on_a_text_key_path_is_checked() -> None:
+    class Comment(bsonic.Document):
+        body: Attr[str]
+        language: Attr[str] = field(default="en-US")
+
+    class Thread(bsonic.Model, collection="text_language_embedded"):
+        title: Attr[str]
+        comments: Attr[list[Comment]] = field(default_factory=list)
+
+    message = "Comment.language is stored as 'language' in the documents at 'comments', on the path of the text key"
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class Indexed(Thread, entity="indexed"):
+            search = bsonic.Index(bsonic.text("comments.body"))
+
+    class Remark(bsonic.Document):
+        body: Attr[str]
+        language: Attr[Literal["english", "none"] | None] = field(default=None)  # stored as null
+
+    message = "Remark.language is stored as 'language' in the documents at 'remarks'"
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class Remarked(bsonic.Model, collection="text_language_embedded_null"):
+            remarks: Attr[list[Remark]] = field(default_factory=list)
+            search = bsonic.Index(bsonic.text("remarks.body"))
+
+    class Note(bsonic.Document):
+        body: Attr[str]
+        language: Attr[str] = field(default="en-US")
+
+    class Noted(bsonic.Model, collection="text_language_embedded_other"):
+        notes: Attr[list[Note]] = field(default_factory=list)
+        title: Attr[str] = field(default="")
+        search = bsonic.Index(bsonic.text("title"))  # notes is on no text key's path: not read
+
+    assert declared(Noted)["Noted.search"].language_override is None
+
+
 def test_text_and_2dsphere_indexes_are_never_redundant() -> None:
     from bsonic.indexes import lint_indexes
 
