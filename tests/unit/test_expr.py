@@ -361,6 +361,128 @@ def test_size() -> None:
         expr.size(Order.name)  # type: ignore[arg-type]
 
 
+# ---- comparisons: conditions ---------------------------------------------------------------------
+
+
+def filtered(condition: bsonic.Condition) -> Any:
+    return condition.to_filter()
+
+
+def test_comparisons_of_paths_and_expressions_are_expr_conditions() -> None:
+    assert filtered(Order.price * Order.qty > 100) == {
+        "$expr": {"$gt": [{"$multiply": ["$price", "$qty"]}, {"$literal": 100}]}
+    }
+    assert filtered(Order.paid_at < Order.window + Order.paid_at) == {
+        "$expr": {"$lt": ["$paid_at", {"$add": ["$window", "$paid_at"]}]}
+    }
+    assert filtered(Order.price >= Order.qty) == {"$expr": {"$gte": ["$price", "$qty"]}}
+    assert filtered(Order.shipped_at - Order.paid_at > timedelta(days=2)) == {
+        "$expr": {"$gt": [{"$subtract": ["$shipped_at", "$paid_at"]}, {"$literal": 172800000}]}
+    }
+    # a value stays a value, whatever it holds
+    assert filtered(expr.lower(Order.name) == "$where") == {
+        "$expr": {"$eq": [{"$toLower": "$n"}, {"$literal": "$where"}]}
+    }
+    # a number of another type compares as it is
+    assert filtered(Order.qty * 2 > 2.5) == {
+        "$expr": {"$gt": [{"$multiply": ["$qty", {"$literal": 2}]}, {"$literal": 2.5}]}
+    }
+    # a comparison with a value alone stays a filter, which an index can serve
+    assert filtered(Order.qty > 1) == {"qty": {"$gt": 1}}
+    assert filtered((Order.qty > 1) & (Order.price > Order.qty)) == {
+        "$and": [{"qty": {"$gt": 1}}, {"$expr": {"$gt": ["$price", "$qty"]}}]
+    }
+    assert filtered(~(Order.price > Order.qty)) == {"$nor": [{"$expr": {"$gt": ["$price", "$qty"]}}]}
+
+
+def test_comparisons_keep_the_null_rules_of_filters() -> None:
+    # < and <=: the smaller side must have a value
+    assert filtered(Order.shipped_at < Order.paid_at) == {
+        "$expr": {"$and": [{"$gt": ["$shipped_at", None]}, {"$lt": ["$shipped_at", "$paid_at"]}]}
+    }
+    assert filtered(Order.paid_at < Order.shipped_at) == {"$expr": {"$lt": ["$paid_at", "$shipped_at"]}}
+    # > and >=: the right side is the smaller one
+    assert filtered(Order.paid_at >= Order.shipped_at) == {
+        "$expr": {"$and": [{"$gt": ["$shipped_at", None]}, {"$gte": ["$paid_at", "$shipped_at"]}]}
+    }
+    assert filtered(Order.shipped_at > Order.paid_at) == {"$expr": {"$gt": ["$shipped_at", "$paid_at"]}}
+    assert filtered(Order.price - Order.discount <= 1) == {
+        "$expr": {
+            "$and": [
+                {"$gt": [{"$subtract": ["$price", "$discount"]}, None]},
+                {"$lte": [{"$subtract": ["$price", "$discount"]}, {"$literal": 1.0}]},
+            ]
+        }
+    }
+    # == and != : null and missing alike when both sides may lack a value
+    assert filtered(Order.discount == Order.price) == {"$expr": {"$eq": ["$discount", "$price"]}}
+    assert filtered(Order.shipped_at == expr.cond(Order.qty > 1, then=Order.paid_at, otherwise=None)) == {
+        "$expr": {
+            "$eq": [
+                {"$ifNull": ["$shipped_at", None]},
+                {
+                    "$ifNull": [
+                        {
+                            "$cond": {
+                                "if": {"$gt": ["$qty", {"$literal": 1}]},
+                                "then": "$paid_at",
+                                "else": {"$literal": None},
+                            }
+                        },
+                        None,
+                    ]
+                },
+            ]
+        }
+    }
+    assert filtered((Order.price - Order.discount) == None) == {  # noqa: E711
+        "$expr": {"$eq": [{"$ifNull": [{"$subtract": ["$price", "$discount"]}, None]}, None]}
+    }
+    # a missing value beside one that has a value compares as a null does
+    assert filtered(Order.qty != Order.address.zip) == {"$expr": {"$ne": ["$qty", "$address.zip"]}}
+
+
+def test_comparisons_refuse_misuse() -> None:
+    with pytest.raises(TypeError, match="do not mix"):
+        _ = Order.price > Order.name  # type: ignore[operator]
+    with pytest.raises(TypeError, match="does not take"):
+        _ = Order.qty + 1 == "x"
+    with pytest.raises(TypeError, match="== None"):
+        _ = Order.qty + 1 < None  # type: ignore[operator]
+    with pytest.raises(TypeError, match="codec"):
+        _ = Order.seen > Order.paid_at
+    with pytest.raises(TypeError, match="cond"):
+        _ = Order.qty + 1 == (Order.qty > 1)
+    # $expr reads the top-level document: not an element's fields
+    with pytest.raises(TypeError, match="top-level document"):
+        Order.lines.elem_match(Line.qty > Line.qty + 1)
+    with pytest.raises(TypeError, match="top-level document"):
+        Order.lines.pull(Line.qty > Line.qty + 1)
+    with pytest.raises(TypeError, match="top-level document"):
+        Order.lines.where(Line.qty > Line.qty + 1)
+    # a partial index's filter
+    with pytest.raises(TypeError, match=r"partial filters cannot use \$expr"):
+
+        class Indexed(bsonic.Model, collection="indexed"):  # pyright: ignore[reportUnusedClass]
+            a: Attr[int]
+            b: Attr[int]
+
+            by_a = bsonic.Index("a", partial_filter=F("a") > F("b"))
+
+
+def test_comparisons_hide_the_constants_of_secret_fields() -> None:
+    assert repr(expr.lower(Order.token) == "abc") == (
+        "Condition({'$expr': {'$eq': [{'$toLower': '$token'}, {'$literal': <secret>}]}})"
+    )
+    assert filtered(expr.lower(Order.token) == "abc")["$expr"]["$eq"][1] == {"$literal": "abc"}
+
+
+def test_conditions_in_cond_translate_comparisons_of_expressions() -> None:
+    assert compiled(expr.cond(Order.shipped_at < Order.paid_at, then=1, otherwise=0))["$cond"]["if"] == {
+        "$and": [{"$gt": ["$shipped_at", None]}, {"$lt": ["$shipped_at", "$paid_at"]}]
+    }
+
+
 # ---- repr ----------------------------------------------------------------------------------------
 
 

@@ -664,6 +664,19 @@ async def test_upserts_refuse_filters_that_make_part_of_a_field(client: bsonic.C
             await users.update(ObjectId(), *required, condition=condition, upsert=True)
 
 
+async def test_upserts_refuse_comparisons_of_fields(client: bsonic.Client) -> None:
+    users = client.model(User)
+    required = (User.email.set_on_insert("a@example.com"), User.name.set_on_insert("A"))
+    # MongoDB refuses $expr in the query of an upsert: bsonic refuses it before sending
+    for condition in (User.age > User.score, (User.age == 1) | (User.name == User.email)):
+        with pytest.raises(TypeError, match="upsert's filter cannot compare fields"):
+            await users.find_one_and_update(condition, *required, upsert=True)
+        with pytest.raises(TypeError, match="upsert's filter cannot compare fields"):
+            await users.update(ObjectId(), *required, condition=condition, upsert=True)
+        with pytest.raises(TypeError, match="upsert's filter cannot compare fields"):
+            await users.update_many(condition, *required, upsert=True)
+
+
 # ---- writes whose outcome is unknown (design section 6.7) ----------------------------------------
 
 

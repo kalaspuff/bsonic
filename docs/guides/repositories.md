@@ -604,6 +604,7 @@ user_id = user.id
 await users.update(user, User.visits.increment(), User.tags.append(["vip"]))  # user is refreshed
 user = await users.update(user_id, User.name.set("Bob"))  # by id: the stored result
 await users.update(user, User.visits.increment(), condition=User.visits < 100)
+await users.update_many(User.visits > User.age, User.tags.append(["regular"]))  # compares two fields: $expr
 await users.update(user_id, User.visits.increment(), returning=False)  # updateOne: no document back
 await user.refresh()  # user still had the version before that update: refresh() it before writing it
 await users.update(user, User.visits.increment())
@@ -649,7 +650,10 @@ changes part of a field (`address.city`, but not a key of a dict field) is refus
 would create the field with that part only; both raise `ValueError` before any I/O. MongoDB makes
 the inserted document of the filter's equalities, so an equality on part of a field
 (`User.address.city == ...`, or `User.tags.contains(...)`, which MongoDB would store as the whole
-array) is refused in the same way, unless an action sets the field whole.
+array) is refused in the same way, unless an action sets the field whole. MongoDB refuses `$expr`
+in the query of an upsert, so a condition that compares fields (`Order.shipped_at > Order.paid_at`,
+[Comparing fields](queries.md#comparing-fields)) raises `TypeError` there, before any I/O; so does
+it in the filter of `update_many(upsert=True)` and `find_one_and_update(upsert=True)`.
 
 ## Unique fields
 

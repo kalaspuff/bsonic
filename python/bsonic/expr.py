@@ -48,7 +48,7 @@ from bsonic.expressions import (
 
 if TYPE_CHECKING:
     from collections.abc import MutableSequence, MutableSet, Sequence
-    from datetime import date, datetime
+    from datetime import date, datetime, timedelta
 
     from bsonic._core import EncodedValue
     from bsonic._schema import TypeSpec
@@ -342,6 +342,110 @@ class Expression[T](_Operand[T]):
         """
         return _plain(self._compile(_Context(None)))
 
+    # ---- comparisons: conditions ------------------------------------------------------------
+
+    @overload  # type: ignore[override]
+    def __eq__(  # pyrefly: ignore[bad-override]
+        self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int] | None, /
+    ) -> Condition: ...
+    @overload
+    def __eq__(self: _Value[float], other: float | _Value[float] | None, /) -> Condition: ...
+    @overload
+    def __eq__(self: _Value[str], other: str | _Value[str] | None, /) -> Condition: ...
+    @overload
+    def __eq__(self: _Value[datetime], other: datetime | _Value[datetime] | None, /) -> Condition: ...
+    @overload
+    def __eq__(self: _Value[timedelta], other: timedelta | _Value[timedelta] | None, /) -> Condition: ...
+    @overload
+    def __eq__[V](self: _Value[V], other: V | _Value[V] | None, /) -> Condition: ...
+    def __eq__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
+        """``{"$expr": {"$eq": [self, other]}}``: null and missing are equal, as ``== None`` in a filter."""
+        return _comparison("$eq", self, other)
+
+    @overload  # type: ignore[override]
+    def __ne__(  # pyrefly: ignore[bad-override]
+        self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int] | None, /
+    ) -> Condition: ...
+    @overload
+    def __ne__(self: _Value[float], other: float | _Value[float] | None, /) -> Condition: ...
+    @overload
+    def __ne__(self: _Value[str], other: str | _Value[str] | None, /) -> Condition: ...
+    @overload
+    def __ne__(self: _Value[datetime], other: datetime | _Value[datetime] | None, /) -> Condition: ...
+    @overload
+    def __ne__(self: _Value[timedelta], other: timedelta | _Value[timedelta] | None, /) -> Condition: ...
+    @overload
+    def __ne__[V](self: _Value[V], other: V | _Value[V] | None, /) -> Condition: ...
+    def __ne__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
+        """``{"$expr": {"$ne": [self, other]}}``: null and missing are equal, as ``!= None`` in a filter."""
+        return _comparison("$ne", self, other)
+
+    __hash__ = object.__hash__
+
+    @overload
+    def __lt__(self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __lt__(self: _Value[float], other: float | _Value[float], /) -> Condition: ...
+    @overload
+    def __lt__(self: _Value[str], other: str | _Value[str], /) -> Condition: ...
+    @overload
+    def __lt__(self: _Value[datetime], other: datetime | _Value[datetime], /) -> Condition: ...
+    @overload
+    def __lt__(self: _Value[timedelta], other: timedelta | _Value[timedelta], /) -> Condition: ...
+    @overload
+    def __lt__[V](self: _Value[V], other: V | _Value[V], /) -> Condition: ...
+    def __lt__(self, other: Any, /) -> Condition:
+        """``{"$expr": {"$lt": [self, other]}}``, which holds only where both have a value, as in a filter."""
+        return _comparison("$lt", self, other)
+
+    @overload
+    def __le__(self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __le__(self: _Value[float], other: float | _Value[float], /) -> Condition: ...
+    @overload
+    def __le__(self: _Value[str], other: str | _Value[str], /) -> Condition: ...
+    @overload
+    def __le__(self: _Value[datetime], other: datetime | _Value[datetime], /) -> Condition: ...
+    @overload
+    def __le__(self: _Value[timedelta], other: timedelta | _Value[timedelta], /) -> Condition: ...
+    @overload
+    def __le__[V](self: _Value[V], other: V | _Value[V], /) -> Condition: ...
+    def __le__(self, other: Any, /) -> Condition:
+        """``{"$expr": {"$lte": [self, other]}}``, which holds only where both have a value, as in a filter."""
+        return _comparison("$lte", self, other)
+
+    @overload
+    def __gt__(self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __gt__(self: _Value[float], other: float | _Value[float], /) -> Condition: ...
+    @overload
+    def __gt__(self: _Value[str], other: str | _Value[str], /) -> Condition: ...
+    @overload
+    def __gt__(self: _Value[datetime], other: datetime | _Value[datetime], /) -> Condition: ...
+    @overload
+    def __gt__(self: _Value[timedelta], other: timedelta | _Value[timedelta], /) -> Condition: ...
+    @overload
+    def __gt__[V](self: _Value[V], other: V | _Value[V], /) -> Condition: ...
+    def __gt__(self, other: Any, /) -> Condition:
+        """``{"$expr": {"$gt": [self, other]}}``, which holds only where both have a value, as in a filter."""
+        return _comparison("$gt", self, other)
+
+    @overload
+    def __ge__(self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __ge__(self: _Value[float], other: float | _Value[float], /) -> Condition: ...
+    @overload
+    def __ge__(self: _Value[str], other: str | _Value[str], /) -> Condition: ...
+    @overload
+    def __ge__(self: _Value[datetime], other: datetime | _Value[datetime], /) -> Condition: ...
+    @overload
+    def __ge__(self: _Value[timedelta], other: timedelta | _Value[timedelta], /) -> Condition: ...
+    @overload
+    def __ge__[V](self: _Value[V], other: V | _Value[V], /) -> Condition: ...
+    def __ge__(self, other: Any, /) -> Condition:
+        """``{"$expr": {"$gte": [self, other]}}``, which holds only where both have a value, as in a filter."""
+        return _comparison("$gte", self, other)
+
     @override
     def __repr__(self) -> str:
         try:
@@ -505,13 +609,100 @@ def _spec_like(base: TypeSpec, form: str, nullable: bool) -> TypeSpec:
 
 def _check_alike(first: _Info, second: _Info, what: str) -> None:
     """Refuses two operands whose values are of different types (numbers are alike)."""
-    if "any" in (first.form, second.form) or first.form == second.form:
-        return
+    if {"any", "union"} & {first.form, second.form} or first.form == second.form:
+        return  # values of a union are of several types, which MongoDB orders by type
     if {first.form, second.form} == {"str", "text"}:  # a str enum or Literal is a string to MongoDB
         return
     if first.form in _NUMBERS and second.form in _NUMBERS:
         return
     raise TypeError(f"{what}: values of {first.form} and of {second.form} do not mix")
+
+
+# ---- comparisons as conditions ------------------------------------------------------------------
+
+
+_SYMBOLS: Final = {"$eq": "==", "$ne": "!=", "$lt": "<", "$lte": "<=", "$gt": ">", "$gte": ">="}
+
+
+class _Comparison(Condition):
+    """A comparison of a path or an expression with another, or with a constant: ``$expr``.
+
+    It keeps the meaning a filter's comparison has: ``<``, ``<=``, ``>`` and ``>=`` hold only where
+    both sides have a value (the side that must be the smaller one is checked when it may be null
+    or missing), and ``==`` and ``!=`` treat null and missing alike.
+    """
+
+    __slots__ = ("left", "left_nullable", "operator", "right", "right_nullable")
+
+    def __init__(self, operator: str, left: object, right: object, left_nullable: bool, right_nullable: bool) -> None:
+        self.operator = operator
+        self.left = left
+        self.right = right  # a path, an expression, a _Literal, or None
+        self.left_nullable = left_nullable
+        self.right_nullable = right_nullable
+
+    def _secret(self) -> bool:
+        for side in (self.left, self.right):
+            if isinstance(side, Path) and _hides(side):
+                return True
+            if isinstance(side, Expression) and side._secret():
+                return True
+        return False
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        if context.documents is not None:
+            raise TypeError(
+                f"{self!r}: $expr reads the fields of the top-level document, not those of the elements that "
+                "elem_match(), pull() and where() match: compare an element's field with a value there"
+            )
+        return {"$expr": self._expression(context, context.lenient and self._secret())}
+
+    def _expression(self, context: _Context, hide: bool) -> Any:
+        """The boolean expression (also what ``expr.cond()`` puts in its ``if``)."""
+        left = _build(self.left, context, hide)
+        right = _build(self.right, context, hide)
+        operator = self.operator
+        if operator in ("$eq", "$ne"):
+            # {"$eq": ["$a", null]} is false where a is missing: where both sides may lack a value,
+            # read a missing one as null (beside a side that has one, missing and null compare alike)
+            if self.left_nullable and (self.right_nullable or self.right is None):
+                left = {"$ifNull": [left, None]}
+            if self.right_nullable and self.left_nullable:
+                right = {"$ifNull": [right, None]}
+            return {operator: [left, right]}
+        compared = {operator: [left, right]}
+        # null and missing order before every value: the side that must be the smaller one needs one
+        smaller, nullable = (left, self.left_nullable) if operator in ("$lt", "$lte") else (right, self.right_nullable)
+        if nullable:
+            return {"$and": [{"$gt": [smaller, None]}, compared]}
+        return compared
+
+
+def _comparison(operator: str, left: object, right: object) -> Condition:
+    """``left operator right`` where ``right`` (or both) is a path or an expression: the operators call it."""
+    symbol = _SYMBOLS[operator]
+    shown = f"{_shown(left)} {symbol} {_shown(right)}"
+    info = _info(left)
+    assert info is not None
+    _refuse_forms(info, left, shown)
+    other = _info(right)
+    if other is not None:
+        _refuse_forms(other, right, shown)
+        _check_alike(info, other, shown)
+        return _Comparison(operator, left, right, info.nullable, other.nullable)
+    if right is None:
+        if operator not in ("$eq", "$ne"):
+            raise TypeError(f"{shown}: compare with None by == None or != None, or give a default with if_null()")
+        return _Comparison(operator, left, None, info.nullable, False)
+    if isinstance(right, Condition):
+        raise TypeError(f"{shown}: a condition is no value; use expr.cond(condition, then=..., otherwise=...)")
+    form = _form_of_constant(right)
+    if info.form in _NUMBERS and form in _NUMBERS:
+        constant = _constant(right, form, shown)  # a number of another type compares as it is
+    else:
+        constant = _like(right, info.spec, shown)
+    return _Comparison(operator, left, constant, info.nullable, False)
 
 
 # ---- conditions as boolean expressions ----------------------------------------------------------
