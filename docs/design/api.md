@@ -975,6 +975,9 @@ functions of `bsonic.expr` build the other operators ([expressions.md](expressio
   The field's type must hold the expression's values, its bounds become `$expr` guards of the
   update's filter, and other actions than `set()` and `remove()`, upserts and fields with
   validators refuse it.
+- Aggregations take expressions ([section 9](#9-aggregation),
+  [ADR 0052](../adr/0052-expressions-in-aggregation-stages.md)): `project(Model, field=expression)`,
+  `group(expression)` and the accumulators (`bsonic.sum(Order.price * Order.qty)`).
 
 ## 5. Reads
 
@@ -1772,6 +1775,11 @@ nearest = await (
   (under the field the lookup added), the result model's after `into()` or `project()`, and
   only `bsonic.F("name")` after `group()` until `into()` declares the groups. In expressions
   (`group`, `project`, `unwind`), a path through an array is refused until it is unwound.
+- `project()`, `group()` and the accumulators take typed expressions (`Order.price * Order.qty`,
+  `expr.year(Order.paid_at)`; [ADR 0052](../adr/0052-expressions-in-aggregation-stages.md)): a
+  projected field's type must hold the expression's values, `None` too, and a group's `_id` or an
+  accumulator's value fills the result model's fields as a path's does. A field that
+  `unwind(preserve_empty=True)` left out reads as missing in the expressions and comparisons after it.
 - Every constant that the builder puts in an expression is wrapped in `$literal`
   ([section 4.2](#42-values-stay-values)), and so is every `let()` variable for raw stages.
 - `.into(Model)` decodes each result with the model's plan, unbound to a repository. After a

@@ -297,6 +297,8 @@ expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
 * **Paths through arrays are refused** (`Order.lines.qty + 1`): an expression reads them as the
   list of the elements' values. So are positions (`Order.tags[0]`) and paths relative to an
   embedded document class.
+* **Aggregations take them too**: `project()`, `group()` and the accumulators
+  ([Computed values](aggregation.md#computed-values)).
 * **The in-memory MongoDB** evaluates arithmetic, `if_null()`, `cond()`, the comparisons,
   `concat()`, `lower()`, `upper()`, `str_len()`, `abs()`, `floor()`, `ceil()`, `mod()`, `size()`
   and `now()`. It refuses the date functions, `trim()`, `substr()` and `round()` by name, as it

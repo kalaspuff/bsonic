@@ -41,6 +41,7 @@ from bsonic._utils import seconds
 from bsonic.concerns import read_concern_argument, read_preference_argument
 from bsonic.errors import DocumentDecodeError, DocumentNotFoundError, InvalidResponseError
 from bsonic.events import EventKind
+from bsonic.expr import Expression, _check_holds, _info, _info_of_spec, _refuse_forms
 from bsonic.expressions import (
     _ABSOLUTE,
     _ANY,
@@ -140,7 +141,9 @@ class Accumulator[T]:
 
     __slots__ = ("_holds", "_operand", "_operator")
 
-    def __init__(self, operator: str, operand: Path[Any] | type | None, holds: frozenset[str] | None) -> None:
+    def __init__(
+        self, operator: str, operand: Path[Any] | Expression[Any] | type | None, holds: frozenset[str] | None
+    ) -> None:
         self._operator = operator
         self._operand = operand
         # The forms of the fields that can hold the value (None: not judged).
@@ -152,6 +155,8 @@ class Accumulator[T]:
             return {"$sum": 1}
         if isinstance(operand, Path):
             return {self._operator: _expression_path(operand, context, what)}
+        if isinstance(operand, Expression):
+            return {self._operator: _expression(operand, context, what)}
         return {self._operator: _document_operand(operand, context, what)}
 
     @override
@@ -176,25 +181,28 @@ _NAMES: Final = {
 }
 
 
-def _operand_path(value: object, what: str) -> Path[Any]:
-    if not isinstance(value, Path):
-        raise TypeError(f'bsonic.{what}() takes a path (User.age, or bsonic.F("name")), got {type(value).__name__}')
+def _operand_path(value: object, what: str) -> Path[Any] | Expression[Any]:
+    if not isinstance(value, (Path, Expression)):
+        raise TypeError(
+            f'bsonic.{what}() takes a path (User.age, or bsonic.F("name")) or an expression (Order.price * Order.qty), '
+            f"got {type(value).__name__}"
+        )
     return value
 
 
-def _number_form(path: Path[Any], what: str) -> str | None:
-    """The number form of a path's values (``"int"``, ``"float"``, ...; ``None``: untyped).
+def _number_form(path: Path[Any] | Expression[Any], what: str) -> str | None:
+    """The number form of a path's or an expression's values (``"int"``, ``"float"``, ...; ``None``: untyped).
 
     Raises:
-        TypeError: The path's values are not numbers (``$sum`` and ``$avg`` would skip them all).
+        TypeError: The values are not numbers (``$sum`` and ``$avg`` would skip them all).
     """
-    spec = _unwrap(path._type())
+    spec = _unwrap(path._type() if isinstance(path, Path) else path._type)
     if spec is None or spec.form == "any":
         return None
     if spec.form in _NUMBER_FORMS or (spec.form == "timedelta" and what == "sum"):
         return spec.form
     allowed = "numbers or durations" if what == "sum" else "numbers"
-    raise TypeError(f"bsonic.{what}() takes a path of {allowed}; {path!r} is {spec.name}")
+    raise TypeError(f"bsonic.{what}() takes a path or an expression of {allowed}; {path!r} is {spec.name}")
 
 
 def count() -> Accumulator[int]:
@@ -211,13 +219,13 @@ def sum(path: _Value[Decimal], /) -> Accumulator[Decimal]: ...
 @overload
 def sum(path: _Value[timedelta], /) -> Accumulator[timedelta]: ...
 def sum(path: Any, /) -> Accumulator[Any]:
-    """The sum of the path's numbers in the group (``$sum``): missing and null values add nothing.
+    """The sum of the numbers of a path or an expression in the group (``$sum``): missing and null values add nothing.
 
     The sum of ints is an int (a double once it outgrows 64 bits), of floats a float (``0`` when
     no document has a number), of ``Decimal`` values a ``Decimal``, and of durations a duration.
 
     Raises:
-        TypeError: The path is not a path of numbers or durations.
+        TypeError: The path or expression is not one of numbers or durations.
     """
     checked = _operand_path(path, "sum")
     form = _number_form(checked, "sum")
@@ -236,12 +244,12 @@ def avg(path: _Value[Decimal], /) -> Accumulator[Decimal | None]: ...
 @overload
 def avg(path: _Value[float], /) -> Accumulator[float | None]: ...
 def avg(path: Any, /) -> Accumulator[Any]:
-    """The average of the path's numbers in the group (``$avg``), ``None`` when it has none.
+    """The average of the numbers of a path or an expression in the group (``$avg``), ``None`` when it has none.
 
     The average of ints or floats is a float, of ``Decimal`` values a ``Decimal``.
 
     Raises:
-        TypeError: The path is not a path of numbers.
+        TypeError: The path or expression is not one of numbers.
     """
     checked = _operand_path(path, "avg")
     form = _number_form(checked, "avg")
@@ -249,28 +257,30 @@ def avg(path: Any, /) -> Accumulator[Any]:
     return Accumulator("$avg", checked, holds)
 
 
-def min[V](path: Path[V], /) -> Accumulator[V | None]:
-    """The smallest of the path's values in the group, in MongoDB's order (``$min``); ``None`` when it has none."""
+def min[V](path: Path[V] | Expression[V], /) -> Accumulator[V | None]:
+    """The smallest value of a path or an expression in the group (``$min``, in MongoDB's order); ``None`` for none."""
     return Accumulator("$min", _operand_path(path, "min"), None)
 
 
-def max[V](path: Path[V], /) -> Accumulator[V | None]:
-    """The largest of the path's values in the group, in MongoDB's order (``$max``); ``None`` when it has none."""
+def max[V](path: Path[V] | Expression[V], /) -> Accumulator[V | None]:
+    """The largest value of a path or an expression in the group (``$max``, in MongoDB's order); ``None`` for none."""
     return Accumulator("$max", _operand_path(path, "max"), None)
 
 
-def _value_or_document(value: object, what: str) -> Path[Any] | type:
+def _value_or_document(value: object, what: str) -> Path[Any] | Expression[Any] | type:
     if isinstance(value, type):
         return value
     return _operand_path(value, what)
 
 
 @overload
-def first[V](path: Path[V], /) -> Accumulator[V | None]: ...
+def first[V](path: Path[V] | Expression[V], /) -> Accumulator[V | None]: ...
 @overload
 def first[D](document: type[D], /) -> Accumulator[D]: ...
 def first(value: Any, /) -> Accumulator[Any]:
-    """The path's value in the group's first document (``$first``), or the whole document: ``first(Order)``.
+    """The value of a path or an expression in the group's first document (``$first``), or the whole document.
+
+    ``first(Order)`` is the whole first document.
 
     The order is the documents' as they reach the group: :meth:`Aggregation.sort` them first.
     A document without the path gives ``None``.
@@ -280,11 +290,13 @@ def first(value: Any, /) -> Accumulator[Any]:
 
 
 @overload
-def last[V](path: Path[V], /) -> Accumulator[V | None]: ...
+def last[V](path: Path[V] | Expression[V], /) -> Accumulator[V | None]: ...
 @overload
 def last[D](document: type[D], /) -> Accumulator[D]: ...
 def last(value: Any, /) -> Accumulator[Any]:
-    """The path's value in the group's last document (``$last``), or the whole document: ``last(Order)``.
+    """The value of a path or an expression in the group's last document (``$last``), or the whole document.
+
+    ``last(Order)`` is the whole last document.
 
     The order is the documents' as they reach the group: :meth:`Aggregation.sort` them first.
     """
@@ -293,19 +305,20 @@ def last(value: Any, /) -> Accumulator[Any]:
 
 
 @overload
-def push[V](path: Path[V], /) -> Accumulator[list[V]]: ...
+def push[V](path: Path[V] | Expression[V], /) -> Accumulator[list[V]]: ...
 @overload
 def push[D](document: type[D], /) -> Accumulator[list[D]]: ...
 def push(value: Any, /) -> Accumulator[Any]:
     """The path's values in the group, in the documents' order (``$push``), or the whole documents: ``push(Order)``.
 
-    Documents without the path add nothing. MongoDB keeps the list within 100 MB of memory.
+    Documents without the path add nothing; an expression adds its value, ``None`` too. MongoDB keeps the list
+    within 100 MB of memory.
     """
     return Accumulator("$push", _value_or_document(value, "push"), _ARRAY_FORMS)
 
 
-def add_to_set[V](path: Path[V], /) -> Accumulator[list[V]]:
-    """The path's distinct values in the group, in no particular order (``$addToSet``)."""
+def add_to_set[V](path: Path[V] | Expression[V], /) -> Accumulator[list[V]]:
+    """The distinct values of a path or an expression in the group, in no particular order (``$addToSet``)."""
     return Accumulator("$addToSet", _operand_path(path, "add_to_set"), _ARRAY_FORMS)
 
 
@@ -325,19 +338,22 @@ class _Shape(_Context):
         joined: The models that lookups added, and the fields they added them in (``None``: in
             several, so that their paths are ambiguous).
         unwound: The keys of the arrays that :meth:`~Aggregation.unwind` made one element each.
+        preserved: Those of them it kept documents without elements of (``preserve_empty=True``).
     """
 
-    __slots__ = ("joined", "unwound")
+    __slots__ = ("joined", "preserved", "unwound")
 
     def __init__(
         self,
         model: type | None,
         joined: tuple[tuple[type, str | None], ...] = (),
         unwound: frozenset[str] = frozenset(),
+        preserved: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__(model)
         self.joined = joined
         self.unwound = unwound
+        self.preserved = preserved
 
     def _matches(self, owner: type) -> bool:
         shape = self.model
@@ -388,6 +404,19 @@ class _Shape(_Context):
             'into(Model), or name fields with bsonic.F("name")'
         )
 
+    @override
+    def operand(self, path: Path[Any], what: str) -> str:
+        """A path in an expression here: an array that :meth:`Aggregation.unwind` made one element is one value."""
+        if self.documents is not None:
+            return super().operand(path, what)  # refused: the element of an elem_match()
+        if path._positional():
+            raise TypeError(f"{what}: {path!r} names elements for updates (each(), where()), not a value")
+        return _expression_path(path, self, what)
+
+    @override
+    def missing(self, operand: object) -> bool:
+        return bool(self.preserved) and _null_where(operand, self, self.preserved) is not None
+
 
 def _expression_path(path: Path[Any], context: _Shape, what: str) -> str:
     """``"$stored.path"``: a field path in an aggregation expression.
@@ -434,6 +463,37 @@ def _expression_path(path: Path[Any], context: _Shape, what: str) -> str:
                 f"elements' values: unwind() it first"
             )
     return f"${key}"
+
+
+def _expression(expression: Expression[Any], context: _Shape, what: str) -> Any:
+    """An expression as a stage reads it, its paths checked for the documents there (as :func:`_expression_path`)."""
+    try:
+        return expression._compile(context)
+    except TypeError as error:
+        message = str(error).removeprefix("an expression: ")
+        raise TypeError(message if message.startswith(what) else f"{what}: {message}") from None
+
+
+def _null_where(value: object, context: _Shape, preserved: frozenset[str]) -> str | None:
+    """Where an expression is null although its type says it is not: a path missing because of an earlier stage.
+
+    An array that :meth:`Aggregation.unwind` kept documents without elements of (``preserve_empty=True``)
+    is missing there, which the paths' types do not say. A default of ``if_null()`` covers its
+    operand, and a condition (of ``cond()``) is true or false.
+    """
+    if isinstance(value, Path):
+        null = _optional_on(value, context, preserved)
+        if null is None:
+            return None
+        info = _info(value)
+        return None if info is None or info.nullable else null[0]
+    if isinstance(value, Expression):
+        children = value._children()
+        for child in children[1:] if value._operator == "$ifNull" else children:
+            found = _null_where(child, context, preserved)
+            if found is not None:
+                return found
+    return None
 
 
 def _document_operand(cls: type, context: _Shape, what: str) -> str:
@@ -768,7 +828,7 @@ class Aggregation[R]:
         return self._replace(_stages=(*self._stages, stage), **changes)
 
     def _context(self) -> _Shape:
-        return _Shape(self._shape, self._joined, self._unwound)
+        return _Shape(self._shape, self._joined, self._unwound, self._preserved)
 
     @override
     def __repr__(self) -> str:
@@ -825,21 +885,25 @@ class Aggregation[R]:
         return cast("Self", self._then({"$limit": _count(limit, "limit", minimum=1, maximum=2**63 - 1)}))
 
     def group(
-        self, by: Path[Any] | Mapping[str, Path[Any]] | None, /, **accumulators: Accumulator[Any]
+        self,
+        by: Path[Any] | Expression[Any] | Mapping[str, Path[Any] | Expression[Any]] | None,
+        /,
+        **accumulators: Accumulator[Any],
     ) -> Aggregation[dict[str, Any]]:
-        """Groups the documents by a path (``$group``): one document per value, with the accumulators' fields.
+        """Groups the documents by a path or an expression (``$group``): a document per value, with accumulated fields.
 
         The value grouped by is the group's ``_id``: a result model names it with
-        ``field(stored_name="_id")``. Several paths group by their combination (``_id`` is then
-        a document of those names), and ``None`` makes one group of every document.
+        ``field(stored_name="_id")``. Several paths or expressions group by their combination
+        (``_id`` is then a document of those names), and ``None`` makes one group of every document.
 
         Example::
 
             users.aggregate().group(User.address.city, users=bsonic.count(), oldest=bsonic.max(User.age))
+            orders.aggregate().group(expr.year(Order.paid_at), revenue=bsonic.sum(Order.price * Order.qty))
 
         Raises:
-            TypeError: ``by`` is not a path, a mapping of names to paths or ``None``; an
-                accumulator is not one.
+            TypeError: ``by`` is not a path, an expression, a mapping of names to them or ``None``;
+                an accumulator is not one.
             ValueError: A name that MongoDB would read as an operator or a path, or ``_id``.
         """
         context = self._context()
@@ -856,18 +920,34 @@ class Aggregation[R]:
             null = _optional_on(by, context, self._preserved)
             if null is not None:
                 nulls["_id"] = f"the _id of group() is None for the documents where {null[0]}"
+        elif isinstance(by, Expression):
+            key = _expression(by, context, what)
+            names["_id"] = by._type
+            info = _info(by)
+            if info is not None and info.nullable:
+                nulls["_id"] = f"the _id of group() is None where {by!r} is"
+            else:
+                reason = _null_where(by, context, self._preserved)
+                if reason is not None:
+                    nulls["_id"] = f"the _id of group() is None for the documents where {reason}"
         elif isinstance(by, Mapping):
             if not by:
                 raise TypeError("group(): a mapping of names to paths groups by their combination; it is empty")
             key = {}
             for name, path in by.items():
-                if not isinstance(path, Path):
-                    raise TypeError(f"group(): the mapping takes paths, got {type(path).__name__} for {name!r}")
-                key[_name(name, what)] = _expression_path(path, context, what)
+                if isinstance(path, Path):
+                    key[_name(name, what)] = _expression_path(path, context, what)
+                elif isinstance(path, Expression):
+                    key[_name(name, what)] = _expression(path, context, what)
+                else:
+                    raise TypeError(
+                        f"group(): the mapping takes paths and expressions, got {type(path).__name__} for {name!r}"
+                    )
             names["_id"] = None
         else:
             raise TypeError(
-                f"group() takes a path, a mapping of names to paths, or None (one group), got {type(by).__name__}"
+                "group() takes a path, an expression, a mapping of names to them, or None (one group), got "
+                f"{type(by).__name__}"
             )
         document: dict[str, Any] = {"_id": key}
         for name, accumulator in accumulators.items():
@@ -893,16 +973,18 @@ class Aggregation[R]:
         """Keeps the fields of a result model (``$project``), and decodes the results into it.
 
         Each field of ``model`` keeps the documents' field of its stored name, unless a keyword
-        gives it a value: a path of the documents (``customer=bsonic.F("customer.name")``) or a
-        constant, checked by the field and sent as a ``$literal``.
+        gives it a value: a path of the documents (``customer=bsonic.F("customer.name")``), an
+        expression that MongoDB computes from them (``total=Order.price * Order.qty``), whose values
+        the field's type must hold, or a constant, checked by the field and sent as a ``$literal``.
 
         Example::
 
             cards = await users.aggregate().match(User.active == True).project(UserCard).all()
 
         Raises:
-            TypeError: ``model`` is no result model, a keyword names no field of it, or a required
-                field has no field of its stored name in the documents.
+            TypeError: ``model`` is no result model, a keyword names no field of it, a required
+                field has no field of its stored name in the documents, or a path or an expression
+                gives values its field does not hold.
             ValidationError: A constant that its field refuses.
         """
         cls = _result_class(model, "project()")
@@ -1376,13 +1458,43 @@ def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type, preserve
                     f"declare it as {spec.type.name} | None, or give it a default"
                 )
         return operand
+    if isinstance(value, Expression):
+        return _projected_expression(spec, value, context, cls, preserved, what)
     if isinstance(value, (Condition, SortKey, Accumulator)):
-        raise TypeError(f"{what} takes a path or a value, got a {type(value).__name__}")
+        raise TypeError(f"{what} takes a path, an expression or a value, got a {type(value).__name__}")
     try:
         checked = spec.check(value)
     except (ValueError, Invalid) as error:
         raise_invalid(cls, field_errors(spec.name, error, value))
     return {"$literal": spec.type.encode(checked, what)}
+
+
+def _projected_expression(
+    spec: FieldSpec, value: Expression[Any], context: _Shape, cls: type, preserved: frozenset[str], what: str
+) -> Any:
+    """What ``$project`` computes for a field of the result model from an expression, whose values the field must hold.
+
+    Raises:
+        TypeError: The field's type does not hold the expression's values, or ``None`` where it may be.
+    """
+    compiled = _expression(value, context, what)
+    result = _info(value)
+    assert result is not None
+    _refuse_forms(result, value, what)
+    target = _info_of_spec(spec.type)
+    base = _unwrap(spec.type)
+    field = f"{cls.__name__}.{spec.name}"
+    if base is not None and base.form not in _UNJUDGED:
+        _check_holds(field, target, result, what)
+    if not _holds_none(spec.type):
+        where = _null_where(value, context, preserved)
+        if result.nullable or where is not None:
+            because = f"{value!r} is None where {where}" if where is not None else f"{value!r} may be None"
+            raise TypeError(
+                f"{what}: {field} is {spec.type.name}, which cannot hold None, and {because}: give the expression a "
+                f"default with if_null(), or declare it as {spec.type.name} | None"
+            )
+    return compiled
 
 
 def _entity_key(cls: type) -> str | None:

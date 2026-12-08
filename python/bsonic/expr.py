@@ -628,17 +628,19 @@ class _Comparison(Condition):
         left = _build(self.left, context, hide)
         right = _build(self.right, context, hide)
         operator = self.operator
+        left_nullable = self.left_nullable or context.missing(self.left)
+        right_nullable = self.right_nullable or context.missing(self.right)
         if operator in ("$eq", "$ne"):
             # {"$eq": ["$a", null]} is false where a is missing: where both sides may lack a value,
             # read a missing one as null (beside a side that has one, missing and null compare alike)
-            if self.left_nullable and (self.right_nullable or self.right is None):
+            if left_nullable and (right_nullable or self.right is None):
                 left = {"$ifNull": [left, None]}
-            if self.right_nullable and self.left_nullable:
+            if right_nullable and left_nullable:
                 right = {"$ifNull": [right, None]}
             return {operator: [left, right]}
         compared = {operator: [left, right]}
         # null and missing order before every value: the side that must be the smaller one needs one
-        smaller, nullable = (left, self.left_nullable) if operator in ("$lt", "$lte") else (right, self.right_nullable)
+        smaller, nullable = (left, left_nullable) if operator in ("$lt", "$lte") else (right, right_nullable)
         if nullable:
             return {"$and": [{"$gt": [smaller, None]}, compared]}
         return compared
@@ -703,7 +705,7 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
     assert result is not None
     _refuse_forms(result, operand, what)
     _refuse_forms(target, path, what)
-    _check_holds(path, target, result, what)
+    _check_holds(repr(path), target, result, what)
     if result.nullable and not target.nullable:
         raise TypeError(
             f"{what}: {operand!r} may be None (null or missing), which {path!r} does not take: give it a default with "
@@ -757,8 +759,8 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
     return UpdateAction("$set", path, _Computed(stored), guard)
 
 
-def _check_holds(path: Path[Any], target: _Info, result: _Info, what: str) -> None:
-    """Refuses an expression whose values the field's type does not hold."""
+def _check_holds(field: str, target: _Info, result: _Info, what: str) -> None:
+    """Refuses an expression whose values the field's type does not hold (``field``: how messages name it)."""
     if target.form == "any":
         return
     if result.form == "any":
@@ -773,7 +775,7 @@ def _check_holds(path: Path[Any], target: _Info, result: _Info, what: str) -> No
     if held is not None and given is not None and held.form == given.form and held.name == given.name:
         return  # a value of the same type (a document, a list, an enum)
     shown = given.name if given is not None else result.form
-    raise TypeError(f"{what}: {path!r} is {held.name if held is not None else target.form}, and the values are {shown}")
+    raise TypeError(f"{what}: {field} is {held.name if held is not None else target.form}, and the values are {shown}")
 
 
 def _refuse_checks(path: Path[Any], field: FieldSpec, target: _Info, what: str) -> None:
@@ -837,7 +839,7 @@ def _condition_expression(condition: Condition, context: _Context, hide: bool = 
     field = context.operand(path, "a condition in an expression")
     info = _info(path)
     assert info is not None
-    nullable = info.nullable
+    nullable = info.nullable or context.missing(path)
     if context.lenient and (hide or _hides(path)):
         hide = True
     parts: list[Any] = []
