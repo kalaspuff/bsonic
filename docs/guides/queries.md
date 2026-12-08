@@ -278,8 +278,8 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
   stage, and `project(Hit, score=bsonic.text_score())` puts each match's score in a `float` field.
 - **`near()` orders by distance**, in meters, with `min_distance=` and `max_distance=`, and needs a
   2dsphere index. A query has one, at the top of its filter or under `&`: never under `|` or `~`,
-  inside `elem_match()`, in `count()`, in a `join()`, or in an aggregation's `match()`, where MongoDB
-  refuses it. `within_distance(center, meters)` is the same set of documents without the order,
+  inside `elem_match()`, in `count()`, in a `join()` (the query's or the join's own conditions,
+  which refuse `text_search()` too), or in an aggregation's `match()`, where MongoDB refuses it. `within_distance(center, meters)` is the same set of documents without the order,
   and goes everywhere: `count()`, `|`, `~` and aggregations.
 - **`within(area)` and `intersects(geometry)`** find the geometries entirely inside a polygon (or
   a multipolygon), and those that share a point with any geometry. Edges are great circles on

@@ -15,6 +15,7 @@ CENTER = geo.Point(10.75, 59.91)
 
 class Owner(bsonic.Model, collection="search_owners"):
     name: Attr[str]
+    home: Attr[geo.Point | None] = field(default=None)
 
 
 class Cafe(bsonic.Model, collection="search_cafes"):
@@ -69,6 +70,16 @@ def test_a_query_refuses_what_mongodb_refuses_with_searches(client: bsonic.Clien
         Cafe.find(client, Cafe.location.near(CENTER)).join(Cafe.owner, Owner.name == "Ann")
     with pytest.raises(TypeError, match=re.escape("join() reads through an aggregation, where MongoDB refuses near()")):
         Cafe.find(client).join(Cafe.owner, Owner.name == "Ann").filter(Cafe.location.near(CENTER))
+    # In the conditions of the join itself, which go in an $elemMatch of the looked-up documents.
+    for condition in (
+        bsonic.text_search("ann"),
+        Owner.home.near(CENTER),
+        Owner.home.near(CENTER) | (Owner.name == "x"),
+    ):
+        with pytest.raises(TypeError, match=re.escape("takes no bsonic.text_search() or near() in the conditions")):
+            Cafe.find(client).join(Cafe.owner, condition)
+    joined = Cafe.find(client).join(Cafe.owner, Owner.home.within_distance(CENTER, 1000))
+    assert joined._joins
 
 
 async def test_count_refuses_near_and_counts_within_distance() -> None:
