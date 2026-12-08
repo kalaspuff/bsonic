@@ -238,10 +238,31 @@ members, reads come from the primary at read concern `local`. What to decide
 - **A change stream** is a cursor that stays open: close it when done, and store its resume token
   where the process that restarts can read it ([Change streams](change-streams.md)).
 
-Create the indexes as a deployment step, before the new code serves: `await client.ensure_indexes(Account)`
-creates what is missing, adopts the equal indexes that exist under other names, and **drops
-nothing**; it raises `IndexConflictError` before changing anything when an index of the same name
-differs. `plan_indexes()` reports what it would do:
+### Indexes as a deployment step
+
+Create the indexes as a deployment step, before the new code serves. From a shell, it is one line:
+`bsonic ensure-indexes` (or `python -m bsonic ensure-indexes`) imports the modules it is given, as
+[`bsonic.import_models()`](#models-and-their-modules) does, and creates the indexes their models
+declare that are missing:
+
+```sh
+bsonic ensure-indexes myapp.models --plan   # what would change: exit status 1 when something would
+bsonic ensure-indexes myapp.models          # create what is missing; --modify changes a TTL in place
+```
+
+It takes the connection string from `--uri` or from the `MONGODB_URI` environment variable (which
+keeps credentials out of the process list and the shell's history), runs in the application's
+directory so that its modules import, and prints the password of the connection string nowhere.
+One line per index goes to standard output, and a summary to standard error. Its exit status is 0
+when the indexes are in sync (or were created), 1 when something differs (`--plan` found something
+to do, `--verify` a missing index, or an index exists with other keys or options), and 2 when it
+could not run (a module that does not import, a server it cannot reach). Every option is in the
+[reference](../reference/configuration.md#the-bsonic-command).
+
+In Python, `await client.ensure_indexes(Account)` does the same: it creates what is missing, adopts
+the equal indexes that exist under other names, and **drops nothing**; it raises
+`IndexConflictError` before changing anything when an index of the same name differs.
+`plan_indexes()` reports what it would do:
 
 <!-- check -->
 ```python
@@ -256,19 +277,33 @@ await migrate(client)
 
 Nothing creates indexes as a side effect, so a forgotten step leaves `field(unique=True)` silently
 unenforced. Make the application's start-up (or its readiness check) assert that the step ran:
-`await client.verify_indexes(module="myapp.models")` does what `plan_indexes()` does and raises
-`MissingIndexError`, naming each model and index, when a unique or TTL index is missing (or a TTL
-differs); `strict=True` demands every declared index. It changes nothing and returns the report, and it raises
-`ConfigurationError` when it finds no model to check (a module that is not imported, or misspelled), so that
-it cannot pass without checking anything.
+`await client.verify_indexes(module="myapp.models")` (or `bsonic ensure-indexes myapp.models
+--verify` from a shell) does what `plan_indexes()` does and raises `MissingIndexError`, naming each
+model and index, when a unique or TTL index is missing (or a TTL differs); `strict=True` demands
+every declared index. It changes nothing and returns the report, and it raises
+`ConfigurationError` when it finds no model to check (a module that is not imported, or
+misspelled), so that it cannot pass without checking anything.
+
+A check that refuses to start catches two classes: `MissingIndexError` (a `ConfigurationError`:
+the step did not run) and `IndexConflictError` (a `ServerError`: an index exists with other keys or
+options than declared, which the step refuses to change). Their only common base is `BsonicError`,
+which every error of bsonic shares, so name both:
 
 <!-- check -->
 ```python
-async def ready(client: bsonic.Client) -> None:  # a start-up or readiness check
-    await client.verify_indexes(Account)  # raises bsonic.MissingIndexError if the deploy step was skipped
+import logging
 
 
-await ready(client)
+async def ready(client: bsonic.Client) -> bool:  # a start-up or readiness check
+    try:
+        await client.verify_indexes(Account)
+    except (bsonic.MissingIndexError, bsonic.IndexConflictError) as error:
+        logging.getLogger("myapp").error("the indexes are not as the models declare: %s", error)
+        return False  # run `bsonic ensure-indexes myapp.models`, then start again
+    return True
+
+
+assert await ready(client)
 ```
 
 A process that creates indexes at startup from every worker works (creating the same index
@@ -320,8 +355,8 @@ pools = {pool.address: (pool.connections, pool.in_use, pool.pending) for pool in
       against the deployment's connection limit and the number of processes.
 - [ ] TLS on (`mongodb+srv://`, or `tls=true`), credentials from a secret store as keywords,
       a database user with only the roles the application needs.
-- [ ] Indexes created by a deployment step (`ensure_indexes()`), unique fields included, before the
-      code that relies on them serves; `verify_indexes()` at start-up or in the readiness check, so
+- [ ] Indexes created by a deployment step (`bsonic ensure-indexes myapp.models`, or
+      `ensure_indexes()`), unique fields included, before the code that relies on them serves; `verify_indexes()` at start-up or in the readiness check, so
       that a skipped step, or a deployment against another database, fails loudly.
 - [ ] The models' modules imported as each process starts (`bsonic.import_models()`), so that every
       delete applies the delete rules of references and `ensure_indexes()` sees every model.

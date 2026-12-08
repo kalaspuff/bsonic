@@ -245,6 +245,38 @@ the models that exist, and `ensure_indexes()` without models takes those: call i
 starts ([Deployment](../guides/deployment.md#models-and-their-modules)). It raises the module's
 `ImportError`, and `ConfigurationError` when no module is given or one defines no models.
 
+## The `bsonic` command
+
+Installed with the package as `bsonic`, and also run as `python -m bsonic`.
+`scripts/check_consistency.py` checks that every command and option is listed here.
+
+| Command | What it does |
+| --- | --- |
+| `bsonic guide [PAGE[#SECTION]]` | Prints the usage guide, or a page or one section of the documentation that ships with this version; `--list` lists the pages |
+| `bsonic version` | Prints the versions of bsonic, Python and the platform |
+| `bsonic events` | Lists the event kinds, with their loggers' default levels |
+| `bsonic ensure-indexes MODULE... [--plan \| --verify] [--modify] [--strict] [--uri URI]` | Imports the modules (`bsonic.import_models()`), then creates the indexes their models declare that are missing (`client.ensure_indexes()`), plans them, or verifies them; a deployment step ([Deployment](../guides/deployment.md#indexes-as-a-deployment-step)) |
+
+| Option | Of | Description |
+| --- | --- | --- |
+| `--list` | `guide` | List the pages, one line each |
+| `--uri` | `ensure-indexes` | The connection string (default: the `MONGODB_URI` environment variable, which keeps credentials out of the process list); its database holds the collections of models that name none. Printed with its password replaced by `***`, and never in messages |
+| `--plan` | `ensure-indexes` | Print what would change (`client.plan_indexes()`), and change nothing |
+| `--verify` | `ensure-indexes` | Check that the unique and TTL indexes exist (`client.verify_indexes()`), and change nothing; with `--strict`, every declared index |
+| `--modify` | `ensure-indexes` | Change a TTL or `hidden` that differs in place (`collMod`), which otherwise raises `IndexConflictError` |
+| `--strict` | `ensure-indexes` | With `--verify`: every declared index must exist, not only the unique and TTL ones |
+
+`bsonic ensure-indexes` imports the modules from the directory it runs in, as `python -m` does. It
+prints one line per index to standard output (`create`, `created`, `modify`, `modified`, `missing`,
+`adopted`, `undeclared`, with the collection, the name and the keys), and the summary, the lint's
+warnings and errors to standard error. It drops nothing, and its exit status is:
+
+| Status | When |
+| --- | --- |
+| `0` | In sync: nothing to do (`--plan`), the indexes exist (`--verify`), or they were created |
+| `1` | Something differs: `--plan` found something to do, `--verify` a missing index (`MissingIndexError`), or an index exists with other keys or options than declared (`IndexConflictError`, with or without `--plan`) |
+| `2` | It could not run: arguments that do not go together, no connection string, a module that does not import or defines no models, a server that cannot be reached or refuses |
+
 ## `Collection.find(...)`
 
 `find_one` takes the same options but `limit`, `batch_size` and `allow_disk_use`;

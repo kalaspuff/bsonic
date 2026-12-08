@@ -1038,6 +1038,9 @@ class Client:
 
             await client.ensure_indexes(module="myapp.models")  # every model of the module
 
+        From a shell, ``bsonic ensure-indexes myapp.models`` imports the modules and does the same
+        (``--plan``: :meth:`plan_indexes`, ``--verify``: :meth:`verify_indexes`).
+
         It compares indexes by name, keys and options. An index that exists with other keys or
         options raises :class:`~bsonic.errors.IndexConflictError` before anything changes, except
         a TTL and ``hidden``, which ``modify=True`` changes in place (``collMod``). An index with
