@@ -514,6 +514,36 @@ async def test_a_delete_many_without_a_transaction_that_fails_part_way_says_what
     assert not getattr(nothing.value, "__notes__", [])
 
 
+async def test_a_delete_many_without_a_transaction_whose_plan_after_it_fails_says_what_it_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    for name in ("Ada", "Bo", "Cy"):
+        await client.model(Note).create(Note(writer=Ref(await writers.create(Writer(name=name)))))
+    send = bsonic.Repository._send_delete_many
+    kept: list[str] = ["Bo"]
+
+    async def changing_first(self: Any, *args: Any, **kwargs: Any) -> int:
+        # Documents that change between the read of the ids and the delete: kept, so the rules are planned again.
+        await client.collection("dr_unit_writers").update_many({"name": {"$in": kept}}, {"$set": {"name": ""}})
+        return await send(self, *args, **kwargs)
+
+    async def failing(*args: Any) -> list[Any]:
+        raise RuntimeError("the read of what is gone failed")
+
+    monkeypatch.setattr(bsonic.Repository, "_send_delete_many", changing_first)
+    monkeypatch.setattr(bsonic._delete_rules, "_gone", failing)
+    with pytest.raises(RuntimeError) as raised:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert any("2 Writer documents were deleted, and the delete rules" in note for note in raised.value.__notes__)
+    await writers.collection.update_many({}, {"$set": {"name": "back"}})
+    kept[:] = ["back"]  # every document changes: nothing deleted, and no note
+    with pytest.raises(RuntimeError) as nothing:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert not getattr(nothing.value, "__notes__", [])
+
+
 async def test_a_find_one_and_delete_without_a_transaction_whose_rule_fails_says_the_document_was_deleted() -> None:
     client = memory_client(store=MemoryStore(topology="standalone"))
     writers = client.model(Writer)

@@ -814,8 +814,42 @@ async def delete_many(
                     "the same filter deletes the rest only, and applies the rules of those)"
                 )
             raise
+    if count < len(ids):  # some changed since they were read and were kept: only the rules of those it deleted
+        try:
+            applying = Applying(client, session, method, model)
+            await applying.plan(model, await _gone(repository, ids))
+        except Exception as error:
+            if count:
+                error.add_note(
+                    f"atomic=False: {count} {model.__name__} documents were deleted, and the delete rules of their "
+                    "references were not applied: the references to them remain (a delete again with the same "
+                    "filter finds nothing to delete)"
+                )
+            raise
     await _write_after(applying, f"{count} {model.__name__} documents were deleted")
     return count
+
+
+async def _gone(repository: Repository[Any], ids: Sequence[Any]) -> list[Any]:
+    """Those of ``ids`` that no document of the repository's collection has now (read on the primary).
+
+    The ``"deny"`` rules were checked for every id read: a plan of those gone needs no check again.
+    """
+    from bsonic.indexes import collection_root
+
+    root = collection_root(repository.model_class)
+    session = repository.session
+    of = session.model(root) if session is not None else repository.client.model(root)
+    id_path = of._id_path
+
+    def key(value: Any) -> bytes:
+        return _core.encode({"_id": id_path._encode(value)})
+
+    kept: set[bytes] = set()
+    for part in _chunks(ids):
+        found = await stored(of, id_path.is_in(part)).read_preference("primary").ids()
+        kept.update(key(value) for value in found)
+    return [value for value in ids if key(value) not in kept]
 
 
 async def find_one_and_delete(

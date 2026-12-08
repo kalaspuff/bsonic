@@ -10,7 +10,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, Ref, field
-from bsonic._delete_rules import MAX_DEPTH
+from bsonic._delete_rules import MAX_DEPTH, Applying
 from tests.integration.conftest import FailPoints
 
 
@@ -375,6 +375,29 @@ async def test_atomic_false_applies_the_rules_without_a_transaction(ready: bsoni
     shelved = await Shelved(ready).make()
     assert await shelved.author.delete(atomic=False, returning=False) is True
     await shelved.applied()
+
+
+async def test_atomic_false_applies_only_the_rules_of_the_documents_it_deleted(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authors = ready.model(Author)
+    ada = await authors.create(Author(name="x"))
+    bob = await authors.create(Author(name="x"))
+    ada_book = await ready.model(Book).create(Book(author=Ref(ada)))
+    bob_book = await ready.model(Book).create(Book(author=Ref(bob)))
+    check_denies = Applying.check_denies
+
+    async def renaming_bob(self: Applying) -> None:  # another writer, between the read of the ids and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await authors.update(bob.id, Author.name.set("y"))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", renaming_bob)
+    assert await authors.delete_many(Author.name == "x", atomic=False) == 1
+    assert await authors.get(ada.id) is None
+    assert await ready.model(Book).get(ada_book.id) is None
+    assert await authors.get(bob.id) is not None  # kept, and so is his book
+    assert await ready.model(Book).get(bob_book.id) is not None
 
 
 async def test_a_standalone_server_refuses_rules_that_need_a_transaction(ready: bsonic.Client, topology: str) -> None:
