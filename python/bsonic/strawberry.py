@@ -30,6 +30,10 @@ The module may have ``from __future__ import annotations``: the classes' annotat
 evaluated first (Strawberry's pydantic integration reads ``strawberry.auto`` and
 ``strawberry.Private`` as they are), so those names must exist when the class is created.
 
+GraphQL has no ``Literal``: a ``strawberry.auto`` field of one (or of a PEP 695 alias of one, alone or
+in an optional or a list) is refused when the class is declared, with what to write instead (``str``,
+or an enum in the model), rather than failing when the schema is built.
+
 A reference is exposed as the id of what it refers to, as it is in JSON; the object itself is a
 resolver that reads it in one query for all the references a request asks for
 (:func:`ref_loader`, over :func:`bsonic.fetch_refs`).
@@ -96,6 +100,46 @@ def _graphql(annotation: Any) -> Any:
         replaced_item = _graphql(arguments[0]) if arguments else _MISSING
         return _MISSING if replaced_item is _MISSING else list[replaced_item]  # type: ignore[valid-type]
     return _MISSING
+
+
+def _literal_in(annotation: Any, seen: frozenset[int] = frozenset()) -> Any:
+    """The ``Literal`` in an annotation (also behind an alias, ``Annotated``, a union or a list), else ``None``."""
+    if id(annotation) in seen:
+        return None
+    seen = seen | {id(annotation)}
+    if isinstance(annotation, typing.TypeAliasType):
+        return _literal_in(annotation.__value__, seen)
+    origin = typing.get_origin(annotation)
+    if origin is typing.Literal:
+        return annotation
+    arguments = typing.get_args(annotation)
+    if origin is typing.Annotated:
+        arguments = arguments[:1]
+    elif not (origin is Union or origin is types.UnionType or origin in _SEQUENCES or origin is tuple):
+        return None
+    return next((found for found in (_literal_in(argument, seen) for argument in arguments) if found is not None), None)
+
+
+def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> None:
+    """Raises when ``strawberry.auto`` would have to give a ``Literal`` a GraphQL type, which Strawberry cannot read."""
+    literal = _literal_in(annotation)
+    if literal is None:
+        return
+    values = typing.get_args(literal)
+    kinds = {value.__class__ for value in values}
+    plain = next(iter(kinds)).__name__ if len(kinds) == 1 and kinds <= {str, int, bool} else None
+    declare = (
+        f"declare it `{name}: {plain}` (the same shape with {plain} for an optional or a list; to_pydantic() still "
+        "refuses the values the model does not allow), or "
+        if plain
+        else "declare it with the type of its values, or "
+    )
+    raise TypeError(
+        f"bsonic.strawberry: {model.__qualname__}.{name} is a Literal ({annotation!r}), which strawberry.auto cannot "
+        "give a GraphQL type: GraphQL has no Literal, and Strawberry would fail when the schema is built, naming "
+        f"the type it cannot read. In the Strawberry type, {declare}make the model's field an enum.Enum, which "
+        "Strawberry turns into a GraphQL enum."
+    )
 
 
 class _Missing:
@@ -180,6 +224,7 @@ def _decorate(
                 continue
             replaced = _graphql(info.annotation)
             if replaced is _MISSING:
+                _refuse_literal(model, name, info.annotation)
                 continue
             annotations[name] = replaced
             changed[name] = info.annotation

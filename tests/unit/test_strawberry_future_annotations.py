@@ -138,3 +138,35 @@ def test_a_name_in_the_class_body_does_not_hide_the_modules_type() -> None:
         Note = None
 
     assert Shadowing.__annotations__["note"] == (Note | None)
+
+
+type Phase = Literal["open", "closed"]
+
+
+class Ticket(bsonic.PydanticModel, collection="gql_future_tickets"):
+    title: str
+    phase: Phase
+    maybe: Phase | None = None
+
+
+def test_a_literal_field_as_auto_is_refused_with_what_to_write_instead() -> None:
+    with pytest.raises(TypeError, match=r"Ticket\.phase is a Literal.*declare it `phase: str`"):
+
+        @bsonic_strawberry.type(model=Ticket)
+        class Alias:
+            title: strawberry.auto
+            phase: strawberry.auto
+
+    with pytest.raises(TypeError, match=r"Ticket\.maybe is a Literal.*declare it `maybe: str`"):
+
+        @bsonic_strawberry.type(model=Ticket)
+        class Optional:
+            title: strawberry.auto
+            phase: str
+            maybe: strawberry.auto
+
+    @bsonic_strawberry.type(model=Ticket, name="TicketByHand")
+    class ByHand:
+        title: strawberry.auto
+        phase: str
+        maybe: str | None
