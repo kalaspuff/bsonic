@@ -401,7 +401,14 @@ def id_key(repository: Repository[Any]) -> Callable[[Any], Any]:
         return _same
     encode = repository._id_path._encode
     if spec is not None and spec.kind == "decimal":
-        return lambda value: encode(_normalized(value))
+
+        def decimal_key(value: Any) -> Any:
+            encoded = encode(value)  # checked first: a value it refuses raises as it would without the key
+            if isinstance(value, (decimal.Decimal, int)) and not isinstance(value, bool):
+                return encode(_normalized(decimal.Decimal(value)))
+            return encoded
+
+        return decimal_key
     return encode
 
 
@@ -409,11 +416,11 @@ def id_key(repository: Repository[Any]) -> Callable[[Any], Any]:
 _DECIMAL128: Final = decimal.Context(prec=34, Emax=6144, Emin=-6143)
 
 
-def _normalized(value: Any) -> Any:
-    """``value`` without trailing zeros (``1.50`` as ``1.5``, ``-0`` as ``0``), as MongoDB compares it."""
-    if isinstance(value, decimal.Decimal) and value.is_finite():
-        return decimal.Decimal(0) if value.is_zero() else value.normalize(_DECIMAL128)
-    return value
+def _normalized(value: decimal.Decimal) -> decimal.Decimal:
+    """A ``Decimal`` that a ``Decimal128`` holds, without trailing zeros (``1.50`` as ``1.5``, ``-0`` as ``0``)."""
+    if not value.is_finite():
+        return value
+    return decimal.Decimal(0) if value.is_zero() else value.normalize(_DECIMAL128)
 
 
 def _same(value: Any) -> Any:

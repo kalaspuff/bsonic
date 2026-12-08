@@ -1297,15 +1297,16 @@ class Repository[M: _Persistence]:
         from bsonic.refs import _same, id_key
 
         with self.client._model_span(self.model_class, "batch_get"):
-            encode = self._id_path._encode
-            key = id_key(self)  # Decimal("1.5") finds the document of 1.50, as MongoDB compares them
+            # Each id checked and in its stored form (an ObjectId's text as the ObjectId); a Decimal's
+            # normalized, since MongoDB compares Decimal("1.5") and the stored 1.50 as one number.
+            key = id_key(self)
+            if key is _same:
+                key = self._id_path._encode
             keys = [key(value) for value in ids]
             found: dict[Any, M] = {}
             unique = list(dict.fromkeys(keys))
             for start in range(0, len(unique), _BATCH_GET_CHUNK):
                 chunk = unique[start : start + _BATCH_GET_CHUNK]
-                if key is _same:  # (the other keys are stored forms already)
-                    chunk = [encode(value) for value in chunk]
                 query = self.find().filter(raw_filter({"_id": {"$in": chunk}}))
                 async for instance in query:
                     found[key(_get(instance, self._id_name))] = instance
