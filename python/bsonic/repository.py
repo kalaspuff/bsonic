@@ -910,13 +910,17 @@ class Repository[M: _Persistence]:
         Found again once a model class was created since: a model without them pays a comparison.
 
         Raises:
-            TypeError: A model that declares a rule cannot be built (its rules cannot be told).
+            TypeError: A model that declares a rule cannot be built (its rules cannot be told), or
+                another model of the collection, of another class hierarchy, is the target of rules
+                that a delete through this one would skip.
         """
         generation = _rules._generation
         at, found = self._rules
         if at is not generation:
             found = _rules.rules_for(self.model_class)
-            self._rules = (generation, found)
+            client = self.client
+            _rules.check_shared(self.model_class, self._namespace(), lambda other: client.model(other)._namespace())
+            self._rules = (generation, found)  # (not when refused: every delete asks again, and is refused)
         if found and cls is not self.model_class:
             found = tuple(rule for rule in found if _rules.related(rule, cls))
         return found
@@ -1294,15 +1298,22 @@ class Repository[M: _Persistence]:
 
         It sends ``{"_id": {"$in": [...]}}`` for every thousand ids.
         """
+        from bsonic.refs import _same, id_key
+
         with self.client._model_span(self.model_class, "batch_get"):
-            keys = [self._id_path._encode(value) for value in ids]
+            # Each id checked and in its stored form (an ObjectId's text as the ObjectId); a Decimal's
+            # normalized, since MongoDB compares Decimal("1.5") and the stored 1.50 as one number.
+            key = id_key(self)
+            if key is _same:
+                key = self._id_path._encode
+            keys = [key(value) for value in ids]
             found: dict[Any, M] = {}
             unique = list(dict.fromkeys(keys))
             for start in range(0, len(unique), _BATCH_GET_CHUNK):
                 chunk = unique[start : start + _BATCH_GET_CHUNK]
                 query = self.find().filter(raw_filter({"_id": {"$in": chunk}}))
                 async for instance in query:
-                    found[self._id_path._encode(_get(instance, self._id_name))] = instance
+                    found[key(_get(instance, self._id_name))] = instance
             return [found[key] for key in keys if key in found]
 
     def find(self, *conditions: Condition | bool) -> Query[M]:

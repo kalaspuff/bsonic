@@ -8,6 +8,34 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.3.0.** Nothing in the API was removed or renamed. Two calls that did the wrong
+thing are now refused: a delete through a model that shares its collection with another, unrelated
+model that delete rules refer to raises `TypeError` (the rules are keyed by class and would not
+apply), unless it says `rules=False`, and a cascade into such a collection is refused the same way;
+and `Query.join(path, *conditions)` with a `collation()` other than `simple` raises `ValueError` when
+the target's ids may be text (`$lookup` would compare them with the collation). The messages say
+what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
+[#280](https://github.com/kalaspuff/bsonic/pull/280)).
+
+### Features
+
+- **A hook of the client may be a mixin's**: `client.hook(point, Auditable)` takes any class and runs
+  for every model that inherits it, as dynamoxy's hooks do, also on what the repository of a
+  polymorphic base reads and writes of its subclasses that inherit it. A class that no model can
+  inherit (`bool`, a final class that is no model) or that `issubclass()` cannot test (a protocol
+  that is not `runtime_checkable`) is refused when the hook is registered
+  ([#251](https://github.com/kalaspuff/bsonic/issues/251)).
+
+### Performance
+
+- **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
+  that pydantic validates on reads (`validate_reads=True`, or a model with validators) validates
+  them with a validator of its own, without the check that refuses `_id` and the fields bsonic sets
+  as input, which pydantic ran for every document since 0.3.0. Reading 10,000 documents takes
+  42.2 ms of client CPU rather than 49.3 ms, and 100,000 take 499 ms rather than 764 ms; the
+  constructor, `model_validate()`, nested models and request bodies refuse those keys as before
+  (pydantic 2.13 and later; [#244](https://github.com/kalaspuff/bsonic/issues/244)).
+
 ## [0.3.0] - 2026-12-08
 
 bsonic 0.3.0 loads references with the read and filters through them, applies delete rules that

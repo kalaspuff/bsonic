@@ -734,7 +734,7 @@ class Client:
         return remove
 
     @overload
-    def hook[M: _Persistence](
+    def hook[M](
         self, point: HookPoint, /, model: type[M], *, name: str | None = None
     ) -> Callable[[ClientHook[M]], ClientHook[M]]: ...
     @overload
@@ -742,7 +742,7 @@ class Client:
         self, point: HookPoint, /, model: None = None, *, name: str | None = None
     ) -> Callable[[ClientHook[Any]], ClientHook[Any]]: ...
     @overload
-    def hook[M: _Persistence](
+    def hook[M](
         self, point: HookPoint, /, model: type[M], hook: ClientHook[M], *, name: str | None = None
     ) -> Callable[[], None]: ...
     @overload
@@ -753,12 +753,12 @@ class Client:
         self,
         point: HookPoint,
         /,
-        model: type[_Persistence] | None = None,
+        model: type | None = None,
         hook: ClientHook[Any] | None = None,
         *,
         name: str | None = None,
     ) -> Any:
-        """Registers a lifecycle hook of the client, for ``model`` (and its subclasses) or every model.
+        """Registers a lifecycle hook of the client, for the models of ``model`` or every model.
 
         The points are those of the model decorators: ``before_save``, ``after_save``,
         ``before_update``, ``after_update``, ``before_delete``, ``after_delete`` and ``after_load``.
@@ -779,6 +779,11 @@ class Client:
             remove = client.hook("after_delete", None, evict)  # every model
             remove()
 
+
+            @client.hook("before_save", Auditable)  # every model that inherits the mixin Auditable
+            def stamp(instance: Auditable, context: bsonic.HookContext) -> None:
+                instance.touched_by = current_user()
+
         Every repository of the client runs them (``client.model()``, ``session.model()``,
         ``with_options()``, ``bsonic.use(client)``), and no other client does. A write runs the
         hooks registered when it reaches them. ``repo.without_hooks()`` skips them with the model's
@@ -787,18 +792,23 @@ class Client:
 
         Args:
             point: Where the hook runs.
-            model: The model class whose instances (and those of its subclasses) it runs for;
-                ``None``: every model.
+            model: The class whose models it runs for, tested with ``issubclass()``: a model class
+                (and its subclasses), or a mixin that models inherit (every model that inherits
+                it, also through a polymorphic base's repository that reads them); ``None``:
+                every model. Instances that are no model (an embedded document, a projection's
+                class) run no client hook.
             hook: The hook (omitted: this works as a decorator).
             name: The name ``without_hooks()`` knows it by (default: the function's ``__name__``).
 
         Raises:
             ValueError: ``point`` is no hook point.
-            TypeError: ``model`` is no model class, the hook is not callable or cannot be called
-                with ``(instance, context)``, or an ``after_load`` hook is async.
+            TypeError: ``model`` is no class, or one that no model can inherit or ``issubclass()``
+                cannot test (a final class that is no model, a protocol that is not
+                ``runtime_checkable``), the hook is not callable or cannot be called with
+                ``(instance, context)``, or an ``after_load`` hook is async.
         """
         if hook is None:
-            check_target(point, model, name)  # a wrong point or model fails where the decorator is written
+            check_target(point, model, name)  # a wrong point or class fails where the decorator is written
 
             def decorator(function: ClientHook[Any]) -> ClientHook[Any]:
                 self._hooks.add(check_hook(point, model, function, name))

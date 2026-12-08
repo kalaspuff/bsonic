@@ -624,6 +624,24 @@ async def test_closing_again_after_a_close_cancelled_once_it_wrote_the_file_retu
     assert await counts(bucket) == (0, 0)
 
 
+async def test_a_cancelled_write_took_the_bytes_that_length_counts_and_the_upload_goes_on_after_them(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("partial")
+    await bucket.ensure_indexes()
+    content = data(20 * MIB)
+    upload = bucket.open_upload("partial", chunk_size=MIB)
+    # write() sends a batch of chunks once about 8 MiB are ready: it is cancelled while the server holds it.
+    async with fail_points.fail(["insert"], times=1, blockConnection=True, blockTimeMS=300):
+        await cancel_once_held(upload.write(content), fail_points)
+    taken = upload.length
+    assert 0 < taken < len(content)  # part of it: not all, not nothing
+    await upload.write(content[taken:])  # the rest, after what it took
+    file = await upload.close()
+    assert file.length == len(content)
+    assert await bucket.read(upload.id) == content
+
+
 async def test_closing_again_after_a_cancelled_close_stores_the_file_once(
     bucket: bsonic.GridFSBucket[Any],
 ) -> None:
@@ -663,6 +681,37 @@ async def test_a_corrupt_file_fails_its_download(bucket: bsonic.GridFSBucket[Any
     with pytest.raises(GridFSCorruptFileError, match="its length is not a whole number of bytes") as caught:
         await bucket.get(file_id)
     assert caught.value.n is None
+
+
+@pytest.mark.parametrize(
+    ("chunks", "chunk_size", "start", "end"),
+    [
+        (10, 100, None, None),  # one batch
+        (10, 100, 0, 450),  # a range: its last chunk
+        (20, MIB, None, None),  # batches of 8 MiB, the duplicate in the last
+        (16, MIB, None, None),  # as many chunks as two whole batches of 8 MiB would hold
+    ],
+)
+async def test_a_duplicated_last_chunk_fails_the_download_in_a_bucket_without_indexes(
+    client: bsonic.Client, database: bsonic.Database, chunks: int, chunk_size: int, start: int | None, end: int | None
+) -> None:
+    # A file another tool stored, in a bucket without the unique index of the chunks: the last
+    # chunk stored twice (with other data) is as corrupt as a chunk in the middle stored twice.
+    bucket = client.database(database.name).gridfs("unindexed")
+    content = data(chunks * chunk_size)
+    file_id = bsonic.ObjectId()
+    await bucket.files.insert_one(
+        {"_id": file_id, "length": len(content), "chunkSize": chunk_size, "uploadDate": datetime.now(UTC)}
+    )
+    for n in range(chunks):
+        await bucket.chunks.insert_one(
+            {"files_id": file_id, "n": n, "data": content[n * chunk_size : (n + 1) * chunk_size]}
+        )
+    last = (chunks if end is None else -(-end // chunk_size)) - 1
+    await bucket.chunks.insert_one({"files_id": file_id, "n": last, "data": bytes(chunk_size)})
+    with pytest.raises(GridFSCorruptFileError, match=rf"chunk {last} of {chunks} is stored twice") as caught:
+        await bucket.read(file_id, start=start, end=end)
+    assert (caught.value.id, caught.value.n) == (file_id, last)
 
 
 @pytest.mark.parametrize("how", ["read", "iterate"])
@@ -885,6 +934,17 @@ async def test_every_command_is_an_operation_the_client_records(database: bsonic
     ]
     assert [record.documents_read for record in usage.records] == [1, 32, 5]
     assert sum(record.bytes_read for record in usage.records[1:]) > len(content)
+    # Chunks that would fill whole batches (16 of 1 MiB, in batches of 8 MiB) take as many round
+    # trips: the reads ask for one chunk more (a duplicate of the last), and each batch has room for it.
+    whole = data(16 * MIB)
+    file_id = await bucket.upload("whole", whole, chunk_size=MIB)
+    with bsonic.collect() as usage:
+        assert await bucket.read(file_id) == whole
+    assert [(record.operation, record.documents_read) for record in usage.records] == [
+        ("find_one", 1),
+        ("find", 9),
+        ("get_more", 7),
+    ]
 
 
 @pytest.mark.parametrize("how", ["read", "iterate"])

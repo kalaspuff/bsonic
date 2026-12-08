@@ -259,6 +259,20 @@ async fn chunks_that_do_not_fit_the_files_document_fail_the_download() {
 }
 
 #[tokio::test]
+async fn a_duplicated_last_chunk_fails_the_download() {
+    // In a bucket without the unique index of the chunks, which other tools may leave out.
+    let duplicate = |n: i32| {
+        async move |bucket: &Bucket| {
+            let extra = rawdoc! { "files_id": 1, "n": n, "data": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![0; 5] } };
+            bucket.client.insert_one(&bucket.chunks, extra, None).await.unwrap();
+        }
+    };
+    let message =
+        |n: u64| format!("the GridFS file in media.avatars.chunks is corrupt: chunk {n} of 3 is stored twice");
+    assert_eq!(corrupt(duplicate(2)).await, (2, message(2)));
+}
+
+#[tokio::test]
 async fn extra_chunks_beyond_the_length_are_left_alone() {
     let store = store();
     let bucket = bucket(&store);
