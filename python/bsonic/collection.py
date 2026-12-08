@@ -227,6 +227,63 @@ def _index_keys(keys: tuple[Any, ...]) -> tuple[tuple[str, int | str], ...]:
     return tuple(checked)
 
 
+#: The languages of text indexes (``default_language=``) and text searches: MongoDB's names and
+#: codes of the languages it stems, and ``"none"`` (no stemming and no stop words). MongoDB takes
+#: them in any case.
+TEXT_LANGUAGES: Final = frozenset(
+    {
+        "none",
+        "danish",
+        "da",
+        "dutch",
+        "nl",
+        "english",
+        "en",
+        "finnish",
+        "fi",
+        "french",
+        "fr",
+        "german",
+        "de",
+        "hungarian",
+        "hu",
+        "italian",
+        "it",
+        "norwegian",
+        "nb",
+        "portuguese",
+        "pt",
+        "romanian",
+        "ro",
+        "russian",
+        "ru",
+        "spanish",
+        "es",
+        "swedish",
+        "sv",
+        "turkish",
+        "tr",
+    }
+)
+#: The bounds of a text index's weights, both excluded.
+_MAX_WEIGHT: Final = 100_000
+
+
+def text_language(language: object, what: str) -> str:
+    """``language`` checked: a language that MongoDB's text indexes stem (:data:`TEXT_LANGUAGES`), or ``"none"``.
+
+    Raises:
+        TypeError: ``language`` is not a str.
+        ValueError: MongoDB has no such language.
+    """
+    if not isinstance(language, str):
+        raise TypeError(f"{what} must be a str, got {type(language).__name__}")
+    if language.lower() not in TEXT_LANGUAGES:
+        names = sorted(name for name in TEXT_LANGUAGES if len(name) > 2)
+        raise ValueError(f"{what} must be a language of MongoDB's text search ({', '.join(names)}), got {language!r}")
+    return language
+
+
 #: What the lint of model indexes finds (``Index(allow=...)`` silences each): an index that starts
 #: with the id, and one that is the prefix of another.
 LINT_CODES: Final = ("id_prefix", "redundant")
@@ -273,6 +330,13 @@ class Index:
         allow: Index lint warnings to silence for this index (models only, see
             :class:`~bsonic.IndexWarning`): ``"id_prefix"`` (it starts with the id) and
             ``"redundant"`` (another index of the model starts with its keys), one or several.
+        weights: A text index's weight of each text field (``{"title": 10}``; default 1 each),
+            from 1 to 99,999: a search's score adds up each field's matches times its weight.
+        default_language: A text index's language (default ``"english"``): how it stems words
+            and which stop words it leaves out (:data:`TEXT_LANGUAGES`; ``"none"`` stems nothing).
+        language_override: The field of each document that may name its own language (default
+            ``"language"``): MongoDB refuses to store a document whose value there is not a
+            language it knows (such as ``"en-US"``).
     """
 
     keys: tuple[tuple[str, int | str], ...]
@@ -284,6 +348,9 @@ class Index:
     hidden: bool | None
     collation: Mapping[str, Any] | None
     allow: tuple[LintCode, ...]
+    weights: Mapping[str, int] | None
+    default_language: str | None
+    language_override: str | None
 
     def __init__(
         self,
@@ -296,6 +363,9 @@ class Index:
         hidden: bool | None = None,
         collation: Mapping[str, Any] | None = None,
         allow: LintCode | Sequence[LintCode] = (),
+        weights: Mapping[str, int] | None = None,
+        default_language: str | None = None,
+        language_override: str | None = None,
     ) -> None:
         expire = seconds(expire_after, "expire_after", allow_zero=True)
         if expire is not None and not expire.is_integer():
@@ -313,7 +383,30 @@ class Index:
         for code in allowed:
             if code not in LINT_CODES:
                 raise ValueError(f"allow= takes {' and '.join(repr(known) for known in LINT_CODES)}, got {code!r}")
-        object.__setattr__(self, "keys", _index_keys(keys))
+        pairs = _index_keys(keys)
+        text = any(kind == "text" for _, kind in pairs)
+        for option, value in (
+            ("weights", weights),
+            ("default_language", default_language),
+            ("language_override", language_override),
+        ):
+            if value is not None and not text:
+                raise ValueError(f"{option}= is an option of text indexes, whose keys are bsonic.text(field)")
+        if weights is not None:
+            weights = _weights(weights)
+        if default_language is not None:
+            text_language(default_language, "default_language")
+        if language_override is not None and (
+            not isinstance(language_override, str)
+            or not language_override
+            or "." in language_override
+            or language_override.startswith("$")
+        ):
+            raise ValueError(
+                "language_override must be the name of a top-level field (no '.', not starting with '$'), got "
+                f"{language_override!r}"
+            )
+        object.__setattr__(self, "keys", pairs)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "unique", unique)
         object.__setattr__(self, "sparse", sparse)
@@ -322,6 +415,9 @@ class Index:
         object.__setattr__(self, "hidden", hidden)
         object.__setattr__(self, "collation", collation)
         object.__setattr__(self, "allow", tuple(dict.fromkeys(allowed)))
+        object.__setattr__(self, "weights", weights)
+        object.__setattr__(self, "default_language", default_language)
+        object.__setattr__(self, "language_override", language_override)
 
     def to_core(self) -> IndexDict:
         """The native index specification (``IndexArg`` in ``crates/bsonic-py/src/client.rs``)."""
@@ -337,7 +433,27 @@ class Index:
             "partial_filter": partial,
             "hidden": self.hidden,
             "collation": self.collation,
+            "weights": None if self.weights is None else dict(self.weights),
+            "default_language": self.default_language,
+            "language_override": self.language_override,
         }
+
+
+def _weights(weights: object) -> dict[str, int]:
+    """A text index's weights checked: field names and whole numbers from 1 to 99,999."""
+    if not isinstance(weights, Mapping):
+        got = type(weights).__name__
+        raise TypeError(f"weights must be a mapping of fields to numbers ({{'title': 10}}), got {got}")
+    checked: dict[str, int] = {}
+    for field, weight in weights.items():
+        if not isinstance(field, str) or not field:
+            raise TypeError(f"the keys of weights are field names, got {field!r}")
+        if isinstance(weight, bool) or not isinstance(weight, int):
+            raise TypeError(f"the weight of {field!r} must be an int, got {type(weight).__name__}")
+        if not 0 < weight < _MAX_WEIGHT:
+            raise ValueError(f"the weight of {field!r} must be from 1 to {_MAX_WEIGHT - 1}, got {weight}")
+        checked[field] = weight
+    return checked
 
 
 class Collection:

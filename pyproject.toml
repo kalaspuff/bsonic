@@ -172,6 +172,8 @@ ignore-decorators = ["typing.override"]
 "python/bsonic/__main__.py" = ["T20"]
 # Validation reports a value of the wrong type as a ValueError, collected into ValidationError.errors.
 "python/bsonic/_schema.py" = ["TRY004"]
+# Geometries are checked as a codec checks values: ValueError, which fields and pydantic report.
+"python/bsonic/geo.py" = ["TRY004"]
 
 [tool.ruff.lint.flake8-type-checking]
 quote-annotations = true
