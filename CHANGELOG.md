@@ -23,6 +23,20 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
 
 ### Features
 
+- **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
+  bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
+  compared and planned by `ensure_indexes()`, `plan_indexes()` and `bsonic ensure-indexes` like other
+  indexes, with `weights=`, `default_language=` and `language_override=`; what MongoDB would refuse (a
+  second text index on a collection, text keys apart, a weight out of range, an unknown language, a
+  language field that may hold another value, a 2dsphere key on a field that holds no geometries) is
+  refused when the class is created. `bsonic.geo` holds `Point`, `MultiPoint`, `LineString`,
+  `MultiLineString`, `Polygon`, `MultiPolygon` and `Geometry`: immutable values checked as they are made
+  (ranges, closed rings), stored as GeoJSON objects and read back equal, in models, pydantic models and
+  documents without a model. The in-memory MongoDB creates text and 2dsphere indexes and refuses the
+  documents a server would refuse for them
+  ([modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md#text-and-geospatial-indexes),
+  [ADR 0048](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0048-text-and-geospatial-indexes-on-models.md),
+  [#146](https://github.com/kalaspuff/bsonic/issues/146)).
 - **A hook of the client may be a mixin's**: `client.hook(point, Auditable)` takes any class and runs
   for every model that inherits it, as dynamoxy's hooks do, also on what the repository of a
   polymorphic base reads and writes of its subclasses that inherit it. A class that no model can

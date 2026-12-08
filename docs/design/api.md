@@ -634,11 +634,12 @@ class Place(bsonic.Model, collection="places"):
   equality, `$exists: true`, `$gt`, `$gte`, `$lt`, `$lte`, `$type`, `$and`, `$or` and `$in`
   ([partial indexes][partial-indexes]). Hashed indexes are never unique. bsonic offers no
   `sparse=`, since partial indexes do more, and MongoDB refuses the two together.
-- **Text, 2dsphere and wildcard** indexes are not declared on models yet: they are created with
-  `Collection.create_indexes()`, and queried with `raw_filter()` (`$text`, `$near`,
-  `$geoWithin`). Later, `bsonic.TextIndex(...)` and `bsonic.GeoIndex(...)` declarations with
-  typed conditions (`bsonic.text_search(...)`, `near()`, `within()`, `intersects()`,
-  [2dsphere][geo-2dsphere]). MongoDB recommends its Search indexes over text indexes where they
+- **Text and 2dsphere** keys are declared with `bsonic.text("title")` and
+  `bsonic.geosphere("place")` in a `bsonic.Index`, which takes `weights=`, `default_language=` and
+  `language_override=` for text indexes ([ADR 0048](../adr/0048-text-and-geospatial-indexes-on-models.md)):
+  text keys on `str` fields (or lists of them), side by side, one text index per collection;
+  2dsphere keys on `bsonic.geo` fields ([2dsphere][geo-2dsphere]); never unique, TTL or
+  collated. `2d` and wildcard indexes are created with `Collection.create_indexes()`. MongoDB recommends its Search indexes over text indexes where they
   are available ([text indexes][text-indexes]); those are reached through raw pipelines
   ([section 9](#9-aggregation)).
 

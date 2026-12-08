@@ -18,8 +18,8 @@ the geospatial conditions of paths query (``near()``, ``within()``, ``intersects
 
 Values are immutable and checked when they are made: coordinates are numbers within the ranges of
 longitude (-180 to 180) and latitude (-90 to 90), lines have two positions or more, and the rings
-of polygons are closed (their first position is their last) with four positions or more, as
-MongoDB requires. They compare by value, and read back equal to what was written: coordinates are
+of polygons are closed (their first position is their last) with four positions or more, three of
+them different, as MongoDB requires. They compare by value, and read back equal to what was written: coordinates are
 stored as doubles. A field of :class:`Geometry` holds any of them. Fields also take a GeoJSON
 mapping (``{"type": "Point", "coordinates": [13.4, 52.5]}``), checked the same way, and so do
 pydantic models (whose JSON form is the GeoJSON object).
@@ -57,7 +57,7 @@ type Position = tuple[float, float]
 
 #: The radius of the Earth that MongoDB's spherical queries measure with, in meters (its
 #: ``kRadiusOfEarthInMeters``): distances in meters are this many times the angle in radians.
-EARTH_RADIUS: Final = 6378.1 * 1000
+EARTH_RADIUS: Final[float] = 6378.1 * 1000
 
 
 def _number(value: object, what: str) -> float:
@@ -96,15 +96,18 @@ def _positions(value: object, what: str, *, least: int) -> tuple[Position, ...]:
     items = _sequence(value, what)
     positions = tuple(_position(item, f"position {index} of {what}") for index, item in enumerate(items))
     if len(positions) < least:
-        raise ValueError(f"{what} needs {least} positions or more, got {len(positions)}")
+        noun = "position" if least == 1 else "positions"
+        raise ValueError(f"{what} needs at least {least} {noun}, got {len(positions)}")
     return positions
 
 
 def _ring(value: object, what: str) -> tuple[Position, ...]:
-    """A linear ring checked: four positions or more, the first one also the last."""
+    """A linear ring checked: four positions or more, three of them different, the first one also the last."""
     ring = _positions(value, what, least=4)
     if ring[0] != ring[-1]:
         raise ValueError(f"{what} is not closed: its first position must also be its last")
+    if (different := len(set(ring))) < 3:
+        raise ValueError(f"{what} needs at least 3 different positions, got {different}")
     return ring
 
 
