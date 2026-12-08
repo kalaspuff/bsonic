@@ -30,7 +30,7 @@ string that starts with `$` *is* a field path, and a document with `$` keys an o
 Paths gain arithmetic, and arithmetic of paths builds an **expression**, a typed tree of
 MongoDB's aggregation operators whose value type type checkers follow:
 
-* `Order.price * Order.qty` is a `bsonic.Expression[float]`; `+`, `-`, `*`, `/` and `%` take
+* `Order.price * Order.qty` is a `bsonic.Expression[float]`; `+`, `-`, `*` and `/` take
   paths, expressions and constants. `+` of strings is `$concat`, `datetime + timedelta` adds a
   duration to a date, and `datetime - datetime` is the `timedelta` between them.
 * Comparing two paths, or a path or a constant with an expression, builds a `Condition`, sent as
@@ -81,24 +81,21 @@ class User(bsonic.Model, collection="users"):
 | --- | --- | --- |
 | 1 | `Order.find(client, Order.price * Order.qty > 100)` | `{"$expr": {"$gt": [{"$multiply": ["$price", "$qty"]}, {"$literal": 100}]}}` |
 | 2 | `Order.find(client, Order.shipped_at > Order.paid_at)` | `{"$expr": {"$gt": ["$shipped_at", "$paid_at"]}}` |
-| 3 | `Order.find(client, Order.paid_at < Order.shipped_at)` | `{"$expr": {"$and": [{"$gt": ["$shipped_at", null]}, {"$lt": ["$paid_at", "$shipped_at"]}]}}`: a missing or null side matches nothing, as in filters |
+| 3 | `Order.find(client, Order.shipped_at < Order.due_at)` | `{"$expr": {"$and": [{"$gt": ["$shipped_at", null]}, {"$lt": ["$shipped_at", "$due_at"]}]}}`: a missing or null side matches nothing, as in filters |
 | 4 | `Order.find(client, Order.shipped_at - Order.paid_at > timedelta(days=2))` | `{"$expr": {"$gt": [{"$subtract": ["$shipped_at", "$paid_at"]}, {"$literal": 172800000}]}}`, the duration in milliseconds as a `timedelta` field stores it |
 | 5 | `Order.find(client, expr.year(Order.paid_at, timezone="Europe/Oslo") == 2026)` | `{"$expr": {"$eq": [{"$year": {"date": "$paid_at", "timezone": {"$literal": "Europe/Oslo"}}}, {"$literal": 2026}]}}` |
 | 6 | `User.find(client, expr.lower(User.email) == text)` (`text = "$where"`) | `{"$expr": {"$eq": [{"$toLower": "$email"}, {"$literal": "$where"}]}}`: the text stays a value |
-| 7 | `orders.update(order, Order.total.set(Order.price * Order.qty))` | `[{"$set": {"total": {"$multiply": ["$price", {"$toDouble": "$qty"}]}}}, {"$set": {"updated_at": ...}}]`, a pipeline update |
+| 7 | `orders.update(order, Order.total.set(Order.price * Order.qty))` | `[{"$set": {"total": {"$multiply": ["$price", "$qty"]}}}, {"$set": {"updated_at": ...}}]`, a pipeline update |
 | 8 | `Order.total.set(Order.price * Order.qty - Order.discount.if_null(0))` | `{"$set": {"total": {"$subtract": [{"$multiply": [...]}, {"$ifNull": ["$discount", {"$literal": 0.0}]}]}}}` |
 | 9 | `Order.tier.set(expr.cond(Order.qty >= 100, then="bulk", otherwise="single"))` | `{"$set": {"tier": {"$cond": {"if": {"$gte": ["$qty", {"$literal": 100}]}, "then": {"$literal": "bulk"}, "else": {"$literal": "single"}}}}}` |
 | 10 | `Order.due_at.set(Order.paid_at + timedelta(days=30))` | `{"$set": {"due_at": {"$add": ["$paid_at", {"$literal": 2592000000}]}}}` |
 | 11 | `User.display.set(User.first + " " + User.last)` | `{"$set": {"display": {"$concat": ["$first", {"$literal": " "}, "$last"]}}}` |
 | 12 | `User.email.set(expr.lower(expr.trim(User.email)))` | `{"$set": {"email": {"$toLower": {"$trim": {"input": "$email"}}}}}` |
 | 13 | `orders.update_many(Order.shipped_at == None, Order.due_at.set(expr.date_add(expr.now(), 7, "day")))` | `[{"$set": {"due_at": {"$dateAdd": {"startDate": "$$NOW", "unit": "day", "amount": {"$literal": 7}}}}}]` |
-| 14 | `.project(Line, total=Order.price * Order.qty)` | `{"$project": {"_id": 0, "total": {"$multiply": ["$price", {"$toDouble": "$qty"}]}, ...}}` |
+| 14 | `.project(Line, total=Order.price * Order.qty)` | `{"$project": {"_id": 0, "total": {"$multiply": ["$price", "$qty"]}, ...}}` |
 | 15 | `.group(expr.year(Order.paid_at), revenue=bsonic.sum(Order.price * Order.qty))` | `{"$group": {"_id": {"$year": "$paid_at"}, "revenue": {"$sum": {"$multiply": ["$price", "$qty"]}}}}` |
 
-Example 7's `$toDouble`: `total` is a `float` field, which reads doubles only, and `price * qty`
-of an int `price` would be an int; bsonic converts where the field's type needs it, so the update
-never stores a value its model cannot read (below). Example 3's `$gt` with null: below, under
-"Missing values".
+Example 2 needs no guard and example 3 does: below, under "Missing values".
 
 ## Typing
 
@@ -144,8 +141,8 @@ Checked on a prototype that pyright, mypy and pyrefly agree on
 
 | Group | Python | MongoDB |
 | --- | --- | --- |
-| Arithmetic | `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | `$add`, `$subtract`, `$multiply`, `$divide`, `$mod`; `+` of strings `$concat` (flattened) |
-| Numbers | `expr.abs()`, `expr.round(x, places)`, `expr.floor()`, `expr.ceil()` | `$abs`, `$round`, `$floor`, `$ceil` |
+| Arithmetic | `a + b`, `a - b`, `a * b`, `a / b` | `$add`, `$subtract`, `$multiply`, `$divide`; `+` of strings `$concat` (flattened) |
+| Numbers | `expr.mod(a, b)`, `expr.abs()`, `expr.round(x, places)`, `expr.floor()`, `expr.ceil()` | `$mod`, `$abs`, `$round`, `$floor`, `$ceil` |
 | Missing values | `x.if_null(default)` | `$ifNull` |
 | Conditions | `expr.cond(condition, then=..., otherwise=...)` | `$cond` |
 | Dates | `expr.year()`, `month()`, `day()`, `hour()`, `minute()`, `second()`, `millisecond()`, `day_of_week()`, `day_of_year()`, `week()` (each with `timezone=`) | `$year`, ... |
@@ -155,6 +152,18 @@ Checked on a prototype that pyright, mypy and pyrefly agree on
 | Arrays | `expr.size(Order.lines)` | `$size` (of a missing array: 0, by `$ifNull`) |
 | Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` of paths and expressions | `$eq`, ..., in `$expr` |
 | Conditions in expressions | `Order.qty >= 100`, `&`, `\|`, `~` inside `expr.cond()` | `$gte`, `$and`, `$or`, `$not` |
+
+Two of them differ from Python's operators, which is why they are not operators of paths:
+
+* **A zero divisor is an error of the command**, not of one document: `$divide` by zero fails with
+  code 16608 ("can't $divide by zero") and `$mod` with 16610, so `Order.price / Order.qty > 10` in
+  `find()` or `update_many()` fails as a whole on one document whose `qty` is 0. A constant zero
+  divisor is refused when the expression is built; a divisor that may be zero takes a branch that
+  never divides, which MongoDB does not evaluate:
+  `expr.cond(Order.qty != 0, then=Order.price / Order.qty, otherwise=0.0)`. The guide says so.
+* **`$mod` takes the sign of the dividend** (`-7 mod 3` is `-1`, where Python's `-7 % 3` is `2`), so
+  it is `expr.mod()`, documented as MongoDB's remainder, rather than `%` of paths, which would
+  read as Python's.
 
 `expr.cond()` takes a `Condition`, as `find()` does, and compiles it as an expression. A
 condition of a path and a value has the same meaning there as in a filter for the conditions that
@@ -200,7 +209,8 @@ expressions keep the meaning its filters have:
 
 An expression condition is a `Condition`: it combines with `&`, `|` and `~` and goes wherever a
 filter goes, `find()`, `count()`, `delete_many()`, `update_many()`, `update(condition=...)`,
-`Aggregation.match()` and change streams' `watch()`. MongoDB refuses `$expr` in some places, which
+and `Aggregation.match()` (change streams' `watch()` takes no conditions; a `$expr` there would read
+the event's fields rather than the document's). MongoDB refuses `$expr` in some places, which
 bsonic refuses first with `TypeError`: inside `elem_match()`, `pull()` and `where()`
 (`$expr` reads the top-level document only), in the filter of an upsert (`update(upsert=True)`,
 `get_or_create()`), and in a partial index's filter.
@@ -227,10 +237,12 @@ An update whose actions hold an expression is sent as a pipeline (`update`'s `u`
   index) and paths through arrays are refused, since a `$set` stage reads `"lines.qty"` as the
   field of every element and `"tags.0"` as a field named `"0"`.
 * **The field's type holds the result.** When the action is built, bsonic checks that the field's
-  type holds the expression's (a `str` field refuses a number; a required field a result that may
-  be null) and converts what MongoDB would store otherwise: an int into a `float` field
-  (`$toDouble`, a `float` field reads doubles only), an int into a `Decimal` field (`$toDecimal`).
-  A field's bounds (`ge=`, `le=`, `gt=`, `lt=`, `min_length=`, `max_length=`) become guards, as
+  type holds the expression's: a `str` field refuses a number, a required field a result that may
+  be null, an `int` field a `float`. An int result stored in a `float` or `Decimal` field stays an
+  int, as MongoDB computes it: those fields read 32- and 64-bit integers (a `float` field those up
+  to 2**53, which a double holds exactly, and refuses a larger one when the document is read, as
+  it refuses such a value written by another client). No conversion is added, so the update
+  stores what the expression gives. A field's bounds (`ge=`, `le=`, `gt=`, `lt=`, `min_length=`, `max_length=`) become guards, as
   for `increment()` today, but of `$expr`: the update's filter requires the bound of the
   expression's value, computed from the same document the update reads, so a guard that fails
   changes nothing and raises `ValidationError`. Other constraints and validators cannot be checked
@@ -251,11 +263,21 @@ An update whose actions hold an expression is sent as a pipeline (`update`'s `u`
 
 ## The in-memory MongoDB
 
-The query engine (`crates/bsonic-core/src/mql`) already evaluates the expressions of the first
-version: `expression.rs` parses and evaluates every operator above (and most of MongoDB's), with
-the server's null handling, numeric promotion and error codes, `$expr` in filters (refused in
-upserts and partial indexes, as the server does), and the stages `$project`, `$set`/`$addFields`,
-`$unset` and `$group` that projections and groups use. What it lacks:
+The query engine (`crates/bsonic-core/src/mql`) evaluates most of the first version:
+`expression.rs` implements `$add`, `$subtract`, `$multiply`, `$divide`, `$mod`, `$abs`, `$floor`,
+`$ceil`, the comparisons, `$and`, `$or`, `$not`, `$cond`, `$ifNull`, `$concat`, `$toLower`,
+`$toUpper`, `$strLenCP`, `$size` and `$$NOW`, with the server's null handling, numeric promotion
+and error codes; `$expr` in filters (refused in upserts and partial indexes, as the server does);
+and the stages `$project`, `$set`/`$addFields`, `$unset` and `$group` that projections and groups
+use. What it lacks:
+
+* **Date parts and date arithmetic** (`$year` ... `$week`, `$dateAdd`, `$dateDiff`, `$dateTrunc`),
+  **`$trim`, `$substrCP` and `$round`**: refused by name (`NotImplemented`), as it refuses every
+  operator it does not implement. Date parts in UTC and fixed offsets are the next to add (a
+  civil calendar of the epoch milliseconds, no time zone database); time zone names and the date
+  arithmetic of months, weeks and bins follow with differential cases of their own. Until then,
+  tests of those functions run on a server (`@pytest.mark.server`), and the guide says which
+  functions the in-memory MongoDB refuses.
 
 * **Pipeline updates**: `Update::parse` refuses an array with `NotImplemented`. The work is a
   `Kind::Pipeline` of the stages an update takes (`$addFields`/`$set`, `$project`, `$unset`,
@@ -284,8 +306,8 @@ Code without expressions must not pay for them:
 * Array expressions (`$map`, `$filter`, `$reduce`, `$arrayElemAt`, `$in` of an array field), and
   pipeline forms of the array actions (`append()`, `pull()`): they need variables (`$$this`),
   which want a typed lambda form of their own.
-* `$switch`, `$let`, type conversions beyond the int-to-float and int-to-`Decimal` that fields need
-  (`$convert`, `$toString`), regular expressions in expressions (`$regexMatch`), set operators,
+* `$switch`, `$let`, type conversions
+  (`$convert`, `$toDouble`, `$toString`), regular expressions in expressions (`$regexMatch`), set operators,
   `$mergeObjects`, window functions (`$setWindowFields`).
 * Expressions in `find()`'s projections and sorts (`Query.project()`, sorting by a computed
   value): an aggregation does both.
@@ -293,7 +315,7 @@ Code without expressions must not pay for them:
 * Expressions of fields with a codec (`EpochMillisCodec` datetimes, application codecs): bsonic
   knows their stored type only as BSON, so arithmetic and functions of them raise `TypeError`;
   comparing two such fields of the same codec, and `if_null()` of one, work.
-* Unary minus and `abs()`/`round()` as Python's built-ins: they are `expr.abs()` and
+* `%` of paths (MongoDB's remainder is `expr.mod()`), unary minus, and `abs()`/`round()` as Python's built-ins: they are `expr.abs()` and
   `expr.round()`, since `round()`'s typing differs between checkers.
 
 ## The pull requests
