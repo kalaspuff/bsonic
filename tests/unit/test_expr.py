@@ -562,7 +562,7 @@ def test_set_of_an_expression_checks_the_field_holds_its_values() -> None:
     with pytest.raises(TypeError, match=r"sets updated_at|id cannot change"):
         Order.id.set(Order.id)
     assert pipeline(Order.discount.set(Order.discount * 2)) == [
-        {"$set": {"discount": {"$multiply": ["$discount", {"$literal": 2}]}}}
+        {"$set": {"discount": {"$ifNull": [{"$multiply": ["$discount", {"$literal": 2}]}, None]}}}
     ]
 
 

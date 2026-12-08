@@ -352,6 +352,13 @@ async def test_set_stores_none_as_set_of_none_does(stocks: bsonic.Client) -> Non
     document = await stocks.model(Stock).collection.find_one({"sku": "b"})
     assert document is not None
     assert "nick" not in document
+    # note keeps its nulls (default None): a missing operand stores null, as set(None) does, never no key
+    await repository.update_many(Stock.price > 0, Stock.note.set(Stock.nick))
+    raw = {document["sku"]: document async for document in stocks.model(Stock).collection.find({})}
+    assert raw["a"]["note"] == "x"
+    assert "note" in raw["b"]
+    assert raw["b"]["note"] is None
+    assert await Stock.find(stocks, Stock.note.exists()).count() == 2
 
 
 async def test_set_guards_the_bounds_of_the_field(stocks: bsonic.Client) -> None:
