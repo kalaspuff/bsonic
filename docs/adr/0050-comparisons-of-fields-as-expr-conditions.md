@@ -32,7 +32,8 @@ the top-level document) and in a partial index's filter.
   (`float` and `str`) are refused, by type checkers and by bsonic when the condition is built.
 * **bsonic refuses `$expr` where MongoDB does**, with `TypeError`: `elem_match()` now compiles its
   conditions when it is built (as `pull()` and `where()` did), so a comparison of an element's
-  fields is refused there; partial index filters refuse every operator they do not take; and an
+  fields is refused there; `join()` refuses `$expr` in its conditions, which go in an `$elemMatch`
+  (its message names comparisons of fields); partial index filters refuse every operator they do not take; and an
   upsert's filter (`update(upsert=True)`, `update_many(upsert=True)`,
   `find_one_and_update(upsert=True)`) is refused when the write is planned, before anything is sent.
 
