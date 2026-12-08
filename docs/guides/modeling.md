@@ -1305,8 +1305,8 @@ it is a `ValueError` or a `TypeError`: `total: Money cannot read the stored valu
 or does what its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
 `MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
 
-`None` never reaches a codec: an optional field (`Attr[Money | None]`) stores `None` as `null`
-itself. A field stored by a codec whose default is `None` while its type does not allow `None`
+`None` never reaches the codec of an optional field (`Attr[Money | None]`), which stores `None` as
+`null` itself; only a field of `Any` or `object` hands `None` to its codec. A field stored by a codec whose default is `None` while its type does not allow `None`
 (`total: Attr[Money] = field(default=None)`, or a pydantic `total: Money = None`) is refused when
 the class is created, also when the codec's `validate()` or the type's own pydantic schema takes
 `None`: declare it `Money | None`.

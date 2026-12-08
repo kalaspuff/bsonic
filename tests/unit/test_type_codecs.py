@@ -931,6 +931,11 @@ def test_the_refusal_of_a_default_of_none_shows_the_parameters_of_the_type() -> 
         class Many(bsonic.Model, collection="type_codec_late"):
             due: Attr[list[Moment]] = field(default=None, codec=ListCodec())  # type: ignore[assignment]
 
+    with pytest.raises(TypeError, match=r"declare it Attr\[list\[Moment \| None\] \| None\]"):
+
+        class Holes(bsonic.Model, collection="type_codec_late"):
+            due: Attr[list[Moment | None]] = field(default=None, codec=ListCodec())  # type: ignore[assignment]
+
 
 class ListCodec(bsonic.Codec[list[Moment]]):
     def validate(self, value: object) -> list[Moment]:

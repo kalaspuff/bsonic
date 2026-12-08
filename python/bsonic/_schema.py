@@ -1254,9 +1254,13 @@ def _bare(annotation: Any) -> Any:
 
 
 def _annotation_text(annotation: Any) -> str:
-    """An annotation as a class statement writes it: ``Box[int]``, ``list[Money]``, ``Money``."""
+    """An annotation as a class statement writes it: ``Box[int]``, ``list[Money | None]``, ``Money``."""
+    if annotation is type(None):
+        return "None"
     origin = typing.get_origin(annotation)
     arguments = typing.get_args(annotation)
+    if origin is types.UnionType or origin is typing.Union:
+        return " | ".join(_annotation_text(item) for item in arguments)
     if origin is not None and arguments:
         shown = ", ".join("..." if item is Ellipsis else _annotation_text(item) for item in arguments)
         return f"{_annotation_text(origin)}[{shown}]"
