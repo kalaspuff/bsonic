@@ -1313,15 +1313,17 @@ def resolve_id(
 def subclasses(cls: type) -> list[type]:
     """The subclasses of a model, at every depth, that bsonic built.
 
-    A class whose creation raised after Python made it (a pydantic model that bsonic refused
-    once pydantic had built it) stays among its base's subclasses while something holds it, such
-    as the traceback of its error: it has no fields of bsonic's, and is left out.
+    A class whose creation raised after Python made it (one that bsonic refused, such as a
+    subclass that changes the delete rule of its base, or a pydantic model refused once pydantic
+    had built it) stays among its base's subclasses while something holds it, such as the
+    traceback of its error. It is no model of the application, so it is left out: only classes
+    that bsonic marked as created at the end of their definition (``__bsonic_created__``) count.
     """
     found: list[type] = []
     pending = list(type.__subclasses__(cls))
     while pending:
         klass = pending.pop()
-        if klass not in found and "__bsonic_infos__" in type.__getattribute__(klass, "__dict__"):
+        if klass not in found and type.__getattribute__(klass, "__dict__").get("__bsonic_created__"):
             found.append(klass)
             pending.extend(type.__subclasses__(klass))
     return found

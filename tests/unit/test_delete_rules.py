@@ -20,6 +20,7 @@ import bsonic
 import bsonic.testing
 from bsonic import Attr, Ref, field
 from bsonic._delete_rules import rules_for
+from bsonic._schema import subclasses
 from bsonic.testing import MemoryStore, memory_client
 
 
@@ -171,6 +172,28 @@ def test_a_subclass_keeps_the_rule_of_its_base() -> None:
 
         class Changed(Base, entity="changed"):
             writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+
+
+async def test_a_refused_subclass_still_held_is_no_model_of_its_bases_hierarchy() -> None:
+    class Shelf(bsonic.Model, collection="dr_unit_refused_shelves"):
+        writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="cascade")
+
+    with pytest.raises(TypeError, match=r"a subclass keeps the rule") as refused:
+
+        class Changed(Shelf, entity="changed"):
+            writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+
+    # The traceback holds the refused class, which Python keeps among Shelf's subclasses: bsonic
+    # leaves it out, so the repository of Shelf, which a cascade builds, is still built.
+    held = refused.value
+    assert [klass.__name__ for klass in type.__subclasses__(Shelf)] == ["Changed"]
+    assert subclasses(Shelf) == []
+    async with memory_client() as client:
+        ada = await client.model(Writer).create(Writer(name="Ada"))
+        shelf = await client.model(Shelf).create(Shelf(writer=Ref(ada)))
+        await client.model(Writer).delete(ada)  # cascades to Shelf
+        assert await client.model(Shelf).get(shelf.id) is None
+    del held
 
 
 def test_pydantic_models_declare_rules_with_on_delete_markers() -> None:

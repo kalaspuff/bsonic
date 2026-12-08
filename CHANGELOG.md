@@ -44,6 +44,12 @@ what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
   them: `bucket.delete(id)`, or a delete of the chunks by `files_id`
   ([#254](https://github.com/kalaspuff/bsonic/issues/254)).
 
+- **A model class that bsonic refused is no model of its base's hierarchy**: a subclass refused when
+  it was defined (one that changes its base's delete rule, say) stayed among its base's subclasses
+  while something held it, such as the traceback of its error, and building the base's repository,
+  which a cascade does, raised the refusal again; it is now left out
+  ([#292](https://github.com/kalaspuff/bsonic/issues/292)).
+
 ### Performance
 
 - **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
