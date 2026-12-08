@@ -380,12 +380,17 @@ def check_shared(
             continue
         named = [f"{rule.where} (on_delete={rule.action!r})" for rule in live]
         subject = f"the deletes of {_a(model)}" if cascade is None else f"{cascade} to {model.__name__} documents"
-        way_out = (
-            f"delete through {other.__name__}, or say rules=False to delete without the rules"
-            if cascade is None
-            else f"delete with rules=False to delete without the rules, or have {other.__name__} and "
-            f"{model.__name__} refer to documents of collections of their own"
-        )
+        own = [rule for rule in _index().get(root, ()) if rule.holder() is not None]
+        without = f"{'say' if cascade is None else 'delete with'} rules=False to delete without the rules"
+        if own:  # rules refer to both models, so a delete through either would skip the other's
+            refer = ", ".join(sorted({rule.where for rule in (*live, *own)}))
+            one = f"one model of the collection ({other.__name__} or {model.__name__})"
+            way_out = f"have {refer} refer to {one}, or {without}"
+        elif cascade is None:
+            way_out = f"delete through {other.__name__}, or {without}"
+        else:  # the cascade cannot go through the other model: its references can refer to this one
+            refer = ", ".join(sorted({rule.where for rule in live}))
+            way_out = f"have {refer} refer to {model.__name__} instead, or {without}"
         raise TypeError(
             f"{subject}: {other.__name__} is a model of the same collection ({namespace[1]}), and "
             f"{', '.join(named)} {'refers' if len(named) == 1 else 'refer'} to its documents, whose rules bsonic "

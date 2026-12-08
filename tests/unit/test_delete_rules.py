@@ -646,7 +646,7 @@ async def test_a_model_sharing_the_collection_of_a_model_with_rules_refuses_dele
         names = client.model(PersonName)
         message = (
             r"the deletes of a PersonName: Person is a model of the same collection \(dr_unit_people\), and "
-            r"Pen.owner \(on_delete='cascade'\) refers to its documents"
+            r"Pen.owner \(on_delete='cascade'\) refers to its documents.*: delete through Person, or say rules=False"
         )
         for delete in (
             lambda: names.delete_many(PersonName.name == "Ada"),
@@ -687,10 +687,43 @@ async def test_a_cascade_to_documents_another_model_of_their_collection_has_rule
         await client.model(Tag).create(Tag(bag=Ref(BagLabel, bag.id)))
         message = (
             r"delete\(\) of an Owner cascades through Bag.owner to Bag documents: BagLabel is a model of the same "
-            r"collection \(dr_unit_bags\), and Tag.bag \(on_delete='cascade'\) refers to its documents.*rules=False"
+            r"collection \(dr_unit_bags\), and Tag.bag \(on_delete='cascade'\) refers to its documents.*: "
+            r"have Tag.bag refer to Bag instead, or delete with rules=False"
         )
         for atomic in (True, False):
             with pytest.raises(TypeError, match=message):
                 await client.model(Owner).delete(ada.id, atomic=atomic)
         counts = [await client.model(model).collection.count_documents({}) for model in (Owner, Bag, Tag)]
         assert counts == [1, 1, 1]  # nothing was deleted
+
+
+class Ship(bsonic.Model, collection="dr_unit_ships"):
+    name: Attr[str] = field(default="")
+
+
+class ShipName(bsonic.Model, collection="dr_unit_ships"):  # another model of the ships, which a rule refers to too
+    name: Attr[str] = field(default="")
+
+
+class Crew(bsonic.Model, collection="dr_unit_crews"):
+    ship: Attr[Ref[Ship]] = field(on_delete="cascade")
+
+
+class Flag(bsonic.Model, collection="dr_unit_flags"):
+    ship: Attr[Ref[ShipName]] = field(on_delete="cascade")
+
+
+async def test_when_rules_refer_to_both_models_of_a_collection_the_refusal_names_a_way_out_that_works() -> None:
+    async with memory_client() as client:
+        ship = await client.model(Ship).create(Ship(name="Vasa"))
+        for model, other in ((Ship, "ShipName"), (ShipName, "Ship")):
+            with pytest.raises(TypeError) as raised:
+                await client.model(model).delete(ship.id)
+            message = str(raised.value)
+            assert f"{other} is a model of the same collection (dr_unit_ships)" in message
+            assert message.endswith(
+                f"have Crew.ship, Flag.ship refer to one model of the collection ({other} or {model.__name__}), "
+                "or say rules=False to delete without the rules"
+            )
+            assert "delete through" not in message
+        assert await client.model(Ship).delete(ship.id, rules=False)

@@ -746,7 +746,9 @@ as a single-node replica set ([Deployment](deployment.md)), where deletes behave
 (`class AuthorName(bsonic.Model, collection="authors")`, a narrower view of the same documents)
 would delete them without the rules, so its deletes raise `TypeError` before anything is written,
 naming the rules: delete through `Author`, or with `rules=False` to skip them on purpose. A cascade
-that reaches the documents of such a collection is refused the same way. (An abstract base,
+that reaches the documents of such a collection is refused the same way, and so is a delete through
+either model when rules refer to both: have every reference to those documents refer to one of
+the models. (An abstract base,
 [ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md), shares a shape between models
 of different collections; two models of one collection share their documents, and so their rules.)
 
