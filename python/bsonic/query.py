@@ -327,6 +327,9 @@ class Query[M: _Persistence]:
 
         Raises:
             TypeError: ``collation`` is not a mapping with a ``locale``.
+            ValueError: The query has :meth:`join` conditions on a model whose ids may be text,
+                which ``$lookup`` would compare with the collation (a collation other than
+                ``{"locale": "simple"}``).
         """
         if not isinstance(collation, Mapping):
             raise TypeError(
@@ -337,7 +340,9 @@ class Query[M: _Persistence]:
             raise TypeError(
                 f"collation() needs the locale of the comparison ({{'locale': 'en'}}), got {dict(collation)!r}"
             )
-        return self._replace(_collation=dict(collation))
+        query = self._replace(_collation=dict(collation))
+        _joins.check_collation(query)
+        return query
 
     def allow_disk_use(self, allow: bool = True) -> Self:
         """Lets the server's sort write temporary files when it needs more than its memory limit (``find``).
@@ -596,7 +601,9 @@ class Query[M: _Persistence]:
             TypeError: ``path`` is not a field of references of the model (as :meth:`fetch`), its
                 target is in another database (``$lookup`` reads the query's database), a
                 condition is not on the target model, or the path is joined already.
-            ValueError: The query reads another class (:meth:`project`, :meth:`raw`).
+            ValueError: The query reads another class (:meth:`project`, :meth:`raw`), or has a
+                :meth:`collation` other than ``{"locale": "simple"}`` and the conditions are on a
+                model whose ids may be text, which ``$lookup`` would compare with it.
         """
         model = self._repository.model_class
         found = _joins.reference(model, path, "join")
@@ -616,6 +623,7 @@ class Query[M: _Persistence]:
             raise ValueError("join() loads the references of the model's instances: call it before project() or raw()")
         query = self._replace(_joins=(*self._joins, _joins.Join(found, checked)), _lookup=True)
         query._check_fields(query._fields)
+        _joins.check_collation(query)
         return query
 
     def _check_fields(self, fields: tuple[bool, frozenset[str]] | None) -> None:

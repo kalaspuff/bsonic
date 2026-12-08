@@ -137,6 +137,12 @@ version of the shared loader encoded each id four times in Python (`fetch_refs()
   instances; `bsonic.fetch_refs()` and `ref.fetch()` stay for instances read before.
 * A query with `join()` shows in `client.collect()` as one `aggregate`; a query with `fetch()` as
   its `find` and one `find` per target model per batch.
+* `$lookup` compares references with their targets' ids by the aggregate's collation, so a
+  case-insensitive `collation()` would let a reference to `"abc"` meet the conditions of the
+  document `"ABC"`: `collation()` other than `simple` with the conditions of a `join()` on a model
+  whose ids may be text is refused (`ValueError`). Comparing the ids exactly inside the pipeline
+  (byte lengths and `$indexOfBytes`, through arrays of references and document ids) was left
+  for later.
 * A document whose reference is still a DBRef (before its upgrade is saved) is loaded by `fetch()`
   but not found by `join()`, whose `$lookup` compares stored values.
 * `RawBatch.split()` is a new decoder entry point, fed malformed input by
