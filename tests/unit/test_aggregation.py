@@ -817,3 +817,15 @@ def test_str_len_and_size_of_a_field_that_unwind_left_out_are_refused(client: bs
         kept.project(Kept, qty=bsonic.expr.str_len(Order.lines.sku) + 1)
     kept.group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku.if_null(""))))
     client.model(Order).aggregate().unwind(Order.lines).group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku)))
+
+
+def test_str_len_and_size_are_refused_inside_if_null_and_match(client: bsonic.Client) -> None:
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    # if_null() does not catch the error of its operand: $strLenCP fails on a missing value first.
+    with pytest.raises(TypeError, match=r"\$strLenCP fails"):
+        kept.group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku).if_null(0)))
+    with pytest.raises(TypeError, match=r"match\(\): .*\$strLenCP fails"):
+        kept.match(bsonic.expr.str_len(Order.lines.sku) > 3)
+    kept.match(bsonic.expr.str_len(Order.lines.sku.if_null("")) > 3)
+    kept.match(Order.lines.qty > 3, Order.total > Order.lines.qty)
+    client.model(Order).aggregate().unwind(Order.lines).match(bsonic.expr.str_len(Order.lines.sku) > 3)

@@ -41,7 +41,7 @@ from bsonic._utils import seconds
 from bsonic.concerns import read_concern_argument, read_preference_argument
 from bsonic.errors import DocumentDecodeError, DocumentNotFoundError, InvalidResponseError
 from bsonic.events import EventKind
-from bsonic.expr import Expression, _check_holds, _info, _info_of_spec, _refuse_forms
+from bsonic.expr import Expression, _check_holds, _info, _info_of_spec, _refuse_forms, _Test
 from bsonic.expressions import (
     _ABSOLUTE,
     _ANY,
@@ -484,23 +484,37 @@ def _expression(expression: Expression[Any], context: _Shape, what: str) -> Any:
 _FAIL_ON_NULL: Final = frozenset({"$strLenCP", "$size"})
 
 
-def _refuse_failing(expression: Expression[Any], context: _Shape, what: str) -> None:
+def _refuse_failing(value: object, context: _Shape, what: str) -> None:
     """Refuses ``str_len()`` and ``size()`` of a field that ``unwind(preserve_empty=True)`` left out.
+
+    It looks through every operand (``if_null()`` stops no error of its own operand) and the
+    conditions of ``cond()`` and of comparisons (``match()``).
 
     Raises:
         TypeError: MongoDB would fail the aggregation on the documents without the field.
     """
-    children = expression._children()
-    if expression._operator in _FAIL_ON_NULL and children:
-        where = _null_where(children[0], context, context.preserved)
-        if where is not None:
-            raise TypeError(
-                f"{what}: {children[0]!r} is missing where {where}, and {expression._operator} fails on a missing "
-                "value: give it a default with if_null()"
-            )
-    for child in children[1:] if expression._operator == "$ifNull" else children:
-        if isinstance(child, Expression):
+    if isinstance(value, Expression):
+        children = value._children()
+        if value._operator in _FAIL_ON_NULL and children:
+            where = _null_where(children[0], context, context.preserved)
+            if where is not None:
+                raise TypeError(
+                    f"{what}: {children[0]!r} is missing where {where}, and {value._operator} fails on a missing "
+                    "value: give it a default with if_null()"
+                )
+        for child in children:
             _refuse_failing(child, context, what)
+        return
+    # A condition: of cond() (its test), a comparison's sides, or &, | and ~ of them. Paths and
+    # constants hold no operator (and a path's attributes are its fields: never read them).
+    if not isinstance(value, (Condition, _Test)):
+        return
+    for name in ("condition", "left", "right", "inner"):
+        part = getattr(value, name, None)
+        if part is not None and part is not value:
+            _refuse_failing(part, context, what)
+    for part in getattr(value, "parts", ()) or ():
+        _refuse_failing(part, context, what)
 
 
 #: Operators whose value is never null, whatever their operands: "" for a null or missing string.
@@ -921,7 +935,10 @@ class Aggregation[R]:
             )
         if text and self._hint is not None:
             raise TypeError(_TEXT_HINTED)
-        compiled = _compile(condition, self._context())
+        context = self._context()
+        compiled = _compile(condition, context)
+        if self._preserved:
+            _refuse_failing(condition, context, "match()")
         return cast("Self", self._then({"$match": compiled}, _searched=self._searched or text))
 
     def sort(self, *keys: SortKey | Path[Any] | TextScore) -> Self:
