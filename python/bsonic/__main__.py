@@ -212,7 +212,7 @@ async def ensure_indexes(
     except (ImportError, ConfigurationError) as error:  # a module that is not there, or defines no models
         print(f"bsonic ensure-indexes: {type(error).__name__}: {error}", file=err)
         return FAILED
-    except Exception as error:  # a module that raised as it imported: its traceback says where
+    except Exception as error:  # noqa: BLE001 - a module that raised as it imported: its traceback says where
         traceback.print_exception(error, file=err)
         print(f"bsonic ensure-indexes: importing the models raised {type(error).__name__}: {error}", file=err)
         return FAILED
