@@ -471,11 +471,14 @@ def _if_null(self: object, default: object) -> Expression[Any]:
     if default is None:
         raise TypeError(f"{what}: a default of None changes nothing")
     fallback: Any
+    number: str | None = None  # the number type of both, when the default is a path or an expression of numbers
     if isinstance(default, (Path, Expression)):
         other = _info(default)
         assert other is not None
         _check_alike(info, other, what)
         _refuse_decimal_beside_float((info.form, other.form), what)
+        if info.form in _NUMBERS and other.form in _NUMBERS:
+            number = _widest(info.form, other.form)
         fallback = default
         nullable = other.nullable
     elif isinstance(operand, Path) and base is not None:
@@ -485,6 +488,9 @@ def _if_null(self: object, default: object) -> Expression[Any]:
         fallback = _like(default, base, what)
         nullable = False
     spec = None if base is None else _spec_like(base, info.form, nullable)
+    if number is not None:
+        # the default gives its own numbers where the operand is null: the result is the widest of both
+        spec = _spec(number, nullable)
     return Expression("$ifNull", (operand, fallback), spec)
 
 
