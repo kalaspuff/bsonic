@@ -311,11 +311,42 @@ class TagCodec(bsonic.Codec["Tag"]):
 Tag.__bsonic_codec__ = TagCodec()
 
 
+class Point:
+    """A class stored by the codec of its type, as an array ``[x, y]``."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Point]]
+
+    def __init__(self, x: int, y: int) -> None:
+        self.x, self.y = x, y
+
+
+class PointCodec(bsonic.Codec["Point"]):
+    @override
+    def validate(self, value: object) -> Point:
+        if not isinstance(value, Point):
+            raise ValueError("expected a Point")
+        return value
+
+    @override
+    def encode(self, value: Point) -> list[int]:
+        return [value.x, value.y]
+
+    @override
+    def decode(self, value: object) -> Point:
+        if not isinstance(value, list):
+            raise ValueError("expected an array")
+        return Point(*value)
+
+
+Point.__bsonic_codec__ = PointCodec()
+
+
 class Labelled(bsonic.Model, collection="labelled"):
     number: Attr[int]
     tag: Attr[Tag | None] = field(default=None, unique=True)
     tags: Attr[list[Tag]] = field(default_factory=list, unique=True)
     anything: Attr[Any] = field(default=None, unique=True)
+    points: Attr[list[Point]] = field(default_factory=list, unique=True)
 
 
 async def test_unique_optional_and_array_fields_of_codec_types_and_any_are_unique_among_documents_with_a_value(
@@ -325,11 +356,14 @@ async def test_unique_optional_and_array_fields_of_codec_types_and_any_are_uniqu
     labelled = models.model(Labelled)
     for number in range(3):  # any number of documents without a tag, tags or anything
         await labelled.create(Labelled(number=number))
-    await labelled.create(Labelled(number=10, tag=Tag("a"), tags=[Tag("b")], anything={"c": 1}))
+    await labelled.create(
+        Labelled(number=10, tag=Tag("a"), tags=[Tag("b")], anything={"c": 1}, points=[Point(1, 2)])
+    )
     for duplicate, field_name in [
         (Labelled(number=11, tag=Tag("a")), "tag"),
         (Labelled(number=12, tags=[Tag("x"), Tag("b")]), "tags"),
         (Labelled(number=13, anything={"c": 1}), "anything"),
+        (Labelled(number=14, points=[Point(3, 4), Point(1, 2)]), "points"),
     ]:
         with pytest.raises(bsonic.UniqueConstraintError) as raised:
             await labelled.create(duplicate)
@@ -340,6 +374,12 @@ async def test_unique_optional_and_array_fields_of_codec_types_and_any_are_uniqu
         assert by_tag in await planned(labelled.collection, condition)
     assert [found.number for found in await labelled.find(condition).all()] == [10]
     assert [found.number for found in await labelled.find(Labelled.tags.contains(Tag("b"))).all()] == [10]
+    # Elements that are arrays themselves are found, through the index.
+    (by_points,) = [name for name in names(report.created) if name.startswith("points_1_")]
+    holding = Labelled.points.contains(Point(1, 2))
+    if backend == "mongodb":
+        assert by_points in await planned(labelled.collection, holding)
+    assert [found.number for found in await labelled.find(holding).all()] == [10]
     assert len(await labelled.find(Labelled.tag == None).all()) == 3  # noqa: E711
 
 

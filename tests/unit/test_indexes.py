@@ -204,17 +204,19 @@ def test_a_unique_optional_or_array_field_of_values_of_any_type_indexes_only_the
         required: Attr[Tag] = field(default_factory=lambda: Tag("x"), unique=True)
 
     indexes = declared(Labelled)
-    # A codec stores any value, so the filter names every type but null (an array's elements: not
-    # an array either, which {"$type": "array"} would match while empty).
+    # A codec stores any value, so the filter names every type but null.
     assert indexes["Labelled.tag"].partial_filter == {"tag": {"$type": VALUE_TYPES}}
     assert indexes["Labelled.own"].partial_filter == {"own": {"$type": VALUE_TYPES}}
     assert indexes["Labelled.anything"].partial_filter == {"anything": {"$type": VALUE_TYPES}}
-    elements = [kind for kind in VALUE_TYPES if kind != "array"]
-    assert indexes["Labelled.tags"].partial_filter == {"tags": {"$type": elements}}
+    # An array's elements may be arrays (a codec that stores a list), which only "array" matches,
+    # and "array" matches an empty array too: the index takes the arrays with a first element.
+    assert indexes["Labelled.tags"].partial_filter == {"tags.0": {"$exists": True}}
     assert indexes["Labelled.required"].partial_filter is None  # every document has one
-    # Equalities add the types, so that the query planner can use the partial index.
+    # Equalities add the filter, so that the query planner can use the partial index.
     assert (Labelled.tag == Tag("a")).to_filter() == {"tag": {"$eq": "a", "$type": VALUE_TYPES}}
-    assert Labelled.tags.contains(Tag("a")).to_filter() == {"tags": {"$eq": "a", "$type": elements}}
+    assert Labelled.tags.contains(Tag("a")).to_filter() == {
+        "$and": [{"tags": {"$eq": "a"}}, {"tags.0": {"$exists": True}}]
+    }
     assert (Labelled.tag == None).to_filter() == {"tag": {"$eq": None}}  # noqa: E711
 
 
