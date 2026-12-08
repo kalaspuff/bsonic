@@ -514,7 +514,7 @@ async def test_decimal_ids_of_another_exponent_load_the_document_they_match(mode
         assert first.price is not None
         assert first.price.value == price
     prices = models.model(Price)
-    assert await prices.batch_get([Decimal("1.500"), Decimal("0"), Decimal("2")]) == [price, zero]
+    assert await prices.batch_get([Decimal("1.500"), Decimal(0), Decimal(2)]) == [price, zero]
 
 
 async def test_fetch_loads_targets_whose_ids_are_stored_in_another_form(models: bsonic.Client) -> None:
