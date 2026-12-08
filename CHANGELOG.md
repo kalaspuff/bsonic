@@ -19,6 +19,12 @@ what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
 
 ### Features
 
+- **A hook of the client may be a mixin's**: `client.hook(point, Auditable)` takes any class and runs
+  for every model that inherits it, as dynamoxy's hooks do, also on what the repository of a
+  polymorphic base reads and writes of its subclasses that inherit it. A class that no model can
+  inherit (`bool`, a final class that is no model) or that `issubclass()` cannot test (a protocol
+  that is not `runtime_checkable`) is refused when the hook is registered
+  ([#251](https://github.com/kalaspuff/bsonic/issues/251)).
 - **`bsonic ensure-indexes`, the deployment step of indexes in one line**:
   `bsonic ensure-indexes myapp.models` (or `python -m bsonic ensure-indexes`) imports the modules
   (`bsonic.import_models()`) and creates the indexes their models declare; `--plan` prints what it

@@ -1060,7 +1060,7 @@ created.
 
 Auditing, cache eviction, outbox writes and metrics per model are concerns of the application rather
 than of each model. `client.hook(point, Model)` registers a hook of the client for a model and its
-subclasses, and `client.hook(point)` one for every model, without touching the model classes. The
+subclasses (or for a mixin: the models that inherit it), and `client.hook(point)` one for every model, without touching the model classes. The
 points are those of the decorators (`before_save`, `after_save`, `before_update`, `after_update`,
 `before_delete`, `after_delete`, `after_load`), and a hook is a function of the instance and a
 `bsonic.HookContext`, sync or async (`after_load` hooks are sync):
@@ -1136,6 +1136,34 @@ async def sign_up(session: bsonic.Session) -> None:
 
 async with client.start_session() as session:
     await session.run_transaction(sign_up)  # the user and its event, or neither
+```
+
+A hook's class may be a mixin rather than a model: `client.hook(point, Auditable)` runs for every
+model that inherits `Auditable`, as `issubclass()` says, also on the instances that the repository of
+a polymorphic base reads or writes when the base itself does not inherit it. The mixin may be a
+plain class, or a `bsonic.Document` whose fields the models inherit. Embedded documents and the
+classes a projection reads into run no hook of the client, even when they inherit it:
+
+<!-- check -->
+```python
+class Auditable(bsonic.Document):
+    """A mixin of fields: the models that inherit it store who changed them last."""
+
+    changed_by: Attr[str | None] = bsonic.field(default=None)
+
+
+class Invoice(bsonic.Model, Auditable, collection="invoices"):
+    total: Attr[int]
+
+
+@client.hook("before_save", Auditable)
+def stamp(instance: Auditable, context: bsonic.HookContext) -> None:
+    instance.changed_by = "billing-service"
+
+
+invoice = await client.model(Invoice).create(Invoice(total=120))
+stored = await client.model(Invoice).get_or_raise(invoice.id)
+assert stored.changed_by == "billing-service"
 ```
 
 [`without_hooks()`](#writes-without-hooks) skips the client's hooks with the model's: by the
