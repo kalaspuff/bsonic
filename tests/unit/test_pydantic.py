@@ -13,6 +13,7 @@ import pickle
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
@@ -1442,6 +1443,123 @@ async def test_reads_refills_and_revalidation_take_the_fields_bsonic_set() -> No
         read.name = "c"
         await read.save()
         assert (await Stamped.get(client, stamped.id)).name == "c"  # pyright: ignore[reportOptionalMemberAccess]
+
+
+# ---- every way input reaches a model refuses what is not input --------------------------------------
+
+
+class Tracked(bsonic.PydanticModel, collection="tracked_inputs"):
+    name: str
+    created: Annotated[datetime | None, bsonic.CreatedAt()] = None
+
+
+class TrackedCard(Tracked, entity="card"):  # a polymorphic subclass
+    last4: str = "0000"
+
+
+class TrackedShape(bsonic.PydanticModel, abstract=True):
+    name: str
+    version: Annotated[str | None, bsonic.Version()] = None
+
+
+class TrackedLive(TrackedShape, collection="tracked_live"):  # a model of an abstract base
+    pass
+
+
+def _input_paths(model: Any) -> dict[str, Callable[[dict[str, Any]], object]]:
+    """Each way that input (a request body, a form, JSON) is validated into ``model``: data -> result."""
+    holder: Any = pydantic.create_model(
+        "Holder",
+        one=(model | None, None),
+        maybe=(model | None, None),
+        many=(list[model], []),
+        named=(dict[str, model], {}),
+        pair=(tuple[model, ...], ()),
+    )
+    valid = {"name": "a"}
+    return {
+        "constructor": lambda data: model(**data),
+        "model_validate": lambda data: model.model_validate(data),
+        "model_validate_json": lambda data: model.model_validate_json(json.dumps(data)),
+        "model_validate_strings": lambda data: model.model_validate_strings(data),
+        "TypeAdapter": lambda data: pydantic.TypeAdapter(model).validate_python(data),
+        # FastAPI validates a request body with a TypeAdapter of the annotated parameter.
+        "TypeAdapter body": lambda data: pydantic.TypeAdapter(
+            Annotated[model, Field(description="the body")]
+        ).validate_json(json.dumps(data)),
+        "TypeAdapter list": lambda data: pydantic.TypeAdapter(list[model]).validate_python([valid, data]),
+        "nested": lambda data: holder.model_validate({"one": data}),
+        "nested optional": lambda data: holder.model_validate({"maybe": data}),
+        "nested list": lambda data: holder.model_validate({"many": [valid, data]}),
+        "nested dict": lambda data: holder.model_validate({"named": {"key": data}}),
+        "nested tuple": lambda data: holder.model_validate({"pair": [valid, data]}),
+        "nested JSON": lambda data: holder.model_validate_json(json.dumps({"many": [data]})),
+        "nested constructor": lambda data: holder(named={"key": data}),
+    }
+
+
+_AT = "2024-01-01T00:00:00Z"
+_STORED_ID = r"the key '_id' is the stored name of the id, not an input key: use `id`.*{}\.from_document\(\)"
+_NOT_INPUT = [
+    (Stamped, "_id", str(ObjectId()), _STORED_ID.format("Stamped")),
+    (Stamped, "createdAt", _AT, r"`createdAt` is not input: bsonic sets Stamped\.created when it writes"),
+    (Stamped, "version", "v1", r"`version` is not input: bsonic sets Stamped\.version when it writes"),
+    (Tracked, "_id", str(ObjectId()), _STORED_ID.format("Tracked")),
+    (Tracked, "created", _AT, r"`created` is not input: bsonic sets Tracked\.created when it writes"),
+    (TrackedCard, "_id", str(ObjectId()), _STORED_ID.format("TrackedCard")),
+    (TrackedCard, "created", _AT, r"`created` is not input: bsonic sets TrackedCard\.created when it writes"),
+    (TrackedLive, "_id", str(ObjectId()), _STORED_ID.format("TrackedLive")),
+    (TrackedLive, "version", "v1", r"`version` is not input: bsonic sets TrackedLive\.version when it writes"),
+]
+
+
+@pytest.mark.parametrize("path", list(_input_paths(Tracked)))
+@pytest.mark.parametrize(
+    ("model", "key", "value", "message"),
+    _NOT_INPUT,
+    ids=[f"{model.__name__}-{key}" for model, key, _, _ in _NOT_INPUT],
+)
+def test_every_way_input_reaches_a_model_refuses_what_is_not_input(
+    path: str, model: Any, key: str, value: str, message: str
+) -> None:
+    validate = _input_paths(model)[path]
+    validate({"name": "a"})  # the same path takes input without the key
+    with pytest.raises(pydantic.ValidationError, match=message):
+        validate({"name": "a", key: value})
+
+
+def test_reads_validate_with_a_validator_that_leaves_the_input_check_out() -> None:
+    # Reads (validate_reads=True, or a model with validators) build instances of what bsonic stored,
+    # the fields it sets included: their validator has every validator of the model but bsonic's
+    # check of input keys, which would cost each document a Python call (#244).
+    from bsonic._pydantic import _SEPARATE_READ_VALIDATORS, _trusted_validator
+
+    validate = _trusted_validator(Stamped)
+    read = validate({"name": "a", "createdAt": datetime(2024, 1, 1, tzinfo=UTC), "version": "v1"})
+    assert (read.created, read.version) == (datetime(2024, 1, 1, tzinfo=UTC), "v1")
+    with pytest.raises(pydantic.ValidationError, match="a name"):
+        validate({"name": ""})  # the model's own validators run
+    assert "_refuse_stored_input" in repr(Stamped.__pydantic_validator__)
+    if not _SEPARATE_READ_VALIDATORS:
+        pytest.skip("before pydantic 2.13, reads reuse the class's validator, whose check returns at once")
+    assert "_refuse_stored_input" not in repr(validate.func.__self__)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def test_validated_reads_of_a_model_and_its_subclasses_take_the_fields_bsonic_set() -> None:
+    class Audited(bsonic.PydanticModel, collection="audited_reads", validate_reads=True):
+        name: str
+        created: Annotated[datetime | None, bsonic.CreatedAt()] = None
+
+    class AuditedCard(Audited, entity="card"):
+        last4: str = "0000"
+
+    async with memory_client() as client:
+        plain = await Audited.create(client, name="a")
+        card = await AuditedCard.create(client, name="b")
+        read = sorted(await Audited.find(client).all(), key=lambda instance: instance.name)
+        assert [type(instance) for instance in read] == [Audited, AuditedCard]
+        assert [instance.created for instance in read] == [plain.created, card.created]
+        assert read == [plain, card]
 
 
 def test_a_subclass_cannot_name_a_collection_and_an_abstract_base_gives_two_collections_one_shape() -> None:
