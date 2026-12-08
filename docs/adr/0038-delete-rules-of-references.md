@@ -37,13 +37,16 @@ process never imported is skipped without a word.
   functions too, held weakly); the rules are found again on the next delete once a model class
   was created, and a repository keeps them until then, so a model that no rule refers to pays one
   comparison per delete. A model that declares a rule and whose schema cannot be built (an
-  annotation names a class not defined yet) makes deletes raise `TypeError` until it can: its
-  rules cannot be told, and no delete may skip them silently.
+  annotation names a class not defined yet, or a type without a codec) makes deletes raise
+  `TypeError` until it can: its rules cannot be told, and no delete may skip them silently. A class
+  whose own definition raised never counts: it is not a model of the application.
 * **The cache of the rules is module state, the second after the default client
   ([ADR 0026](0026-a-default-client-for-model-calls.md)).** A token that the creation of a model
   class replaces, and the rules found at a token (`_generation` and `_found` in
   `_delete_rules.py`), each a single reference that an assignment replaces: a new object each time,
-  so that classes created at once on threads without the GIL cannot lose an update. It holds what
+  so that classes created at once on threads without the GIL cannot lose an update. A repository
+  keeps the token and the rules it found as one tuple (`Repository._rules`), read once per delete,
+  so that a thread never pairs one's token with another's rules. It holds what
   the model classes declare, which Python holds process-wide already (their subclasses), and no
   application sets it. A cache on each client would still need the token, since a class is created
   without a client, and walking the classes on each delete would cost every delete of every model.
@@ -68,7 +71,12 @@ process never imported is skipped without a word.
   ids of what it deletes when those have rules of their own, else it deletes by the reference's
   filter); then `"deny"` is checked last, in the transaction, so that what the transaction itself
   deletes or changes does not count. A refusal, or any failing step, aborts the transaction: nothing
-  was deleted. On a standalone server, which has no transactions, the delete raises
+  was deleted. In a transaction of the application's (a session's, already in progress), bsonic
+  does not own the transaction, and an application that catches the `ReferencedError` would commit
+  whatever the delete had sent: there, the rules are planned with reads in the transaction (which
+  see its earlier writes), reading the ids of every cascade, and `"deny"` and the depth are checked
+  before the root delete or any rule's write is sent, leaving out what the delete deletes, as with
+  `atomic=False`; a refusal sends nothing, so the transaction is as it was. On a standalone server, which has no transactions, the delete raises
   `UnsupportedTopologyError` naming the opt-outs before any hook runs: `atomic=False` applies the
   rules without a transaction (the `"deny"` checks first, leaving out what the delete deletes, then
   the delete, then the other rules; a failure part way leaves what was written), and `rules=False`.

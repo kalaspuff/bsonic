@@ -276,6 +276,41 @@ def test_a_model_that_names_a_class_not_defined_refuses_deletes_while_its_rules_
     assert "deleted: True" in done.stdout
 
 
+def test_a_model_whose_annotations_resolve_to_a_type_without_a_codec_refuses_deletes() -> None:
+    # The annotation names a class defined later, which then has no codec: the schema fails with a
+    # TypeError rather than a NameError, and the "deny" rule must not be skipped for it.
+    script = textwrap.dedent(
+        """
+        import asyncio
+        import bsonic
+        from bsonic import Attr, Ref, field
+        from bsonic.testing import memory_client
+
+        class Owner(bsonic.Model, collection="owners"):
+            name: Attr[str] = field(default="")
+
+        class Holder(bsonic.Model, collection="holders"):
+            owner: Attr[Ref[Owner]] = field(on_delete="deny")
+            price: Attr["Money"]
+
+        class Money:
+            pass
+
+        async def main():
+            client = memory_client()
+            owner = await client.model(Owner).create(Owner())
+            try:
+                await client.model(Owner).delete(owner)
+            except TypeError as error:
+                print("refused:", error)
+
+        asyncio.run(main())
+        """
+    )
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, timeout=120)
+    assert "refused: Holder.owner declares on_delete='deny', and the schema of Holder cannot be built" in done.stdout
+
+
 def test_a_model_class_that_bsonic_refused_is_no_rule() -> None:
     with pytest.raises(TypeError):
 
@@ -434,3 +469,87 @@ def test_import_models_imports_a_package_with_its_submodules(tmp_path: Path, mon
     finally:
         for name in [name for name in sys.modules if name == "dr_shop" or name.startswith("dr_shop.")]:
             del sys.modules[name]
+
+
+async def test_a_rule_that_fails_after_a_delete_without_a_transaction_says_the_document_was_deleted() -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    ada = await writers.create(Writer(name="Ada"))
+    await client.model(Note).create(Note(writer=Ref(ada)))
+    bsonic.testing.inject_fault(client, commands="update", error=2)  # the nullify of the note
+    with pytest.raises(bsonic.CommandError) as raised:
+        await writers.delete(ada, atomic=False)
+    assert any(
+        "the Writer document was deleted, and its delete rules were not all applied" in note
+        for note in raised.value.__notes__
+    )
+    assert await writers.get(ada.id) is None  # a delete again finds nothing to apply the rules of
+
+
+async def test_a_delete_many_without_a_transaction_that_fails_part_way_says_what_it_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    for name in ("Ada", "Bo"):
+        await client.model(Note).create(Note(writer=Ref(await writers.create(Writer(name=name)))))
+    monkeypatch.setattr(bsonic._delete_rules, "_CHUNK", 1)  # one delete per writer
+    send = bsonic.Repository._send_delete_many
+    calls = 0
+
+    async def failing_second(self: Any, *args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("the second chunk failed")
+        return await send(self, *args, **kwargs)
+
+    monkeypatch.setattr(bsonic.Repository, "_send_delete_many", failing_second)
+    with pytest.raises(RuntimeError) as raised:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert any("1 Writer documents were deleted before this failed" in note for note in raised.value.__notes__)
+    calls = 1  # the next call fails: nothing deleted before the failure, and no note
+    with pytest.raises(RuntimeError) as nothing:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert not getattr(nothing.value, "__notes__", [])
+
+
+async def test_a_delete_many_without_a_transaction_whose_plan_after_it_fails_says_what_it_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    for name in ("Ada", "Bo", "Cy"):
+        await client.model(Note).create(Note(writer=Ref(await writers.create(Writer(name=name)))))
+    send = bsonic.Repository._send_delete_many
+    kept: list[str] = ["Bo"]
+
+    async def changing_first(self: Any, *args: Any, **kwargs: Any) -> int:
+        # Documents that change between the read of the ids and the delete: kept, so the rules are planned again.
+        await client.collection("dr_unit_writers").update_many({"name": {"$in": kept}}, {"$set": {"name": ""}})
+        return await send(self, *args, **kwargs)
+
+    async def failing(*args: Any) -> list[Any]:
+        raise RuntimeError("the read of what is gone failed")
+
+    monkeypatch.setattr(bsonic.Repository, "_send_delete_many", changing_first)
+    monkeypatch.setattr(bsonic._delete_rules, "_gone", failing)
+    with pytest.raises(RuntimeError) as raised:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert any("2 Writer documents were deleted, and the delete rules" in note for note in raised.value.__notes__)
+    await writers.collection.update_many({}, {"$set": {"name": "back"}})
+    kept[:] = ["back"]  # every document changes: nothing deleted, and no note
+    with pytest.raises(RuntimeError) as nothing:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert not getattr(nothing.value, "__notes__", [])
+
+
+async def test_a_find_one_and_delete_without_a_transaction_whose_rule_fails_says_the_document_was_deleted() -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    ada = await writers.create(Writer(name="Ada"))
+    await client.model(Note).create(Note(writer=Ref(ada)))
+    bsonic.testing.inject_fault(client, commands="update", error=2)  # the nullify of the note
+    with pytest.raises(bsonic.CommandError) as raised:
+        await writers.find_one_and_delete(Writer.name == "Ada", atomic=False)
+    assert any("the Writer document was deleted, and its delete rules" in note for note in raised.value.__notes__)

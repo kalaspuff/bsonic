@@ -15,10 +15,11 @@ deletes the chunks it wrote.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import uuid
 from collections import deque
-from collections.abc import AsyncIterable, Buffer, Iterable, Mapping
+from collections.abc import AsyncIterable, Buffer, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol, Self, cast, override
@@ -809,6 +810,7 @@ class GridFSUpload[I]:
     __slots__ = (
         "_bucket",
         "_chunk_size",
+        "_closing",
         "_core",
         "_failed",
         "_file",
@@ -848,6 +850,8 @@ class GridFSUpload[I]:
         self._file: GridFSFile[I] | None = None
         # A write failed: what it stored stays, as the specification asks.
         self._failed = False
+        # A close started to write the files document.
+        self._closing = False
 
     @override
     def __repr__(self) -> str:
@@ -974,17 +978,40 @@ class GridFSUpload[I]:
     async def close(self) -> GridFSFile[I]:
         """Writes the last chunks and the files document, which makes the file visible, and returns the file.
 
-        Closing again returns the file. A close that is cancelled leaves what the upload wrote, which
-        :meth:`abort` deletes (``async with`` and :meth:`GridFSBucket.upload` abort it).
+        Closing again returns the file, also after a close that was cancelled once its files document
+        was written. A close that is cancelled leaves what the upload wrote, which :meth:`abort`
+        deletes (``async with`` and :meth:`GridFSBucket.upload` abort it).
         """
         if self._file is not None:
             return self._file
         core = self._core or await self._upload()
         bucket = self._bucket
+        if self._closing and not self._failed and (file := await self._written(core)) is not None:
+            return file
         if core.finish():
             await self._flush(core)
         await bucket._ready()
+        self._closing = True
         document = await self._send("insert_one", bucket._files, lambda stats: core.insert_file(stats=stats))
+        self._file = bucket._file_of(document)
+        return self._file
+
+    async def _written(self, core: CoreGridFSUpload) -> GridFSFile[I] | None:
+        """The file of an earlier close that was cancelled once it wrote the files document, else ``None``.
+
+        Such a close leaves a complete file in the bucket (its caller stopped waiting before the
+        write's answer): the file is read back by its id rather than written again, which the
+        upload would refuse. An upload that :meth:`abort` deleted has no file to read back.
+        """
+        _, stored = await core.settle()
+        if stored != "yes":
+            return None
+        bucket = self._bucket
+        document = await bucket._files.find_one(
+            {"_id": {"$eq": self._id}}, read_preference="primary", session=self._session
+        )
+        if document is None:
+            return None
         self._file = bucket._file_of(document)
         return self._file
 
@@ -1080,11 +1107,14 @@ class GridFSDownload[I]:
         "_closed",
         "_core",
         "_end",
+        "_expected",
+        "_failure",
         "_file",
         "_filename",
         "_id",
         "_joined",
         "_reading",
+        "_received",
         "_revision",
         "_session",
         "_start",
@@ -1121,6 +1151,11 @@ class GridFSDownload[I]:
         # The next batch, read while the caller handles one (outside a session).
         self._ahead: asyncio.Task[list[bytes] | CoreGridFSChunks | None] | None = None
         self._closed = False
+        # The bytes of the range, and those the batches brought so far: a download that ends short raises.
+        self._expected = 0
+        self._received = 0
+        # The error a read failed with: later reads raise it again rather than end as if the file had.
+        self._failure: Callable[[], BaseException] | None = None
 
     @override
     def __repr__(self) -> str:
@@ -1211,8 +1246,11 @@ class GridFSDownload[I]:
                 rest.close()
             raise _core.ShutdownError("the download was closed")
         self._file = file
+        self._expected = end - start
         self._take(first)
         self._core = rest
+        if rest is None:
+            self._check_received()
         self._read_ahead()
         return file
 
@@ -1238,14 +1276,58 @@ class GridFSDownload[I]:
     def _take(self, batch: list[bytes] | CoreGridFSChunks) -> None:
         """Puts a batch in the buffer: as it is for read(), else as its chunks."""
         if isinstance(batch, list):
+            self._received += sum(map(len, batch))
             self._buffer.extend(batch)
         elif self._joined:
+            self._received += batch.nbytes
             self._buffer.append(batch)
         else:  # read ahead for a read() that was cancelled
+            self._received += batch.nbytes
             self._buffer.extend(batch.to_list())
+
+    def _check_received(self) -> None:
+        """At the end of the download: raises unless its batches brought every byte of the range, once.
+
+        The native download checks each chunk; this catches batches that never reached the download, such as
+        those of a ``get_more`` that a middleware sent again (the first answer is lost) or retried after a
+        failure (which closed the native download, whose next read then says it has ended).
+        """
+        if self._received == self._expected or self._closed:
+            return
+        error = GridFSCorruptFileError(
+            f"the download of a file of bucket {self._bucket._name} ended after {self._received} of the "
+            f"{self._expected} bytes it reads: a batch of chunks was lost (a middleware that sends a get_more "
+            "again, or retries one, loses batches of a download); open a new download",
+            id=self.file.id,
+        )
+        self._failed(error)
+        raise error
+
+    def _failed(self, error: BaseException) -> None:
+        """Ends the download with ``error``, which later reads raise again (as a copy, without its traceback).
+
+        The download keeps no traceback of the read that failed, which holds its frames (and the
+        batches it had read): a copy of the error has its class, message and attributes (a server
+        error's code and labels, a corrupt file's ``.id`` and ``.n``) and none of them.
+        """
+        try:
+            template = copy.copy(error)
+        except Exception:  # noqa: BLE001 - an error that cannot be copied: one that names it
+            template = None
+        if template is not None and type(template) is type(error) and str(template) == str(error):
+            self._failure = lambda: copy.copy(template)
+        else:
+            what = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+            self._failure = lambda: _core.ShutdownError(
+                f"a read of this download failed ({what}): open a new download to read the file"
+            )
+        self._core = None
+        self._buffer.clear()
 
     async def _fill(self) -> bool:
         """Reads the next batch into the buffer; ``False`` once every chunk was read."""
+        if self._failure is not None:
+            raise self._failure()
         if self._file is None:
             await self._open()
             if self._buffer:
@@ -1262,15 +1344,17 @@ class GridFSDownload[I]:
                 raise _core.ShutdownError("the download was closed")
             try:
                 batch = task.result()
-            except BaseException:
-                self._core = None
+            except BaseException as error:
+                self._failed(error)
                 raise
             if batch is None:
                 self._core = None
+                self._check_received()
                 return bool(self._buffer)
             self._take(batch)
             if self._core is not None and self._core.exhausted:
                 self._core = None
+                self._check_received()
             self._read_ahead()
             if self._buffer:
                 return True

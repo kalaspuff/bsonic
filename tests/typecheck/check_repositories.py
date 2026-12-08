@@ -91,6 +91,8 @@ async def repositories(client: bsonic.Client, user_id: bsonic.ObjectId) -> None:
     assert_type(await users.update(user_id, User.name.set("A"), upsert=True), User)
     assert_type(await users.update(user_id, User.name.set("A"), returning=False), None)
     assert_type(await users.update(user, bsonic.raw_pipeline([{"$set": {"a": 1}}])), User)
+    assert_type(await user.update(User.visits.increment()), User)
+    assert_type(await user.update(User.visits.increment(), returning=False), None)
     assert_type(await users.delete(user), User | None)
     assert_type(await users.delete(user_id, condition=User.age == 1), User | None)
     assert_type(await users.delete(user, returning=False), bool)
@@ -152,6 +154,7 @@ async def queries(client: bsonic.Client) -> None:
     assert_type(page, Page[User])
     assert_type(page.items, list[User])
     assert_type(page.cursor, str | None)
+    assert_type(page.has_more, bool)
     async for each in query.pages():
         assert_type(each, Page[User])
     assert_type(query.pages(), AsyncGenerator[Page[User]])

@@ -9,6 +9,14 @@ flight, connections checked out). After a warm-up, each must stay within a bound
 at the first checkpoint after the warm-up; the script prints the samples and exits with 1 when one
 does not.
 
+Threads are the exception: the runtime's blocking pool (Tokio's, whose threads are named
+``bsonic-worker`` like its workers) grows with the work it was handed at once and keeps an idle
+thread for ten seconds, so the count may plateau above the baseline while operations run. A thread
+count that grows at every checkpoint of the second half fails, and once the operations end, the
+count must fall back within the bound of the fewest threads of any checkpoint (waiting up to 15
+seconds): a thread that leaked never ends. (The baseline itself may count pool threads, which would
+hide as many leaked ones.)
+
     # On the in-memory MongoDB (no change streams there):
     uv run python scripts/soak.py
     # On a replica set (change streams and transactions too):
@@ -89,6 +97,8 @@ class Sample:
     in_flight: int
     connections_in_use: int
     connections: int
+    #: How many threads have each name (``/proc``; empty where it does not exist).
+    thread_names: dict[str, int] = dataclass_field(default_factory=dict)
 
 
 def _rss_mib() -> float:
@@ -122,12 +132,39 @@ async def _sample(client: bsonic.Client, operations: int, started: float) -> Sam
         rss_mib=_rss_mib(),
         objects=len(gc.get_objects()),
         fds=_fds(),
-        threads=threading.active_count() + _native_threads(),
+        threads=_threads(),
         tasks=len(asyncio.all_tasks()),
         in_flight=metrics.in_flight,
         connections_in_use=sum(pool.in_use for pool in metrics.pools),
         connections=sum(pool.connections for pool in metrics.pools),
+        thread_names=_thread_names(),
     )
+
+
+def _threads() -> int:
+    return threading.active_count() + _native_threads()
+
+
+def _thread_names() -> dict[str, int]:
+    """How many threads have each name, from /proc where it exists."""
+    names: dict[str, int] = {}
+    with contextlib.suppress(OSError):
+        for task in os.listdir("/proc/self/task"):
+            with contextlib.suppress(OSError):
+                name = Path(f"/proc/self/task/{task}/comm").read_text().strip()
+                names[name] = names.get(name, 0) + 1
+    return dict(sorted(names.items()))
+
+
+async def _settled_threads(limit: int, timeout: float = 15.0) -> tuple[int, float]:
+    """The thread count once it is at most ``limit``, or after ``timeout``, and the seconds waited.
+
+    The idle threads of the runtime's blocking pool end ten seconds after their last work.
+    """
+    started = time.monotonic()
+    while (count := _threads()) > limit and time.monotonic() - started < timeout:  # noqa: ASYNC110 - threads end on their own
+        await asyncio.sleep(0.25)
+    return count, time.monotonic() - started
 
 
 def _native_threads() -> int:
@@ -309,7 +346,13 @@ class Bounds:
     tasks: int = 0
 
 
-def _check(samples: list[Sample], warmup: int, bounds: Bounds) -> list[str]:
+def _idle_threads(samples: list[Sample]) -> int:
+    """The fewest threads of any checkpoint: those that never end (the runtime's workers), and no more."""
+    return min(sample.threads for sample in samples)
+
+
+def _check(samples: list[Sample], warmup: int, bounds: Bounds, settled: int | None = None) -> list[str]:
+    """What moved beyond its bound; ``settled`` is the thread count once the operations ended (see the docstring)."""
     problems = []
     base = samples[warmup]
     for sample in samples[warmup + 1 :]:
@@ -322,8 +365,6 @@ def _check(samples: list[Sample], warmup: int, bounds: Bounds) -> list[str]:
         grown = (sample.fds - sample.connections) - (base.fds - base.connections)
         if grown > bounds.fds:
             problems.append(f"{at}: {grown} more open file descriptors (besides the pool's connections)")
-        if sample.threads - base.threads > bounds.threads:
-            problems.append(f"{at}: {sample.threads - base.threads} more threads")
         if sample.tasks - base.tasks > bounds.tasks:
             problems.append(f"{at}: {sample.tasks - base.tasks} more asyncio tasks")
     problems.extend(
@@ -336,6 +377,17 @@ def _check(samples: list[Sample], warmup: int, bounds: Bounds) -> list[str]:
     half = samples[(warmup + len(samples)) // 2 :]
     if len(half) >= 3 and all(later.objects - earlier.objects > 100 for earlier, later in itertools.pairwise(half)):
         problems.append("Python objects grew at every checkpoint of the second half: " + str([s.objects for s in half]))
+    if len(half) >= 3 and all(later.threads > earlier.threads for earlier, later in itertools.pairwise(half)):
+        problems.append(
+            f"threads grew at every checkpoint of the second half: {[s.threads for s in half]} "
+            f"({samples[-1].thread_names or 'names unknown'})"
+        )
+    idle = _idle_threads(samples)
+    if settled is not None and settled - idle > bounds.threads:
+        problems.append(
+            f"{settled - idle} more threads than the fewest of any checkpoint ({idle}) once the operations ended and "
+            f"the runtime's idle threads had time to end ({_thread_names() or 'names unknown'})"
+        )
     return problems
 
 
@@ -391,6 +443,7 @@ async def run(arguments: argparse.Namespace) -> int:
             for known in workload.ids:
                 with contextlib.suppress(bsonic.BsonicError):
                     await client.model(Order).delete(known)
+            settled, waited = await _settled_threads(_idle_threads(samples) + Bounds().threads)
         finally:  # the data goes, whatever ended the run
             if uri:
                 with contextlib.suppress(bsonic.BsonicError):
@@ -400,7 +453,8 @@ async def run(arguments: argparse.Namespace) -> int:
     if workload.errors:
         print("errors (expected under contention):", workload.errors)
     unexpected = {name: count for name, count in workload.errors.items() if not name.endswith("ConflictError")}
-    problems = _check(samples, min(arguments.warmup, len(samples) - 2), Bounds())
+    print(f"threads once the operations ended: {settled} (after {waited:.1f} s; {samples[-1].thread_names} at the end)")
+    problems = _check(samples, min(arguments.warmup, len(samples) - 2), Bounds(), settled)
     if unexpected:
         problems.append(f"operations failed: {unexpected}")
     for problem in problems:

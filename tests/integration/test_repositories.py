@@ -369,6 +369,16 @@ async def test_update_by_id_returns_the_stored_document(models: bsonic.Client) -
         await users.update(ObjectId(), User.name.set("Nobody"), returning=False)
 
 
+async def test_an_instance_updates_without_reading_back_with_returning_false(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    assert await ada.update(User.visits.increment(), returning=False) is None
+    assert ada.visits == 0  # left as it was: nothing was read back
+    assert (await stored(models, User, ada.id))["visits"] == 1
+    assert await ada.refresh() is ada
+    assert ada.visits == 1
+
+
 async def test_update_explains_what_did_not_hold(models: bsonic.Client) -> None:
     users = models.model(User)
     ada = await users.create(User(email="ada@example.com", name="Ada", visits=9))
@@ -943,8 +953,10 @@ async def test_pages_of_the_default_order_and_the_last_page(models: bsonic.Clien
     page = await users.find().page_size(5).page()
     assert [user.id for user in page] == sorted(user.id for user in made)
     assert page.cursor is None
+    assert not page.has_more
     first = await users.find().page_size(2).page()
     assert first.cursor is not None
+    assert first.has_more
     rest = await users.find().page_size(10).after(first.cursor).page()
     assert [user.id for user in rest] == sorted(user.id for user in made)[2:]
 

@@ -1,0 +1,119 @@
+bsonic 0.2.0, pymongo 4.20.2, pydantic 2.14.4, mongoengine 0.29.3, beanie 2.2.0
+Python 3.15.0 on Linux aarch64; MongoDB 9.0.8
+2 CPUs available to the process
+load average 1.16: the machine is busy, so the numbers will be noisy and too high
+get one by id            bsonic models               80.1 µs CPU     140.4 µs per call
+get one by id            bsonic + pydantic           80.5 µs CPU     141.3 µs per call
+get one by id            bsonic + pydantic, validated      84.7 µs CPU     144.9 µs per call
+get one by id            MongoEngine                184.0 µs CPU     233.2 µs per call
+get one by id            Beanie                     226.4 µs CPU     280.1 µs per call
+get one by id            Beanie, set()              225.1 µs CPU     278.6 µs per call
+get one by id            PyMongo dicts              139.5 µs CPU     187.5 µs per call
+find one by email        bsonic models               87.3 µs CPU     152.9 µs per call
+find one by email        bsonic + pydantic           88.3 µs CPU     153.9 µs per call
+find one by email        bsonic + pydantic, validated      92.9 µs CPU     158.2 µs per call
+find one by email        MongoEngine                174.2 µs CPU     229.0 µs per call
+find one by email        Beanie                     177.3 µs CPU     237.8 µs per call
+find one by email        Beanie, set()              177.1 µs CPU     237.3 µs per call
+find one by email        PyMongo dicts              139.1 µs CPU     192.2 µs per call
+find 100                 bsonic models              262.8 µs CPU     344.2 µs per call
+find 100                 bsonic + pydantic          293.8 µs CPU     375.9 µs per call
+find 100                 bsonic + pydantic, validated     424.9 µs CPU     507.5 µs per call
+find 100                 MongoEngine                 2.86 ms CPU      2.93 ms per call
+find 100                 Beanie                      1.03 ms CPU      1.12 ms per call
+find 100                 Beanie, set()               1.03 ms CPU      1.12 ms per call
+find 100                 PyMongo dicts              338.8 µs CPU     407.9 µs per call
+find 10,000              bsonic models              20.43 ms CPU     22.37 ms per call
+find 10,000              bsonic + pydantic          29.14 ms CPU     31.09 ms per call
+find 10,000              bsonic + pydantic, validated     47.36 ms CPU     49.35 ms per call
+find 10,000              MongoEngine               283.39 ms CPU    285.29 ms per call
+find 10,000              Beanie                    119.13 ms CPU    122.84 ms per call
+find 10,000              Beanie, set()             119.49 ms CPU    123.14 ms per call
+find 10,000              PyMongo dicts              26.83 ms CPU     28.71 ms per call
+find 100,000             bsonic models             234.53 ms CPU    253.18 ms per call
+find 100,000             bsonic + pydantic         353.61 ms CPU    372.42 ms per call
+find 100,000             bsonic + pydantic, validated    609.89 ms CPU    629.02 ms per call
+find 100,000             MongoEngine              3310.30 ms CPU   3328.89 ms per call
+find 100,000             Beanie                   1628.54 ms CPU   1664.70 ms per call
+find 100,000             Beanie, set()            1637.60 ms CPU   1673.51 ms per call
+find 100,000             PyMongo dicts             337.20 ms CPU    355.65 ms per call
+insert one               bsonic models               83.0 µs CPU     151.8 µs per call
+insert one               bsonic + pydantic           87.6 µs CPU     156.8 µs per call
+insert one               bsonic + pydantic, validated      87.9 µs CPU     157.0 µs per call
+insert one               MongoEngine                156.8 µs CPU     214.9 µs per call
+insert one               Beanie                     232.1 µs CPU     286.5 µs per call
+insert one               Beanie, set()              231.2 µs CPU     285.8 µs per call
+insert one               PyMongo dicts              127.5 µs CPU     181.8 µs per call
+insert 1,000 in one call bsonic models               6.83 ms CPU      8.60 ms per call
+insert 1,000 in one call bsonic + pydantic           8.42 ms CPU     10.12 ms per call
+insert 1,000 in one call bsonic + pydantic, validated      8.43 ms CPU     10.13 ms per call
+insert 1,000 in one call MongoEngine                36.46 ms CPU     38.10 ms per call
+insert 1,000 in one call Beanie                     26.69 ms CPU     28.29 ms per call
+insert 1,000 in one call Beanie, set()              26.55 ms CPU     28.14 ms per call
+insert 1,000 in one call PyMongo dicts               3.82 ms CPU      5.49 ms per call
+change a field, save     bsonic models               96.7 µs CPU     168.9 µs per call
+change a field, save     bsonic + pydantic          101.8 µs CPU     174.8 µs per call
+change a field, save     bsonic + pydantic, validated     105.8 µs CPU     179.6 µs per call
+change a field, save     MongoEngine                147.3 µs CPU     209.8 µs per call
+change a field, save     Beanie                     313.5 µs CPU     369.6 µs per call
+change a field, save     Beanie, set()              254.0 µs CPU     310.6 µs per call
+change a field, save     PyMongo dicts              124.8 µs CPU     183.9 µs per call
+count with a filter      bsonic models              264.4 µs CPU     16.70 ms per call
+count with a filter      bsonic + pydantic          267.1 µs CPU     16.65 ms per call
+count with a filter      bsonic + pydantic, validated     259.7 µs CPU     16.70 ms per call
+count with a filter      MongoEngine                315.6 µs CPU     14.90 ms per call
+count with a filter      Beanie                     402.9 µs CPU     14.97 ms per call
+count with a filter      Beanie, set()              396.9 µs CPU     14.96 ms per call
+count with a filter      PyMongo dicts              336.0 µs CPU     14.86 ms per call
+delete one by id         bsonic models               78.2 µs CPU     145.4 µs per call
+delete one by id         bsonic + pydantic           77.9 µs CPU     144.7 µs per call
+delete one by id         bsonic + pydantic, validated      77.4 µs CPU     143.6 µs per call
+delete one by id         MongoEngine                 94.6 µs CPU     150.2 µs per call
+delete one by id         Beanie                     139.5 µs CPU     194.1 µs per call
+delete one by id         Beanie, set()              138.8 µs CPU     193.5 µs per call
+delete one by id         PyMongo dicts              121.6 µs CPU     176.6 µs per call
+
+Client CPU per call:
+
+| | bsonic models | bsonic + pydantic | MongoEngine | Beanie | PyMongo dicts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 80 µs | 80 µs | 184 µs | 226 µs | 140 µs |
+| find one by email | 87 µs | 88 µs | 174 µs | 177 µs | 139 µs |
+| find 100 | 263 µs | 294 µs | 2.9 ms | 1.0 ms | 339 µs |
+| find 10,000 | 20.4 ms | 29.1 ms | 283 ms | 119 ms | 26.8 ms |
+| find 100,000 | 235 ms | 354 ms | 3,310 ms | 1,629 ms | 337 ms |
+| insert one | 83 µs | 88 µs | 157 µs | 232 µs | 127 µs |
+| insert 1,000 in one call | 6.8 ms | 8.4 ms | 36.5 ms | 26.7 ms | 3.8 ms |
+| change a field, save | 97 µs | 102 µs | 147 µs | 313 µs | 125 µs |
+| count with a filter | 264 µs | 267 µs | 316 µs | 403 µs | 336 µs |
+| delete one by id | 78 µs | 78 µs | 95 µs | 139 µs | 122 µs |
+
+Every variant, CPU per call:
+
+| | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | MongoEngine | Beanie | PyMongo dicts | Beanie, set() |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 80 µs | 80 µs | 85 µs | 184 µs | 226 µs | 140 µs | 225 µs |
+| find one by email | 87 µs | 88 µs | 93 µs | 174 µs | 177 µs | 139 µs | 177 µs |
+| find 100 | 263 µs | 294 µs | 425 µs | 2.9 ms | 1.0 ms | 339 µs | 1.0 ms |
+| find 10,000 | 20.4 ms | 29.1 ms | 47.4 ms | 283 ms | 119 ms | 26.8 ms | 119 ms |
+| find 100,000 | 235 ms | 354 ms | 610 ms | 3,310 ms | 1,629 ms | 337 ms | 1,638 ms |
+| insert one | 83 µs | 88 µs | 88 µs | 157 µs | 232 µs | 127 µs | 231 µs |
+| insert 1,000 in one call | 6.8 ms | 8.4 ms | 8.4 ms | 36.5 ms | 26.7 ms | 3.8 ms | 26.6 ms |
+| change a field, save | 97 µs | 102 µs | 106 µs | 147 µs | 313 µs | 125 µs | 254 µs |
+| count with a filter | 264 µs | 267 µs | 260 µs | 316 µs | 403 µs | 336 µs | 397 µs |
+| delete one by id | 78 µs | 78 µs | 77 µs | 95 µs | 139 µs | 122 µs | 139 µs |
+
+Every variant, time per call (round trips included):
+
+| | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | MongoEngine | Beanie | PyMongo dicts | Beanie, set() |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 140 µs | 141 µs | 145 µs | 233 µs | 280 µs | 188 µs | 279 µs |
+| find one by email | 153 µs | 154 µs | 158 µs | 229 µs | 238 µs | 192 µs | 237 µs |
+| find 100 | 344 µs | 376 µs | 508 µs | 2.9 ms | 1.1 ms | 408 µs | 1.1 ms |
+| find 10,000 | 22.4 ms | 31.1 ms | 49.4 ms | 285 ms | 123 ms | 28.7 ms | 123 ms |
+| find 100,000 | 253 ms | 372 ms | 629 ms | 3,329 ms | 1,665 ms | 356 ms | 1,674 ms |
+| insert one | 152 µs | 157 µs | 157 µs | 215 µs | 286 µs | 182 µs | 286 µs |
+| insert 1,000 in one call | 8.6 ms | 10.1 ms | 10.1 ms | 38.1 ms | 28.3 ms | 5.5 ms | 28.1 ms |
+| change a field, save | 169 µs | 175 µs | 180 µs | 210 µs | 370 µs | 184 µs | 311 µs |
+| count with a filter | 16.7 ms | 16.7 ms | 16.7 ms | 14.9 ms | 15.0 ms | 14.9 ms | 15.0 ms |
+| delete one by id | 145 µs | 145 µs | 144 µs | 150 µs | 194 µs | 177 µs | 193 µs |

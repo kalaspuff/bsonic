@@ -334,7 +334,8 @@ async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
   (`ValueError`). They take top-level fields: for part of an embedded document, read the field
   that holds it, or project into a smaller class. A later call replaces an earlier one.
 - A field that was not read raises `bsonic.FieldNotLoadedError`, an `AttributeError` that names
-  it. `save()` writes only the changes to the fields it read (and to fields you assign); the
+  it. A field that was read and that the document lacks (a `None` that `store_none=False` left
+  out, a document written before the field existed) reads as its default, as in a whole read. `save()` writes only the changes to the fields it read (and to fields you assign); the
   others stay as stored. `put()`, `create()` and `copy()` refuse a partial instance, in batches
   and transactions too, since they would store the document without the fields not read;
   `refresh()` and `update()` make it whole. Model validators that read a field not read do not
@@ -458,7 +459,7 @@ page before, so documents written meanwhile are neither skipped nor repeated.
 recent = users.find(User.age >= 18).sort(User.created_at.desc()).page_size(50)
 page = await recent.page()
 page.items  # up to 50 users (a Page iterates them too)
-page.cursor  # opaque text for the next page; None on the last page
+page.cursor  # opaque text for the next page; None on the last page (page.has_more: False)
 next_page = await recent.after(page.cursor).page()
 ```
 
@@ -966,7 +967,9 @@ transaction) until the session ends, and through the client's repository of its 
 
 Methods marked `@bsonic.before_save`, `after_save`, `before_update`, `after_update`,
 `before_delete` and `after_delete` (sync or async) run around the writes of instances: a `before_*`
-hook that raises aborts the write, an `after_*` one raises after it. Writes by filter and by id run
+hook that raises aborts the write (no hook after it runs), and an `after_*` one raises after it: the
+write is applied, the `after_*` hooks after it still run (the client's too), and the first error is
+raised with a note that says so. Writes by filter and by id run
 no instance hooks, and [`without_hooks()`](#writes-without-hooks) skips them in writes of instances. `@bsonic.after_load` methods (sync) run on every instance built or refilled from
 a stored document: those that reads and queries return, an instance that `refresh()` or `update()`
 refilled, and the documents that deletes and writes by filter return. [Hooks of the
@@ -1077,7 +1080,8 @@ They run where the model's own hooks run, after them: around the writes of insta
 `put`, `save`, `update`, `delete`, the `batch_*` methods, [batch writers](#batches) and
 [transactions](transactions-and-sessions.md)), and on every instance a read builds or refills
 (`after_load`). Writes by id or filter run none. A `before_*` hook that raises aborts the write
-(in a batch or a transaction, before anything is sent), and an `after_*` one raises after it. Hooks
+(in a batch or a transaction, before anything is sent), and an `after_*` one raises after the
+other `after_*` hooks ran, the model's and the client's. Hooks
 of one point run in the order they were registered. Every repository of the client runs them,
 `client.model()`, `session.model()`, the repositories `with_options()` makes, and models' own
 methods under `bsonic.use(client)`, and no other client does. Given the hook as its third argument,

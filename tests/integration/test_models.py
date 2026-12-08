@@ -657,6 +657,37 @@ async def test_a_default_that_takes_the_earlier_values_is_read_from_documents_th
     assert (await repository.get_or_raise(made.id)).ends_at == datetime(2026, 4, 1, tzinfo=UTC)
 
 
+async def test_a_partial_read_of_a_field_the_document_lacks_gives_its_default(models: bsonic.Client) -> None:
+    repository = models.model(Plan)
+    made = await repository.create(Plan(starts_at=datetime(2026, 1, 1, tzinfo=UTC), months=2))
+    await models.collection("plans").update_one({"_id": made.id}, {"$unset": {"months": "", "ends_at": ""}})
+    (read,) = await repository.find().only(Plan.months).all()
+    assert read.months == 1
+    with pytest.raises(bsonic.FieldNotLoadedError):
+        _ = read.ends_at
+    # A default that reads earlier fields gets those the read has; one it lacks leaves the field unread.
+    (read,) = await repository.find().only(Plan.starts_at, Plan.months, Plan.ends_at).all()
+    assert read.ends_at == datetime(2026, 1, 31, tzinfo=UTC)
+    (read,) = await repository.find().only(Plan.months, Plan.ends_at).all()
+    assert read.months == 1
+    with pytest.raises(bsonic.FieldNotLoadedError):
+        _ = read.ends_at
+    # The defaults count as read: writes of the partial instance leave them out, as after a whole read.
+    collection = models.collection("plans")
+    await repository.save(read)
+    stored = await collection.find_one({"_id": made.id})
+    assert stored is not None
+    assert "months" not in stored
+    await repository.update(read, Plan.starts_at.set(datetime(2026, 2, 1, tzinfo=UTC)))
+    assert read.months == 1
+    (read,) = await repository.find().only(Plan.months).all()
+    read.months = 4
+    await repository.save(read)
+    stored = await collection.find_one({"_id": made.id})
+    assert stored is not None
+    assert stored["months"] == 4
+
+
 async def test_an_upsert_whose_default_reads_a_field_it_does_not_know_says_so(models: bsonic.Client) -> None:
     repository = models.model(Plan)
     start = datetime(2026, 1, 1, tzinfo=UTC)

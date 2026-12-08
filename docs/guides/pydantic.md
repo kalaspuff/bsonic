@@ -85,10 +85,14 @@ them on the server too: `increment()` of a field with `le=10` refuses to go past
 Automatic fields default to `None`. Every write replaces `version` and `updated_at`, whatever the
 instance holds, but only `create()` (and `save()` of an instance not yet written) sets
 `created_at`: `put()` keeps the instance's value (it sets one only when the instance has none), and
-`save()` writes a changed one. A request body validated into the model can therefore set
-`created_at`: validate request bodies into a model of their own that has only the fields clients
-choose (`CustomerIn` in [the example](../../examples/pydantic_models.py)), and build or change the
-stored model from its values.
+`save()` writes a changed one. They are not input: `model_validate()`, `model_validate_json()`,
+the constructor and a model nested in another refuse a value for one, by its name or its alias,
+with a pydantic `ValidationError` (`None` is taken), so a request body validated into the model
+cannot set `created_at` or `version`. Code sets them by assignment (an import or a migration:
+`customer.created_at = imported` before its `put()`), and `from_document()` reads a document as
+stored. Still, take request bodies in a model of their own that has only the fields clients choose
+(`CustomerIn` in [the example](../../examples/pydantic_models.py)), and build or change the stored
+model from its values.
 
 Every model has the field `id`: a new `bsonic.ObjectId` for each instance. A model redeclares it
 for another type; pyright wants `= Field()` on a field without a default that overrides one with
@@ -157,7 +161,8 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
 - **Types with a codec of their own** (`__bsonic_codec__` on the class, or
   `bsonic.register_codec(cls, codec)`: [codecs of types](modeling.md#codecs-of-types)) are stored
   by it in every field that holds them, at any depth, without `bsonic.UseCodec(...)`, and before
-  pydantic's JSON form: a field's own `UseCodec` still wins. Pydantic validates the values as
+  pydantic's JSON form: a field's own `UseCodec` still wins. A parameterized generic class
+  (`Box[int]`) takes the codec of its class (`Box`). Pydantic validates the values as
   their type says, so a class pydantic does not know needs `arbitrary_types_allowed=True` in the
   model's configuration (or a `__get_pydantic_core_schema__` of its own).
 - **A trap: a class of your own with a JSON form of its own and no codec** (a timestamp class
@@ -385,8 +390,8 @@ Pickling leaves the repository out: an unpickled instance is unbound. In JSON (a
 ## Performance
 
 Reading 100,000 documents of the benchmark's model (10 fields and an embedded document) costs the
-client 367 ms of CPU for an exact model, and 468 ms when pydantic validates them
-(`validate_reads=True`), against 1,014 ms for PyMongo's dicts validated with `model_validate()`
-and 240 ms for a native `bsonic.Model`. Writes cost about a fifth more than native models': 7.5 ms
-to build and insert 1,000 instances in one call, against 6.3 ms for native models and 7.4 ms for
+client 362 ms of CPU for an exact model, and 616 ms when pydantic validates them
+(`validate_reads=True`), against 1,005 ms for PyMongo's dicts validated with `model_validate()`
+and 239 ms for a native `bsonic.Model`. Writes cost about a quarter more than native models': 8.3 ms
+to build and insert 1,000 instances in one call, against 6.6 ms for native models and 7.5 ms for
 PyMongo with `model_dump()`. [Performance](performance.md) has every measurement and how to take it again.

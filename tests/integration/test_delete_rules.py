@@ -10,7 +10,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, Ref, field
-from bsonic._delete_rules import MAX_DEPTH
+from bsonic._delete_rules import MAX_DEPTH, Applying
 from tests.integration.conftest import FailPoints
 
 
@@ -252,6 +252,20 @@ async def in_a_session_transaction(client: bsonic.Client, author: Author) -> Any
     return await client.run_transaction(work)
 
 
+async def in_a_session_transaction_by_filter(client: bsonic.Client, author: Author) -> Any:
+    async def work(session: bsonic.Session) -> Any:
+        return await session.model(Author).delete_many(Author.name == author.name)
+
+    return await client.run_transaction(work)
+
+
+async def in_a_session_transaction_find_one_and_delete(client: bsonic.Client, author: Author) -> Any:
+    async def work(session: bsonic.Session) -> Any:
+        return await session.model(Author).find_one_and_delete(Author.name == author.name)
+
+    return await client.run_transaction(work)
+
+
 DELETES: list[Delete] = [
     by_instance,
     by_id,
@@ -264,6 +278,8 @@ DELETES: list[Delete] = [
     in_a_transaction_by_id,
     in_a_transaction_by_filter,
     in_a_session_transaction,
+    in_a_session_transaction_by_filter,
+    in_a_session_transaction_find_one_and_delete,
 ]
 
 
@@ -361,6 +377,29 @@ async def test_atomic_false_applies_the_rules_without_a_transaction(ready: bsoni
     await shelved.applied()
 
 
+async def test_atomic_false_applies_only_the_rules_of_the_documents_it_deleted(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authors = ready.model(Author)
+    ada = await authors.create(Author(name="x"))
+    bob = await authors.create(Author(name="x"))
+    ada_book = await ready.model(Book).create(Book(author=Ref(ada)))
+    bob_book = await ready.model(Book).create(Book(author=Ref(bob)))
+    check_denies = Applying.check_denies
+
+    async def renaming_bob(self: Applying) -> None:  # another writer, between the read of the ids and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await authors.update(bob.id, Author.name.set("y"))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", renaming_bob)
+    assert await authors.delete_many(Author.name == "x", atomic=False) == 1
+    assert await authors.get(ada.id) is None
+    assert await ready.model(Book).get(ada_book.id) is None
+    assert await authors.get(bob.id) is not None  # kept, and so is his book
+    assert await ready.model(Book).get(bob_book.id) is not None
+
+
 async def test_a_standalone_server_refuses_rules_that_need_a_transaction(ready: bsonic.Client, topology: str) -> None:
     if topology != "standalone":
         pytest.skip("only a standalone server refuses transactions")
@@ -387,6 +426,80 @@ async def test_an_aborted_session_transaction_takes_the_rules_back_with_it(libra
     await shelved.untouched()
 
 
+type SessionDelete = Callable[[bsonic.Session, Author], Awaitable[Any]]
+
+
+async def session_by_instance(session: bsonic.Session, author: Author) -> Any:
+    return await session.model(Author).delete(author)
+
+
+async def session_by_id_not_returning(session: bsonic.Session, author: Author) -> Any:
+    return await session.model(Author).delete(author.id, returning=False)
+
+
+async def session_by_filter(session: bsonic.Session, author: Author) -> Any:
+    return await session.model(Author).delete_many(Author.name == author.name)
+
+
+async def session_by_find_one_and_delete(session: bsonic.Session, author: Author) -> Any:
+    return await session.model(Author).find_one_and_delete(Author.name == author.name)
+
+
+SESSION_DELETES: list[SessionDelete] = [
+    session_by_instance,
+    session_by_id_not_returning,
+    session_by_filter,
+    session_by_find_one_and_delete,
+]
+
+
+@pytest.mark.parametrize("delete", SESSION_DELETES, ids=[delete.__name__ for delete in SESSION_DELETES])
+async def test_a_deny_caught_in_a_session_transaction_sends_nothing_and_its_commit_deletes_nothing(
+    library: bsonic.Client, delete: SessionDelete
+) -> None:
+    shelved = await Shelved(library).make()
+    await library.model(Prize).create(Prize(author=Ref(shelved.author)))
+    await library.model(Loan).create(Loan(book=Ref(shelved.second)))  # and one reached through the cascade
+
+    async def work(session: bsonic.Session) -> None:
+        with bsonic.collect() as seen, pytest.raises(bsonic.ReferencedError, match="so nothing was deleted"):
+            await delete(session, shelved.author)
+        writes = {"delete", "update", "findAndModify"}
+        assert [record.command for record in seen.records if record.command in writes] == []
+        # The application catches it and goes on: what it commits holds none of the delete.
+        await session.model(Author).update(shelved.other.id, Author.name.set("Bea"))
+
+    await library.run_transaction(work)
+    await shelved.untouched()
+    assert (await library.model(Author).get_or_raise(shelved.other.id)).name == "Bea"
+
+
+async def test_a_session_transaction_that_removed_the_denied_reference_before_may_delete(
+    library: bsonic.Client,
+) -> None:
+    shelved = await Shelved(library).make()
+    prize = await library.model(Prize).create(Prize(author=Ref(shelved.author)))
+
+    async def work(session: bsonic.Session) -> None:
+        await session.model(Prize).delete(prize)  # its reads see the transaction's writes
+        assert await session.model(Author).delete(shelved.author) is not None
+
+    await library.run_transaction(work)
+    await shelved.applied()
+
+
+async def test_a_delete_in_a_session_transaction_of_a_document_gone_is_no_refusal(library: bsonic.Client) -> None:
+    shelved = await Shelved(library).make()
+    await library.model(Prize).create(Prize(author=Ref(shelved.author)))
+    assert await shelved.author.delete(rules=False) is not None  # the prize's reference dangles
+
+    async def work(session: bsonic.Session) -> None:
+        assert await session.model(Author).delete(shelved.author.id) is None
+        assert await session.model(Author).delete(shelved.author.id, returning=False) is False
+
+    await library.run_transaction(work)
+
+
 async def test_a_cascade_follows_its_rules_down_to_the_depth_limit(library: bsonic.Client) -> None:
     nodes = library.model(Node)
 
@@ -403,6 +516,13 @@ async def test_a_cascade_follows_its_rules_down_to_the_depth_limit(library: bson
     deeper = await chain(MAX_DEPTH + 1)
     with pytest.raises(bsonic.ReferencedError, match=rf"goes deeper than {MAX_DEPTH} levels, .* nothing was deleted"):
         await deeper[0].delete()
+    assert await nodes.find(Node.id.is_in([node.id for node in deeper])).count() == MAX_DEPTH + 2
+
+    async def work(session: bsonic.Session) -> None:
+        with pytest.raises(bsonic.ReferencedError, match=r"nothing was deleted"):
+            await session.model(Node).delete(deeper[0].id)
+
+    await library.run_transaction(work)  # caught, and committed: nothing of it was sent
     assert await nodes.find(Node.id.is_in([node.id for node in deeper])).count() == MAX_DEPTH + 2
     await deeper[-1].delete()  # from below, it is in reach
     await deeper[0].delete()

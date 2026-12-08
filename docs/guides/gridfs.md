@@ -127,7 +127,11 @@ image = await avatars.read(file_id)                    # the whole file, in memo
 
 A download reads the files document, then the chunks about 8 MiB at a time, and checks each against
 the files document: a chunk that is missing, or not the size the file's length and chunk size give
-it, raises `GridFSCorruptFileError` (with the file's `.id` and the chunk's `.n`). Outside a
+it, raises `GridFSCorruptFileError` (with the file's `.id` and the chunk's `.n`), and so does a
+download that ends with fewer bytes than it reads (a middleware that sends a `get_more` again, or
+retries one, loses batches of chunks). A download whose read failed raises that error again at every
+later read (a copy: its class, message and code), rather than end as if the file had: open a new one
+to read the file again. Outside a
 session, it reads the next batch while the caller handles one. One task reads a download at a time:
 a read that another task starts while one is in progress raises `RuntimeError`, as an async
 generator's does, rather than share out the chunks; give each task a download of its own. A
@@ -233,6 +237,10 @@ acknowledged: no download ever finds a file whose chunks are not all there.
   cancellation came runs to its end first, so nothing it stored is missed; the deletion runs in a
   task of its own, which a second cancellation leaves running. If the deletion fails, the error
   the upload raises says so in a note.
+* A `close()` of an upload of `open_upload()` that is cancelled outside an `async with` block
+  leaves what it wrote: `close()` again finishes the upload and returns the file, also when the
+  cancelled close had written the files document already (the file is read back, not written
+  twice), and `abort()` deletes it.
 * An upload whose write fails (a network error, a timeout, a write the server refused) raises that
   error and leaves the chunks it wrote, as the GridFS specification asks: the failure that stopped
   it would likely stop a cleanup too. Without a files document no download finds them;

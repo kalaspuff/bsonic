@@ -1354,6 +1354,96 @@ def test_a_mapping_that_is_not_a_dict_is_checked_too() -> None:
     assert Plain.model_validate(MappingProxyType({"email": "a"})).email == "a"
 
 
+# ---- the fields bsonic sets are not input ------------------------------------------------------------
+
+
+class Stamped(bsonic.PydanticModel, collection="stamped_inputs", validate_reads=True):
+    name: str
+    created: Annotated[datetime | None, bsonic.CreatedAt()] = Field(default=None, alias="createdAt")
+    updated: Annotated[datetime | None, bsonic.UpdatedAt()] = None
+    version: Annotated[str | None, bsonic.Version()] = None
+
+    @pydantic.model_validator(mode="after")
+    def named(self) -> Stamped:  # a model validator: writes revalidate the instance's values
+        if not self.name:
+            raise ValueError("a name")
+        return self
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("createdAt", "2024-01-01T00:00:00Z"),
+        ("created", "2024-01-01T00:00:00Z"),  # its name too, whichever the model takes
+        ("updated", "2024-01-01T00:00:00Z"),
+        ("version", "v1"),
+    ],
+)
+def test_the_fields_bsonic_sets_are_refused_as_input(key: str, value: str) -> None:
+    # A request body validated into the model cannot set what bsonic sets on writes.
+    message = rf"`{key}` is not input: bsonic sets Stamped\.\w+ when it writes the document"
+    with pytest.raises(pydantic.ValidationError, match=message):
+        Stamped.model_validate({"name": "a", key: value})
+    with pytest.raises(pydantic.ValidationError, match=message):
+        Stamped.model_validate_json(json.dumps({"name": "a", key: value}))
+    with pytest.raises(pydantic.ValidationError, match=message):
+        Stamped(name="a", **{key: value})  # pyright: ignore[reportArgumentType]
+
+    class Body(BaseModel):
+        item: Stamped
+
+    with pytest.raises(pydantic.ValidationError, match=message):
+        Body.model_validate({"item": {"name": "a", key: value}})
+
+
+def test_none_is_taken_and_code_assigns_the_fields_bsonic_sets() -> None:
+    assert Stamped.model_validate({"name": "a", "createdAt": None, "version": None}).created is None
+    at = datetime(2024, 1, 1, tzinfo=UTC)
+    stamped = Stamped(name="a")
+    stamped.created = at  # an import or a migration, in code (assignments are validated)
+    stamped.version = "v1"
+    assert (stamped.created, stamped.version) == (at, "v1")
+
+
+def test_a_nested_model_under_a_field_of_one_of_its_names_is_checked_too() -> None:
+    class Body(BaseModel):
+        name: Stamped  # the name of one of Stamped's own fields
+
+    with pytest.raises(pydantic.ValidationError, match=r"`created` is not input"):
+        Body.model_validate({"name": {"name": "a", "created": "2024-01-01T00:00:00Z"}})
+    with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
+        Body.model_validate({"name": {"name": "a", "_id": str(ObjectId())}})
+
+
+async def test_assigning_an_undeclared_attribute_of_a_written_instance_works() -> None:
+    class Noted(bsonic.PydanticModel, collection="noted_inputs"):
+        model_config = pydantic.ConfigDict(extra="allow")
+        name: str
+        created: Annotated[datetime | None, bsonic.CreatedAt()] = None
+
+    async with memory_client() as client:
+        noted = await Noted.create(client, name="a")
+        assert noted.created is not None
+        noted.note = "x"  # pydantic validates the instance's whole state, created included
+        assert noted.note == "x"  # pyrefly: ignore[missing-attribute]
+        noted.name = "b"
+        assert noted.name == "b"
+
+
+async def test_reads_refills_and_revalidation_take_the_fields_bsonic_set() -> None:
+    async with memory_client() as client:
+        stamped = await Stamped.create(client, name="a")
+        assert stamped.created is not None
+        read = await Stamped.get(client, stamped.id)  # validated as read (validate_reads=True)
+        assert read is not None
+        assert read.created == stamped.created
+        await read.update(bsonic.attr(Stamped.name).set("b"))  # refilled from the returned document
+        await read.refresh()
+        read.name = "c"
+        await read.save()
+        assert (await Stamped.get(client, stamped.id)).name == "c"  # pyright: ignore[reportOptionalMemberAccess]
+
+
 def test_a_subclass_cannot_name_a_collection_and_an_abstract_base_gives_two_collections_one_shape() -> None:
     class Account(bsonic.PydanticModel, collection="accounts_shape"):
         name: str

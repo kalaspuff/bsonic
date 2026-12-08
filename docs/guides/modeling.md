@@ -719,7 +719,10 @@ await client.model(Author).batch_delete([carl], rules=False)  # its books keep a
 
 **In one transaction.** The delete and its rules run in one transaction (the session's, when the
 delete runs in one): a `"deny"` that holds, or any step that fails, aborts it, and nothing is
-deleted. Cascades go level by level, and delete each document once, so a cycle of references ends;
+deleted. In a transaction of the application's (`client.run_transaction()`,
+`session.start_transaction()`), which the application may go on with and commit after catching the
+error, a delete checks its `"deny"` rules and its depth before it sends anything, with reads in the
+transaction (which see its earlier writes): a refusal leaves the transaction as it was. Cascades go level by level, and delete each document once, so a cycle of references ends;
 a cascade deeper than 32 levels is refused (`ReferencedError`) rather than followed. `"deny"` is
 checked once the rest was written, in the transaction: a transaction of `client.transaction()` that
 deletes an author and the contract that refers to it commits, and one that leaves a reference
@@ -734,7 +737,8 @@ OpenTelemetry as the delete's.
 **On a standalone server**, which has no transactions, a delete that rules apply to raises
 `UnsupportedTopologyError` before anything runs. `atomic=False` applies them without a
 transaction: the `"deny"` rules are checked first, then the document is deleted, then the other
-rules are written, and a failure part way leaves what was written. Development servers are best run
+rules are written, and a failure part way leaves what was written: the error that follows the
+delete has a note saying what was deleted and that its rules were not all applied. Development servers are best run
 as a single-node replica set ([Deployment](deployment.md)), where deletes behave as in production.
 
 **The rules come from the models that exist.** The rule of `Book.author` is known once the class
@@ -742,8 +746,9 @@ as a single-node replica set ([Deployment](deployment.md)), where deletes behave
 importing the module of `Book` would not apply it. Import the modules of the models as the
 application, a worker or a script starts, with `bsonic.import_models("myapp.models")` (a package
 with every module under it; it returns the models), as [Deployment](deployment.md#models-and-their-modules)
-shows. A model that declares a rule and names a class that is not defined makes deletes raise
-`TypeError` until it is, rather than skip its rule.
+shows. A model that declares a rule and whose fields cannot be resolved (it names a class that is
+not defined, or a type without a codec) makes deletes raise `TypeError` until they can, rather than
+skip its rule.
 
 **What may declare one.** A model's own field of references (`Ref[M]`, `Ref[M] | None`, a list,
 tuple or set of them; an abstract base may declare it for its models). Refused when the class is
@@ -1271,7 +1276,9 @@ Either way:
 * Register before the model classes that hold the type are created: they resolve how they store
   each field when they are created. A native model refuses a field of a class with no codec
   (`TypeError`, naming both ways to give it one); `register_codec()` refuses a class that a
-  pydantic model created before it stores in another way, naming its fields. A second codec for a
+  pydantic model, an embedded document or a projection's class created before it stores in another
+  way, naming its fields. A field of a parameterized generic class (`Box[int]`) is stored with the
+  codec of its class (`Box`). A second codec for a
   registered class is refused too (the same one again is fine): documents written already hold
   the first one's form.
 

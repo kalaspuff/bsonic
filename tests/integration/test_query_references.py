@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Annotated, override
 
 import pydantic
@@ -407,3 +409,108 @@ async def test_after_load_hooks_of_the_client_run_on_the_loaded_targets(models: 
         assert sorted(name for name, _ in loaded) == ["House", "Owner"]
     finally:
         remove()
+
+
+class Animal(bsonic.Model, collection="qr_animals"):
+    number: Attr[int] = field(default=0)
+    vet: Attr[Ref[Owner] | None] = field(default=None)
+
+
+class Bird(Animal, entity="bird"):
+    wings: Attr[int] = field(default=2)
+
+
+async def test_a_path_through_a_subclass_loads_the_references_of_every_class_that_has_the_field(
+    models: bsonic.Client,
+) -> None:
+    ann = await Owner.create(models, name="Ann")
+    await Animal.create(models, number=0, vet=Ref(ann))
+    await Bird.create(models, number=1, vet=Ref(ann))
+    for query in (
+        Animal.find(models).sort(Animal.number).join(Bird.vet, Owner.name == "Ann"),
+        Animal.find(models).sort(Animal.number).fetch(Bird.vet),
+    ):
+        animals = await query.all()
+        assert [type(animal) for animal in animals] == [Animal, Bird]
+        assert [animal.vet.value if animal.vet is not None else None for animal in animals] == [ann, ann]
+
+
+class DogVisit(Visit, entity="dog_visit"):
+    pet: Attr[Ref[Dog]]  # pyrefly: ignore[bad-override]
+
+
+async def test_a_subclass_that_declares_the_field_again_loads_only_its_own_references(models: bsonic.Client) -> None:
+    rex = await Dog.create(models, name="Rex")
+    tom = await Cat.create(models, name="Tom")
+    await Visit.create(models, pet=Ref(Pet, tom.id))
+    await DogVisit.create(models, pet=Ref(rex))
+    visits = await Visit.find(models).fetch(DogVisit.pet).all()
+    assert [type(visit) for visit in visits] == [Visit, DogVisit]
+    assert visits[1].pet.value == rex
+    with pytest.raises(bsonic.RefNotFetchedError):
+        _ = visits[0].pet.value  # a reference to a Pet, which the Dog scope of DogVisit.pet does not read
+
+
+class Lease(bsonic.Model, collection="qr_leases"):
+    tenant: Attr[Ref[Owner]]
+
+    @bsonic.stored
+    def payer(self) -> Ref[Owner]:
+        return self.tenant
+
+
+class SubLease(Lease, entity="sub"):
+    note: Attr[str] = field(default="")
+
+
+async def test_a_stored_property_of_a_reference_is_joined(models: bsonic.Client) -> None:
+    ann = await Owner.create(models, name="Ann")
+    await Lease.create(models, tenant=Ref(ann))
+    (lease,) = await Lease.find(models).join(Lease.payer, Owner.name == "Ann").all()
+    assert lease.tenant.id == ann.id
+    assert await Lease.find(models).join(Lease.payer, Owner.name == "Bo").count() == 0
+    # Inherited, and reached through a subclass: the base's documents get theirs too.
+    await SubLease.create(models, tenant=Ref(ann))
+    leases = await Lease.find(models).fetch(SubLease.payer).all()
+    assert [lease.payer.value for lease in leases] == [ann, ann]
+
+
+class Day(bsonic.Model, collection="qr_days"):
+    day: Attr[datetime] = bsonic.id_field()
+    label: Attr[str] = field(default="")
+
+
+class Price(bsonic.Model, collection="qr_prices"):
+    amount: Attr[Decimal] = bsonic.id_field()
+
+
+class Digest(bsonic.Model, collection="qr_digests"):
+    value: Attr[bytes] = bsonic.id_field()
+
+
+class Entry(bsonic.Model, collection="qr_entries"):
+    number: Attr[int] = field(default=0)
+    day: Attr[Ref[Day] | None] = field(default=None)
+    price: Attr[Ref[Price] | None] = field(default=None)
+    digests: Attr[list[Ref[Digest]]] = field(default_factory=list)
+
+
+async def test_fetch_loads_targets_whose_ids_are_stored_in_another_form(models: bsonic.Client) -> None:
+    day = await Day.create(models, day=datetime(2026, 1, 2, tzinfo=UTC), label="d")
+    price = await Price.create(models, amount=Decimal("1.50"))
+    digest = await Digest.create(models, value=b"\x01\x02")
+    entry = await Entry.create(
+        models, number=1, day=Ref(day), price=Ref(price), digests=[Ref(digest), Ref(Digest, b"\x03")]
+    )
+    await bsonic.fetch_refs([entry.day, entry.price, *entry.digests])
+    assert entry.day is not None
+    assert entry.price is not None
+    assert (entry.day.value, entry.price.value) == (day, price)
+    assert [ref.value for ref in entry.digests] == [digest, None]
+    paths = (Entry.day, Entry.price, Entry.digests)
+    for query in (Entry.find(models).fetch(*paths), Entry.find(models).join(Entry.day).fetch(*paths)):
+        (read,) = await query.all()
+        assert read.day is not None
+        assert read.price is not None
+        assert (read.day.value, read.price.value) == (day, price)
+        assert [ref.value for ref in read.digests] == [digest, None]
