@@ -8,6 +8,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.4.0.** Check these (details below, under "Changes in behaviour"):
+
+- **A codec field that defaults to `None` declares `None` in its type**
+  ([#319](https://github.com/kalaspuff/bsonic/issues/319)): `due: Moment = None` (pydantic) or
+  `due: Attr[Moment] = field(default=None)` of a type stored by a codec is refused when the class is
+  created; write `Moment | None`.
+
 ### Features
 
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
@@ -40,6 +47,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   pyright, mypy and pyrefly follow the value types (numbers stay numbers, `str + int` is refused,
   a nullable operand makes a nullable result), every constant is a `$literal`, and
   `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
+
+### Changes in behaviour
+
+- **A codec field whose default is `None` must allow `None`**: a field stored by a codec (its own,
+  or its type's) whose default was `None` while its type did not allow `None` was accepted when the
+  codec's `validate()` or the type's pydantic schema took `None`, and a write then handed `None` to
+  the codec's `encode()`, which failed with whatever it raised (`'NoneType' object has no attribute
+  ...`), far from the declaration. Such a class is now refused when it is created, with a message
+  that says to declare `X | None`, which stores `None` as `null`
+  ([#319](https://github.com/kalaspuff/bsonic/issues/319)).
 
 ### Bug fixes
 

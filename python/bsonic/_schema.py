@@ -1224,6 +1224,24 @@ def is_time(spec: TypeSpec) -> bool:
     return spec.name in ("datetime", "datetime | None") or epoch_millis(spec)
 
 
+def refuse_none_default(where: str, spec: TypeSpec, default: Any, annotation: Any, spelled: str) -> None:
+    """Refuses a field stored by a codec whose default is ``None`` while its type does not allow ``None``.
+
+    A codec whose ``validate()`` (or whose type's pydantic schema) takes ``None`` lets such a default
+    through, and a write would then hand ``None`` to its ``encode()``, far from the declaration.
+    ``spelled`` shows the annotation to write, as ``"Attr[{}]"`` or ``"{}"``.
+
+    Raises:
+        TypeError: The default is ``None`` and the field does not allow it.
+    """
+    if default is None and spec.form == "codec":
+        shown = getattr(annotation, "__name__", None) or repr(annotation)
+        raise TypeError(
+            f"{where}: the default is None, but the field does not allow None: declare it "
+            f"{spelled.format(shown + ' | None')} to store None as null, or give it another default"
+        )
+
+
 def check_time_codec(where: str, what: str, info: FieldInfo, spelled: str) -> None:
     """Refuses a codec on a field that bsonic sets (``created_at()``), but :class:`bsonic.EpochMillisCodec`.
 
@@ -2017,6 +2035,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
         elif role == "id":
             missing = ("required",)
         elif info.default is not MISSING:
+            refuse_none_default(where, spec, info.default, annotation, "Attr[{}]")
             try:
                 default = check(info.default)
             except (ValueError, Invalid) as error:

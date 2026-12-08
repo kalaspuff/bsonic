@@ -339,6 +339,9 @@ given to a native field as `field(codec=MoneyCodec())` and to a pydantic field a
 `Annotated[Money | None, bsonic.UseCodec(MoneyCodec())]`, as `Customer.credit` shows above. The
 [codecs](modeling.md#codecs) section has the contract; types pydantic can dump to JSON (`HttpUrl`,
 IP addresses, dataclasses) need no codec: they are stored as pydantic dumps them.
+A field of such a type whose default is `None` declares `None` in its type (`due: Moment | None =
+None`): the old ODM may have taken `due: Moment = None` when the type's own schema accepts `None`,
+and bsonic refuses that class when it is created, since it would hand `None` to the codec.
 
 ### Computed values and what changed
 
