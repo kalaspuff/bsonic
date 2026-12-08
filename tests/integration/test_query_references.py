@@ -233,6 +233,36 @@ async def test_first_and_one_with_fetch_read_targets_over_16_mib_as_all_does(
     assert [blob.value for blob in small.blobs] == [await models.model(Blob).get(1)]
 
 
+class Slug(bsonic.Model, collection="qr_slugs"):
+    slug: Attr[str] = bsonic.id_field()
+    label: Attr[str] = field(default="")
+
+
+class Article(bsonic.Model, collection="qr_articles"):
+    number: Attr[int] = field(default=0)
+    topic: Attr[Ref[Slug] | None] = field(default=None)
+    owner: Attr[Ref[Owner] | None] = field(default=None)
+
+
+@pytest.mark.server("collation")
+async def test_join_conditions_with_a_collation_compare_ids_exactly_or_are_refused(models: bsonic.Client) -> None:
+    folded = {"locale": "en", "strength": 2}
+    await Slug.create(models, slug="ABC", label="x")
+    ann = await Owner.create(models, name="Ann")
+    await Article.create(models, number=0, topic=Ref(Slug, "abc"), owner=Ref(ann))  # dangling: no "abc"
+    articles = Article.find(models).collation(folded)
+    with pytest.raises(ValueError, match=r"\$lookup compares the ids of Slug"):
+        articles.join(Article.topic, Slug.label == "x")
+    # Conditions on targets of ObjectId ids take the collation, which compares the conditions' strings.
+    found = await articles.join(Article.owner, Owner.name == "ANN").all()
+    assert [article.number for article in found] == [0]
+    # A join that only loads keys the targets by their exact ids: the dangling reference reads None.
+    (loaded,) = await articles.join(Article.topic).all()
+    assert loaded.topic is not None
+    assert loaded.topic.fetched
+    assert loaded.topic.value is None
+
+
 async def test_pages_and_cursors_keep_working_with_fetch(models: bsonic.Client) -> None:
     await _houses(models)
     query = House.find(models).sort(House.number.desc()).page_size(4).fetch(House.owner)

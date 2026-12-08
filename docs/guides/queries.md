@@ -148,7 +148,13 @@ is refused: sort in Python after the read, or write an [aggregation](aggregation
 `distinct()`, `explain()`, `update()` and `delete()` refuse a join's conditions (read the `ids()`,
 then write by id). A deleted target meets no condition, and `join(House.owner, Owner.id.exists())`
 keeps the documents whose owner exists. A `collation()` of the query applies to the conditions on
-the referenced documents too (and to the ids it compares, for string ids). The target must be in
+the referenced documents too, and `$lookup` compares the ids with it: a reference to `"abc"` would
+meet the conditions of the document `"ABC"` under a case-insensitive collation. So a `collation()`
+other than `{"locale": "simple"}` with the conditions of a `join()` on a model whose ids may be
+text (`str` ids, codecs, documents) raises `ValueError`; find that model's ids with the collation
+first (`Slug.find(client, ...).collation(folded).ids()`) and filter by them with `is_in()`. A
+collection created with a default collation (by another tool) compares ids with it in the same
+way. The target must be in
 the query's database, which
 `$lookup` reads; a `repository=` class's `find()` of the target does not apply to the lookup (a
 soft-deleted owner still matches: say `Owner.archived == False` in the conditions). To load
