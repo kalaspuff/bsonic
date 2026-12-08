@@ -412,8 +412,9 @@ def id_key(repository: Repository[Any]) -> Callable[[Any], Any]:
     return encode
 
 
-#: Normalizes Decimal128 values exactly (34 digits; Python's default context rounds to 28).
-_DECIMAL128: Final = decimal.Context(prec=34, Emax=6144, Emin=-6143)
+#: Normalizes Decimal128 values exactly: 34 digits (Python's default context rounds to 28), and
+#: exponents clamped as IEEE decimal128's are (``10E+6111`` stays ``1.0E+6112`` with exponent 6111).
+_DECIMAL128: Final = decimal.Context(prec=34, Emax=6144, Emin=-6143, clamp=1)
 
 
 def _normalized(value: decimal.Decimal) -> decimal.Decimal:

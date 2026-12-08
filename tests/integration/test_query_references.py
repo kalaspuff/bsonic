@@ -517,6 +517,8 @@ async def test_decimal_ids_of_another_exponent_load_the_document_they_match(mode
     assert await prices.batch_get([Decimal("1.500"), Decimal(0), Decimal(2)]) == [price, zero]
     hundred = await Price.create(models, amount=Decimal(100))  # stored as 100, read back as 1E+2 normalized
     assert await prices.batch_get([100, Decimal("100.0")]) == [hundred, hundred]
+    top = await Price.create(models, amount=Decimal("10E+6111"))  # the largest exponent: kept, not 1E+6112
+    assert await prices.batch_get([Decimal("10E+6111"), Decimal("100E+6110")]) == [top, top]
     # Ids are checked as given, before they are normalized.
     with pytest.raises(bsonic.ValidationError):
         await prices.batch_get([Decimal("1" * 39)])
