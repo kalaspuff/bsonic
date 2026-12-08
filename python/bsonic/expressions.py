@@ -900,9 +900,16 @@ class Path[T](_Operand[T]):
     @overload
     def __eq__[M](self: Path[Ref[M] | None], other: M | Ref[M] | _RefId | None, /) -> Condition: ...
     @overload
-    def __eq__(self, other: T | None, /) -> Condition: ...
+    def __eq__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __eq__(self, other: T | _Value[T] | None, /) -> Condition: ...
     def __eq__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
-        """``{path: {"$eq": value}}``: ``None`` matches null and missing; a set matches any order."""
+        """``{path: {"$eq": value}}``: ``None`` matches null and missing; a set matches any order.
+
+        Of another path or an expression, ``{"$expr": {"$eq": [...]}}``, where null and missing are equal.
+        """
+        if isinstance(other, _Operand):
+            return _expressions()._comparison("$eq", self, other)
         if other is None:
             return _Field(self, (("$eq", None),))
         base = _unwrap(self._type())
@@ -931,9 +938,16 @@ class Path[T](_Operand[T]):
     @overload
     def __ne__[M](self: Path[Ref[M] | None], other: M | Ref[M] | _RefId | None, /) -> Condition: ...
     @overload
-    def __ne__(self, other: T | None, /) -> Condition: ...
+    def __ne__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __ne__(self, other: T | _Value[T] | None, /) -> Condition: ...
     def __ne__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
-        """``{path: {"$ne": value}}``, which also matches documents without the field."""
+        """``{path: {"$ne": value}}``, which also matches documents without the field.
+
+        Of another path or an expression, ``{"$expr": {"$ne": [...]}}``, where null and missing are equal.
+        """
+        if isinstance(other, _Operand):
+            return _expressions()._comparison("$ne", self, other)
         if other is None:
             return _Field(self, (("$ne", None),))
         base = _unwrap(self._type())
@@ -944,6 +958,8 @@ class Path[T](_Operand[T]):
     __hash__ = object.__hash__
 
     def _compare(self, operator: str, other: Any) -> Condition:
+        if isinstance(other, _Operand):
+            return _expressions()._comparison(operator, self, other)
         if other is None:
             raise TypeError(f"{self!r} {operator} None: compare with None by == None, or use exists()")
         return _Field(self, ((operator, self._encode(other)),))
@@ -951,33 +967,49 @@ class Path[T](_Operand[T]):
     @overload
     def __lt__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
     @overload
-    def __lt__(self, other: T, /) -> Condition: ...
+    def __lt__(self: _Value[Decimal], other: _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __lt__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __lt__(self, other: T | _Value[T], /) -> Condition: ...
     def __lt__(self, other: Any, /) -> Condition:
-        """``{path: {"$lt": value}}``."""
+        """``{path: {"$lt": value}}``; of another path or an expression, ``$expr`` (both must have a value)."""
         return self._compare("$lt", other)
 
     @overload
     def __le__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
     @overload
-    def __le__(self, other: T, /) -> Condition: ...
+    def __le__(self: _Value[Decimal], other: _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __le__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __le__(self, other: T | _Value[T], /) -> Condition: ...
     def __le__(self, other: Any, /) -> Condition:
-        """``{path: {"$lte": value}}``."""
+        """``{path: {"$lte": value}}``; of another path or an expression, ``$expr`` (both must have a value)."""
         return self._compare("$lte", other)
 
     @overload
     def __gt__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
     @overload
-    def __gt__(self, other: T, /) -> Condition: ...
+    def __gt__(self: _Value[Decimal], other: _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __gt__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __gt__(self, other: T | _Value[T], /) -> Condition: ...
     def __gt__(self, other: Any, /) -> Condition:
-        """``{path: {"$gt": value}}``."""
+        """``{path: {"$gt": value}}``; of another path or an expression, ``$expr`` (both must have a value)."""
         return self._compare("$gt", other)
 
     @overload
     def __ge__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
     @overload
-    def __ge__(self, other: T, /) -> Condition: ...
+    def __ge__(self: _Value[Decimal], other: _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __ge__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __ge__(self, other: T | _Value[T], /) -> Condition: ...
     def __ge__(self, other: Any, /) -> Condition:
-        """``{path: {"$gte": value}}``."""
+        """``{path: {"$gte": value}}``; of another path or an expression, ``$expr`` (both must have a value)."""
         return self._compare("$gte", other)
 
     @overload
@@ -1091,6 +1123,9 @@ class Path[T](_Operand[T]):
             raise ValueError(f"{path!r}.elem_match() needs at least one condition")
         element = path._element()
         parts = [_matching(element, condition, "elem_match") for condition in conditions]
+        inner = _Context(None).inside(element._type())
+        for part in parts:
+            _compile(part, inner)  # refuse what conditions on an element cannot be ($expr) now
         return _ElemMatch(path, tuple(parts), element._type())
 
     def starts_with(self: _Value[str], text: str, *, ignore_case: bool = False) -> Condition:

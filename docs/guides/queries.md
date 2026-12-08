@@ -230,7 +230,7 @@ compiled form.
 
 <!-- check -->
 ```python
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from bsonic import expr
 
@@ -301,6 +301,44 @@ expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
   `concat()`, `lower()`, `upper()`, `str_len()`, `abs()`, `floor()`, `ceil()`, `mod()`, `size()`
   and `now()`. It refuses the date functions, `trim()`, `substr()` and `round()` by name, as it
   refuses what it does not implement: tests of them run on a server.
+
+### Comparing fields
+
+A comparison of a path or an expression with another path or expression is a condition, which
+MongoDB evaluates for each document (`$expr`). It combines with `&`, `|` and `~` and goes wherever
+a condition goes: `find()`, `count()`, `update_many()`, `delete_many()`, `update(condition=...)`,
+`Aggregation.match()` and `expr.cond()`.
+
+<!-- check -->
+```python
+late = Order.shipped_at > Order.paid_at + timedelta(days=2)
+late.to_filter()
+# {"$expr": {"$gt": ["$shipped_at", {"$add": ["$paid_at", {"$literal": 172800000}]}]}}
+(Order.price * Order.qty > 100).to_filter()
+# {"$expr": {"$gt": [{"$multiply": ["$price", "$qty"]}, {"$literal": 100}]}}
+
+paid = datetime(2026, 3, 2, tzinfo=UTC)
+await Order.create(client, price=40.0, qty=3, paid_at=paid, shipped_at=paid + timedelta(days=7))
+await Order.create(client, price=10.0, qty=1, paid_at=paid)
+assert await Order.find(client, late).count() == 1  # an order not shipped is not late
+assert await Order.find(client, (Order.name == "") & (Order.price * Order.qty > 100)).count() == 1
+```
+
+* **The meaning of a filter.** `<`, `<=`, `>` and `>=` hold only where both sides have a value:
+  where the side that must be the smaller one may be null or missing, bsonic adds
+  `{"$gt": [side, null]}` (an expression of its own orders null before every value). `==` and `!=`
+  treat null and missing alike, as `== None` does in a filter.
+* **A comparison of a field and a value stays a filter** (`Order.qty > 100`), which an index can
+  serve; MongoDB evaluates `$expr` for each document it reads. Put conditions on a field and a value
+  beside one that compares fields (`(Order.status == "paid") & (Order.shipped_at > Order.paid_at)`)
+  so that an index narrows the documents first.
+* **Values stay values.** A constant compared with an expression goes as `{"$literal": ...}`,
+  encoded as the other side's values are stored: `expr.lower(User.email) == "$where"` compares
+  with the text `$where`.
+* **Where MongoDB refuses `$expr`, bsonic refuses it first** with `TypeError`, when the condition
+  is built: in `elem_match()`, `pull()` and `where()` (`$expr` reads the top-level document, not an
+  element's fields), and in a partial index's filter; and when an upsert is planned, before
+  anything is sent (MongoDB refuses `$expr` in the query of an upsert).
 
 ## Values from user input
 

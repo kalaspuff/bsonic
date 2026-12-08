@@ -219,3 +219,70 @@ async def test_trim_substr_and_round(orders: bsonic.Client) -> None:
         {"trimmed": "hi", "part": "da", "rounded": 2.78, "tens": 20},
         {"trimmed": None, "part": "wh", "rounded": 4.44, "tens": 30},
     ]
+
+
+# ---- comparisons: $expr conditions --------------------------------------------------------------
+
+
+@pytest.fixture
+async def shipped(models: bsonic.Client) -> bsonic.Client:
+    """Orders 1-4: shipped after paying, shipped at null, without shipped_at and discount, shipped before."""
+    orders = models.model(Order)
+    await orders.batch_create(
+        [
+            Order(price=2.5, qty=1, discount=0.5, shipped_at=PAID + timedelta(hours=1)),
+            Order(price=3.0, qty=2),
+            Order(price=1.0, qty=3),
+            Order(price=4.0, qty=4, discount=4.0, shipped_at=PAID - timedelta(hours=1)),
+        ]
+    )
+    await orders.collection.update_one({"qty": 3}, {"$unset": {"discount": "", "shipped_at": ""}})
+    return models
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        (lambda: Order.shipped_at > Order.paid_at, {1}),
+        # a null or missing side matches nothing, as in a filter
+        (lambda: Order.shipped_at < Order.paid_at, {4}),
+        (lambda: Order.paid_at > Order.shipped_at, {4}),
+        (lambda: Order.paid_at <= Order.shipped_at, {1}),
+        (lambda: Order.shipped_at - Order.paid_at > timedelta(minutes=30), {1}),
+        (lambda: Order.price * Order.qty > 5, {2, 4}),
+        (lambda: Order.price - Order.discount >= 2, {1}),
+        (lambda: Order.price - Order.discount.if_null(0) >= 2, {1, 2}),
+        (lambda: Order.discount == Order.price, {4}),
+        (lambda: Order.discount != Order.price, {1, 2, 3}),
+        # null and missing are alike, as == None in a filter
+        (lambda: (Order.price - Order.discount) == None, {2, 3}),  # noqa: E711
+        (lambda: (Order.price - Order.discount) != None, {1, 4}),  # noqa: E711
+        (lambda: Order.discount == expr.cond(Order.qty > 100, then=1.0, otherwise=None), {2, 3}),
+        (lambda: expr.lower(Order.name) == "$where", set()),
+        (lambda: (Order.qty > 1) & (Order.price > Order.qty), {2}),
+        (lambda: (Order.qty > 3) | (Order.price < Order.qty), {3, 4}),
+        (lambda: ~(Order.shipped_at < Order.paid_at), {1, 2, 3}),
+    ],
+)
+async def test_comparisons_match_as_filters_do(shipped: bsonic.Client, condition: Any, expected: set[int]) -> None:
+    assert {order.qty for order in await Order.find(shipped, condition()).all()} == expected
+    assert await Order.find(shipped, condition()).count() == len(expected)
+    matched = await Order.aggregate(shipped).match(condition()).all()
+    assert {row["qty"] for row in matched} == expected
+
+
+async def test_comparisons_select_what_writes_change(shipped: bsonic.Client) -> None:
+    orders = shipped.model(Order)
+    late = Order.shipped_at > Order.paid_at
+    result = await orders.update_many(late, Order.note.set("late"))
+    assert result.modified_count == 1
+    first = await Order.find(shipped, Order.qty == 1).one()
+    assert first.note == "late"
+    # update() of one document checks the condition with its id
+    fourth = await Order.find(shipped, Order.qty == 4).one()
+    with pytest.raises(bsonic.ConditionalCheckFailedError):
+        await orders.update(fourth, Order.note.set("x"), condition=late)
+    await orders.update(first, Order.note.set("checked"), condition=late)
+    assert (await Order.find(shipped, Order.note == "checked").one()).qty == 1
+    assert await orders.delete_many(Order.price * Order.qty > 5) == 2
+    assert {order.qty for order in await Order.find(shipped).all()} == {1, 3}

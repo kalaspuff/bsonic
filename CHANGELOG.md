@@ -17,6 +17,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   pyright, mypy and pyrefly follow the value types (numbers stay numbers, `str + int` is refused,
   a nullable operand makes a nullable result), every constant is a `$literal`, and
   `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
+- **Comparisons of fields** ([ADR 0050](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0050-comparisons-of-fields-as-expr-conditions.md)):
+  a comparison of a path or an expression with another (`Order.shipped_at > Order.paid_at`,
+  `Order.price * Order.qty > 100`) is a `$expr` condition for `find()`, `count()`, `update_many()`,
+  `delete_many()`, `update(condition=...)` and `Aggregation.match()`, with the meaning of a filter:
+  a null or missing side matches no `<`, `<=`, `>` or `>=`, and `==`/`!=` treat null and missing
+  alike. bsonic refuses `$expr` where MongoDB does (`elem_match()`, `pull()`, `where()`, partial
+  index filters, upserts) before anything is sent. See [Comparing fields](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#comparing-fields).
 
 bsonic 0.4.0 bounds what a delete rule may delete (`max_cascade=`, 10,000 documents by default), lets
 the hooks of the client attach to a mixin, adds `bsonic ensure-indexes` as the deployment step of
