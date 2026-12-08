@@ -632,7 +632,7 @@ class Applying:
 
         kept: dict[type, set[bytes]] = {}
         for write in self.writes:
-            send = write.send
+            send: Callable[[], Awaitable[object]] | None = write.send
             if kept:
                 root = collection_root(write.deleted)
                 out = kept.get(root)
@@ -640,18 +640,22 @@ class Applying:
                     key = self._key(root)
                     ids = [value for value in write.ids if key(value) not in out]
                     if not ids:
-                        continue
-                    if len(ids) < len(write.ids):
+                        send = None  # every document it applies to was kept
+                    elif len(ids) < len(write.ids):
                         send = write.make(ids)
-            await send()
+            if send is not None:
+                await send()
             if write.children is not None:
+                # What the cascade was to delete: those still there are kept (also when its write was
+                # skipped), and those gone are not, though another rule of the level kept them first.
                 repository, found = write.children
                 gone = await _gone(repository, found)
-                if len(gone) < len(found):
-                    root = collection_root(repository.model_class)
-                    key = self._key(root)
-                    left = {key(value) for value in gone}
-                    kept.setdefault(root, set()).update(key(value) for value in found if key(value) not in left)
+                root = collection_root(repository.model_class)
+                key = self._key(root)
+                left = {key(value) for value in gone}
+                marked = kept.setdefault(root, set())
+                marked.difference_update(left)
+                marked.update(key(value) for value in found if key(value) not in left)
 
     def _key(self, root: type) -> Callable[[Any], bytes]:
         """What tells the ids of the documents of ``root``'s collection apart (as :meth:`deleting` keys them)."""

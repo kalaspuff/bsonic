@@ -429,6 +429,60 @@ async def test_atomic_false_applies_only_the_rules_of_the_documents_its_cascades
     assert [ref.id for ref in (await ready.model(Shelf).get_or_raise(shelf.id)).books] == [moved.id]
 
 
+async def test_atomic_false_keeps_what_is_below_a_document_a_cascade_kept(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nodes = ready.model(Node)
+    root = await nodes.create(Node())
+    other = await nodes.create(Node())
+    chain = [root]
+    for _ in range(3):  # root <- n1 <- n2 <- n3
+        chain.append(await nodes.create(Node(parent=Ref(chain[-1]))))
+    check_denies = Applying.check_denies
+
+    async def moving_n1(self: Applying) -> None:  # another writer, between the plan and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await nodes.update(chain[1].id, Node.parent.set(Ref(other)))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", moving_n1)
+    await nodes.delete(root.id, atomic=False)
+    assert [await nodes.get(node.id) is not None for node in chain] == [False, True, True, True]
+
+
+class Patron(bsonic.Model, collection="dr_patrons"):
+    name: Attr[str] = field(default="")
+
+
+class Work(bsonic.Model, collection="dr_works"):
+    author: Attr[Ref[Patron] | None] = field(default=None, on_delete="cascade")
+    editor: Attr[Ref[Patron] | None] = field(default=None, on_delete="cascade")
+
+
+class Remark(bsonic.Model, collection="dr_remarks"):
+    work: Attr[Ref[Work] | None] = field(default=None, on_delete="nullify")
+
+
+async def test_atomic_false_applies_the_rules_of_a_document_one_cascade_kept_and_another_deleted(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await ready.model(Patron).create(Patron(name="Ada"))
+    works = ready.model(Work)
+    work = await works.create(Work(author=Ref(ada), editor=Ref(ada)))
+    remark = await ready.model(Remark).create(Remark(work=Ref(work)))
+    check_denies = Applying.check_denies
+
+    async def changing_the_author(self: Applying) -> None:  # the author rule keeps it, the editor rule deletes it
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await works.update(work.id, Work.author.set(None))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", changing_the_author)
+    await ready.model(Patron).delete(ada.id, atomic=False)
+    assert await works.get(work.id) is None
+    assert (await ready.model(Remark).get_or_raise(remark.id)).work is None
+
+
 async def test_a_standalone_server_refuses_rules_that_need_a_transaction(ready: bsonic.Client, topology: str) -> None:
     if topology != "standalone":
         pytest.skip("only a standalone server refuses transactions")
