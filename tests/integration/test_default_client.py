@@ -9,7 +9,7 @@ import sys
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Annotated, assert_type
+from typing import Annotated, Any, assert_type, override
 
 import pytest
 
@@ -325,6 +325,38 @@ async def test_delete_on_the_class_names_the_calls_that_delete(models: bsonic.Cl
         assert usage.calls == 0
         assert await Player.delete(ada) == ada, "the instance method called through the class deletes it"
         assert deleted == ["Ada"]
+    finally:
+        remove()
+
+
+class Archived(bsonic.Model, collection="archived_players"):
+    """A soft delete: its own delete() marks the document, and hard=True deletes it through super()."""
+
+    name: Attr[str]
+    archived: Attr[bool] = field(default=False)
+
+    @override
+    async def delete(self, *, hard: bool = False, **options: Any) -> Any:
+        if hard:
+            return await super().delete(**options)
+        self.archived = True
+        return await self.save()
+
+
+async def test_a_model_overrides_delete_and_reaches_the_instance_method_through_super(models: bsonic.Client) -> None:
+    deleted: list[str] = []
+    remove = models.hook("after_delete", Archived, lambda archived, context: deleted.append(archived.name))
+    try:
+        ada = await Archived.create(models, name="Ada")
+        await ada.delete()  # its own delete(): a soft one
+        stored = await Archived.get_or_raise(models, ada.id)
+        assert stored.archived
+        assert await stored.delete(hard=True, returning=False) is True  # super().delete(**options)
+        assert await Archived.get(models, ada.id) is None
+        bo = await Archived.create(models, name="Bo")
+        assert await bsonic.Model.delete(bo) == bo  # the base's method, called through its class
+        assert await Archived.get(models, bo.id) is None
+        assert deleted == ["Ada", "Bo"], "the instance method ran the hooks"
     finally:
         remove()
 
