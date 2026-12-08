@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.3.0.** Nothing in the API was removed or renamed. Two calls that did the wrong
+thing are now refused: a delete through a model that shares its collection with another, unrelated
+model that delete rules refer to raises `TypeError` (the rules are keyed by class and would not
+apply), unless it says `rules=False`, and a cascade into such a collection is refused the same way;
+and `Query.join(path, *conditions)` with a `collation()` other than `simple` raises `ValueError` when
+the target's ids may be text (`$lookup` would compare them with the collation). The messages say
+what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
+[#280](https://github.com/kalaspuff/bsonic/pull/280)).
+
 ### Performance
 
 - **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
