@@ -625,3 +625,31 @@ async def test_a_rule_that_fails_on_a_settled_delete_says_the_document_was_delet
             "deleted by an earlier delete whose outcome was unknown, and its delete rules" in note
             for note in raised.value.__notes__
         )
+
+
+async def test_an_atomic_false_delete_by_filter_whose_answer_was_lost_says_its_rules_were_not_applied() -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    ada = await writers.create(Writer(name="Ada"))
+    await client.model(Note).create(Note(writer=Ref(ada)))
+    bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+    with pytest.raises(bsonic.WriteOutcomeUnknownError) as many:
+        await writers.delete_many(Writer.name == "Ada", atomic=False)
+    notes = getattr(many.value, "__notes__", [])
+    assert any(
+        "atomic=False: the delete of 1 Writer documents may have been applied (its outcome is unknown), and the "
+        "delete rules of their references were not" in note
+        for note in notes
+    ), notes
+    bsonic.testing.clear_faults(client)
+    bob = await writers.create(Writer(name="Bob"))
+    await client.model(Note).create(Note(writer=Ref(bob)))
+    bsonic.testing.inject_fault(client, commands="findAndModify", lose_response=True, times=None)
+    with pytest.raises(bsonic.WriteOutcomeUnknownError) as one:
+        await writers.find_one_and_delete(Writer.name == "Bob", atomic=False)
+    notes = getattr(one.value, "__notes__", [])
+    assert any(
+        "atomic=False: the Writer document may have been deleted (the outcome is unknown), and its delete rules "
+        "were not applied" in note
+        for note in notes
+    ), notes

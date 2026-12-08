@@ -807,6 +807,17 @@ async def delete_many(
         write = repository._plan_delete_many(and_(filter, repository._id_path.is_in(part)))
         try:
             count += await repository._send_delete_many(write, hint=hint, collation=collation, comment=comment)
+        except (WriteOutcomeUnknownError, asyncio.CancelledError) as error:
+            # Sent, perhaps applied: the documents may be gone, and nothing will apply their rules.
+            before = f", nor those of the {count} deleted before" if count else ""
+            error.add_note(
+                f"atomic=False: the delete of {len(part)} {model.__name__} documents may have been applied (its "
+                f"outcome is unknown), and the delete rules of their references were not{before}: the references to "
+                "them may remain. A delete again with the same filter deletes those still there, and applies their "
+                "rules; the rules of those already gone are left to apply by hand (delete with atomic=True on a "
+                "replica set, whose transaction applies them with the delete or not at all)"
+            )
+            raise
         except Exception as error:
             if count:
                 error.add_note(
@@ -894,9 +905,19 @@ async def find_one_and_delete(
     applying = Applying(client, session, method, model, ahead=users)
     await applying.plan(model, [found])
     await applying.check_denies()
-    data = await repository.collection._find_and_modify_raw(
-        compiled(repository, and_(filter, repository._id_path == found)), sort=order
-    )
+    try:
+        data = await repository.collection._find_and_modify_raw(
+            compiled(repository, and_(filter, repository._id_path == found)), sort=order
+        )
+    except (WriteOutcomeUnknownError, asyncio.CancelledError) as error:
+        if not users:  # (in the application's transaction, an unknown outcome is its commit's to settle)
+            error.add_note(
+                f"atomic=False: the {model.__name__} document may have been deleted (the outcome is unknown), and its "
+                "delete rules were not applied: if it was, the references to it remain, and find_one_and_delete() "
+                "again finds another document; apply its rules by hand (delete with atomic=True on a replica set, "
+                "whose transaction applies them with the delete or not at all)"
+            )
+        raise
     if data is not None:  # (None: changed since it was read, and no longer meets the filter)
         if users:
             await applying.write()
