@@ -356,9 +356,7 @@ async def test_unique_optional_and_array_fields_of_codec_types_and_any_are_uniqu
     labelled = models.model(Labelled)
     for number in range(3):  # any number of documents without a tag, tags or anything
         await labelled.create(Labelled(number=number))
-    await labelled.create(
-        Labelled(number=10, tag=Tag("a"), tags=[Tag("b")], anything={"c": 1}, points=[Point(1, 2)])
-    )
+    await labelled.create(Labelled(number=10, tag=Tag("a"), tags=[Tag("b")], anything={"c": 1}, points=[Point(1, 2)]))
     for duplicate, field_name in [
         (Labelled(number=11, tag=Tag("a")), "tag"),
         (Labelled(number=12, tags=[Tag("x"), Tag("b")]), "tags"),
