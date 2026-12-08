@@ -34,8 +34,8 @@ testing · recipes of a web application · limits of this release.
    client:` or `await client.close()`). Creating it sends nothing; the first operation waits up to
    `server_selection_timeout` (30 s) for a server.
 2. **Declare models, and reach them through the client.** `User.create(client, ...)`,
-   `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)` and
-   `User.aggregate(client)`, or `client.model(User)` (a `bsonic.Repository[User]`) for every
+   `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)`,
+   `User.find_one(client, ...)` (`find(...).first()`) and `User.aggregate(client)`, or `client.model(User)` (a `bsonic.Repository[User]`) for every
    typed operation, deletes by id included (section 5 has a table of which is where). Collect an
    aggregate's queries in a `bsonic.Repository[User]` subclass rather than scattering raw calls.
    Instances a repository read or wrote write themselves: `await user.save()`,
