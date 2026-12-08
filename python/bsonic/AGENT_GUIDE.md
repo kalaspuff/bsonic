@@ -7,6 +7,7 @@ the package, so it always matches the installed version:
 ```bash
 bsonic guide            # this guide (or: python -m bsonic guide), also `bsonic guide usage`
 bsonic guide --list     # the pages that ship with the package, one line each
+bsonic ensure-indexes myapp.models --plan   # the indexes the models declare: --plan, create, --verify
 ```
 
 The guides, the reference, the skill for applications and the map of the docs ship in the package

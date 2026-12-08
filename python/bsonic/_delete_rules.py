@@ -850,14 +850,15 @@ class Applying:
 
         for deny in self.denies:
             rule, repository, condition = deny.rule, deny.repository, deny.condition
+            excluded = self.deleted.get(collection_root(repository.model_class)) if self.ahead else None
+            few = excluded is not None and 0 < len(excluded) <= _CHUNK
+            if few:
+                condition = and_(condition, repository._id_path.not_in(list(excluded.values())))
             query = stored(repository, condition)
-            if self.ahead:
-                excluded = self.deleted.get(collection_root(repository.model_class))
-                if excluded:
-                    query = stored(repository, and_(condition, repository._id_path.not_in(list(excluded.values()))))
             if not self.transaction:
                 query = query.read_preference("primary")
-            if await query.exists():
+            refers = await (self._refers_besides(query, excluded) if excluded and not few else query.exists())
+            if refers:
                 via = "it" if deny.depth == 0 else f"a {deny.deleted.__name__} that it deletes in cascade"
                 holder = rule.holder()
                 self.refused = deny.tag
@@ -869,6 +870,31 @@ class Applying:
                     field=rule.field,
                     target=deny.deleted,
                 )
+
+    async def _refers_besides(self, query: Query[Any], excluded: dict[bytes, Any]) -> bool:
+        """Whether ``query`` finds a document that the delete does not delete itself (not in ``excluded``).
+
+        A ``$nin`` of what the delete deletes, in every check of every rule and level, would grow
+        with the square of a cascade's size: past a thousand ids, the ids that the check's
+        condition finds are read instead, batch by batch, until one is not among them. Those it
+        reads hold a reference to the documents of this check, so a delete reads each at most
+        once for each check of its rules, as many as their references. A stored ``_id`` that
+        does not fit the model's id type is no id that the delete read: it refuses the delete.
+        """
+        from bsonic.indexes import collection_root
+        from bsonic.query import _value_kind_of
+
+        repository = query._repository
+        kind = _value_kind_of(repository._id_path._type())
+        key = self._key(collection_root(repository.model_class))
+        errors: list[tuple[str, str]] = []
+        async with query._raw_cursor(projection={"_id": 1}, batch_size=_CHUNK + 1) as raw:
+            async for batch in raw:
+                for data in batch.documents():
+                    found = _core.decode_fields(data, lambda _: kind, errors)
+                    if errors or key(found.get("_id")) not in excluded:
+                        return True
+        return False
 
 
 def _a(model: type) -> str:
@@ -1005,7 +1031,9 @@ async def delete_one(
         raise _unknown_outcome(prepared, "delete", error) from error
     except asyncio.CancelledError:
         if prepared is not None and sent and instance is not None:
-            _remember(prepared)
+            # Cancelled once its commit may have been sent: the core finishes that commit on its
+            # own, and the read that settles the instance's delete waits for it (as _sending marks it).
+            _remember(prepared, cancelled=True)
         raise
     assert prepared is not None
     return data, prepared

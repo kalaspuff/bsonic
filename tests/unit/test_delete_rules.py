@@ -473,6 +473,80 @@ def test_import_models_imports_a_package_with_its_submodules(tmp_path: Path, mon
             del sys.modules[name]
 
 
+# ---- the deny checks of a large cascade ---------------------------------------------------------
+
+
+class Saga(bsonic.Model, collection="dr_unit_sagas"):
+    writer: Attr[Ref[Writer]] = field(on_delete="cascade", index=True)
+    sequel_of: Attr[Ref[Saga] | None] = field(default=None, on_delete="deny", index=True)
+
+
+async def _sagas(client: bsonic.Client, writer: Writer, count: int) -> list[Saga]:
+    """``count`` sagas of ``writer``, each but the first the sequel of the one before."""
+    made: list[Saga] = []
+    for _ in range(count):
+        made.append(Saga(writer=Ref(writer), sequel_of=Ref(made[-1]) if made else None))
+    await client.model(Saga).batch_create(made)
+    return made
+
+
+@pytest.mark.parametrize("where", ["atomic=False", "a transaction of the application's"])
+async def test_the_deny_checks_of_a_cascade_past_a_thousand_documents_leave_out_what_it_deletes(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    # Past a thousand ids (here 2), the checks read the ids that refer rather than send a $nin of every
+    # id the delete deletes: what the cascade deletes itself still does not refuse it, anything else does.
+    monkeypatch.setattr(bsonic._delete_rules, "_CHUNK", 2)
+    checked: list[bool] = []
+    besides = bsonic._delete_rules.Applying._refers_besides
+
+    async def counted(self: bsonic._delete_rules.Applying, query: Any, excluded: dict[bytes, Any]) -> bool:
+        checked.append(refers := await besides(self, query, excluded))
+        return refers
+
+    monkeypatch.setattr(bsonic._delete_rules.Applying, "_refers_besides", counted)
+    topology = "standalone" if where == "atomic=False" else "replset"
+    async with memory_client(store=MemoryStore(topology=topology)) as client:
+        writers, sagas = client.model(Writer), client.model(Saga)
+
+        async def delete(writer: Writer) -> None:
+            if where == "atomic=False":
+                await writers.delete(writer, atomic=False)
+                return
+            async with client.start_session() as session:
+                await session.start_transaction()
+                await session.model(Writer).delete(writer)
+                await session.commit_transaction()
+
+        ada, bob = await writers.create(Writer(name="Ada")), await writers.create(Writer(name="Bob"))
+        await _sagas(client, ada, 7)
+        kept = await _sagas(client, bob, 3)
+        await delete(ada)  # every sequel of Ada's sagas is one of them
+        assert await writers.get(ada.id) is None
+        assert sorted(await sagas.find().ids(), key=str) == sorted((saga.id for saga in kept), key=str)
+        assert checked  # a check for each chunk of the sagas
+        assert not any(checked)  # none refusing
+
+        cy = await writers.create(Writer(name="Cy"))
+        mine = await _sagas(client, cy, 7)
+        await sagas.create(Saga(writer=Ref(bob), sequel_of=Ref(mine[3])))  # Bob's sequel of one of Cy's
+        with pytest.raises(bsonic.ReferencedError, match=r"Saga.sequel_of refers to a Saga that it deletes in cascade"):
+            await delete(cy)
+        assert await writers.get(cy.id) is not None  # nothing was deleted
+        assert checked[-1]
+        assert await sagas.find().count() == 3 + 7 + 1
+
+        # A document whose _id does not fit the model's id type is none the delete read: it refuses too.
+        await sagas.delete_many(Saga.writer == Ref(bob), rules=False)
+        dee = await writers.create(Writer(name="Dee"))
+        theirs = await _sagas(client, dee, 7)
+        await sagas.collection.insert_one({"_id": "not an ObjectId", "sequel_of": theirs[2].id})
+        with pytest.raises(bsonic.ReferencedError, match=r"Saga.sequel_of refers to a Saga that it deletes in cascade"):
+            await delete(dee)
+        assert await writers.get(dee.id) is not None
+        assert checked[-1]
+
+
 # ---- a delete found applied -----------------------------------------------------------------------
 
 
@@ -494,6 +568,30 @@ async def test_an_atomic_false_delete_whose_answer_was_lost_applies_its_rules_on
         assert await writers.delete(ada, atomic=False, returning=False) is True
         assert await novels.get(novel.id) is None
         assert (await notes.get_or_raise(note.id)).writer is None
+
+
+async def test_a_delete_whose_commit_was_cancelled_waits_for_the_commit_before_it_settles() -> None:
+    async with memory_client() as client:
+        writers, novels = client.model(Writer), client.model(Novel)
+        ada = await writers.create(Writer(name="Ada"))
+        novel = await novels.create(Novel(writer=Ref(ada)))
+        # The transaction's commit is sent and takes a while; the task is cancelled meanwhile, and
+        # the core finishes the commit on its own.
+        bsonic.testing.inject_fault(client, commands="commitTransaction", latency=0.5)
+        task = asyncio.ensure_future(writers.delete(ada))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        unresolved = ada._bsonic_unresolved  # pyright: ignore[reportAttributeAccessIssue]
+        assert (unresolved.kind, unresolved.cancelled) == ("delete", True)
+        # The instance's next delete waits for the commit before the read that settles it, and
+        # finds it applied: the delete and its rules.
+        assert await writers.delete(ada) is None
+        assert ada._bsonic_unresolved is None  # pyright: ignore[reportAttributeAccessIssue]
+        assert await writers.get(ada.id) is None
+        assert await novels.get(novel.id) is None
+        bsonic.testing.clear_faults(client)
 
 
 async def test_a_delete_found_applied_writes_its_rules_before_its_hooks_and_only_those_it_asked_for() -> None:

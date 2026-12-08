@@ -722,7 +722,12 @@ delete runs in one): a `"deny"` that holds, or any step that fails, aborts it, a
 deleted. In a transaction of the application's (`client.run_transaction()`,
 `session.start_transaction()`), which the application may go on with and commit after catching the
 error, a delete checks its `"deny"` rules and its depth before it sends anything, with reads in the
-transaction (which see its earlier writes): a refusal leaves the transaction as it was. Cascades go level by level, and delete each document once, so a cycle of references ends;
+transaction (which see its earlier writes): a refusal leaves the transaction as it was. Checked
+before anything is sent (there, and with `atomic=False`), a `"deny"` leaves out the documents the
+delete deletes itself: by their ids in the check's filter while they are a thousand or fewer, else
+by reading the ids of the documents that refer until one is not among them, so the checks of a large
+cascade read as many ids as it has references rather than send filters that grow with its square.
+Cascades go level by level, and delete each document once, so a cycle of references ends;
 a cascade deeper than 32 levels is refused (`ReferencedError`) rather than followed. `"deny"` is
 checked once the rest was written, in the transaction: a transaction of `client.transaction()` that
 deletes an author and the contract that refers to it commits, and one that leaves a reference

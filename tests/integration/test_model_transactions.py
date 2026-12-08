@@ -11,7 +11,7 @@ from pydantic import Field
 
 import bsonic
 from bsonic import Attr, field
-from tests.integration.conftest import FailPoints
+from tests.integration.conftest import FailPoints, cancel_once_held
 
 TRANSIENT = "TransientTransactionError"
 WRITE_CONCERN_FAILED = {"code": 64, "codeName": "WriteConcernFailed", "errmsg": "waiting for replication timed out"}
@@ -352,6 +352,21 @@ async def test_an_unknown_commit_outcome_is_settled_by_the_next_write(
     assert account.events == ["before_update"]
     # Here the commit was applied: the next write reads the document, and goes on from there.
     await account.update(Account.balance.increment(1))
+    assert account.balance == 6
+
+
+async def test_a_transaction_cancelled_while_its_commit_runs_is_settled_once_the_commit_ended(
+    ready: bsonic.Client, fail_points: FailPoints
+) -> None:
+    accounts = ready.model(Account)
+    account = await accounts.create(Account(owner="a"))
+    async with fail_points.fail(["commitTransaction"], blockConnection=True, blockTimeMS=500):
+        # The commit goes on without its caller: the instance remembers a write whose call was
+        # cancelled, and its next write waits for the core to end the commit before reading to settle it.
+        await cancel_once_held(ready.transaction().update(account, Account.balance.increment(5)).commit(), fail_points)
+        unresolved = account._bsonic_unresolved  # pyright: ignore[reportAttributeAccessIssue]
+        assert (unresolved.kind, unresolved.cancelled) == ("update", True)
+        await account.update(Account.balance.increment(1))
     assert account.balance == 6
 
 

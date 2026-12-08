@@ -29,6 +29,14 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   inherit (`bool`, a final class that is no model) or that `issubclass()` cannot test (a protocol
   that is not `runtime_checkable`) is refused when the hook is registered
   ([#251](https://github.com/kalaspuff/bsonic/issues/251)).
+- **`bsonic ensure-indexes`, the deployment step of indexes in one line**:
+  `bsonic ensure-indexes myapp.models` (or `python -m bsonic ensure-indexes`) imports the modules
+  (`bsonic.import_models()`) and creates the indexes their models declare; `--plan` prints what it
+  would do, `--verify` checks them (`--strict`: every one), and `--modify` changes a TTL in place.
+  It takes the connection string from `--uri` or `MONGODB_URI`, never prints its password, and exits
+  0 when in sync, 1 when something differs and 2 when it cannot run. The deployment guide shows it,
+  and the start-up check that catches `(MissingIndexError, IndexConflictError)`
+  ([#252](https://github.com/kalaspuff/bsonic/issues/252)).
 
 - **Cascades are bounded in volume**: every delete takes `max_cascade=`, the most documents its
   cascades may delete at every level together, 10,000 by default (`None`: no bound). A delete whose
@@ -49,7 +57,22 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   them: `bucket.delete(id)`, or a delete of the chunks by `files_id`
   ([#254](https://github.com/kalaspuff/bsonic/issues/254)).
 
+- **A delete with rules, or a `client.transaction()`, cancelled while its commit runs is settled
+  after the commit**: the instances remembered their writes as of unknown outcome but not as
+  cancelled, so their next write could read the document to settle it before the core had
+  finished the commit, which goes on without its caller
+  ([#253](https://github.com/kalaspuff/bsonic/issues/253)).
+
 ### Performance
+
+- **The `"deny"` checks of a large cascade scale with it**: checked before anything is sent
+  (`atomic=False`, or in a transaction of the application's), each check left out what the delete
+  deletes itself with a `$nin` of every one of those ids, for every thousand ids of every rule and
+  level, so its filters grew with the square of the cascade. Past a thousand ids, a check now reads
+  the ids of the documents that refer until one is not among them. An `atomic=False` delete whose
+  cascade deletes 50,000 documents that a `"deny"` field refers among sends 2.5 MB of filters
+  rather than 49 MB, and takes 1.2 s rather than 3.9 s on a local MongoDB 9.0
+  ([#253](https://github.com/kalaspuff/bsonic/issues/253)).
 
 - **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
   that pydantic validates on reads (`validate_reads=True`, or a model with validators) validates
