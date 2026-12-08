@@ -422,7 +422,9 @@ checkers see the instances as the query's model, and `house.owner.value` as `Own
   with one `batch_get()` for each model (a `$in` of the ids, as `bsonic.fetch_refs()` does), so
   `all()` of 100 houses with two fields of references to `Owner` and one to `Tag` sends three
   `find`s. `first()` and `one()` read the document and its references with one `aggregate`
-  (a `$lookup` for each path), which saves a round trip. Instances that point to the same
+  (a `$lookup` for each path), which saves a round trip; when the server refuses that result for
+  holding more than the 16 MiB of a document (`BSONObjectTooLarge`: a list of many large targets),
+  they read again as `all()` does, the document, then its targets. Instances that point to the same
   document share one instance of it; a polymorphic target is read as the subclass its document
   is, and a reference to a subclass (`Ref[Dog]`) finds only that subclass's documents.
 - **Everything else stays.** Order, `skip()`, `limit()`, pages and their cursors, `only()` and

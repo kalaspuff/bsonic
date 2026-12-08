@@ -23,6 +23,7 @@ from bsonic._utils import count, seconds
 from bsonic.concerns import read_preference_argument
 from bsonic.errors import (
     BsonicError,
+    CommandError,
     DocumentDecodeError,
     DocumentNotFoundError,
     FieldError,
@@ -74,6 +75,9 @@ DEFAULT_PAGE_SIZE: Final = 100
 
 # A page cursor holds sort values; one longer than this is no cursor bsonic wrote for a sane page.
 _MAX_CURSOR: Final = 65_536
+#: The codes of a server's refusal of a result over the 16 MiB of a document: BSONObjectTooLarge,
+#: and the $lookup stage's own (older servers).
+_TOO_LARGE: Final = frozenset({10334, 4568})
 
 # What raw() reads into: the documents as RawDocuments, not decoded.
 _RAW: Final[Any] = object()
@@ -761,6 +765,21 @@ class Query[M: _Persistence]:
             return self._replace(_lookup=True)
         return self
 
+    async def _one_documents(self, limit: int) -> tuple[Self, list[bytes]]:
+        """The first ``limit`` documents of :meth:`_one_read`'s read, and the query that read them.
+
+        The aggregate of ``fetch()`` puts the targets in each result: one whose targets take more
+        than the 16 MiB of a document (``BSONObjectTooLarge``) is read again as :meth:`all`
+        reads it, the documents first, then their targets.
+        """
+        query = self._one_read()
+        try:
+            return query, await query._documents(limit)
+        except CommandError as error:
+            if query is self or error.code not in _TOO_LARGE:
+                raise
+        return self, await self._documents(limit)
+
     def _load_one(self, data: bytes) -> Any:
         """One document as what the query reads (``DocumentDecodeError`` when it does not fit)."""
         if self._lookup:
@@ -915,7 +934,7 @@ class Query[M: _Persistence]:
             return None
         query = self._one_read()
         if query._lookup:
-            documents = await query._documents(1)
+            query, documents = await self._one_documents(1)  # without the lookup if it took too much
             data = documents[0] if documents else None
         else:
             data = await query._repository.collection._find_one_raw(
@@ -965,9 +984,8 @@ class Query[M: _Persistence]:
         model = repository.model_class
         if self._empty():
             raise DocumentNotFoundError(f"no {model.__name__} matches the query: its limit is 0", model=model)
-        query = self._one_read()
         with repository.client._model_span(model, "find"):
-            documents = await query._documents(2)
+            query, documents = await self._one_documents(2)
             try:
                 found = query._decode(_core.RawBatch.from_documents(documents), "raise") if documents else []
             except DocumentDecodeError:

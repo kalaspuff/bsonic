@@ -136,7 +136,10 @@ target model: a path of another model raises `TypeError` when `join()` is called
 condition that becomes `$expr` (a `size() >=` or `<=` bound of a list of documents, a raw filter
 with `$expr`), which MongoDB does not apply inside `$elemMatch`. The references
 at the path are loaded by the same read (`house.owner.value`, `None` for a deleted owner), and
-`client.collect()` shows the one `aggregate`.
+`client.collect()` shows the one `aggregate`. Each result holds the document and the targets of
+its joined paths, within the 16 MiB of a document: a path whose targets take more (a list of many
+large documents) fails the read (`CommandError`, `BSONObjectTooLarge`); load it with
+[`fetch()`](repositories.md#references-loaded-with-the-read) and filter by the targets' ids.
 
 Order, `skip()`, `limit()`, `page()` and `pages()` take the query's own fields and come after the
 conditions, so a page holds `page_size()` documents that meet them; `count()`, `exists()` and

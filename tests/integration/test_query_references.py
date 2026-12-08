@@ -187,6 +187,38 @@ async def test_first_and_one_with_fetch_read_once(models: bsonic.Client) -> None
     assert pin.board.value is None
 
 
+class Blob(bsonic.Model, collection="qr_blobs"):
+    id: Attr[int] = bsonic.id_field()
+    data: Attr[str] = field(default="")
+
+
+class Bundle(bsonic.Model, collection="qr_bundles"):
+    number: Attr[int] = field(default=0)
+    blobs: Attr[list[Ref[Blob]]] = field(default_factory=list)
+    main: Attr[Ref[Blob] | None] = field(default=None)
+
+
+async def test_first_and_one_with_fetch_read_targets_over_16_mib_as_all_does(models: bsonic.Client) -> None:
+    # One aggregate would put every target in one result, over the 16 MiB a server's document
+    # holds: first() and one() read the document, then its targets, as all() does.
+    await models.model(Blob).batch_create(Blob(id=number, data="x" * 200_000) for number in range(100))
+    await Bundle.create(models, number=1, blobs=[Ref(Blob, number) for number in range(100)], main=Ref(Blob, 0))
+    query = Bundle.find(models).fetch(Bundle.blobs, Bundle.main)
+    for read in ((await query.all())[0], await query.first(), await query.one()):
+        assert read is not None
+        assert [blob.value.id for blob in read.blobs if blob.value is not None] == list(range(100))
+        assert read.main is not None
+        assert read.main.value is not None
+        assert read.main.value.id == 0
+    # A document with few targets still reads with one aggregate.
+    await Bundle.create(models, number=2, blobs=[Ref(Blob, 1)])
+    with bsonic.collect() as calls:
+        small = await query.filter(Bundle.number == 2).first()
+    assert _commands(calls) == ["aggregate"]
+    assert small is not None
+    assert [blob.value for blob in small.blobs] == [await models.model(Blob).get(1)]
+
+
 async def test_pages_and_cursors_keep_working_with_fetch(models: bsonic.Client) -> None:
     await _houses(models)
     query = House.find(models).sort(House.number.desc()).page_size(4).fetch(House.owner)
