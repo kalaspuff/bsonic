@@ -87,7 +87,7 @@ async def test_updates_and_deletes_take_a_text_search(models: bsonic.Client) -> 
     assert await Cafe.find(models, bsonic.text_search("croissants")).delete() == 1
 
 
-@pytest.mark.server("the in-memory MongoDB refuses $near")
+@pytest.mark.server("the in-memory MongoDB refuses $near, which orders every command's reads by distance")
 async def test_near_finds_the_nearest_first_within_its_distances(models: bsonic.Client) -> None:
     await cafes(models)
     assert names(await Cafe.find(models, Cafe.location.near(CENTER)).all()) == [
@@ -107,7 +107,6 @@ async def test_near_finds_the_nearest_first_within_its_distances(models: bsonic.
     assert await Cafe.find(models, Cafe.location.near(CENTER, max_distance=1000)).delete() == 2
 
 
-@pytest.mark.server("the in-memory MongoDB refuses geospatial operators")
 async def test_within_and_intersects_find_the_geometries_in_an_area(models: bsonic.Client) -> None:
     await cafes(models)
     assert names(await Cafe.find(models, Cafe.location.within(AREA)).sort(Cafe.name).all()) == [
@@ -124,6 +123,17 @@ async def test_within_and_intersects_find_the_geometries_in_an_area(models: bson
     assert await Cafe.find(models, Cafe.location.within_distance(CENTER, 500)).count() == 1
     either = Cafe.location.within_distance(FAR, 10) | (Cafe.rating == 5)
     assert names(await Cafe.find(models, either).sort(Cafe.name).all()) == ["Café crème", "Coffee lab"]
+
+
+async def test_the_in_memory_mongodb_refuses_what_it_cannot_answer_exactly(models: bsonic.Client, backend: str) -> None:
+    if backend != "memory":
+        pytest.skip("what the in-memory MongoDB refuses")
+    await cafes(models)
+    with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$near"):
+        await Cafe.find(models, Cafe.location.near(CENTER)).all()
+    corner = geo.Polygon([(10.75, 59.91), (10.8, 59.0), (10.8, 60.0), (10.75, 59.91)])  # Bean there is a vertex
+    with pytest.raises(bsonic.UnsupportedFeatureError, match="boundary"):
+        await Cafe.find(models, Cafe.location.within(corner)).all()
 
 
 class Zone(bsonic.Model, collection="zones"):
@@ -169,3 +179,24 @@ async def test_beyond_a_distance_needs_the_field_as_near_does(models: bsonic.Cli
     outside = ~Stop.location.within_distance(CENTER, 1000)
     assert {stop.name for stop in await Stop.find(models, outside).all()} == {"further", "nowhere"}
     assert [stop.name for stop in await Stop.find(models, (Stop.location != None) & outside).all()] == beyond  # noqa: E711
+
+
+async def test_polygons_mongodb_refuses_fail_alike_on_every_backend(models: bsonic.Client) -> None:
+    # S2 refuses a ring that crosses itself or has a vertex twice; repeats of a vertex in a row count once.
+    await cafes(models)
+    bowtie = geo.Polygon([(10.0, 59.0), (11.0, 60.0), (11.0, 59.0), (10.0, 60.0), (10.0, 59.0)])
+    with pytest.raises(bsonic.CommandError, match="Edges 0 and 2 cross") as refused:
+        await Cafe.find(models, Cafe.location.within(bowtie)).all()
+    assert refused.value.code == 2
+    twice = geo.Polygon(
+        [(10.0, 59.0), (11.0, 59.0), (10.8, 59.5), (11.0, 60.0), (10.0, 60.0), (10.8, 59.5), (10.0, 59.0)]
+    )
+    with pytest.raises(bsonic.CommandError, match="Duplicate vertices: 2 and 5"):
+        await Cafe.find(models, Cafe.location.within(twice)).count()
+    repeated = geo.Polygon(
+        [(10.74, 59.90), (10.77, 59.90), (10.77, 59.90), (10.77, 59.92), (10.74, 59.92), (10.74, 59.90)]
+    )
+    assert names(await Cafe.find(models, Cafe.location.within(repeated)).sort(Cafe.name).all()) == [
+        "Bean there",
+        "Tea house",
+    ]

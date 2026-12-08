@@ -174,7 +174,7 @@ The in-memory MongoDB runs on bsonic's own query engine, written in Rust, and di
 hold it to real servers: each case runs against MongoDB 7.0 and 8.0 and against the engine, and
 compares the documents, their order and the errors, codes and messages included. So a query that
 MongoDB would refuse fails in your tests too, and what the engine does not implement (change
-streams, collations, `$lookup` with a pipeline, text and geospatial queries, ...) raises
+streams, collations, `$lookup` with a pipeline, text search, `near()`, ...) raises
 `UnsupportedFeatureError` instead of a guess. Every answer is in
 [docs/parity](https://github.com/kalaspuff/bsonic/blob/main/docs/parity/README.md). bsonic's own
 integration tests run on both, and on every topology of a real deployment.
