@@ -41,7 +41,7 @@ bsonic took only raw (`raw_pipeline()`), and which the in-memory MongoDB refused
   an expression, with the expression form of an increment in the message. Upserts refuse a pipeline
   (it has no `$setOnInsert` to complete the inserted document), and so do instance updates of models
   with stored properties. Rules across fields do not run before such an update, as for increments.
-* **The in-memory MongoDB runs pipeline updates** of the stages an update takes (`$set`/`$addFields`,
+* **The in-memory MongoDB runs pipeline updates** (amending [ADR 0019](0019-in-memory-mongodb.md), which left them for later) of the stages an update takes (`$set`/`$addFields`,
   `$project`, `$unset`, `$replaceRoot`/`$replaceWith`), whose result replaces the document as the
   server's `PipelineExecutor` does: `_id` may not change, the same bytes change nothing, `$$NOW` is
   the time of the command, upserts run the stages on the filter's equalities, other stages fail
