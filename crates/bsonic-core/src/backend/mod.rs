@@ -299,6 +299,12 @@ pub struct IndexSpec {
     pub hidden: Option<bool>,
     /// The collation of the index.
     pub collation: Option<RawDocumentBuf>,
+    /// A text index's weight of each field (`{"title": 10}`; 1 for the others).
+    pub weights: Option<RawDocumentBuf>,
+    /// A text index's language (`"english"` when `None`).
+    pub default_language: Option<String>,
+    /// The field of a document that names its language for a text index (`"language"` when `None`).
+    pub language_override: Option<String>,
 }
 
 /// The collation `raw` describes, as the driver sends it, or `InvalidArgument` when it is not one

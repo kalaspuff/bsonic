@@ -19,7 +19,7 @@ from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
-from bsonic.collection import Index, LintCode, _index_keys
+from bsonic.collection import TEXT_LANGUAGES, Index, LintCode, _index_keys
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -37,8 +37,10 @@ __all__ = [
     "ShardKey",
     "declared_models",
     "desc",
+    "geosphere",
     "hashed",
     "import_models",
+    "text",
 ]
 
 #: MongoDB's limits: indexes per collection (``_id_`` included) and keys per compound index.
@@ -48,8 +50,11 @@ MAX_KEYS: Final = 32
 MAX_EXPIRE_AFTER: Final = 2_147_483_647
 #: What a partial filter may use (MongoDB's partial indexes).
 _PARTIAL_OPERATORS: Final = frozenset({"$eq", "$exists", "$gt", "$gte", "$lt", "$lte", "$type", "$in"})
-#: The kinds of keys that model indexes take (text and geospatial indexes are not supported yet).
-_MODEL_KINDS: Final = (1, -1, "hashed")
+#: The kinds of keys that model indexes take.
+_MODEL_KINDS: Final = (1, -1, "hashed", "text", "2dsphere")
+#: The kinds of keys whose index is not a b-tree of their values: one of them per index (MongoDB's
+#: index plugins), and such an index never serves a query that a b-tree index does.
+_PLUGINS: Final = ("hashed", "text", "2dsphere")
 
 
 def desc(field: str) -> tuple[str, Literal[-1]]:
@@ -64,6 +69,29 @@ def hashed(field: str) -> tuple[str, Literal["hashed"]]:
     if not isinstance(field, str) or not field:
         raise TypeError(f"hashed() takes a field name, got {field!r}")
     return (field, "hashed")
+
+
+def text(field: str) -> tuple[str, Literal["text"]]:
+    """A key of a text index, which holds the words of a ``str`` field: ``bsonic.Index(bsonic.text("title"))``.
+
+    A text index's keys are the fields a text search (``bsonic.text_search()``) reads, side by
+    side, with ``weights=``, ``default_language=`` and ``language_override=``; a collection has
+    one text index at most.
+    """
+    if not isinstance(field, str) or not field:
+        raise TypeError(f"text() takes a field name, got {field!r}")
+    return (field, "text")
+
+
+def geosphere(field: str) -> tuple[str, Literal["2dsphere"]]:
+    """A key of a ``2dsphere`` index, which holds the GeoJSON values of a :mod:`bsonic.geo` field.
+
+    ``bsonic.Index(bsonic.geosphere("location"))``: the index that ``near()`` needs, and that
+    serves ``within()`` and ``intersects()``.
+    """
+    if not isinstance(field, str) or not field:
+        raise TypeError(f"geosphere() takes a field name, got {field!r}")
+    return (field, "2dsphere")
 
 
 def _model_classes() -> Iterator[type]:
@@ -301,6 +329,10 @@ class DeclaredIndex:
         model: The class whose documents it covers (a subclass's indexes cover its entities only).
         types: For a unique index, the ``$type`` condition of each optional key field in its
             partial filter (``{"handle": "string"}``), which equality conditions add.
+        weights: A text index's weight of each of its fields, by stored path (1 unless declared).
+        default_language: A text index's language (``None``: MongoDB's, English).
+        language_override: The field that names a document's language for a text index
+            (``None``: MongoDB's, ``"language"``).
     """
 
     name: str
@@ -315,6 +347,19 @@ class DeclaredIndex:
     model: type | None = dc_field(default=None, compare=False, repr=False)
     types: Mapping[str, Any] = dc_field(default_factory=dict, compare=False, repr=False)
     source: Index | None = dc_field(default=None, compare=False, repr=False)
+    weights: Mapping[str, int] | None = None
+    default_language: str | None = None
+    language_override: str | None = None
+
+    @property
+    def text(self) -> bool:
+        """Whether it is a text index."""
+        return any(kind == "text" for _, kind in self.keys)
+
+    @property
+    def plugin(self) -> bool:
+        """Whether its keys are hashed, text or geospatial: no b-tree of values, which the lint compares."""
+        return any(kind in _PLUGINS for _, kind in self.keys)
 
     def to_index(self) -> Index:
         """The :class:`~bsonic.Index` that creates it on the collection."""
@@ -326,7 +371,15 @@ class DeclaredIndex:
             partial_filter=self.partial_filter,
             hidden=self.hidden or None,
             collation=self.collation,
+            weights=self._declared_weights(),
+            default_language=self.default_language,
+            language_override=self.language_override,
         )
+
+    def _declared_weights(self) -> dict[str, int] | None:
+        """The weights other than 1, which an index takes (``None``: all are 1)."""
+        weights = {field: weight for field, weight in (self.weights or {}).items() if weight != 1}
+        return weights or None
 
     def to_core(self) -> IndexDict:
         """The native index specification (``Collection.create_indexes``)."""
@@ -339,6 +392,9 @@ class DeclaredIndex:
             "partial_filter": self.partial_filter,
             "hidden": self.hidden or None,
             "collation": self.collation,
+            "weights": self._declared_weights(),
+            "default_language": self.default_language,
+            "language_override": self.language_override,
         }
 
 
@@ -371,11 +427,24 @@ def check_declarations(cls: type, namespace: Mapping[str, Any], *, is_model: boo
 def _check_index(index: Index, where: str) -> None:
     keys = index.keys
     for field, kind in keys:
+        if kind == "2d":
+            raise TypeError(
+                f"{where}: model indexes take no 2d keys, which index legacy coordinate pairs on a flat plane: store "
+                f"a bsonic.geo value and index it with bsonic.geosphere({field!r})"
+            )
         if kind not in _MODEL_KINDS:
             raise TypeError(
-                f"{where}: model indexes take ascending, descending and hashed keys, got {kind!r} for {field!r} "
-                "(create text and geospatial indexes with Collection.create_indexes())"
+                f"{where}: model indexes take ascending, descending, hashed, text and 2dsphere keys, got {kind!r} for "
+                f"{field!r}"
             )
+    plugins = sorted({str(kind) for _, kind in keys if kind in _PLUGINS})
+    if len(plugins) > 1:
+        raise TypeError(
+            f"{where}: an index has one kind of {', '.join(plugins)} keys (MongoDB refuses more than one index plugin "
+            "in an index); declare one index of each"
+        )
+    if plugins and plugins[0] in ("text", "2dsphere"):
+        _check_plugin(index, plugins[0], where)
     if len(keys) > MAX_KEYS:
         raise TypeError(f"{where}: an index has at most {MAX_KEYS} keys, got {len(keys)}")
     if sum(kind == "hashed" for _, kind in keys) > 1:
@@ -391,6 +460,28 @@ def _check_index(index: Index, where: str) -> None:
             raise TypeError(f"{where}: a TTL index cannot be on the id")
         if index.expire_after > MAX_EXPIRE_AFTER:
             raise TypeError(f"{where}: expire_after is at most {MAX_EXPIRE_AFTER} seconds, got {index.expire_after:g}")
+
+
+def _check_plugin(index: Index, kind: str, where: str) -> None:
+    """Refuses what a text or ``2dsphere`` index cannot be."""
+    name = "a text index" if kind == "text" else "a 2dsphere index"
+    if index.unique:
+        raise TypeError(f"{where}: {name} cannot be unique; declare the unique keys in an index of their own")
+    if index.expire_after is not None:
+        raise TypeError(f"{where}: {name} cannot be a TTL index (expire_after=); a TTL index expires by a date field")
+    if kind == "text":
+        if index.collation is not None:
+            raise TypeError(f"{where}: MongoDB's text indexes take no collation; they fold case and diacritics")
+        positions = [position for position, (_, key) in enumerate(index.keys) if key == "text"]
+        if positions != list(range(positions[0], positions[0] + len(positions))):
+            raise TypeError(f"{where}: the text keys of an index are side by side (MongoDB refuses others between)")
+        fields = {field for field, key in index.keys if key == "text"}
+        for field in index.weights or {}:
+            if field not in fields:
+                raise TypeError(
+                    f"{where}: weights= names {field!r}, which is no text key of the index; weigh its text keys "
+                    f"({', '.join(sorted(fields))})"
+                )
 
 
 def _own(cls: type, kind: type) -> list[tuple[str, Any]]:
@@ -622,10 +713,16 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
     fields: list[str] = []
     partial: dict[str, Any] = {}
     types: dict[str, Any] = {}
+    weights: dict[str, int] = {}
     for field, kind in index.keys:
-        stored, _ = _stored(cls, field, where)
+        stored, path = _stored(cls, field, where)
         keys.append((stored, kind))
         fields.append(field)
+        if kind == "text":
+            _check_text_field(cls, field, path, where)
+            weights[stored] = (index.weights or {}).get(field, 1)
+        elif kind == "2dsphere":
+            _check_geo_field(cls, field, path, where)
         kinds = _types_when_absent(cls, field) if index.unique else None
         if kinds == NON_EMPTY:
             # An array of elements of any type, arrays too: index the documents with a first element.
@@ -663,6 +760,9 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
     collation = dict(index.collation) if index.collation is not None else None
     name = index.name or _name(keys, merged, collation)
     expire = None if index.expire_after is None else int(index.expire_after)
+    override = None
+    if weights:
+        override = _language_override(cls, index, where)
     return DeclaredIndex(
         name=name,
         keys=tuple(keys),
@@ -676,6 +776,82 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
         model=cls,
         types=types,
         source=index,
+        weights=weights or None,
+        default_language=index.default_language if weights else None,
+        language_override=override,
+    )
+
+
+def _check_text_field(cls: type, field: str, path: Any, where: str) -> None:
+    """Refuses a text key on a field that holds no text: a text index holds the words of strings."""
+    spec = path._type()
+    if spec is None:
+        return
+    base = _base(spec)
+    if base.form in _ARRAY_FORMS and base.element is not None:
+        base = _base(base.element)
+    if "*" in base.bson or "string" in base.bson:
+        return
+    raise TypeError(
+        f"{where}: bsonic.text({field!r}) indexes words, and {cls.__name__}.{field} is {spec.name}: a text index "
+        "holds the words of str fields (and of lists of str)"
+    )
+
+
+def _check_geo_field(cls: type, field: str, path: Any, where: str) -> None:
+    """Refuses a ``2dsphere`` key on a field that holds no :mod:`bsonic.geo` values."""
+    from bsonic.geo import GeometryCodec
+
+    spec = path._type()
+    if spec is None:
+        return
+    base = _base(spec)
+    if base.form == "any":
+        return
+    kind = base.kind
+    if isinstance(kind, tuple) and kind[0] == "codec" and isinstance(kind[3], GeometryCodec):
+        return
+    if base.form in _ARRAY_FORMS:
+        raise TypeError(
+            f"{where}: {cls.__name__}.{field} is {spec.name}, and MongoDB reads an array at a 2dsphere key as one "
+            "coordinate pair: store one geometry (a geo.MultiPoint for several points), or index a field of "
+            "embedded documents in the list (bsonic.geosphere('stops.location'))"
+        )
+    raise TypeError(
+        f"{where}: bsonic.geosphere({field!r}) indexes GeoJSON values, and {cls.__name__}.{field} is {spec.name}: "
+        "declare it as a bsonic.geo type (geo.Point, geo.Polygon, ..., or geo.Geometry for any of them)"
+    )
+
+
+def _language_override(cls: type, index: Index, where: str) -> str | None:
+    """The stored name of a text index's ``language_override=``, checked against the field stored there.
+
+    MongoDB reads each document's language from that field (``"language"`` by default) and refuses
+    to store a document whose value there is not a language it knows, such as ``"en-US"``: a field
+    stored there must hold only such languages (a ``Literal`` of them), or the index needs another
+    ``language_override=``.
+    """
+    from bsonic._schema import schema_of
+
+    given = index.language_override
+    stored = given
+    if given is not None:
+        paths: Mapping[str, Any] = type.__getattribute__(cls, "__bsonic_paths__")
+        if given in paths:
+            stored = str(paths[given])
+    found = schema_of(cls).by_stored.get(stored or "language")
+    if found is None:
+        return stored
+    spec = _base(found.type)
+    literal = spec.literal
+    if literal is not None and all(isinstance(value, str) and value.lower() in TEXT_LANGUAGES for value in literal):
+        return stored
+    option = "language_override" if given is not None else "language_override (by default 'language')"
+    raise TypeError(
+        f"{where}: {cls.__name__}.{found.name} is stored as {found.stored!r}, the text index's {option}, where "
+        "MongoDB reads each document's language: it refuses to store a document whose value there is no language it "
+        "stems (such as 'en-US'). Declare the field as a Literal of MongoDB's languages "
+        "(Literal['english', 'french', ...]), or give the index another language_override="
     )
 
 
@@ -750,6 +926,12 @@ def _shard_key_index(root: type, key: ShardKey, declared: list[DeclaredIndex]) -
 
 def _check_collection(root: type, declared: list[DeclaredIndex]) -> None:
     names: dict[str, DeclaredIndex] = {}
+    texts = [index for index in declared if index.text]
+    if len(texts) > 1:
+        raise TypeError(
+            f"{texts[1].declared_by}: a collection has one text index, and {texts[0].declared_by} declares one "
+            "already; declare one text index with every field a search reads"
+        )
     for index in declared:
         other = names.get(index.name)
         if other is not None:
@@ -865,11 +1047,35 @@ def _same_collation(declared: Mapping[str, Any] | None, existing: Mapping[str, A
     return all(existing.get(key) == value for key, value in declared.items())  # the server adds the defaults
 
 
+def _listed_keys(keys: Sequence[tuple[str, int | str]]) -> list[tuple[str, int | str]]:
+    """The key pattern ``listIndexes`` shows: a text index's text keys as ``_fts`` and ``_ftsx``."""
+    listed: list[tuple[str, int | str]] = []
+    for field, kind in keys:
+        if kind != "text":
+            listed.append((field, kind))
+        elif ("_fts", "text") not in listed:
+            listed.extend((("_fts", "text"), ("_ftsx", 1)))
+    return listed
+
+
+def _same_weights(declared: Mapping[str, int], existing: Any) -> bool:
+    if not isinstance(existing, Mapping) or set(existing) != set(declared):
+        return False
+    return all(isinstance(value, (int, float)) and float(value) == declared[key] for key, value in existing.items())
+
+
 def differences(declared: DeclaredIndex, existing: Mapping[str, Any]) -> list[str]:
     """What differs between a declared index and one that exists: ``"key"`` and option names."""
     found: list[str] = []
-    if not _same_keys(declared.keys, existing.get("key") or {}):
+    if not _same_keys(_listed_keys(declared.keys), existing.get("key") or {}):
         found.append("key")
+    if declared.weights is not None:
+        if not _same_weights(declared.weights, existing.get("weights")):
+            found.append("weights")
+        if (declared.default_language or "english") != existing.get("default_language", "english"):
+            found.append("default_language")
+        if (declared.language_override or "language") != existing.get("language_override", "language"):
+            found.append("language_override")
     if declared.unique != bool(existing.get("unique", False)):
         found.append("unique")
     expire = existing.get("expireAfterSeconds")
@@ -944,11 +1150,12 @@ def lint_indexes(
             continue
         if index.unique or index.expire_after is not None or index.hidden or "redundant" in _allowed(index):
             continue
-        if any(kind == "hashed" for _, kind in index.keys):
+        if index.plugin:
             continue
         for other in declared:
             if (
                 other is not index
+                and not other.plugin
                 and not other.hidden
                 and other.partial_filter == index.partial_filter
                 and other.collation == index.collation

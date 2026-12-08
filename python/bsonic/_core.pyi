@@ -231,6 +231,9 @@ class IndexDict(TypedDict):
     partial_filter: Mapping[str, Any] | None
     hidden: bool | None
     collation: Mapping[str, Any] | None
+    weights: Mapping[str, int] | None
+    default_language: str | None
+    language_override: str | None
 
 @final
 class MemoryStore:
