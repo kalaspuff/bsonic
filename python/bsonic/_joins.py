@@ -3,7 +3,9 @@
 What :meth:`bsonic.Query.fetch` and :meth:`bsonic.Query.join` build (ADR 0042). A query with
 ``fetch()`` reads as it does without, then the references of each batch with one ``batch_get()`` per
 model they refer to (as :func:`bsonic.fetch_refs` reads them); its ``first()`` and ``one()`` read the
-document and its references with one ``aggregate`` instead, which saves a round trip. A query with
+document and its references with one ``aggregate`` instead, which saves a round trip (outside a
+transaction, which a refused command would abort; when the server refuses that result as larger than
+16 MiB, they read the document, then its references, as ``all()`` does). A query with
 ``join()`` is one ``aggregate``: the query's ``$match`` and ``$sort``, then each document wrapped as
 ``{"d": <document>}``, a ``$lookup`` of each joined path into ``j0``, ``j1``, ... and a ``$match``
 of the conditions on them (``$elemMatch``: one referenced document meets all of a join's
