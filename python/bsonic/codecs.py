@@ -353,8 +353,10 @@ def register_codec[T](cls: type[T], codec: Codec[T]) -> None:
         TypeError: ``cls`` is not a class, or one that bsonic stores itself (``str`` and its
             subclasses, ``Enum`` s, documents, ...); ``codec`` lacks ``validate()``, ``encode()``
             or ``decode()``; ``cls`` declares ``__bsonic_codec__``, or has another codec
-            registered already; or a model class created before stores a field of the type
-            (or of a subclass) in another way.
+            registered already (the same codec again, or an instance of its class with the same
+            attributes, as a module imported twice or reloaded registers, is a no-op); or a
+            model class created before stores a field of the type (or of a subclass) in another
+            way.
     """
     global _registered  # the registry of codecs of types, on purpose (AGENTS.md, ADR 0040)
     if not isinstance(cls, type):
@@ -380,8 +382,8 @@ def register_codec[T](cls: type[T], codec: Codec[T]) -> None:
     with _REGISTERING, _BUILD_LOCK:
         found = _registered.get(cls)
         if found is not None:
-            if found is codec or found == codec:
-                return  # the same registration again (a module imported twice)
+            if _same_codec(found, codec):
+                return  # the same registration again (a module imported twice, or reloaded)
             raise TypeError(
                 f"register_codec({name}, ...): {name} has a codec registered already ({found!r}); a type's codec is "
                 "declared once, since documents already written hold its form"
@@ -394,6 +396,34 @@ def register_codec[T](cls: type[T], codec: Codec[T]) -> None:
                 f"{name} are created (when the application starts, in a module that their modules import)"
             )
         _registered = {**_registered, cls: codec}
+
+
+def _same_codec(found: Codec[Any], codec: Codec[Any]) -> bool:
+    """Whether ``codec`` is the codec registered already, made again: by a module imported twice, or reloaded.
+
+    Either object, or one equal to it, or an instance of the same class (or of a class of the same
+    module and name: a reload or a second import makes a new class) with the same attributes.
+    """
+    if found is codec or found == codec:
+        return True
+    old, new = type(found), type(codec)
+    if (old.__module__, old.__qualname__) != (new.__module__, new.__qualname__):
+        return False
+    try:
+        return _attributes(found) == _attributes(codec)
+    except Exception:  # noqa: BLE001 - attributes that cannot be compared are not the same
+        return False
+
+
+def _attributes(codec: object) -> dict[str, Any]:
+    """The attributes of an instance: its ``__dict__`` and its slots."""
+    found: dict[str, Any] = dict(getattr(codec, "__dict__", {}))
+    for cls in type(codec).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            if slot not in ("__dict__", "__weakref__") and hasattr(codec, slot):
+                found[slot] = getattr(codec, slot)
+    return found
 
 
 def _stored_by_bsonic(cls: type) -> str | None:

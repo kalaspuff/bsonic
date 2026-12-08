@@ -369,10 +369,34 @@ def test_a_class_bsonic_stores_itself_with_a_codec_of_its_type_is_refused_where_
             name: Attr[Name]
 
 
+class LegacyForeignCodec(ForeignCodec):
+    def __init__(self, legacy: bool = True) -> None:
+        self.legacy = legacy
+
+
 def test_register_codec_refuses_a_second_codec_and_a_declared_one() -> None:
-    bsonic.register_codec(Foreign, FOREIGN)  # the same again: a module imported twice
+    bsonic.register_codec(Foreign, FOREIGN)  # the same again
+    # A module imported twice, or reloaded, makes a new instance (and a new class) of the same codec.
+    bsonic.register_codec(Foreign, ForeignCodec())
+    reloaded = type("ForeignCodec", (ForeignCodec,), {"__module__": ForeignCodec.__module__})
+    reloaded.__qualname__ = ForeignCodec.__qualname__
+    bsonic.register_codec(Foreign, reloaded())
+    assert bsonic.codecs._registered[Foreign] is FOREIGN  # the first stays
+    # Another codec: another class, or the same class with other attributes.
     with pytest.raises(TypeError, match="has a codec registered already"):
-        bsonic.register_codec(Foreign, ForeignCodec())
+        bsonic.register_codec(Foreign, LegacyForeignCodec())
+
+    class Lib:
+        pass
+
+    class LibCodec(bsonic.Codec[Lib]):
+        def __init__(self, version: int) -> None:
+            self.version = version
+
+    bsonic.register_codec(Lib, LibCodec(1))
+    bsonic.register_codec(Lib, LibCodec(1))
+    with pytest.raises(TypeError, match="has a codec registered already"):
+        bsonic.register_codec(Lib, LibCodec(2))
     with pytest.raises(TypeError, match=r"declares its own codec \(__bsonic_codec__\)"):
         bsonic.register_codec(Millis, MillisCodec())
 
