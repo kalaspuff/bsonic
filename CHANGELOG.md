@@ -40,7 +40,8 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   MongoDB refuses (two text searches, a text search under `~` or with `hint()`, `near()` under `|`, in a
   `count()` or an aggregation, ...) is refused when the query is built. The in-memory MongoDB answers
   `within()`, `within_distance()` and `intersects()` on fields of points as a server does (great-circle
-  edges, held to MongoDB 7.0 and 8.0 by differential tests), and refuses text search and `near()` by name
+  edges, held to MongoDB 7.0 and 8.0 by differential tests; a polygon the server refuses, such as a ring that
+  crosses itself, fails with the server's error), and refuses text search and `near()` by name
   ([queries guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#text-search-and-places),
   [modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md#text-and-geospatial-indexes),
   [ADR 0048](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0048-text-and-geospatial-indexes-on-models.md),

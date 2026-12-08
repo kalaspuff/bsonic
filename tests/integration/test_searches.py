@@ -179,3 +179,24 @@ async def test_beyond_a_distance_needs_the_field_as_near_does(models: bsonic.Cli
     outside = ~Stop.location.within_distance(CENTER, 1000)
     assert {stop.name for stop in await Stop.find(models, outside).all()} == {"further", "nowhere"}
     assert [stop.name for stop in await Stop.find(models, (Stop.location != None) & outside).all()] == beyond  # noqa: E711
+
+
+async def test_polygons_mongodb_refuses_fail_alike_on_every_backend(models: bsonic.Client) -> None:
+    # S2 refuses a ring that crosses itself or has a vertex twice; repeats of a vertex in a row count once.
+    await cafes(models)
+    bowtie = geo.Polygon([(10.0, 59.0), (11.0, 60.0), (11.0, 59.0), (10.0, 60.0), (10.0, 59.0)])
+    with pytest.raises(bsonic.CommandError, match="Edges 0 and 2 cross") as refused:
+        await Cafe.find(models, Cafe.location.within(bowtie)).all()
+    assert refused.value.code == 2
+    twice = geo.Polygon(
+        [(10.0, 59.0), (11.0, 59.0), (10.8, 59.5), (11.0, 60.0), (10.0, 60.0), (10.8, 59.5), (10.0, 59.0)]
+    )
+    with pytest.raises(bsonic.CommandError, match="Duplicate vertices: 2 and 5"):
+        await Cafe.find(models, Cafe.location.within(twice)).count()
+    repeated = geo.Polygon(
+        [(10.74, 59.90), (10.77, 59.90), (10.77, 59.90), (10.77, 59.92), (10.74, 59.92), (10.74, 59.90)]
+    )
+    assert names(await Cafe.find(models, Cafe.location.within(repeated)).sort(Cafe.name).all()) == [
+        "Bean there",
+        "Tea house",
+    ]

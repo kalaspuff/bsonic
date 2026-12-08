@@ -334,7 +334,9 @@ What bsonic sends, the way a server answers it:
   without a 2dsphere index, their edges great circles as on a server
   ([ADR 0048](../adr/0048-text-and-geospatial-indexes-on-models.md)). A point within a centimeter
   of the region's boundary, whose side only S2's exact arithmetic tells, is refused rather than
-  guessed.
+  guessed. A polygon the server refuses (a ring that crosses itself or has a vertex twice, a hole
+  outside its polygon) fails with the server's `CommandError` (code 2, the same message), and a
+  vertex repeated in a row counts once, as on a server.
 - **Sessions and transactions**: snapshot isolation, write conflicts (`WriteConflict`, labelled
   `TransientTransactionError`, which `run_transaction` retries), writes outside a transaction
   that wait for the transaction holding their document, as MongoDB's do, and transactions that

@@ -361,19 +361,51 @@ fn angle(a: [f64; 3], b: [f64; 3]) -> f64 {
     sine.atan2(dot(a, b))
 }
 
+/// Why the engine gives no region for a query's polygons: what it does not answer, or what S2
+/// refuses, which MongoDB answers with an error of its own (code 2) that shows the ring as given.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Unanswered {
+    /// What the engine does not answer, by name.
+    Unsupported(String),
+    /// A ring S2 refuses (`Loop is not valid: <ring> <reason>`): the polygon (of a
+    /// `MultiPolygon`; 0 of a `Polygon`), the ring, and S2's reason.
+    InvalidLoop {
+        /// The polygon of a `MultiPolygon`.
+        polygon: usize,
+        /// The ring, 0 for the exterior.
+        ring: usize,
+        /// S2's reason: the duplicate vertices, or the first edges that cross.
+        reason: String,
+    },
+    /// A hole the exterior ring does not contain.
+    NotAHole {
+        /// The polygon of a `MultiPolygon`.
+        polygon: usize,
+        /// The hole's ring.
+        ring: usize,
+    },
+}
+
 impl Region {
     /// The region of a `$geometry` of `$geoWithin` or `$geoIntersects`: a `Polygon` or a
-    /// `MultiPolygon`. `Err` says what the engine does not answer: other geometries, polygons
-    /// larger than a hemisphere, and polygons S2 would refuse (edges that cross, holes outside).
-    pub(crate) fn polygons(geometry: &Geometry) -> Result<Region, String> {
+    /// `MultiPolygon`, checked in their order as MongoDB checks them. `Err` says what S2 refuses
+    /// (rings with a vertex twice or edges that cross, holes outside), or what the engine does not
+    /// answer: other geometries, polygons larger than a hemisphere, edges too close to call.
+    pub(crate) fn polygons(geometry: &Geometry) -> Result<Region, Unanswered> {
         let polygons: Vec<&Vec<Vec<Point>>> = match geometry {
             Geometry::Polygon(rings) => vec![rings],
             Geometry::MultiPolygon(polygons) => polygons.iter().collect(),
-            _ => return Err("a $geometry other than a Polygon or a MultiPolygon".to_owned()),
+            _ => return Err(Unanswered::Unsupported("a $geometry other than a Polygon or a MultiPolygon".to_owned())),
         };
         let mut projected = Vec::with_capacity(polygons.len());
-        for rings in polygons {
-            projected.push(Projected::new(rings)?);
+        for (index, rings) in polygons.into_iter().enumerate() {
+            projected.push(Projected::new(rings).map_err(|problem| match problem {
+                Unanswered::InvalidLoop { ring, reason, .. } => {
+                    Unanswered::InvalidLoop { polygon: index, ring, reason }
+                }
+                Unanswered::NotAHole { ring, .. } => Unanswered::NotAHole { polygon: index, ring },
+                unsupported @ Unanswered::Unsupported(_) => unsupported,
+            })?);
         }
         Ok(Region::Polygons(projected))
     }
@@ -414,46 +446,105 @@ impl Region {
     }
 }
 
+/// An edge of a polygon's ring in the projection: its ring, its index in the ring (after the
+/// repeats of a vertex in a row are dropped, as S2 numbers them), and its ends.
+#[derive(Clone, Copy)]
+struct Edge {
+    ring: usize,
+    index: usize,
+    start: (f64, f64),
+    end: (f64, f64),
+}
+
+/// How two edges meet: they cross, or they come too close to call (touch, or nearly).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Meeting {
+    Cross,
+    Close,
+}
+
+/// What a sweep finds of how the rings of a polygon meet.
+#[derive(Default)]
+struct Meetings {
+    /// Of each ring, the first pair of its edges that meet (`(first, second, how)`), in S2's order.
+    within: Vec<Option<(usize, usize, Meeting)>>,
+    /// Of each hole, how its edges meet the exterior's: crossing wins over closeness.
+    exterior: Vec<Option<Meeting>>,
+    /// Whether the edges of two holes meet.
+    holes: bool,
+}
+
 impl Projected {
-    fn new(rings: &[Vec<Point>]) -> Result<Projected, String> {
-        let exterior = &rings[0];
-        let vertices = &exterior[..exterior.len() - 1]; // closed: the last is the first
-        let sum = vertices
+    /// The polygon of `rings`, checked as `parseGeoJSONPolygonCoordinates` and S2 check it: each
+    /// ring in turn without the repeats of a vertex in a row and its closing vertex, then for a
+    /// vertex twice, for edges that cross, and a hole for lying inside the exterior.
+    fn new(rings: &[Vec<Point>]) -> Result<Projected, Unanswered> {
+        let unsupported = |what: &str| Unanswered::Unsupported(what.to_owned());
+        let too_large = || unsupported("a polygon whose vertices are not all within a hemisphere");
+        let loops: Vec<Vec<[f64; 3]>> = rings
             .iter()
-            .map(|point| unit(*point))
-            .fold([0.0; 3], |sum, at| [sum[0] + at[0], sum[1] + at[1], sum[2] + at[2]]);
-        let too_large = || "a polygon whose vertices are not all within a hemisphere".to_owned();
+            .map(|ring| {
+                let mut vertices: Vec<[f64; 3]> = distinct(ring).into_iter().map(unit).collect();
+                vertices.pop(); // closed: the last is the first
+                vertices
+            })
+            .collect();
+        let sum = loops[0].iter().fold([0.0; 3], |sum, at| [sum[0] + at[0], sum[1] + at[1], sum[2] + at[2]]);
         let center = normalized(sum).ok_or_else(too_large)?;
         let helper = if center[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
         let u = normalized(cross(helper, center)).ok_or_else(too_large)?;
         let v = cross(center, u);
         let mut projected = Projected { center, u, v, rings: Vec::with_capacity(rings.len()) };
-        for ring in rings {
-            let mut flat = Vec::with_capacity(ring.len());
-            for point in ring {
-                flat.push(projected.project(unit(*point)).ok_or_else(too_large)?);
+        for vertices in &loops {
+            let mut flat = Vec::with_capacity(vertices.len() + 1);
+            for at in vertices {
+                flat.push(projected.project(*at).ok_or_else(too_large)?);
             }
-            // S2 refuses a loop with a vertex twice (but the closing one) and edges that cross.
-            let mut seen = flat[..flat.len() - 1].to_vec();
-            seen.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            if seen.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err("a polygon whose ring has a vertex twice".to_owned());
-            }
+            flat.push(flat[0]);
             projected.rings.push(flat);
         }
-        if projected.edges_cross() {
-            return Err("a polygon whose edges cross or touch, which S2 refuses".to_owned());
-        }
-        for hole in &projected.rings[1..] {
-            if !inside(&projected.rings[0], hole[0]) {
-                return Err("a polygon with a hole outside its exterior ring, which S2 refuses".to_owned());
+        let meetings = projected.meetings();
+        for (ring, vertices) in loops.iter().enumerate() {
+            if let Some((first, second)) = duplicate(vertices) {
+                let reason = format!("Duplicate vertices: {first} and {second}");
+                return Err(Unanswered::InvalidLoop { polygon: 0, ring, reason });
             }
+            match meetings.within[ring] {
+                Some((first, second, Meeting::Cross)) => {
+                    let shown = |index: usize| {
+                        format!("{}-{}", degrees(vertices[index]), degrees(vertices[(index + 1) % vertices.len()]))
+                    };
+                    let reason = format!(
+                        "Edges {first} and {second} cross. Edge locations in degrees: {} and {}",
+                        shown(first),
+                        shown(second)
+                    );
+                    return Err(Unanswered::InvalidLoop { polygon: 0, ring, reason });
+                }
+                Some((_, _, Meeting::Close)) => return Err(unsupported("a polygon whose edges touch or nearly cross")),
+                None => {}
+            }
+            if ring > 0 {
+                match meetings.exterior[ring] {
+                    Some(Meeting::Cross) => return Err(Unanswered::NotAHole { polygon: 0, ring }),
+                    Some(Meeting::Close) => {
+                        return Err(unsupported("a polygon with a hole that touches its exterior ring"));
+                    }
+                    None if !inside(&projected.rings[0], projected.rings[ring][0]) => {
+                        return Err(Unanswered::NotAHole { polygon: 0, ring });
+                    }
+                    None => {}
+                }
+            }
+        }
+        if meetings.holes {
+            return Err(unsupported("a polygon whose holes cross or touch, which S2 refuses"));
         }
         for (index, hole) in projected.rings.iter().enumerate().skip(1) {
             let nested =
                 projected.rings.iter().enumerate().skip(1).any(|(other, ring)| other != index && inside(ring, hole[0]));
             if nested {
-                return Err("a polygon with a hole inside another hole, which S2 refuses".to_owned());
+                return Err(unsupported("a polygon with a hole inside another hole, which S2 refuses"));
             }
         }
         Ok(projected)
@@ -470,37 +561,67 @@ impl Projected {
         self.rings.iter().flat_map(|ring| ring.windows(2).map(|pair| (pair[0], pair[1])))
     }
 
-    /// Whether two edges that do not share a vertex cross or touch: a sweep along the polygon's
-    /// longer axis compares only the edges whose spans on it overlap, so that a detailed boundary
-    /// (a coastline of thousands of vertices, a country long from north to south) skips most pairs
-    /// rather than compare all `n²` of them.
-    fn edges_cross(&self) -> bool {
-        let mut edges: Vec<((f64, f64), (f64, f64))> = self.edges().collect();
-        let extent = |axis: fn((f64, f64)) -> f64| {
-            let values = edges.iter().flat_map(|(a, b)| [axis(*a), axis(*b)]);
+    /// How the edges of the rings meet, found by a sweep along the polygon's longer axis that
+    /// compares only the edges whose spans on it overlap, so that a detailed boundary (a coastline
+    /// of thousands of vertices, a country long from north to south) skips most pairs rather than
+    /// compare all `n²` of them. Edges next to each other in a ring are not compared (S2 does not).
+    fn meetings(&self) -> Meetings {
+        let mut edges: Vec<Edge> = self
+            .rings
+            .iter()
+            .enumerate()
+            .flat_map(|(ring, points)| {
+                points.windows(2).enumerate().map(move |(index, pair)| Edge {
+                    ring,
+                    index,
+                    start: pair[0],
+                    end: pair[1],
+                })
+            })
+            .collect();
+        let extent = |axis: fn((f64, f64)) -> f64, edges: &[Edge]| {
+            let values = edges.iter().flat_map(|edge| [axis(edge.start), axis(edge.end)]);
             let (low, high) =
                 values.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| (low.min(value), high.max(value)));
             high - low
         };
-        if extent(|point| point.1) > extent(|point| point.0) {
+        if extent(|point| point.1, &edges) > extent(|point| point.0, &edges) {
             // Crossing and touching do not depend on the order of the axes: sweep along the other.
             for edge in &mut edges {
-                *edge = ((edge.0.1, edge.0.0), (edge.1.1, edge.1.0));
+                edge.start = (edge.start.1, edge.start.0);
+                edge.end = (edge.end.1, edge.end.0);
             }
         }
-        let low = |edge: &((f64, f64), (f64, f64))| edge.0.0.min(edge.1.0);
-        let high = |edge: &((f64, f64), (f64, f64))| edge.0.0.max(edge.1.0);
+        let sizes: Vec<usize> = self.rings.iter().map(|ring| ring.len() - 1).collect();
+        let mut found =
+            Meetings { within: vec![None; self.rings.len()], exterior: vec![None; self.rings.len()], holes: false };
+        let low = |edge: &Edge| edge.start.0.min(edge.end.0);
+        let high = |edge: &Edge| edge.start.0.max(edge.end.0);
         edges.sort_by(|a, b| low(a).total_cmp(&low(b)));
         for (i, first) in edges.iter().enumerate() {
             let reach = high(first) + BOUNDARY;
             for second in edges[i + 1..].iter().take_while(|second| low(second) <= reach) {
-                let shared = first.0 == second.0 || first.0 == second.1 || first.1 == second.0 || first.1 == second.1;
-                if !shared && segments_meet(*first, *second) {
-                    return true;
+                if first.ring == second.ring {
+                    let (a, b) = (first.index.min(second.index), first.index.max(second.index));
+                    if b == a + 1 || (a == 0 && b == sizes[first.ring] - 1) {
+                        continue; // they share a vertex
+                    }
+                    let Some(meeting) = meet((first.start, first.end), (second.start, second.end)) else { continue };
+                    let earliest = &mut found.within[first.ring];
+                    if earliest.is_none_or(|(x, y, _)| (a, b) < (x, y)) {
+                        *earliest = Some((a, b, meeting));
+                    }
+                } else if let Some(meeting) = meet((first.start, first.end), (second.start, second.end)) {
+                    if first.ring == 0 || second.ring == 0 {
+                        let hole = &mut found.exterior[first.ring.max(second.ring)];
+                        *hole = Some(hole.map_or(meeting, |other| other.min(meeting)));
+                    } else {
+                        found.holes = true;
+                    }
                 }
             }
         }
-        false
+        found
     }
 
     fn side(&self, at: [f64; 3]) -> Side {
@@ -547,19 +668,41 @@ fn orientation(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
     (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
 }
 
-/// Whether two segments cross or touch (within [`BOUNDARY`]).
-fn segments_meet(first: ((f64, f64), (f64, f64)), second: ((f64, f64), (f64, f64))) -> bool {
+/// How two segments meet: they cross, with every end further than [`BOUNDARY`] from the other
+/// segment, or an end comes closer than that, where S2's exact predicates may say either.
+fn meet(first: ((f64, f64), (f64, f64)), second: ((f64, f64), (f64, f64))) -> Option<Meeting> {
     let (a, b) = first;
     let (c, d) = second;
-    let (o1, o2) = (orientation(a, b, c), orientation(a, b, d));
-    let (o3, o4) = (orientation(c, d, a), orientation(c, d, b));
-    if (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0) && o1 != 0.0 && o2 != 0.0 && o3 != 0.0 && o4 != 0.0 {
-        return true;
-    }
-    segment_distance(c, first) < BOUNDARY
+    let close = segment_distance(c, first) < BOUNDARY
         || segment_distance(d, first) < BOUNDARY
         || segment_distance(a, second) < BOUNDARY
-        || segment_distance(b, second) < BOUNDARY
+        || segment_distance(b, second) < BOUNDARY;
+    if close {
+        return Some(Meeting::Close);
+    }
+    let (o1, o2) = (orientation(a, b, c), orientation(a, b, d));
+    let (o3, o4) = (orientation(c, d, a), orientation(c, d, b));
+    ((o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0)).then_some(Meeting::Cross)
+}
+
+/// The first vertex of a loop that is one before it, and that one: `(earlier, later)`, as S2
+/// finds them (`Duplicate vertices: earlier and later`).
+fn duplicate(vertices: &[[f64; 3]]) -> Option<(usize, usize)> {
+    let key = |at: &[f64; 3]| at.map(|coordinate| (coordinate + 0.0).to_bits()); // -0.0 is 0.0
+    let mut seen = std::collections::HashMap::with_capacity(vertices.len());
+    for (index, at) in vertices.iter().enumerate() {
+        if let Some(earlier) = seen.insert(key(at), index) {
+            return Some((earlier, index));
+        }
+    }
+    None
+}
+
+/// A vertex as S2 shows it in its errors: `[latitude, longitude]`, in degrees to seven decimals.
+fn degrees(at: [f64; 3]) -> String {
+    let lat = at[2].atan2((at[0] * at[0] + at[1] * at[1]).sqrt()).to_degrees();
+    let lng = at[1].atan2(at[0]).to_degrees();
+    format!("[{lat:.7}, {lng:.7}]")
 }
 
 /// The points of a stored geometry that a region test reads, or `None` for a geometry the engine
@@ -705,14 +848,51 @@ mod tests {
 
     #[test]
     fn polygons_the_engine_does_not_answer_are_refused() {
+        let unsupported = |rings: Vec<Vec<Point>>| match Region::polygons(&Geometry::Polygon(rings)) {
+            Err(Unanswered::Unsupported(what)) => what,
+            other => panic!("not refused: {other:?}"),
+        };
         let hemisphere = ring(&[(0.0, 0.0), (120.0, 0.0), (-120.0, 0.0), (0.0, 0.0)]);
-        assert!(Region::polygons(&Geometry::Polygon(vec![hemisphere])).is_err());
-        let crossing = ring(&[(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]);
-        assert!(Region::polygons(&Geometry::Polygon(vec![crossing])).unwrap_err().contains("cross"));
+        assert!(unsupported(vec![hemisphere]).contains("hemisphere"));
+        // A vertex on another edge, and a hole that touches the exterior: S2 decides exactly.
+        let touching = ring(&[(0.0, 0.0), (2.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.5, -1.0), (0.0, 0.0)]);
+        assert!(unsupported(vec![touching]).contains("touch"));
+        let outer = ring(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
+        let corner = ring(&[(0.0, 0.0), (0.5, 0.2), (0.2, 0.5), (0.0, 0.0)]);
+        assert!(unsupported(vec![outer.clone(), corner]).contains("touches its exterior"));
+        let first = ring(&[(0.2, 0.2), (0.6, 0.2), (0.6, 0.6), (0.2, 0.2)]);
+        let second = ring(&[(0.4, 0.3), (0.8, 0.3), (0.8, 0.8), (0.4, 0.3)]);
+        assert!(unsupported(vec![outer, first, second]).contains("holes cross"));
+        assert!(Region::polygons(&Geometry::Point(at(1.0, 2.0))).is_err());
+    }
+
+    #[test]
+    fn polygons_s2_refuses_are_named_as_s2_names_them() {
+        let refused = |rings: Vec<Vec<Point>>| Region::polygons(&Geometry::Polygon(rings)).unwrap_err();
+        let invalid =
+            |ring: usize, reason: &str| Unanswered::InvalidLoop { polygon: 0, ring, reason: reason.to_owned() };
+        let bowtie = ring(&[(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]);
+        let crossed = "Edges 0 and 2 cross. Edge locations in degrees: [0.0000000, 0.0000000]-[1.0000000, 1.0000000] \
+                       and [0.0000000, 1.0000000]-[1.0000000, 0.0000000]";
+        assert_eq!(refused(vec![bowtie]), invalid(0, crossed));
+        // The repeats of a vertex in a row count once.
+        let repeated = ring(&[(0.0, 0.0), (0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]);
+        assert_eq!(refused(vec![repeated]), invalid(0, crossed));
+        let twice = ring(&[(0.0, 0.0), (1.0, 0.0), (0.5, 0.5), (1.0, 1.0), (0.0, 1.0), (0.5, 0.5), (0.0, 0.0)]);
+        assert_eq!(refused(vec![twice]), invalid(0, "Duplicate vertices: 2 and 5"));
         let outer = ring(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
         let outside = ring(&[(2.0, 2.0), (3.0, 2.0), (3.0, 3.0), (2.0, 2.0)]);
-        assert!(Region::polygons(&Geometry::Polygon(vec![outer, outside])).unwrap_err().contains("outside"));
-        assert!(Region::polygons(&Geometry::Point(at(1.0, 2.0))).is_err());
+        assert_eq!(refused(vec![outer.clone(), outside]), Unanswered::NotAHole { polygon: 0, ring: 1 });
+        let across = ring(&[(0.5, 0.5), (1.5, 0.5), (1.5, 0.6), (0.5, 0.5)]);
+        assert_eq!(refused(vec![outer.clone(), across]), Unanswered::NotAHole { polygon: 0, ring: 1 });
+        let square = ring(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0), (0.0, 0.0)]);
+        let region = Region::polygons(&Geometry::Polygon(vec![square])).unwrap();
+        assert_eq!(region.side(at(0.5, 0.5)), Side::Inside);
+        let multi = Geometry::MultiPolygon(vec![
+            vec![outer],
+            vec![ring(&[(5.0, 5.0), (6.0, 6.0), (6.0, 5.0), (5.0, 6.0), (5.0, 5.0)])],
+        ]);
+        assert!(matches!(Region::polygons(&multi), Err(Unanswered::InvalidLoop { polygon: 1, ring: 0, .. })));
     }
 
     #[test]

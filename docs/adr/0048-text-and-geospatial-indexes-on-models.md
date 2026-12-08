@@ -85,7 +85,12 @@ such a document.
   point is inside on the sphere when its projection is inside the projected rings; a
   `$centerSphere` compares angles. A point within 1e-9 radians (about 6 mm) of the boundary is
   refused by name, since only S2's exact predicates tell its side, and so are stored lines and
-  polygons, polygons larger than a hemisphere or that S2 would refuse, and the legacy shapes.
+  polygons, polygons larger than a hemisphere, edges or holes too close to tell whether they
+  cross, and the legacy shapes. A query polygon S2 refuses (a ring that crosses itself or has a
+  vertex twice, a hole outside its polygon) fails with the server's error, code 2 and its message,
+  after the repeats of a vertex in a row are dropped as MongoDB drops them: an application gets
+  the same error in its tests as in production. `geo.Polygon` does not refuse such rings itself,
+  since a check in the plane is not exact for edges that are great circles.
   Differential cases hold it to 7.0 and 8.0, with and without a 2dsphere index. `$near` stays
   refused: its order by distance would have to drive every command that reads (finds, updates
   of one document, `findAndModify`, deletes of one), for a condition whose tests can use

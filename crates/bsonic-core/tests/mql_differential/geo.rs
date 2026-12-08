@@ -192,5 +192,94 @@ pub fn cases() -> Vec<Case> {
         .refused()
         .in_memory(),
     );
+    // Rings S2 refuses, with the server's error (code 2), and those it takes once MongoDB drops
+    // the repeats of a vertex in a row.
+    let ring = |points: &[(f64, f64)]| within(polygon(&[points]));
+    cases.extend(both(
+        "invalid/a ring that crosses itself",
+        &places,
+        ring(&[(10.0, 59.0), (11.0, 60.0), (11.0, 59.0), (10.0, 60.0), (10.0, 59.0)]),
+    ));
+    cases.extend(both(
+        "invalid/integers: the ring as given",
+        &places,
+        doc! {"loc": {"$geoWithin": {"$geometry": {"type": "Polygon", "coordinates": [[[10, 59], [11, 60], [11, 59], [10, 60], [10, 59]]]}}}},
+    ));
+    let pentagram = [(10.0, 59.0), (10.6, 60.0), (11.2, 59.0), (10.0, 59.6), (11.2, 59.6), (10.0, 59.0)];
+    cases.extend(both("invalid/the first of the edges that cross", &places, ring(&pentagram)));
+    let reversed: Vec<(f64, f64)> = pentagram.iter().rev().copied().collect();
+    cases.extend(both("invalid/the first of the edges that cross, reversed", &places, ring(&reversed)));
+    cases.extend(both(
+        "invalid/edge locations to seven decimals",
+        &places,
+        ring(&[
+            (10.123_456_78, 59.0),
+            (11.0, 60.000_000_05),
+            (11.0, 59.0),
+            (10.123_456_78, 60.0),
+            (10.123_456_78, 59.0),
+        ]),
+    ));
+    cases.extend(both(
+        "invalid/a vertex twice",
+        &places,
+        ring(&[(10.0, 59.0), (11.0, 59.0), (10.5, 59.5), (11.0, 60.0), (10.0, 60.0), (10.5, 59.5), (10.0, 59.0)]),
+    ));
+    cases.extend(both(
+        "invalid/a vertex twice in a row is once",
+        &places,
+        ring(&[(10.0, 59.0), (11.0, 59.0), (11.0, 59.0), (11.0, 60.0), (10.0, 60.0), (10.0, 59.0), (10.0, 59.0)]),
+    ));
+    cases.extend(both(
+        "invalid/repeats in a row count once in the edges",
+        &places,
+        ring(&[(10.0, 59.0), (10.0, 59.0), (11.0, 60.0), (11.0, 60.0), (11.0, 59.0), (10.0, 60.0), (10.0, 59.0)]),
+    ));
+    cases.extend(both(
+        "invalid/a hole outside the polygon",
+        &places,
+        within(polygon(&[SQUARE, &[(12.0, 59.0), (12.5, 59.0), (12.5, 59.5), (12.0, 59.0)]])),
+    ));
+    cases.extend(both(
+        "invalid/a hole across the polygon's edge",
+        &places,
+        within(polygon(&[SQUARE, &[(10.5, 59.5), (11.5, 59.5), (11.5, 59.6), (10.5, 59.6), (10.5, 59.5)]])),
+    ));
+    cases.extend(both(
+        "invalid/a hole that crosses itself",
+        &places,
+        within(polygon(&[SQUARE, &[(10.4, 59.4), (10.6, 59.6), (10.6, 59.4), (10.4, 59.6), (10.4, 59.4)]])),
+    ));
+    let bowtie = [(11.5, 59.0), (12.5, 60.0), (12.5, 59.0), (11.5, 60.0), (11.5, 59.0)];
+    cases.extend(both(
+        "invalid/a multipolygon's ring that crosses itself",
+        &places,
+        within(doc! {"type": "MultiPolygon", "coordinates": [
+            polygon(&[SQUARE]).get_array("coordinates").unwrap().clone(),
+            polygon(&[&bowtie]).get_array("coordinates").unwrap().clone(),
+        ]}),
+    ));
+    cases.extend(both(
+        "invalid/a multipolygon's hole outside its polygon",
+        &places,
+        within(doc! {"type": "MultiPolygon", "coordinates": [
+            polygon(&[SQUARE]).get_array("coordinates").unwrap().clone(),
+            polygon(&[&[(11.5, 59.0), (12.5, 59.0), (12.5, 60.0), (11.5, 59.0)], HOLE]).get_array("coordinates").unwrap().clone(),
+        ]}),
+    ));
+    cases.extend(both(
+        "invalid/a crossing after a valid ring: the first ring answered first",
+        &places,
+        within(polygon(&[
+            SQUARE,
+            &[(12.0, 59.0), (12.5, 59.0), (12.5, 59.5), (12.0, 59.0)],
+            &[(10.4, 59.4), (10.6, 59.6), (10.6, 59.4), (10.4, 59.6), (10.4, 59.4)],
+        ])),
+    ));
+    cases.extend(both(
+        "invalid/intersects: a ring that crosses itself",
+        &places,
+        doc! {"loc": {"$geoIntersects": {"$geometry": polygon(&[&bowtie])}}},
+    ));
     cases
 }

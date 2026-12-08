@@ -1388,7 +1388,20 @@ fn parse_geo(key: &str, value: Value<'_>) -> Result<GeoTest> {
             };
             match geo::Region::polygons(&parsed) {
                 Ok(region) => region,
-                Err(what) => return refuse(&what),
+                Err(geo::Unanswered::Unsupported(what)) => return refuse(&what),
+                // S2's refusals, with the rings as the query gives them.
+                Err(geo::Unanswered::InvalidLoop { polygon, ring, reason }) => {
+                    let shown = shown_ring(geometry, polygon, ring);
+                    return Err(Error::bad_value(format!("Loop is not valid: {shown} {reason}")));
+                }
+                Err(geo::Unanswered::NotAHole { polygon, ring }) => {
+                    return Err(Error::bad_value(format!(
+                        "Secondary loops not contained by first exterior loop - secondary loops must be holes: {} \
+                         first loop: {}",
+                        shown_ring(geometry, polygon, ring),
+                        shown_ring(geometry, polygon, 0)
+                    )));
+                }
             }
         }
         ("$centerSphere", Value::Array(array)) if within && array.len() == 2 => {
@@ -1402,6 +1415,25 @@ fn parse_geo(key: &str, value: Value<'_>) -> Result<GeoTest> {
         (name, _) => return refuse(name),
     };
     Ok(GeoTest { within, region })
+}
+
+/// A ring of a `$geometry`'s polygon as MongoDB shows it in its errors: as the query gives it.
+fn shown_ring(geometry: Doc<'_>, polygon: usize, ring: usize) -> String {
+    let mut coordinates = geometry.get("coordinates");
+    if matches!(geometry.get("type"), Some(Value::String("MultiPolygon"))) {
+        coordinates = coordinates.and_then(|value| element(value, polygon));
+    }
+    coordinates
+        .and_then(|value| element(value, ring))
+        .map(|value| display::value(value, Length::Short))
+        .unwrap_or_default()
+}
+
+fn element(value: Value<'_>, index: usize) -> Option<Value<'_>> {
+    match value {
+        Value::Array(array) => array.get(index),
+        _ => None,
+    }
 }
 
 /// `parseMOD`.
