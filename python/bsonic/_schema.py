@@ -1224,6 +1224,49 @@ def is_time(spec: TypeSpec) -> bool:
     return spec.name in ("datetime", "datetime | None") or epoch_millis(spec)
 
 
+def refuse_none_default(where: str, spec: TypeSpec, default: Any, annotation: Any, spelled: str) -> None:
+    """Refuses a field stored by a codec whose default is ``None`` while its type does not allow ``None``.
+
+    A codec whose ``validate()`` (or whose type's pydantic schema) takes ``None`` lets such a default
+    through, and a write would then hand ``None`` to its ``encode()``, far from the declaration.
+    ``spelled`` shows the annotation to write, as ``"Attr[{}]"`` or ``"{}"``.
+
+    Raises:
+        TypeError: The default is ``None`` and the field does not allow it.
+    """
+    if default is None and spec.form == "codec" and _bare(annotation) not in (Any, object):
+        shown = _annotation_text(_bare(annotation))
+        raise TypeError(
+            f"{where}: the default is None, but the field does not allow None: declare it "
+            f"{spelled.format(shown + ' | None')} to store None as null, or give it another default"
+        )
+
+
+def _bare(annotation: Any) -> Any:
+    """An annotation without its ``Annotated`` metadata and type aliases (``Annotated[Any, ...]`` is ``Any``)."""
+    while True:
+        if isinstance(annotation, typing.TypeAliasType):
+            annotation = annotation.__value__
+        elif typing.get_origin(annotation) is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+        else:
+            return annotation
+
+
+def _annotation_text(annotation: Any) -> str:
+    """An annotation as a class statement writes it: ``Box[int]``, ``list[Money | None]``, ``Money``."""
+    if annotation is type(None):
+        return "None"
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is types.UnionType or origin is typing.Union:
+        return " | ".join(_annotation_text(item) for item in arguments)
+    if origin is not None and arguments:
+        shown = ", ".join("..." if item is Ellipsis else _annotation_text(item) for item in arguments)
+        return f"{_annotation_text(origin)}[{shown}]"
+    return getattr(annotation, "__name__", None) or repr(annotation)
+
+
 def check_time_codec(where: str, what: str, info: FieldInfo, spelled: str) -> None:
     """Refuses a codec on a field that bsonic sets (``created_at()``), but :class:`bsonic.EpochMillisCodec`.
 
@@ -2017,6 +2060,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
         elif role == "id":
             missing = ("required",)
         elif info.default is not MISSING:
+            refuse_none_default(where, spec, info.default, annotation, "Attr[{}]")
             try:
                 default = check(info.default)
             except (ValueError, Invalid) as error:

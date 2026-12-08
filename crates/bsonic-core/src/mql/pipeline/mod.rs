@@ -138,6 +138,74 @@ impl<'a> Item<'a> {
 /// The documents a stage passes on, pulled one at a time.
 pub(crate) type Stream<'a> = Box<dyn Iterator<Item = Result<Item<'a>>> + 'a>;
 
+/// The stages that a pipeline-style update takes (`isAllowedWithinUpdatePipeline`).
+const UPDATE_STAGES: [&str; 6] = ["$addFields", "$set", "$project", "$unset", "$replaceRoot", "$replaceWith"];
+
+/// The pipeline of a pipeline-style update (`[{$set: {...}}, {$unset: [...]}]`), which makes
+/// the new document of one document (`PipelineExecutor`).
+#[derive(Clone, Debug)]
+pub struct UpdatePipeline {
+    stages: Vec<Stage>,
+}
+
+impl UpdatePipeline {
+    /// Parses the stages as the server parses an update's pipeline: every stage first, then
+    /// what an update does not take is refused (`InvalidOptions`).
+    pub fn parse(pipeline: Arr<'_>, options: &Options) -> Result<UpdatePipeline> {
+        UpdatePipeline::check_command(pipeline, options)?;
+        let mut named = Vec::with_capacity(pipeline.len());
+        for stage in pipeline.iter() {
+            if let Value::Document(stage) = stage {
+                named.push(stage::lite_parse(stage, "", options)?);
+            }
+        }
+        let mut stages = Vec::with_capacity(named.len());
+        for (name, value) in named {
+            stages.extend(stage::parse(name, value, "", options)?);
+            if !UPDATE_STAGES.contains(&name) {
+                return Err(Error::server(
+                    codes::INVALID_OPTIONS,
+                    format!("{name} is not allowed to be used within an update"),
+                ));
+            }
+        }
+        Ok(UpdatePipeline { stages })
+    }
+
+    /// What the server checks of an update's pipeline as it parses the command, whose failure
+    /// fails the command rather than the statement: every stage is an object of one field whose
+    /// name it knows (the lite parse).
+    pub fn check_command(pipeline: Arr<'_>, options: &Options) -> Result<()> {
+        for stage in pipeline.iter() {
+            if !matches!(stage, Value::Document(_)) {
+                return Err(Error::type_mismatch("Each element of the 'pipeline' array must be an object"));
+            }
+        }
+        for stage in pipeline.iter() {
+            if let Value::Document(stage) = stage {
+                stage::lite_parse(stage, "", options)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The document the stages make of `document`, as the classic engine runs them.
+    pub fn apply(&self, document: Doc<'_>, context: &Context) -> Result<Document> {
+        let mut item = Item::Stored(document);
+        for stage in &self.stages {
+            item = match stage {
+                Stage::Project(projection) | Stage::AddFields(projection) => {
+                    let projected = projection.apply(item.doc(), item.is_stored(), context)?;
+                    Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new()))
+                }
+                Stage::ReplaceRoot(replace) => replace.apply(item, context)?,
+                _ => unreachable!("an update's pipeline holds the stages an update takes only"),
+            };
+        }
+        Ok(item.into_document())
+    }
+}
+
 /// A parsed and optimized pipeline.
 #[derive(Clone, Debug)]
 pub struct Pipeline {

@@ -214,9 +214,10 @@ def check_conditions(target: type, conditions: Sequence[object], shown: str) -> 
     if _has_expr(compiled):
         # The conditions go in an $elemMatch of the looked-up documents, where MongoDB refuses $expr.
         raise TypeError(
-            f"join({shown}, ...): a condition compiles to $expr (a size() bound of a list of documents, or a raw "
-            "filter with $expr), which MongoDB applies at the top of a filter only and not to the documents a "
-            "join looks up; compare the size with == or !=, or use an aggregation (aggregate().lookup(...))"
+            f"join({shown}, ...): a condition compiles to $expr (a comparison of fields or expressions, a size() "
+            "bound of a list of documents, or a raw filter with $expr), which MongoDB applies at the top of a filter "
+            "only and not to the documents a join looks up; compare fields with values, compare a size with == or "
+            "!=, or use an aggregation (aggregate().lookup(...), then match())"
         )
     return (condition,)
 

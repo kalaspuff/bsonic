@@ -166,7 +166,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
-| other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins) |
+| other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins). A codec never sees `None` but on a field of `Any` or `object`: a field that defaults to `None` is `Attr[X | None]` (pydantic: `X | None = None`), and `X = None` is refused when the class is created |
 
 | `field()` option | Meaning |
 | --- | --- |
@@ -1151,7 +1151,7 @@ async def client():
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
-  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
+  one, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
   `$near` (`near()`), geospatial operators on stored lines and polygons, bitwise operators, `2d`
   and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not

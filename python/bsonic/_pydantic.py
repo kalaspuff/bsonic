@@ -102,6 +102,7 @@ from bsonic._schema import (
     finish,
     omits_none,
     raise_invalid,
+    refuse_none_default,
     render,
     resolve_id,
     resolve_type,
@@ -1005,6 +1006,18 @@ def _problems_of(error: PydanticValidationError, names: Mapping[str, str]) -> li
     return found
 
 
+def field_is_plain(model: type[BaseModel], name: str) -> bool:
+    """Whether only its type checks a pydantic field's values: no ``Field`` constraints, no validators of its own."""
+    found = model.model_fields.get(name)
+    if found is None or found.metadata:
+        return False
+    for decorator in model.__pydantic_decorators__.field_validators.values():
+        fields = decorator.info.fields
+        if name in fields or "*" in fields:
+            return False
+    return True
+
+
 class _FieldCheck:
     """Validates a value of one field given outside an instance (a value an update action sets).
 
@@ -1342,6 +1355,7 @@ def build_schema(cls: type) -> Schema:
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
         _check_role(where, role, spec, info, field)
+        refuse_none_default(where, spec, field.default, field.annotation, "{}")
         missing = _missing(role, field)
         made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
         made.omit_none = omits_none(where, spec, info, options, missing, role)

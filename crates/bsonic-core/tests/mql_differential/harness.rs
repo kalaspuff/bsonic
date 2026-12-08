@@ -912,6 +912,8 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
                     upserted: output.upserted_id.map(|id| Bson::try_from(id).expect("an _id")),
                     documents,
                 },
+                // An error of the command (the lite parse of a pipeline) rather than of the statement.
+                Err(error) if matches!(error.kind, bsonic_core::ErrorKind::Command) => answer(error),
                 Err(error) => match error.code {
                     Some(code) => Answer::WriteError { code, message: error.message.clone(), documents },
                     None => Answer::NotImplemented(error.message.clone()),
@@ -1058,6 +1060,10 @@ fn engine_update(documents: &[Document], update: &Update, options: &mql::Options
         if let Err(error) = mql::depth::check_value(value, &field) {
             return Answer::from(error);
         }
+    }
+    // The lite parse of a pipeline's stages fails the command, not the statement.
+    if let Err(error) = mql::update::Update::check_command((&update.update).into(), options) {
+        return Answer::from(error);
     }
     let parsed = match mql::update::Update::parse((&update.update).into(), &array_filters, update.multi, options) {
         Ok(parsed) => parsed,

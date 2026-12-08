@@ -132,7 +132,8 @@ class Own(bsonic.Model, collection="type_codec_own"):
     other: Attr[Millis]
 
 
-def roundtrip(document: dict[str, Any]) -> dict[str, Any]:
+def roundtrip(document: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
+    assert isinstance(document, dict)
     return _core.decode(_core.encode(document))
 
 
@@ -816,3 +817,155 @@ def test_a_value_a_codec_stores_as_a_regular_expression_is_refused_where_it_woul
     with pytest.raises(bsonic.ValidationError, match=r"is stored as a regular expression, which \$in, \$nin"):
         build()
     assert (Patterned.anything == Pattern(".*")).to_filter() == {"anything": {"$eq": bsonic.Regex(".*", "")}}
+
+
+# ---- a default of None (#319) --------------------------------------------------------------------
+
+
+class Moment:
+    """A value type whose own checks take ``None`` too, as some applications' types do."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Moment]]
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Moment) and other.text == self.text
+
+    def __hash__(self) -> int:
+        return hash(self.text)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        from pydantic_core import core_schema
+
+        return core_schema.no_info_plain_validator_function(
+            lambda value: value if value is None or isinstance(value, Moment) else Moment(str(value))
+        )
+
+
+class MomentCodec(bsonic.Codec[Moment]):
+    def validate(self, value: object) -> Moment:
+        return value if value is None or isinstance(value, Moment) else Moment(str(value))  # type: ignore[return-value]
+
+    def encode(self, value: Moment) -> str:
+        return value.text
+
+    def decode(self, value: object) -> Moment:
+        assert isinstance(value, str)
+        return Moment(value)
+
+
+Moment.__bsonic_codec__ = MomentCodec()
+
+
+def test_a_native_codec_field_whose_default_is_none_must_allow_none() -> None:
+    # The codec's validate() takes None, so the default passed its check, and a write handed None to encode().
+    with pytest.raises(TypeError, match=r"Late\.due: the default is None, but the field does not allow None: "):
+
+        class Late(bsonic.Model, collection="type_codec_late"):
+            due: Attr[Moment] = field(default=None)  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Attr\[Moment \| None\]"):
+
+        class Own(bsonic.Model, collection="type_codec_late"):
+            due: Attr[Moment] = field(default=None, codec=MomentCodec())  # type: ignore[assignment]
+
+    class Fine(bsonic.Model, collection="type_codec_late"):
+        due: Attr[Moment | None] = field(default=None)
+
+    assert Fine().due is None
+
+
+def test_a_pydantic_codec_field_whose_default_is_none_must_allow_none() -> None:
+    import pydantic
+
+    # pydantic checks no default, so a write handed None to the codec's encode().
+    with pytest.raises(
+        TypeError, match=r"Late\.due: the default is None, but the field does not allow None: .*Moment \| None"
+    ):
+
+        class Late(bsonic.PydanticModel, collection="type_codec_late"):
+            model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+            due: Moment = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Late2\.due: the default is None, .*Millis \| None"):
+
+        class Late2(bsonic.PydanticModel, collection="type_codec_late"):
+            model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+            due: Annotated[Millis, bsonic.UseCodec(TextCodec())] = None  # type: ignore[assignment]
+
+    class Fine(bsonic.PydanticModel, collection="type_codec_late"):
+        model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+        due: Moment | None = None
+
+    assert Fine().due is None
+
+
+def test_a_pydantic_field_stored_as_pydantic_dumps_it_whose_default_is_none_must_allow_none() -> None:
+    # A write of None failed with InvalidDocumentError (expected str, got NoneType).
+    import pydantic
+
+    with pytest.raises(TypeError, match=r"Site\.website: the default is None, .*declare it HttpUrl \| None"):
+
+        class Site(bsonic.PydanticModel, collection="type_codec_late"):
+            website: pydantic.HttpUrl = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Login\.password: the default is None, .*declare it SecretStr \| None"):
+
+        class Login(bsonic.PydanticModel, collection="type_codec_late"):
+            password: pydantic.SecretStr = None  # type: ignore[assignment]
+
+    class Fine(bsonic.PydanticModel, collection="type_codec_late"):
+        website: pydantic.HttpUrl | None = None
+        password: pydantic.SecretStr | None = None
+
+    assert Fine().to_document()["website"] is None
+
+
+class AnyCodec(bsonic.Codec[Any]):
+    """A codec of a field that may hold anything, None too: it stores None as it likes."""
+
+    def encode(self, value: Any) -> Any:
+        return "none" if value is None else value
+
+    def decode(self, value: object) -> Any:
+        return None if value == "none" else value
+
+
+def test_a_codec_field_of_any_or_object_may_default_to_none() -> None:
+    class Loose(bsonic.Model, collection="type_codec_late"):
+        anything: Attr[Any] = field(default=None, codec=AnyCodec())
+        thing: Attr[object] = field(default=None, codec=AnyCodec())
+
+    class PLoose(bsonic.PydanticModel, collection="type_codec_late"):
+        anything: Annotated[Any, bsonic.UseCodec(AnyCodec())] = None
+
+    assert Loose().anything is None
+    assert Loose().to_document()["anything"] == "none"
+    assert PLoose().to_document()["anything"] == "none"
+
+
+def test_the_refusal_of_a_default_of_none_shows_the_parameters_of_the_type() -> None:
+    with pytest.raises(TypeError, match=r"declare it Attr\[list\[Moment\] \| None\]"):
+
+        class Many(bsonic.Model, collection="type_codec_late"):
+            due: Attr[list[Moment]] = field(default=None, codec=ListCodec())  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"declare it Attr\[list\[Moment \| None\] \| None\]"):
+
+        class Holes(bsonic.Model, collection="type_codec_late"):
+            due: Attr[list[Moment | None]] = field(default=None, codec=ListCodec())  # type: ignore[assignment]
+
+
+class ListCodec(bsonic.Codec[list[Moment]]):
+    def validate(self, value: object) -> list[Moment]:
+        return value  # type: ignore[return-value]
+
+    def encode(self, value: list[Moment]) -> list[str]:
+        return [item.text for item in value]
+
+    def decode(self, value: object) -> list[Moment]:
+        assert isinstance(value, list)
+        return [Moment(item) for item in value]
