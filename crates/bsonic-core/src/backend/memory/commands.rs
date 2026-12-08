@@ -135,11 +135,8 @@ pub(super) async fn run(
                         Ok(reader) => reader,
                         Err(error) => return Step::Done(Err(error)),
                     };
-                    let empty = RawDocumentBuf::new();
-                    let filter = command.get_document("query").unwrap_or(&empty);
                     let hint = hint_of(command);
-                    let found =
-                        backend.select(state, namespace, find, filter, hint.as_ref(), reader, super::Query::Other);
+                    let found = backend.select(state, namespace, find, hint.as_ref(), reader, super::Query::Other);
                     Step::Done(found.map(|found| rawdoc! { "n": found.len() as i32, "ok": 1.0 }))
                 })
                 .await

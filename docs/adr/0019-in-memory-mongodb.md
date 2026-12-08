@@ -1,6 +1,6 @@
 # 0019: An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name
 
-Status: Accepted, amended by [0025](0025-in-memory-collations.md)
+Status: Accepted, amended by [0025](0025-in-memory-collations.md) and [0047](0047-in-memory-queries-read-through-indexes.md)
 
 ## Context
 

@@ -713,55 +713,57 @@ impl MemoryBackend {
         }
     }
 
-    /// The documents of a collection that `reader` sees, in the order a query reads them.
-    fn documents(collection: &Collection, reader: Reader, order: &ReadOrder) -> Vec<(u64, Stored)> {
+    /// The documents of a collection that `reader` sees, in the order a query reads them: of
+    /// the `candidates` records only, when an index found them ([`Collection::candidates`]).
+    fn documents(
+        collection: &Collection,
+        reader: Reader,
+        order: &ReadOrder,
+        candidates: Option<&[u64]>,
+    ) -> Vec<(u64, Stored)> {
+        let read = || match candidates {
+            Some(candidates) => collection.read(candidates, reader),
+            None => collection.scan(reader),
+        };
         match order {
-            ReadOrder::Natural { forward: true } => collection.scan(reader),
+            ReadOrder::Natural { forward: true } => read(),
             ReadOrder::Natural { forward: false } => {
-                let mut documents = collection.scan(reader);
+                let mut documents = read();
                 documents.reverse();
                 documents
             }
             ReadOrder::Id => {
-                let mut documents = collection.scan(reader);
+                let mut documents = read();
                 sort_by_id(&mut documents);
                 documents
             }
-            ReadOrder::Lookup(id) => {
-                if reader == Reader::Latest {
-                    collection
-                        .by_id(id)
-                        .into_iter()
-                        .filter_map(|record| {
-                            collection.record(record)?.read(reader).map(|document| (record, Arc::clone(document)))
-                        })
-                        .collect()
-                } else {
-                    collection.scan(reader)
-                }
-            }
             ReadOrder::Index(name) => match collection.index(name) {
-                Some(index) => index_order(index, collection.scan(reader)),
-                None => collection.scan(reader),
+                Some(index) => index_order(index, read()),
+                None => read(),
             },
         }
     }
 
     /// The documents a find selects (projected when it projects), as `reader` sees them.
-    #[allow(clippy::too_many_arguments)]
     fn select(
         &self,
         state: &State,
         namespace: &Namespace,
         find: &Find,
-        filter: &RawDocument,
         hint: Option<&Hint>,
         reader: Reader,
         query: Query,
     ) -> Result<Vec<(u64, Stored)>> {
         let Some(collection) = state.collection(namespace) else { return Ok(Vec::new()) };
-        let order = read_order(collection, namespace, find, filter, hint)?;
-        let documents = Self::documents(collection, reader, &order);
+        let order = read_order(collection, namespace, find, hint)?;
+        // Without a hint, the server reads through an index that bounds the values of an equality
+        // or a `$in`, and the filter never runs on the documents outside them: nor does it here.
+        // A hint reads what it names.
+        let candidates = match hint {
+            None => collection.candidates(&find.filter().lookups()),
+            Some(_) => None,
+        };
+        let documents = Self::documents(collection, reader, &order, candidates.as_deref());
         let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
         let name = namespace.to_string();
         let version = self.store.engine.version;
@@ -786,7 +788,7 @@ impl MemoryBackend {
         reader: Reader,
     ) -> Result<RawArrayBuf> {
         let hint = request.options.hint.as_ref();
-        let found = self.select(state, namespace, distinct.find(), &request.filter, hint, reader, Query::Distinct)?;
+        let found = self.select(state, namespace, distinct.find(), hint, reader, Query::Distinct)?;
         let documents: Vec<Doc<'_>> = found.iter().map(|(_, document)| Doc::Raw(document)).collect();
         let values = distinct.collect(&documents).map_err(engine_error)?;
         let mut array = RawArrayBuf::new();
@@ -847,29 +849,15 @@ enum ReadOrder {
     Natural { forward: bool },
     /// The order of `_id` (the index of `_id`).
     Id,
-    /// The documents with this `_id` (the server's `IDHACK`).
-    Lookup(Bson),
     /// The order of the keys of an index (a hint): only the documents it holds.
     Index(String),
 }
 
 /// The order a find reads documents in: its hint's, or the index of `_id` when the server reads
 /// through it. Refuses a hint of an index the collection does not have (or hides).
-fn read_order(
-    collection: &Collection,
-    namespace: &Namespace,
-    find: &Find,
-    filter: &RawDocument,
-    hint: Option<&Hint>,
-) -> Result<ReadOrder> {
+fn read_order(collection: &Collection, namespace: &Namespace, find: &Find, hint: Option<&Hint>) -> Result<ReadOrder> {
     if let Some(hint) = hint {
         return hinted(collection, namespace, hint);
-    }
-    // `_id` is unique: with `{_id: <value>}` or `{_id: {$eq: <value>}}` at the top level (the
-    // filter of a model write by id, with its version or condition next to it), the index of
-    // `_id` holds the only document that can match, whatever order the server would read in.
-    if let Some(id) = find.id_candidate(filter) {
-        return Ok(ReadOrder::Lookup(id));
     }
     if find.reads_id_index() {
         return Ok(ReadOrder::Id);
@@ -1272,7 +1260,6 @@ impl MemoryBackend {
         session: Option<&mut MemorySession>,
         namespace: &Namespace,
         find: &Find,
-        filter: &RawDocument,
         update: &mql::update::Update,
         request_upsert: bool,
         many: bool,
@@ -1283,7 +1270,7 @@ impl MemoryBackend {
             Ok(writer) => writer,
             Err(error) => return Step::Done(Err(error)),
         };
-        let found = match self.select(state, namespace, find, filter, hint, writer.reader(), Query::Other) {
+        let found = match self.select(state, namespace, find, hint, writer.reader(), Query::Other) {
             Ok(found) => found,
             Err(error) => return Step::Done(Err(as_write_error(error, None))),
         };
@@ -1349,7 +1336,6 @@ impl MemoryBackend {
         session: Option<&mut MemorySession>,
         namespace: &Namespace,
         find: &Find,
-        filter: &RawDocument,
         many: bool,
         hint: Option<&Hint>,
         deleted: &mut u64,
@@ -1361,7 +1347,7 @@ impl MemoryBackend {
         if !many && *deleted > 0 {
             return Step::Done(Ok(*deleted));
         }
-        let found = match self.select(state, namespace, find, filter, hint, writer.reader(), Query::Other) {
+        let found = match self.select(state, namespace, find, hint, writer.reader(), Query::Other) {
             Ok(found) => found,
             Err(error) => return Step::Done(Err(as_write_error(error, None))),
         };
@@ -1661,15 +1647,7 @@ impl Backend for MemoryBackend {
                     Ok(reader) => reader,
                     Err(error) => return Step::Done(Err(error)),
                 };
-                let found = self.select(
-                    state,
-                    namespace,
-                    find,
-                    &request.filter,
-                    request.options.hint.as_ref(),
-                    reader,
-                    Query::Find,
-                );
+                let found = self.select(state, namespace, find, request.options.hint.as_ref(), reader, Query::Find);
                 Step::Done(found.and_then(|found| {
                     self.project(find, namespace, found.into_iter().map(|(_, document)| document).collect())
                 }))
@@ -1737,7 +1715,6 @@ impl Backend for MemoryBackend {
                 session,
                 namespace,
                 find,
-                &request.filter,
                 update,
                 request.upsert,
                 request.many,
@@ -1778,7 +1755,6 @@ impl Backend for MemoryBackend {
                 session,
                 namespace,
                 find,
-                &request.filter,
                 update,
                 request.upsert,
                 false,
@@ -1808,7 +1784,7 @@ impl Backend for MemoryBackend {
                 Err(error) => return Step::Done(Err(error.clone())),
             };
             let hint = request.options.hint.as_ref();
-            self.delete_documents(state, session, namespace, find, &request.filter, request.many, hint, &mut deleted)
+            self.delete_documents(state, session, namespace, find, request.many, hint, &mut deleted)
         })
         .await
     }
@@ -1894,7 +1870,6 @@ impl Backend for MemoryBackend {
                                 session.as_deref_mut(),
                                 namespace,
                                 find,
-                                &request.filter,
                                 update,
                                 upsert,
                                 many,
@@ -1914,7 +1889,6 @@ impl Backend for MemoryBackend {
                                 session.as_deref_mut(),
                                 namespace,
                                 find,
-                                &request.filter,
                                 update,
                                 request.upsert,
                                 false,
@@ -1929,19 +1903,9 @@ impl Backend for MemoryBackend {
                         }
                         (Ok(Planned::Delete(find)), WriteModel::Delete(request)) => {
                             let hint = request.options.hint.as_ref();
-                            let filter = &request.filter;
                             let many = request.many;
                             let session = session.as_deref_mut();
-                            match self.delete_documents(
-                                state,
-                                session,
-                                namespace,
-                                find,
-                                filter,
-                                many,
-                                hint,
-                                &mut deleted,
-                            ) {
+                            match self.delete_documents(state, session, namespace, find, many, hint, &mut deleted) {
                                 Step::Done(done) => {
                                     done.map(WriteOutcome::Deleted).map_err(|error| ran("delete", error))
                                 }
@@ -2050,15 +2014,7 @@ impl Backend for MemoryBackend {
                     Err(error) => return Step::Done(Err(error)),
                 };
                 let hint = request.options.hint.as_ref();
-                let found = match self.select(
-                    state,
-                    namespace,
-                    find,
-                    &request.filter,
-                    hint,
-                    writer.reader(),
-                    Query::FindAndModify,
-                ) {
+                let found = match self.select(state, namespace, find, hint, writer.reader(), Query::FindAndModify) {
                     Ok(found) => found,
                     Err(error) => return Step::Done(Err(error)),
                 };
@@ -2240,7 +2196,13 @@ impl Backend for MemoryBackend {
                             None if pipeline.reads_id_index() => ReadOrder::Id,
                             None => ReadOrder::Natural { forward: true },
                         };
-                        Self::documents(collection, reader, &order)
+                        // As a find's (`select`): the records an index finds for the leading
+                        // `$match`, without a hint.
+                        let candidates = match request.options.hint {
+                            None => collection.candidates(&pipeline.lookups()),
+                            Some(_) => None,
+                        };
+                        Self::documents(collection, reader, &order, candidates.as_deref())
                     }
                 };
                 let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
@@ -2348,38 +2310,125 @@ mod tests {
         );
     }
 
+    /// A collection of `count` documents `{_id: n, key: n % 100, plain: n % 100, version: 1}`,
+    /// with an index of `key`.
+    fn collection_of(count: i32) -> (State, Namespace) {
+        let namespace = Namespace::new("test", "items");
+        let mut state = State::default();
+        let options = mql::Options::new(mql::Version::V8_0);
+        let spec = crate::backend::IndexSpec { keys: bson::rawdoc! {"key": 1}, ..Default::default() };
+        let index = Index::new(&spec, &options).expect("an index");
+        state.collection_mut(&namespace).add_index(index).expect("added");
+        for number in 0..count {
+            let document =
+                Arc::new(bson::rawdoc! {"_id": number, "key": number % 100, "plain": number % 100, "version": 1});
+            state.write(&namespace, None, Some(document), Writer::Direct).expect("insert");
+        }
+        (state, namespace)
+    }
+
+    /// How many records an index finds for `filter` (`None`: the query reads them all), and the
+    /// `_id`s of the documents it matches, as `reader` sees them.
+    fn read(state: &State, namespace: &Namespace, filter: bson::Document, reader: Reader) -> (Option<usize>, Vec<i32>) {
+        let options = mql::Options::new(mql::Version::V8_0);
+        let raw = RawDocumentBuf::try_from(&filter).expect("raw");
+        let find = parse_write_find(&raw, None, None, true, &options).expect("parses");
+        let collection = state.collection(namespace).expect("collection");
+        let order = read_order(collection, namespace, &find, None).expect("order");
+        let candidates = collection.candidates(&find.filter().lookups());
+        let documents = MemoryBackend::documents(collection, reader, &order, candidates.as_deref());
+        let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
+        let found = find.select(&docs, "test.items").expect("selects");
+        let ids = found.into_iter().map(|position| documents[position].1.get_i32("_id").expect("an _id")).collect();
+        (candidates.map(|candidates| candidates.len()), ids)
+    }
+
     /// A write by id (`{_id: {$eq: id}}`, with the instance's version beside it) reads the one
     /// document through the index of `_id`, however many the collection holds: the time of a
     /// model write by id does not grow with the collection.
     #[test]
     fn a_write_by_id_reads_one_document_of_a_large_collection() {
-        let namespace = Namespace::new("test", "items");
-        let mut state = State::default();
-        for number in 0..2000_i32 {
-            let document = Arc::new(bson::rawdoc! {"_id": number, "version": 1});
-            state.write(&namespace, None, Some(document), Writer::Direct).expect("insert");
-        }
-        let options = mql::Options::new(mql::Version::V8_0);
-        let read = |filter: bson::Document| {
-            let raw = RawDocumentBuf::try_from(&filter).expect("raw");
-            let find = parse_write_find(&raw, None, None, false, &options).expect("parses");
-            let collection = state.collection(&namespace).expect("collection");
-            let order = read_order(collection, &namespace, &find, &raw, None).expect("order");
-            let documents = MemoryBackend::documents(collection, Reader::Latest, &order);
-            (matches!(order, ReadOrder::Lookup(_)), documents.len())
-        };
+        let (state, namespace) = collection_of(2000);
+        let read = |filter: bson::Document| read(&state, &namespace, filter, Reader::Latest);
         for filter in [
             bson::doc! {"_id": 1500},
             bson::doc! {"_id": {"$eq": 1500}},
             bson::doc! {"_id": {"$eq": 1500}, "version": 1},
             bson::doc! {"version": 1, "_id": {"$eq": 1500}},
             bson::doc! {"_id": {"$eq": 1500.0}},
+            bson::doc! {"_id": {"$eq": bson::Decimal128::from_bytes(*b"\xdc\x05\0\0\0\0\0\0\0\0\0\0\0\0\x40\x30")}},
         ] {
-            assert_eq!(read(filter.clone()), (true, 1), "{filter}");
+            assert_eq!(read(filter.clone()), (Some(1), vec![1500]), "{filter}");
         }
-        assert_eq!(read(bson::doc! {"_id": {"$eq": 99_999}}), (true, 0));
-        // Not an equality of one value: the whole collection is read, in the order of `_id`.
-        assert_eq!(read(bson::doc! {"_id": {"$gt": 1500}}), (false, 2000));
-        assert_eq!(read(bson::doc! {"version": 1}), (false, 2000));
+        assert_eq!(read(bson::doc! {"_id": {"$eq": 99_999}}), (Some(0), vec![]));
+        // Not an equality of one value: the whole collection is read.
+        assert_eq!(read(bson::doc! {"_id": {"$gt": 1997}}).0, None);
+        assert_eq!(read(bson::doc! {"version": 1}).0, None);
+    }
+
+    /// A `$in` reads the records the index of its path finds for its values (numbers of any type),
+    /// and of several, the index that finds the fewest; a path no index has reads every record,
+    /// and so does a condition an index does not find exactly.
+    #[test]
+    fn a_query_reads_the_records_an_index_finds_for_its_equalities() {
+        let (state, namespace) = collection_of(2000);
+        let read = |filter: bson::Document| read(&state, &namespace, filter, Reader::Latest);
+        assert_eq!(read(bson::doc! {"_id": {"$in": [1, 2.0, 3_i64, 99_999, 1]}}), (Some(3), vec![1, 2, 3]));
+        assert_eq!(read(bson::doc! {"key": 7}).0, Some(20));
+        assert_eq!(read(bson::doc! {"key": {"$in": [7.0, 8_i64]}}).0, Some(40));
+        assert_eq!(
+            read(bson::doc! {"key": {"$in": [7, 8]}, "_id": {"$in": [7, 8, 107, 9]}}),
+            (Some(4), vec![7, 8, 107])
+        );
+        assert_eq!(read(bson::doc! {"key": 7, "plain": {"$in": [1, 2]}}), (Some(20), vec![]));
+        assert_eq!(read(bson::doc! {"plain": 7}).0, None);
+        assert_eq!(read(bson::doc! {"key": {"$in": [7, null]}}).0, None);
+        assert_eq!(read(bson::doc! {"$or": [{"key": 7}, {"key": 8}]}).0, None);
+        let (all, ids) = read(bson::doc! {"plain": {"$in": [7, 8]}});
+        assert_eq!((all, ids.len()), (None, 40));
+    }
+
+    /// A transaction reads the version of its snapshot, which a later write (or another
+    /// transaction's commit) may have changed or deleted, and its own writes: the records whose
+    /// version it reads are not those the indexes hold, which only records of several versions
+    /// have, are read whatever their keys. Those are all it reads besides what the index finds, and
+    /// they keep one version again once no snapshot needs the older ones.
+    #[test]
+    fn a_transaction_reads_the_versions_of_its_snapshot_through_an_index() {
+        let (mut state, namespace) = collection_of(200);
+        let (transaction, snapshot) = state.begin();
+        // Record n + 1 holds the document of `_id` n.
+        let changed = Arc::new(bson::rawdoc! {"_id": 3, "key": 50, "plain": 3, "version": 2});
+        state.write(&namespace, Some(4), Some(changed), Writer::Direct).expect("an update");
+        state.write(&namespace, Some(5), None, Writer::Direct).expect("a delete");
+        let inserted = Arc::new(bson::rawdoc! {"_id": 1000, "key": 3, "plain": 3, "version": 1});
+        state.write(&namespace, None, Some(inserted), Writer::Direct).expect("an insert");
+        let own = Arc::new(bson::rawdoc! {"_id": 5, "key": 4, "plain": 5, "version": 2});
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        state.write(&namespace, Some(6), Some(own), writer).expect("the transaction's update");
+        // Another transaction moves `_id` 7 from key 7 to key 3, and commits.
+        let (other, other_snapshot) = state.begin();
+        let moved = Arc::new(bson::rawdoc! {"_id": 7, "key": 3, "plain": 7, "version": 2});
+        let other_writer = Writer::Transaction { id: other, snapshot: other_snapshot };
+        state.write(&namespace, Some(8), Some(moved), other_writer).expect("the other's update");
+        state.commit(other).expect("committed");
+
+        let reader = Reader::Transaction { id: transaction, snapshot };
+        let ids = |filter: bson::Document, reader: Reader| {
+            let (_, mut ids) = read(&state, &namespace, filter, reader);
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(bson::doc! {"key": {"$in": [3, 4]}}, reader), vec![3, 4, 5, 103, 104]);
+        assert_eq!(ids(bson::doc! {"key": 7}, reader), vec![7, 107]);
+        assert_eq!(ids(bson::doc! {"_id": {"$in": [3, 4, 7, 1000]}}, reader), vec![3, 4, 7]);
+        assert_eq!(ids(bson::doc! {"key": {"$in": [3, 4]}}, Reader::Latest), vec![7, 103, 104, 1000]);
+        assert_eq!(ids(bson::doc! {"key": 7}, Reader::Latest), vec![107]);
+        // The records of `_id` 3, 4 and 7 keep their older versions for the snapshot.
+        let collection = state.collection(&namespace).expect("collection");
+        assert_eq!(collection.read(&[], reader).len(), 3);
+        state.commit(transaction).expect("committed");
+        let collection = state.collection(&namespace).expect("collection");
+        assert_eq!(collection.read(&[], Reader::At(state.clock)).len(), 0);
     }
 }

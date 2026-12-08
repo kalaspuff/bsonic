@@ -27,6 +27,7 @@ mod filters;
 mod finds;
 mod generated;
 mod harness;
+mod indexes;
 mod pipelines;
 mod projections;
 mod updates;
@@ -47,6 +48,7 @@ fn main() {
             ("slots", pipelines::slots),
             ("let", variables::cases),
             ("distinct", distincts::cases),
+            ("index", indexes::cases),
         ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
     );

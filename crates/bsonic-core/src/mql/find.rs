@@ -10,7 +10,7 @@
 //! without a skip and with the collection's collation, reads the document by its `_id` and
 //! sorts nothing (the server's `IDHACK` plan), so its sort never fails.
 
-use bson::{Bson, Document, RawBsonRef, RawDocument};
+use bson::Document;
 
 use super::collation::Collator;
 use super::compare::compare;
@@ -51,9 +51,6 @@ pub struct Find {
     id_lookup: bool,
     /// The server reads the documents through the index of `_id` (see [`reads_id_index`]).
     id_index: bool,
-    /// The collection's collation is the simple one: strings compare as bytes, so a lookup in the
-    /// index of `_id` finds what the filter's equality matches.
-    simple_collation: bool,
     version: Version,
 }
 
@@ -121,7 +118,6 @@ impl Find {
             limit: spec.limit.filter(|limit| *limit > 0),
             id_lookup,
             id_index,
-            simple_collation: options.collator.is_simple(),
             version: options.version,
         })
     }
@@ -159,29 +155,6 @@ impl Find {
     /// scans the collection.
     pub fn reads_id_index(&self) -> bool {
         self.id_index
-    }
-
-    /// The `_id` that every document the filter matches has, when the filter says so at its top
-    /// level: `{_id: <value>}` or `{_id: {$eq: <value>}}`, next to any other conditions, which
-    /// still apply to the document found. `_id` is unique, so the index of `_id` holds the only
-    /// candidate, whatever order the server would read the collection in (at most one document
-    /// matches either way). `None` for what matches by more than equality of one exact value: a
-    /// null, a regular expression, an array or a document of operators, and for a collation other
-    /// than the simple one.
-    pub fn id_candidate(&self, filter: &RawDocument) -> Option<Bson> {
-        if !self.simple_collation {
-            return None;
-        }
-        let value = match filter.get("_id") {
-            Ok(Some(RawBsonRef::Document(operators))) if operators.iter().next().is_some_and(is_operator) => {
-                // Each operator of the document must hold as well, so its first `$eq` is a sound
-                // candidate.
-                operators.iter().flatten().find(|(name, _)| name.as_str() == "$eq")?.1
-            }
-            Ok(Some(value)) => value,
-            _ => return None,
-        };
-        exact_id(value).then(|| Bson::try_from(value).ok()).flatten()
     }
 
     /// Runs the find over a collection's documents, given in the collection's order. Returns
@@ -253,37 +226,6 @@ fn natural_direction(sort: Doc<'_>) -> Result<Option<bool>> {
         }
     }
     Err(Error::bad_value("$natural sort cannot be set to a value other than -1 or 1."))
-}
-
-/// Whether an element of a document is an operator (`$eq`).
-fn is_operator(element: std::result::Result<(&bson::raw::CStr, RawBsonRef<'_>), bson::error::Error>) -> bool {
-    element.is_ok_and(|(name, _)| name.as_str().starts_with('$'))
-}
-
-/// Whether equality with a value is an exact lookup in the index of `_id`
-/// (`Indexability::isExactBoundsGenerating`): a document only when none of its keys starts with
-/// `$`; not a null, a regular expression or an array, whose matching is not plain equality.
-fn exact_id(value: RawBsonRef<'_>) -> bool {
-    match value {
-        RawBsonRef::Document(document) => {
-            document.iter().all(|element| element.is_ok_and(|(name, _)| !name.as_str().starts_with('$')))
-        }
-        RawBsonRef::Int64(_)
-        | RawBsonRef::Double(_)
-        | RawBsonRef::Int32(_)
-        | RawBsonRef::Decimal128(_)
-        | RawBsonRef::String(_)
-        | RawBsonRef::Boolean(_)
-        | RawBsonRef::DateTime(_)
-        | RawBsonRef::Timestamp(_)
-        | RawBsonRef::ObjectId(_)
-        | RawBsonRef::Binary(_)
-        | RawBsonRef::JavaScriptCode(_)
-        | RawBsonRef::JavaScriptCodeWithScope(_)
-        | RawBsonRef::MinKey
-        | RawBsonRef::MaxKey => true,
-        _ => false,
-    }
 }
 
 /// Whether a filter is `_id` equality alone (`CanonicalQuery::isSimpleIdQuery`): `{_id: 5}`,
@@ -376,59 +318,5 @@ pub fn executor_error(error: Error, namespace: &str, version: Version) -> Error 
             Error::Server { code, message }
         }
         other => other,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use bson::{Regex, cstr, doc, oid::ObjectId};
-
-    use super::*;
-
-    fn candidate(filter: Document) -> Option<Bson> {
-        let options = Options::new(Version::V8_0);
-        let parsed = Find::parse(FindSpec { filter: Some(Doc::Owned(&filter)), ..FindSpec::default() }, &options)
-            .expect("parses");
-        let raw = bson::RawDocumentBuf::try_from(&filter).expect("raw");
-        parsed.id_candidate(&raw)
-    }
-
-    #[test]
-    fn an_equality_on_id_has_its_value_as_the_candidate() {
-        let id = ObjectId::new();
-        assert_eq!(candidate(doc! {"_id": id}), Some(Bson::ObjectId(id)));
-        assert_eq!(candidate(doc! {"_id": {"$eq": id}}), Some(Bson::ObjectId(id)));
-        assert_eq!(candidate(doc! {"_id": 5}), Some(Bson::Int32(5)));
-        assert_eq!(candidate(doc! {"_id": "k"}), Some(Bson::String("k".into())));
-        assert_eq!(candidate(doc! {"_id": {"a": 1}}), Some(Bson::Document(doc! {"a": 1})));
-        assert_eq!(candidate(doc! {"_id": {"$eq": {"a": 1}}}), Some(Bson::Document(doc! {"a": 1})));
-    }
-
-    #[test]
-    fn other_conditions_beside_the_equality_still_apply_to_the_candidate() {
-        let id = ObjectId::new();
-        assert_eq!(candidate(doc! {"_id": {"$eq": id}, "version": 3}), Some(Bson::ObjectId(id)));
-        assert_eq!(candidate(doc! {"version": 3, "_id": id}), Some(Bson::ObjectId(id)));
-        assert_eq!(candidate(doc! {"_id": {"$eq": 1, "$ne": 2}}), Some(Bson::Int32(1)));
-        assert_eq!(candidate(doc! {"_id": {"$ne": 2, "$eq": 1}}), Some(Bson::Int32(1)));
-    }
-
-    #[test]
-    fn what_matches_by_more_than_equality_of_a_value_has_no_candidate() {
-        let any = Bson::RegularExpression(Regex { pattern: cstr!("a").into(), options: cstr!("").into() });
-        assert_eq!(candidate(doc! {}), None);
-        assert_eq!(candidate(doc! {"a": 1}), None);
-        assert_eq!(candidate(doc! {"_id": Bson::Null}), None);
-        assert_eq!(candidate(doc! {"_id": {"$eq": Bson::Null}}), None);
-        assert_eq!(candidate(doc! {"_id": any.clone()}), None);
-        assert_eq!(candidate(doc! {"_id": {"$eq": any}}), None);
-        assert_eq!(candidate(doc! {"_id": [1, 2]}), None);
-        assert_eq!(candidate(doc! {"_id": {"$eq": [1, 2]}}), None);
-        assert_eq!(candidate(doc! {"_id": {"$in": [1]}}), None);
-        assert_eq!(candidate(doc! {"_id": {"$gt": 1}}), None);
-        assert_eq!(candidate(doc! {"_id": {"$not": {"$eq": 1}}}), None);
-        assert_eq!(candidate(doc! {"$or": [{"_id": 1}, {"_id": 2}]}), None);
-        assert_eq!(candidate(doc! {"$and": [{"_id": 1}]}), None);
-        assert_eq!(candidate(doc! {"_id": {"$eq": {"$a": 1}}}), None);
     }
 }

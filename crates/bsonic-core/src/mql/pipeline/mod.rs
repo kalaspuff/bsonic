@@ -244,6 +244,15 @@ impl Pipeline {
         self.id_index
     }
 
+    /// The conditions of the `$match` the query layer runs first that an index finds exactly
+    /// ([`super::filter::Filter::lookups`]): the pipeline reads no document that misses one of them.
+    pub(crate) fn lookups(&self) -> Vec<(&super::path::Path, Vec<&bson::Bson>)> {
+        match self.query.first() {
+            Some(Stage::Match(stage)) => stage.filter.lookups(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Runs the pipeline over a collection's documents, given in the collection's order, reading
     /// the collections `$lookup` names from `catalog`. Errors are the server's, which reports
     /// those of running the pipeline inside a "PlanExecutor error".

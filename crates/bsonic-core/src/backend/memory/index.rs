@@ -1,10 +1,10 @@
 //! Indexes of in-memory collections: their specifications as `createIndexes` checks them and
-//! `listIndexes` reports them, the keys they hold for a document, and the entries of unique
-//! indexes.
+//! `listIndexes` reports them, the keys they hold for a document, and their entries.
 //!
-//! Queries do not read indexes (they scan the collection): an index matters for what it refuses
-//! (a second document with a key of a unique index, arrays a hashed or compound index cannot hold)
-//! and for the order of the documents a hint names it for.
+//! An index matters for what it refuses (a second document with a key of a unique index, arrays a
+//! hashed or compound index cannot hold), for the order of the documents a hint names it for, and
+//! for the records a query reads: those whose keys equal the values of an equality or a `$in` on
+//! its first field ([`Index::lookup`]), rather than every record of the collection.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,7 +64,7 @@ pub(super) struct Index {
     pub collation: Option<RawDocumentBuf>,
     /// The specification `listIndexes` reports.
     pub spec: RawDocumentBuf,
-    /// The records whose latest version or pending change has each key (unique indexes only).
+    /// The records whose latest version or pending change has each key.
     entries: BTreeMap<Key, BTreeSet<u64>>,
 }
 
@@ -293,27 +293,47 @@ impl Index {
         Ok(unique)
     }
 
-    /// The records an entry of `key` has (unique indexes).
+    /// The records an entry of `key` has.
     pub(super) fn find(&self, key: &[Bson]) -> Vec<u64> {
         self.entries.get(&Key(key.to_vec())).map(|records| records.iter().copied().collect()).unwrap_or_default()
     }
 
-    /// Adds the entries of `document` of record `id` (unique indexes keep entries).
+    /// Whether [`Index::lookup`] finds every record whose document has a value equal to a given
+    /// one at `path`, as a query's equality reads it (a value that is not null, nor an array, see
+    /// [`mql::filter::Filter`]'s lookups): `path` is the index's first field, the index holds every
+    /// document that may have a value there (not partial; a sparse index leaves out only documents
+    /// with none of its fields), its keys compare strings as bytes (no collation), and the query
+    /// planner may use it (not hidden: the server would read the collection otherwise).
+    pub(super) fn looks_up(&self, path: &str) -> bool {
+        self.fields.first().is_some_and(|first| first == path)
+            && self.partial.is_none()
+            && self.collation.is_none()
+            && !self.hidden()
+    }
+
+    /// Adds to `records` the records with a key whose first part equals `value`, as
+    /// [`mql::compare::compare`] compares them (numbers across types).
+    pub(super) fn lookup(&self, value: &Bson, records: &mut Vec<u64>) {
+        // Every key of the index has as many parts as its fields: a shorter key orders before
+        // those it starts, and MaxKey after any value.
+        let low = Key(vec![value.clone()]);
+        let mut high = vec![value.clone()];
+        high.resize(self.fields.len().max(1), Bson::MaxKey);
+        for (_, found) in self.entries.range(low..=Key(high)) {
+            records.extend(found.iter().copied());
+        }
+    }
+
+    /// Adds the entries of `document` of record `id`.
     pub(super) fn insert(&mut self, id: u64, document: &RawDocument) -> Result<()> {
-        let keys = self.keys_of(document)?;
-        if self.unique {
-            for key in keys {
-                self.entries.entry(Key(key)).or_default().insert(id);
-            }
+        for key in self.keys_of(document)? {
+            self.entries.entry(Key(key)).or_default().insert(id);
         }
         Ok(())
     }
 
     /// Removes the entries of `document` of record `id`.
     pub(super) fn remove(&mut self, id: u64, document: &RawDocument) {
-        if !self.unique {
-            return;
-        }
         for key in self.keys_of(document).unwrap_or_default() {
             let key = Key(key);
             if let Some(records) = self.entries.get_mut(&key) {
@@ -325,7 +345,7 @@ impl Index {
         }
     }
 
-    /// A key that more than one record has.
+    /// A key that more than one record has (what a unique index refuses).
     pub(super) fn repeated(&self) -> Option<(Vec<Bson>, usize)> {
         self.entries.iter().find(|(_, records)| records.len() > 1).map(|(key, records)| (key.0.clone(), records.len()))
     }
