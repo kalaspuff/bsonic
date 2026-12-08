@@ -501,6 +501,35 @@ async def test_any_exception_a_codec_raises_on_a_stored_value_is_a_problem_of_th
         assert [invoice.name for invoice in await invoices.find().on_decode_error("skip").all()] == ["good"]
 
 
+class Stop(BaseException):
+    """Not an ``Exception``, as ``KeyboardInterrupt`` and ``SystemExit`` are not."""
+
+
+class FailingCodec(MoneyCodec):
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    @override
+    def decode(self, value: object) -> Money:
+        raise self.error
+
+
+@pytest.mark.parametrize("error", [MemoryError(), Stop()], ids=["MemoryError", "BaseException"])
+async def test_memory_errors_and_what_is_not_an_exception_stop_a_read_whatever_on_decode_error_says(
+    error: BaseException,
+) -> None:
+    class Failing(bsonic.Model, collection="failing"):
+        total: Attr[Money] = field(codec=FailingCodec(error))
+
+    with pytest.raises(type(error)):
+        Failing.from_document({"_id": ObjectId(), "total": {"cents": 1, "currency": "SEK"}})
+    async with bsonic.testing.memory_client() as client:
+        failing = client.model(Failing)
+        await failing.collection.insert_one({"total": {"cents": 1, "currency": "SEK"}})
+        with pytest.raises(type(error)):
+            await failing.find().on_decode_error("skip").all()
+
+
 def test_uuid_codec_reads_both_representations() -> None:
     codec = bsonic.UUIDCodec(legacy="csharp")
     key = uuid.uuid4()

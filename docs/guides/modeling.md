@@ -1136,8 +1136,10 @@ class Invoice(bsonic.Model, collection="invoices"):
 
 A stored value that `decode()` cannot read, whatever it raises (the `KeyError` of a document
 without `cents` here, or a `ValueError`), is a document that does not fit its field: the read
-raises `DocumentDecodeError`, naming the field, the codec and the exception's type, or does what
-its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+raises `DocumentDecodeError`, naming the field, the codec and the exception (with its type, unless
+it is a `ValueError` or a `TypeError`: `total: Money cannot read the stored value: KeyError: 'cents'`),
+or does what its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+`MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
 
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
