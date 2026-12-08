@@ -153,3 +153,69 @@ async def test_a_codec_cannot_turn_a_value_into_an_operator(collection: bsonic.C
     await collection.insert_one({"secret": "x"})
     with pytest.raises(bsonic.InvalidDocumentError, match="in the value that the codec of Sneaky returned"):
         await collection.find_one({"secret": Sneaky()})
+
+
+class Box[T]:
+    """A generic class of the application's own, stored as a document by the codec of its type."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Any]]
+
+    def __init__(self, value: T) -> None:
+        self.value = value
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Box) and other.value == self.value
+
+    def __hash__(self) -> int:
+        return hash(self.value)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: pydantic.GetCoreSchemaHandler) -> Any:
+        from pydantic_core import core_schema
+
+        # A JSON form of its own (text), which the codec of the type takes the place of in storage.
+        return core_schema.no_info_plain_validator_function(
+            lambda value: value if isinstance(value, Box) else Box(value),
+            serialization=core_schema.plain_serializer_function_ser_schema(lambda box: f"box:{box.value}"),
+        )
+
+
+class BoxCodec(bsonic.Codec[Any]):
+    def encode(self, value: Any) -> Any:
+        return {"boxed": value.value}
+
+    def decode(self, value: Any) -> Any:
+        if not isinstance(value, dict) or "boxed" not in value:
+            raise ValueError("expected a boxed document")
+        return Box(value["boxed"])
+
+
+Box.__bsonic_codec__ = BoxCodec()
+
+
+class Crate(bsonic.Model, collection="type_codec_crates"):
+    bare: Attr[Box]  # type: ignore[type-arg]
+    typed: Attr[Box[int]]
+    many: Attr[list[Box[str]]] = field(default_factory=list)
+
+
+class PCrate(bsonic.PydanticModel, collection="type_codec_pcrates"):
+    bare: Box  # type: ignore[type-arg]
+    typed: Box[int]
+
+
+async def test_a_parameterized_generic_class_is_stored_by_the_codec_of_its_type(models: bsonic.Client) -> None:
+    crates = models.model(Crate)
+    made = await crates.create(Crate(bare=Box(1), typed=Box(2), many=[Box("a")]))
+    document = await models.collection("type_codec_crates").find_one({"_id": made.id})
+    assert document is not None
+    assert (document["bare"], document["typed"], document["many"]) == ({"boxed": 1}, {"boxed": 2}, [{"boxed": "a"}])
+    assert await crates.find(Crate.typed == Box(2)).count() == 1
+    assert (await crates.get_or_raise(made.id)).typed == Box(2)
+    pcrates = models.model(PCrate)
+    made = await pcrates.create(PCrate(bare=Box(1), typed=Box(2)))
+    document = await models.collection("type_codec_pcrates").find_one({"_id": made.id})
+    assert document is not None
+    assert (document["bare"], document["typed"]) == ({"boxed": 1}, {"boxed": 2})
+    assert await pcrates.collection.count_documents({"typed": Box(2)}) == 1
+    assert (await pcrates.get_or_raise(made.id)).typed == Box(2)

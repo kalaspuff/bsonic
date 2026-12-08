@@ -371,7 +371,9 @@ async def _load(refs: list[Ref[Any]], repositories: Mapping[type, Repository[Any
         with repository.client._model_span(model, "batch_get"):
             for start in range(0, len(unique), _BATCH_GET_CHUNK):
                 chunk = unique[start : start + _BATCH_GET_CHUNK]
-                ids = chunk if key is encode else [encode(value) for value in chunk]
+                # (The keys of ids that are not plain are their stored forms already: a new bound method
+                # of the path each time, which `is` never matches.)
+                ids = [encode(value) for value in chunk] if key is _same else chunk
                 async for instance in repository.find().filter(raw_filter({"_id": {"$in": ids}})):
                     by_key[key(getattr(instance, name))] = instance
         for ref, wanted in zip(group, keys, strict=True):

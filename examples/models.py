@@ -107,7 +107,7 @@ async def main(client: bsonic.Client | None = None, database: str = "bsonic_exam
         by_name = users.find().sort(User.name).page_size(4)
         page = await by_name.page()
         pages = [[user.name for user in page]]
-        while page.cursor is not None:
+        while page.has_more:
             page = await by_name.after(page.cursor).page()
             pages.append([user.name for user in page])
 

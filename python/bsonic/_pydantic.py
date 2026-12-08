@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import collections.abc
 import contextlib
+import contextvars
 import copy as _copy
 import datetime as _dt
 import enum
@@ -147,6 +148,8 @@ from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
+
+    from pydantic import ValidationInfo
 
     from bsonic._core import DocumentPlan
     from bsonic.query import DecodeErrorPolicy
@@ -632,7 +635,8 @@ def _inner_problems(annotation: Any, where: str) -> list[str]:
     return problems
 
 
-_STORED_ID_CHECK: Final = "_refuse_stored_id"
+_INPUT_CHECK: Final = "_refuse_stored_input"
+_AUTOMATIC_ROLES: Final = frozenset({"created_at", "updated_at", "version"})
 
 
 def _takes_input_key(model: type[BaseModel], key: str) -> bool:
@@ -647,8 +651,52 @@ def _takes_input_key(model: type[BaseModel], key: str) -> bool:
 
 
 def _own_validators(decorators: Any) -> list[str]:
-    """The model validators of an application: those of the class, less the check of the id's stored key."""
-    return [name for name in decorators.model_validators if name != _STORED_ID_CHECK]
+    """The model validators of an application: those of the class, less bsonic's check of its input keys."""
+    return [name for name in decorators.model_validators if name != _INPUT_CHECK]
+
+
+def _automatic_inputs(cls: type) -> dict[str, str]:
+    """The input keys of the fields bsonic sets (``created_at``, ``updated_at``, ``version``): key -> field name.
+
+    Each field's name and its aliases: whichever the model takes, none of them is input. Kept on
+    the class (``__bsonic_automatic_inputs__``), found the first time it validates input.
+    """
+    found = type.__getattribute__(cls, "__dict__").get("__bsonic_automatic_inputs__")
+    if found is not None:
+        return found
+    keys: dict[str, str] = {}
+    fields = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
+    for name, declared in _infos(cls, is_model=True).items():
+        if declared.info.role not in _AUTOMATIC_ROLES:
+            continue
+        keys[name] = name
+        field = fields[name]
+        alias = field.validation_alias if field.validation_alias is not None else field.alias
+        choices = alias.choices if isinstance(alias, AliasChoices) else (alias,)
+        for choice in choices:
+            if isinstance(choice, str):
+                keys[choice] = name
+    type.__setattr__(cls, "__bsonic_automatic_inputs__", keys)
+    return keys
+
+
+#: The validation context of what bsonic read or wrote (an empty mapping, as no context would be to a
+#: validator that reads one): its check of input keys passes it.
+_TRUSTED: Final = types.MappingProxyType({})
+
+#: The class of the instance whose attribute is being assigned (``validate_assignment=True`` hands
+#: its before-validators the instance's whole state, which is code, not input).
+_ASSIGNING: Final[contextvars.ContextVar[type | None]] = contextvars.ContextVar("bsonic_assigning", default=None)
+
+
+def _trusted_validator(cls: Any) -> Callable[..., Any]:
+    """``validate_python`` of the model for what bsonic read or wrote, which its check of input keys passes.
+
+    Reads, refills and the revalidation of a write hand pydantic the values bsonic stored, the
+    automatic fields' included, under the fields' names (or aliases), never ``_id``. Every model
+    validator runs; only bsonic's own check of input keys knows the context.
+    """
+    return functools.partial(cls.__pydantic_validator__.validate_python, context=_TRUSTED)
 
 
 def _inexact(cls: type[BaseModel], options: ModelOptions) -> list[str]:
@@ -841,6 +889,9 @@ class _Fallback:
             else (lambda _: False)
         )
         held = base if isinstance(base, type) and typing.get_origin(base) is None else None
+        origin = typing.get_origin(base)
+        if held is None and isinstance(origin, type) and origin.__module__ != "builtins":
+            held = origin  # a generic class, parameterized (Box[int]): a codec of Box would store it
         # The class last: bsonic.register_codec() refuses a class that a model stores as pydantic dumps it.
         return TypeSpec(name, ("codec", name, inner, form, held), form.validate, accepts, bson)
 
@@ -1011,7 +1062,7 @@ class _Revalidate:
             data.update(extra)
         model = type(instance)
         try:
-            model.__pydantic_validator__.validate_python(data)
+            _trusted_validator(model)(data)
         except PydanticValidationError as error:
             raise_invalid(
                 model,
@@ -1278,7 +1329,7 @@ def build_schema(cls: type) -> Schema:
             entity=(entity_key, options.entity) if is_model and options.entity is not None else None,
             pydantic=(
                 exact,
-                cls.__pydantic_validator__.validate_python,  # pyrefly: ignore[missing-attribute]
+                _trusted_validator(cls),
                 [*(inputs[spec.name] for spec in specs), *(spec.name for spec in computed)],  # never read
                 extra_allow,
                 PydanticValidationError,
@@ -1475,18 +1526,27 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         # pydantic's mark of its own `__init__`: `model_validate()` and nested models skip it.
         __init__.__pydantic_base_init__ = True
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        token = _ASSIGNING.set(type(self))
+        try:
+            super().__setattr__(name, value)
+        finally:
+            _ASSIGNING.reset(token)
+
     @model_validator(mode="before")
     @classmethod
-    def _refuse_stored_id(cls, data: Any) -> Any:
-        # Input of `model_validate()`, `model_validate_json()`, the constructor and nested models: a
-        # stored document has `from_document()`. Reads of bsonic come with the fields' names (or
-        # aliases), never `_id`, so they pass.
-        if type(data) is dict:
-            if "_id" not in data:
-                return data
-        elif not isinstance(data, collections.abc.Mapping) or "_id" not in data:
+    def _refuse_stored_input(cls, data: Any, info: ValidationInfo) -> Any:
+        # Input of `model_validate()`, `model_validate_json()`, the constructor and nested models
+        # (a request body): the stored key of the id, and the fields bsonic sets, are not input. A
+        # stored document has `from_document()`; bsonic's own reads and refills validate without
+        # this check (`_trusted_validator`).
+        # What bsonic read or wrote comes with its context (_TRUSTED), and an assignment to an
+        # instance of the class (its whole state, the fields bsonic set included) is code.
+        if info.context is _TRUSTED or _ASSIGNING.get() is cls:
             return data
-        if not _takes_input_key(cls, "_id"):
+        if type(data) is not dict and not isinstance(data, collections.abc.Mapping):
+            return data
+        if "_id" in data and not _takes_input_key(cls, "_id"):
             try:
                 # The key that validation reads the id from: its alias, unless the model takes names too.
                 field = next(iter(_infos(cls, is_model=True)))
@@ -1499,6 +1559,16 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                 "name), or `{model}.from_document()` for a stored document",
                 {"field": name, "model": cls.__name__},
             )
+        for key, name in _automatic_inputs(cls).items():
+            if key in data and data[key] is not None:
+                raise PydanticCustomError(
+                    "automatic_field",
+                    "`{key}` is not input: bsonic sets {model}.{name} when it writes the document. Leave it out "
+                    "(None is taken); an import or a migration sets it in code, on the instance "
+                    "(instance.{name} = value) before its put(), or reads stored documents with "
+                    "`{model}.from_document()`",
+                    {"key": key, "model": cls.__name__, "name": name},
+                )
         return data
 
     def __init_subclass__(
