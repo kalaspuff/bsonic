@@ -347,6 +347,40 @@ def rules_for(model: type) -> tuple[Rule, ...]:
     return tuple(rule for rule in rules if rule.holder() is not None and related(rule, model))
 
 
+def check_shared(model: type, namespace: tuple[str, str], namespace_of: Callable[[type], tuple[str, str]]) -> None:
+    """Refuses deletes of ``model`` while another model of its collection, of another class hierarchy, has rules.
+
+    The rules are keyed by class: a reference to an ``Author`` follows the deletes of ``Author``
+    and its subclasses. A model of the same documents that is not one of them
+    (``class AuthorName(bsonic.Model, collection="authors")``) would delete them without the
+    rules; ADR 0041 makes the same shape in two places an abstract base.
+
+    Raises:
+        TypeError: Another root model of the collection (``namespace_of`` gives the database and
+            collection a model's repository writes to) is the target of rules.
+    """
+    from bsonic.indexes import collection_root
+
+    root = collection_root(model)
+    for other, rules in _index().items():
+        live = [rule for rule in rules if rule.holder() is not None]
+        if other is root or not live:
+            continue
+        try:
+            shared = namespace_of(other) == namespace
+        except Exception:  # noqa: BLE001 - a model this client cannot place is not of its collections
+            shared = False
+        if shared:
+            named = [f"{rule.where} (on_delete={rule.action!r})" for rule in live]
+            raise TypeError(
+                f"the deletes of {_a(model)}: {other.__name__} is a model of the same collection ({namespace[1]}), and "
+                f"{', '.join(named)} {'refers' if len(named) == 1 else 'refer'} to its documents, whose rules bsonic "
+                f"keys by class and would not apply to a delete through {model.__name__}: delete through "
+                f"{other.__name__}, declare both as subclasses of one abstract base (abstract=True), or say "
+                "rules=False to delete without the rules"
+            )
+
+
 def held_by(root: type) -> tuple[Rule, ...]:
     """The rules of the fields of the models of ``root``'s collection (for the index lint)."""
     from bsonic.indexes import collection_root

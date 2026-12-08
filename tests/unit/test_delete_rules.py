@@ -625,3 +625,40 @@ async def test_a_rule_that_fails_on_a_settled_delete_says_the_document_was_delet
             "deleted by an earlier delete whose outcome was unknown, and its delete rules" in note
             for note in raised.value.__notes__
         )
+
+
+class Person(bsonic.Model, collection="dr_unit_people"):
+    name: Attr[str] = field(default="")
+
+
+class Pen(bsonic.Model, collection="dr_unit_pens"):
+    owner: Attr[Ref[Person]] = field(on_delete="cascade")
+
+
+class PersonName(bsonic.Model, collection="dr_unit_people"):  # another model of the same documents
+    name: Attr[str] = field(default="")
+
+
+async def test_a_model_sharing_the_collection_of_a_model_with_rules_refuses_deletes_that_would_skip_them() -> None:
+    async with memory_client() as client:
+        ada = await client.model(Person).create(Person(name="Ada"))
+        await client.model(Pen).create(Pen(owner=Ref(ada)))
+        names = client.model(PersonName)
+        message = (
+            r"the deletes of a PersonName: Person is a model of the same collection \(dr_unit_people\), and "
+            r"Pen.owner \(on_delete='cascade'\) refers to its documents"
+        )
+        for delete in (
+            lambda: names.delete_many(PersonName.name == "Ada"),
+            lambda: names.find(PersonName.name == "Ada").delete(),
+            lambda: names.find_one_and_delete(PersonName.name == "Ada"),
+            lambda: names.delete(ada.id),
+        ):
+            with pytest.raises(TypeError, match=message):
+                await delete()
+        assert await client.model(Pen).collection.count_documents({}) == 1  # nothing was deleted
+        assert await names.delete_many(PersonName.name == "Ada", rules=False) == 1  # said: without them
+        ben = await client.model(Person).create(Person(name="Ben"))
+        await client.model(Pen).create(Pen(owner=Ref(ben)))
+        await client.model(Person).delete(ben.id)  # through the model the rules are of: applied
+        assert await client.model(Pen).collection.count_documents({}) == 1
