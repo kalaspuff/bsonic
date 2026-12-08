@@ -1276,7 +1276,9 @@ Either way:
 * Register before the model classes that hold the type are created: they resolve how they store
   each field when they are created. A native model refuses a field of a class with no codec
   (`TypeError`, naming both ways to give it one); `register_codec()` refuses a class that a
-  pydantic model created before it stores in another way, naming its fields. A second codec for a
+  pydantic model, an embedded document or a projection's class created before it stores in another
+  way, naming its fields. A field of a parameterized generic class (`Box[int]`) is stored with the
+  codec of its class (`Box`). A second codec for a
   registered class is refused too (the same one again is fine): documents written already hold
   the first one's form.
 

@@ -40,7 +40,7 @@ import enum
 import sys
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any, Final, Literal, override
 
 from bsonic.types import Binary, Int64
@@ -439,15 +439,38 @@ def _resolved_elsewhere(cls: type) -> list[str]:
     as pydantic dumps it, or with the codec of a base of ``cls``.
     """
     from bsonic._schema import kind_classes
-    from bsonic.indexes import _model_classes
 
     found: list[str] = []
     seen: set[type] = set()
-    for model in _model_classes():
+    for model in _planned_classes():
         for owner, field, held in kind_classes(model, seen):
             if issubclass(held, cls) and not _keeps_its_codec(held, cls):
                 found.append(f"{owner.__name__}.{field}")
     return found
+
+
+def _planned_classes() -> Iterator[type]:
+    """Every class whose schema is built: models, embedded documents, and pydantic models that bsonic planned.
+
+    An embedded document (or a plain pydantic model) is planned on its own too, before any model
+    holds it: by a projection (``find().project(Inner)``), or by its own use.
+    """
+    from bsonic.models import Document
+
+    roots: list[type] = [Document]
+    pydantic = sys.modules.get("pydantic")
+    if pydantic is not None:
+        roots.append(pydantic.BaseModel)
+    visited: set[type] = set()
+    pending = list(roots)
+    while pending:
+        klass = pending.pop()
+        if klass in visited:
+            continue
+        visited.add(klass)
+        if type.__getattribute__(klass, "__dict__").get("__bsonic_schema__") is not None:
+            yield klass
+        pending.extend(type.__subclasses__(klass))
 
 
 def _keeps_its_codec(held: type, cls: type) -> bool:

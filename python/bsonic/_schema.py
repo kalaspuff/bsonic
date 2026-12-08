@@ -1098,6 +1098,12 @@ def resolve_type(
         return _literal_spec(typing.get_args(annotation), where)
     if isinstance(annotation, type) and (typed := _type_codec_spec(annotation, where)) is not None:
         return typed  # the codec of the class (ADR 0040)
+    if (
+        isinstance(origin, type)
+        and origin not in (list, set, frozenset, tuple, dict, type)
+        and (typed := _type_codec_spec(origin, where)) is not None
+    ):
+        return typed  # the codec of a generic class, parameterized (Box[int])
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
         if fallback is not None and fallback.enum_values:
             # The field holds the members' values, stored as they are.
