@@ -298,6 +298,8 @@ class Stock(bsonic.Model, collection="stocks"):
     total: Attr[float] = field(default=0.0)
     label: Attr[str] = field(default="")
     note: Attr[str | None] = field(default=None)
+    nick: Attr[str | None] = field(default=None, store_none=False)
+    memo: Attr[str | None] = field(default="n/a")
     checked_at: Attr[datetime | None] = field(default=None)
     updated_at: Attr[datetime] = bsonic.updated_at()
     version: Attr[str] = bsonic.version()
@@ -334,6 +336,20 @@ async def test_set_computes_values_from_the_document(stocks: bsonic.Client) -> N
     # each expression reads the document as it was before the update
     by_id = await repository.update(b.id, Stock.qty.set(Stock.qty + 1), Stock.total.set(Stock.price * Stock.qty))
     assert (by_id.qty, by_id.total) == (2, 10.0)
+
+
+async def test_set_stores_none_as_set_of_none_does(stocks: bsonic.Client) -> None:
+    repository = stocks.model(Stock)
+    # b has no note: nick (store_none=False) gets no key, and memo (another default) a null, as set(None) does
+    await repository.update_many(Stock.price > 0, Stock.nick.set(Stock.note), Stock.memo.set(Stock.note))
+    raw = {document["sku"]: document async for document in stocks.model(Stock).collection.find({})}
+    assert (raw["a"]["nick"], raw["a"]["memo"]) == ("x", "x")
+    assert "nick" not in raw["b"]
+    assert raw["b"]["memo"] is None
+    b = await stock(stocks, "b")
+    assert (b.nick, b.memo) == (None, None)
+    await repository.update(b, Stock.nick.set(Stock.note + "!"))  # null, not only missing
+    assert "nick" not in await stocks.model(Stock).collection.find_one({"sku": "b"})
 
 
 async def test_set_guards_the_bounds_of_the_field(stocks: bsonic.Client) -> None:

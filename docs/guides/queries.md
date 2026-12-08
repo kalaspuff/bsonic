@@ -474,7 +474,9 @@ await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
   (a float into an `int` field) and `Order.price.set(Order.discount)` (a value that may be `None`
   into a field that takes none), and so does bsonic when the action is built; give such a value a
   default with `if_null()`. An `int` result in a `float` or `Decimal` field stays an int, as MongoDB
-  computes it, which those fields read.
+  computes it, which those fields read. A `None` result is stored as `set(None)` stores it: no key
+  in a field with `store_none=False`, and `null` otherwise, also where the expression's field is
+  missing.
 * **Bounds become guards.** A field's `ge=`, `gt=`, `le=` and `lt=`, and a string's `min_length=`
   and `max_length=`, are checked by the update's filter on the value computed from the same
   document (`$expr`): an `update()` whose value is out of bounds changes nothing and raises

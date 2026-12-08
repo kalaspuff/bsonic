@@ -25,7 +25,10 @@ bsonic took only raw (`raw_pipeline()`), and which the in-memory MongoDB refused
   `Decimal` fields), so pyright, mypy and pyrefly refuse a float into an `int` field or a value that
   may be `None` into a field that takes none; bsonic refuses the same when the action is built, and
   an expression of any type into a typed field. An int stays an int in a `float` or `Decimal` field
-  (which read ints): no conversion is added.
+  (which read ints): no conversion is added. A result that may be `None` is stored as `set(None)`
+  stores it: wrapped in `{"$ifNull": [value, "$$REMOVE"]}` for a field with `store_none=False`, and
+  in `{"$ifNull": [value, null]}` for one whose default is not `None` (a missing operand would
+  otherwise leave the key out, which reads as that default).
 * **Bounds become guards; other checks refuse.** `ge=`, `gt=`, `le=`, `lt=` and the lengths of
   strings become a condition of the update's filter on the computed value (`$expr`), so an update
   out of bounds matches nothing and raises `ValidationError` (`update_many()` leaves the document);

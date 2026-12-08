@@ -494,6 +494,8 @@ class Bounded(bsonic.Model, collection="bounded"):
     code: Attr[str] = field(default="", pattern="^[a-z]*$")
     rating: Attr[float | None] = field(default=None, gt=0)
     address: Attr[Address | None] = field(default=None)
+    nick: Attr[str | None] = field(default=None, store_none=False)
+    memo: Attr[str | None] = field(default="n/a")
     version: Attr[str] = bsonic.version()
 
 
@@ -591,6 +593,18 @@ def test_set_of_an_expression_guards_the_bounds() -> None:
     ]
     with pytest.raises(TypeError, match="validators or a pattern"):
         Bounded.code.set(expr.lower(Bounded.code))
+
+
+def test_set_of_an_expression_stores_none_as_set_of_none_does() -> None:
+    # A key left out where the field leaves None out; a null where a missing key reads as another default.
+    assert pipeline(Bounded.nick.set(Bounded.memo), model=Bounded)[0] == {
+        "$set": {"nick": {"$ifNull": ["$memo", "$$REMOVE"]}}
+    }
+    assert pipeline(Bounded.memo.set(Bounded.nick), model=Bounded)[0] == {
+        "$set": {"memo": {"$ifNull": ["$nick", None]}}
+    }
+    assert pipeline(Bounded.rating.set(Bounded.price), model=Bounded)[0] == {"$set": {"rating": "$price"}}
+    assert pipeline(Bounded.memo.set(Bounded.name), model=Bounded)[0] == {"$set": {"memo": "$name"}}
 
 
 def test_pipeline_updates_take_set_and_remove_only() -> None:

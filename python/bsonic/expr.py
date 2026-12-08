@@ -745,7 +745,16 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
         guard = _Guard(condition, error)
     else:
         guard = path._parent_guard()
-    return UpdateAction("$set", path, _Computed(operand), guard)
+    stored: Path[Any] | Expression[Any] = operand
+    if result.nullable and field is not None:
+        # None is stored as set(None) stores it: no key where the field leaves None out
+        # (store_none=False), else null, never a key that a missing operand would leave out and
+        # that would read as another default.
+        if field.omit_none:
+            stored = Expression("$ifNull", (operand, "$$REMOVE"), result.spec)
+        elif field.missing != ("value", None):
+            stored = Expression("$ifNull", (operand, None), result.spec)
+    return UpdateAction("$set", path, _Computed(stored), guard)
 
 
 def _check_holds(path: Path[Any], target: _Info, result: _Info, what: str) -> None:
