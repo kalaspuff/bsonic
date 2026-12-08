@@ -1187,6 +1187,21 @@ fn unknown_commit_result(error: &Error) -> bool {
         || error.code.is_some_and(|code| matches!(code, 50 | 64 | 91))
 }
 
+/// The stages of a pipeline-style update as one array.
+fn stages_of(pipeline: &[RawDocumentBuf]) -> RawArrayBuf {
+    let mut stages = RawArrayBuf::new();
+    for stage in pipeline {
+        stages.push(stage.as_ref());
+    }
+    stages
+}
+
+/// What the server checks of an update's pipeline as it parses the command: an error of the
+/// command, not of its statement.
+fn check_pipeline(pipeline: &[RawDocumentBuf], options: &mql::Options) -> Result<()> {
+    mql::update::Update::check_command(Value::Array(Arr::Raw(&stages_of(pipeline))), options).map_err(engine_error)
+}
+
 /// The update an [`UpdateRequest`] or a [`FindAndModifyRequest`] makes.
 fn parse_update(
     update: &Update,
@@ -1201,7 +1216,12 @@ fn parse_update(
             mql::update::Update::parse(Value::Document(Doc::Raw(document)), &filters, many, options)
                 .map_err(engine_error)
         }
-        Update::Pipeline(_) => Err(not_implemented("pipeline-style updates")),
+        Update::Pipeline(pipeline) => {
+            let stages = stages_of(pipeline);
+            let filters: Vec<Doc<'_>> =
+                array_filters.unwrap_or_default().iter().map(|filter| Doc::Raw(filter)).collect();
+            mql::update::Update::parse(Value::Array(Arr::Raw(&stages)), &filters, many, options).map_err(engine_error)
+        }
     }
 }
 
@@ -1693,6 +1713,10 @@ impl Backend for MemoryBackend {
     ) -> Result<UpdateOutput> {
         let session = self.session(session)?;
         let engine = self.engine();
+        // The lite parse of a pipeline's stages fails the command, not the statement.
+        if let Update::Pipeline(stages) = &request.update {
+            check_pipeline(stages, engine)?;
+        }
         // The server parses the update before the query.
         let parsed = check_collation(request.options.collation.as_ref())
             .and_then(|()| parse_update(&request.update, request.array_filters.as_deref(), request.many, engine))

@@ -5196,14 +5196,8 @@ update: { q: { a: 1 }, u: { $set: { "a.$": 2 } } }
 answer: matched 1, modified 1; documents: [ { _id: 1, a: [ 2 ] } ]
 the engine refuses this on purpose
 
-### update/parse/pipeline-is-not-implemented
-documents: [ { _id: 1 } ]
-update: { q: {}, u: [ { $set: { b: 1 } } ] }
-answer: matched 1, modified 1; documents: [ { _id: 1, b: 1 } ]
-the engine refuses this on purpose
-
 ### update/parse/pipeline-takes-no-array-filters
-documents: as above
+documents: [ { _id: 1 } ]
 update: { q: {}, u: [ { $set: { b: 1 } } ], arrayFilters: [ { x: 1 } ] }
 answer: error 9: arrayFilters may not be specified for pipeline-style updates; documents: [ { _id: 1 } ]
 
@@ -7011,6 +7005,261 @@ answer: error 224: Error parsing array filter :: caused by :: $expr is not allow
 documents: as above
 update: { q: {}, u: { $pull: { list: { $expr: true } } } }
 answer: error 224: $expr is not allowed in this context; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/pipeline/set-computes-a-field
+documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+update: { q: {}, u: [ { $set: { t: { $add: [ "$a", 1 ] } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null, t: 2 } ]
+
+### update/pipeline/set-reads-the-document-before-the-stage
+documents: as above
+update: { q: {}, u: [ { $set: { a: { $add: [ "$a", 1 ] }, t: "$a" } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 2, b: { c: 2, d: "y" }, s: "x", n: null, t: 1 } ]
+
+### update/pipeline/a-stage-reads-what-the-one-before-set
+documents: as above
+update: { q: {}, u: [ { $set: { a: { $add: [ "$a", 1 ] } } }, { $set: { t: "$a" } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 2, b: { c: 2, d: "y" }, s: "x", n: null, t: 2 } ]
+
+### update/pipeline/add-fields
+documents: as above
+update: { q: {}, u: [ { $addFields: { t: { $concat: [ "$s", "$b.d" ] } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null, t: "xy" } ]
+
+### update/pipeline/the-same-value-changes-nothing
+documents: as above
+update: { q: {}, u: [ { $set: { a: 1 } } ] }
+answer: matched 1, modified 0; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/the-same-value-computed-changes-nothing
+documents: as above
+update: { q: {}, u: [ { $set: { a: { $abs: "$a" } } } ] }
+answer: matched 1, modified 0; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/a-literal-keeps-a-dollar-string
+documents: as above
+update: { q: {}, u: [ { $set: { s: { $literal: "$a" } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "$a", n: null } ]
+
+### update/pipeline/a-dollar-string-is-a-path
+documents: as above
+update: { q: {}, u: [ { $set: { s: "$a" } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: 1, n: null } ]
+
+### update/pipeline/a-missing-path-removes-the-field
+documents: as above
+update: { q: {}, u: [ { $set: { s: "$nothing" } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, n: null } ]
+
+### update/pipeline/null-stays
+documents: as above
+update: { q: {}, u: [ { $set: { t: { $add: [ "$n", 1 ] } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null, t: null } ]
+
+### update/pipeline/if-null-and-cond
+documents: as above
+update: { q: {}, u: [ { $set: { t: { $cond: { if: { $gt: [ "$a", 0 ] }, then: { $ifNull: [ "$nothing", { $literal: "d" } ] }, else: null } } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null, t: "d" } ]
+
+### update/pipeline/set-of-an-embedded-field
+documents: as above
+update: { q: {}, u: [ { $set: { "b.c": { $multiply: [ "$b.c", 3 ] } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 6, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/set-below-a-missing-field-makes-a-document
+documents: as above
+update: { q: {}, u: [ { $set: { "m.n": 1 } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null, m: { n: 1 } } ]
+
+### update/pipeline/set-below-a-scalar-makes-a-document
+documents: as above
+update: { q: {}, u: [ { $set: { "a.x": 1 } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: { x: 1 }, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/unset-a-field
+documents: as above
+update: { q: {}, u: [ { $unset: "b" } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, s: "x", n: null } ]
+
+### update/pipeline/unset-fields
+documents: as above
+update: { q: {}, u: [ { $unset: [ "b.c", "s" ] } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { d: "y" }, n: null } ]
+
+### update/pipeline/unset-a-missing-field-changes-nothing
+documents: as above
+update: { q: {}, u: [ { $unset: "nothing" } ] }
+answer: matched 1, modified 0; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/set-then-unset
+documents: as above
+update: { q: {}, u: [ { $set: { t: "$a" } }, { $unset: "a" } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, b: { c: 2, d: "y" }, s: "x", n: null, t: 1 } ]
+
+### update/pipeline/project-an-inclusion-keeps-id
+documents: as above
+update: { q: {}, u: [ { $project: { a: 1 } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1 } ]
+
+### update/pipeline/project-an-exclusion
+documents: as above
+update: { q: {}, u: [ { $project: { b: 0 } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, s: "x", n: null } ]
+
+### update/pipeline/project-a-computed-field
+documents: as above
+update: { q: {}, u: [ { $project: { t: { $toUpper: "$s" } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, t: "X" } ]
+
+### update/pipeline/replace-with-keeps-id
+documents: as above
+update: { q: {}, u: [ { $replaceWith: { x: "$a" } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, x: 1 } ]
+
+### update/pipeline/replace-root
+documents: as above
+update: { q: {}, u: [ { $replaceRoot: { newRoot: "$b" } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, c: 2, d: "y" } ]
+
+### update/pipeline/replace-with-a-value-that-is-not-a-document
+documents: as above
+update: { q: {}, u: [ { $replaceWith: "$a" } ] }
+answer: error 40228: 'replacement document'  must evaluate to an object, but resulting value was: 1. Type of resulting value: 'int'. Input document: {_id: 1, a: 1, b: {c: 2, d: "y"}, s: "x", n: null}; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/id-set-to-the-same-value
+documents: as above
+update: { q: {}, u: [ { $set: { _id: 1 } } ] }
+answer: matched 1, modified 0; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/id-set-to-another-value
+documents: as above
+update: { q: {}, u: [ { $set: { _id: 2 } } ] }
+answer: error 66: After applying the update, the (immutable) field '_id' was found to have been altered to _id: 2; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/id-of-a-replacement-may-not-change
+documents: as above
+update: { q: {}, u: [ { $replaceWith: { _id: 2 } } ] }
+answer: error 66: After applying the update, the (immutable) field '_id' was found to have been altered to _id: 2; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/id-unset-is-kept
+documents: as above
+update: { q: {}, u: [ { $unset: "_id" } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/id-moves-to-the-front
+documents: as above
+update: { q: {}, u: [ { $replaceWith: { a: 3, _id: 1 } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 3 } ]
+
+### update/pipeline/now-is-a-date
+documents: as above
+update: { q: {}, u: [ { $set: { t: { $type: "$$NOW" } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null, t: "date" } ]
+
+### update/pipeline/root-is-the-document
+documents: as above
+update: { q: {}, u: [ { $set: { t: { $type: "$$ROOT" }, u: "$$ROOT.a" } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null, t: "object", u: 1 } ]
+
+### update/pipeline/empty-pipeline-changes-nothing
+documents: as above
+update: { q: {}, u: [] }
+answer: matched 1, modified 0; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/an-error-of-an-expression
+documents: as above
+update: { q: {}, u: [ { $set: { a: { $divide: [ "$a", 0 ] } } } ] }
+answer: error 2: can't $divide by zero; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/match-is-not-allowed
+documents: as above
+update: { q: {}, u: [ { $match: { a: 1 } } ] }
+answer: error 72: $match is not allowed to be used within an update; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/limit-is-not-allowed
+documents: as above
+update: { q: {}, u: [ { $limit: 1 } ] }
+answer: error 72: $limit is not allowed to be used within an update; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/sort-is-not-allowed
+documents: as above
+update: { q: {}, u: [ { $set: { t: 1 } }, { $sort: { a: 1 } } ] }
+answer: error 72: $sort is not allowed to be used within an update; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/group-is-not-allowed
+documents: as above
+update: { q: {}, u: [ { $group: { _id: null } } ] }
+answer: error 72: $group is not allowed to be used within an update; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/a-stage-is-parsed-before-what-updates-take
+documents: as above
+update: { q: {}, u: [ { $match: 1 } ] }
+answer: error 15959: the match filter must be an expression in an object; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/unknown-stage
+documents: as above
+update: { q: {}, u: [ { $nope: {} } ] }
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### update/pipeline/stage-of-two-fields
+documents: as above
+update: { q: {}, u: [ { $set: { t: 1 }, $unset: "a" } ] }
+answer: error 40323: A pipeline stage specification object must contain exactly one field.
+
+### update/pipeline/set-of-a-dollar-field-is-refused
+documents: as above
+update: { q: {}, u: [ { $set: { $t: 1 } } ] }
+answer: error 16410: Invalid $set :: caused by :: Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '$t'.; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/set-takes-a-document
+documents: as above
+update: { q: {}, u: [ { $set: 1 } ] }
+answer: error 40272: $set specification stage must be an object, got int; documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+
+### update/pipeline/multi-every-match
+documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
+update: { q: { a: { $type: "number" } }, u: [ { $set: { a: { $multiply: [ "$a", 2 ] } } } ], multi: true }
+answer: matched 3, modified 3; documents: [ { _id: 1, a: 2 }, { _id: 2, a: 4 }, { _id: 3, a: "x" }, { _id: 4, a: 8 } ]
+
+### update/pipeline/multi-stops-at-an-error
+documents: as above
+update: { q: {}, u: [ { $set: { a: { $multiply: [ "$a", 2 ] } } } ], multi: true }
+answer: error 14: $multiply only supports numeric types, not string; documents: [ { _id: 1, a: 2 }, { _id: 2, a: 4 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
+
+### update/pipeline/one-without-multi
+documents: as above
+update: { q: { a: { $gt: 1 } }, u: [ { $set: { a: { $multiply: [ "$a", 2 ] } } } ] }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 4 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
+
+### update/pipeline/no-array-filters
+documents: as above
+update: { q: {}, u: [ { $set: { a: { $multiply: [ "$a", 2 ] } } } ], arrayFilters: [ { x: 1 } ] }
+answer: error 9: arrayFilters may not be specified for pipeline-style updates; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
+
+### update/pipeline/upsert-runs-on-the-equalities
+documents: as above
+update: { q: { _id: 7, a: 5 }, u: [ { $set: { a: { $multiply: [ "$a", 2 ] } } } ], upsert: true }
+answer: matched 0, modified 0, upserted 7; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 }, { _id: 7, a: 10 } ]
+
+### update/pipeline/upsert-of-a-match
+documents: as above
+update: { q: { _id: 2 }, u: [ { $set: { a: { $multiply: [ "$a", 2 ] } } } ], upsert: true }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 4 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
+
+### update/pipeline/upsert-keeps-the-id-of-the-filter
+documents: as above
+update: { q: { _id: 8 }, u: [ { $replaceWith: { z: 1 } } ], upsert: true }
+answer: matched 0, modified 0, upserted 8; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 }, { _id: 8, z: 1 } ]
+
+### update/pipeline/upsert-may-not-change-the-id-of-the-filter
+documents: as above
+update: { q: { _id: 8 }, u: [ { $set: { _id: 9 } } ], upsert: true }
+answer: error 66: After applying the update, the (immutable) field '_id' was found to have been altered to _id: 9; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
+
+### update/pipeline/a-stage-that-is-not-a-document
+documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
+update: { q: {}, u: [ 1 ] }
+answer: error 14: Each element of the 'pipeline' array must be an object
 
 ## pipeline
 
