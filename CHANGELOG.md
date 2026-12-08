@@ -215,6 +215,17 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
   A stored document that lacks the field runs it with the values the document holds; factories
   without a parameter are called as before ([#125](https://github.com/kalaspuff/bsonic/issues/125)).
 
+- **`store_none=False` leaves `None` out of stored documents** ([ADR 0045](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0045-leave-none-out-of-stored-documents.md)):
+  a class keyword (every optional field of the class; subclasses inherit it, `store_none=True`
+  turns it off) and a field option (`field(store_none=False)`, `bsonic.StoreNone(False)` in
+  pydantic models) that write no key for a `None` rather than a null. `save()` of a field that
+  became `None` sends an `$unset`, as does `Path.set(None)` (so `on_delete="nullify"` removes the
+  key), upserts insert no key for it, and `set_on_insert(None)` is refused; reads give `None` for a
+  missing key, and `== None` matches both. A field that could not read back as `None` (the id, a
+  field that cannot be `None`, one whose default is not `None`) is refused when the class is
+  created, and `bsonic.schema_of()` shows the option. Nulls are still stored by default
+  ([#154](https://github.com/kalaspuff/bsonic/issues/154)).
+
 - **`bsonic.Binary` fields**: `Attr[bsonic.Binary]` (optional, in lists and sets) stores binary data
   of the value's subtype and reads it back with that subtype, for every subtype from 0 to 255;
   `field(subtype=5)` or `field(subtype=(0, 128))` limits the subtypes, and `min_length=` and
