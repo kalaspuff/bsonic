@@ -844,9 +844,16 @@ def _language_override(cls: type, index: Index, where: str) -> str | None:
         return stored
     spec = _base(found.type)
     literal = spec.literal
-    if literal is not None and all(isinstance(value, str) and value.lower() in TEXT_LANGUAGES for value in literal):
-        return stored
     option = "language_override" if given is not None else "language_override (by default 'language')"
+    if literal is not None and all(isinstance(value, str) and value.lower() in TEXT_LANGUAGES for value in literal):
+        if found.type.nullable and not found.omit_none:
+            raise TypeError(
+                f"{where}: {cls.__name__}.{found.name} is stored as {found.stored!r}, the text index's {option}, "
+                "where MongoDB reads each document's language: it refuses to store a document whose value there is "
+                "null. Leave None out of stored documents (field(store_none=False)), or declare the field without "
+                "None"
+            )
+        return stored
     raise TypeError(
         f"{where}: {cls.__name__}.{found.name} is stored as {found.stored!r}, the text index's {option}, where "
         "MongoDB reads each document's language: it refuses to store a document whose value there is no language it "

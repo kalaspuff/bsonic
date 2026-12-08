@@ -1069,10 +1069,18 @@ def test_a_field_where_mongodb_reads_the_language_holds_only_its_languages() -> 
     class Renamed(bsonic.Model, collection="text_language_renamed"):
         title: Attr[str]
         language: Attr[str] = field(default="en-US")
-        idiom: Attr[Literal["en", "fr"] | None] = field(default=None)
+        idiom: Attr[Literal["en", "fr"] | None] = field(default=None, store_none=False)
         search = bsonic.Index(bsonic.text("title"), language_override="idiom")
 
     assert declared(Renamed)["Renamed.search"].language_override == "idiom"
+
+    # MongoDB refuses a null there too (17261): an optional field leaves None out of the document.
+    with pytest.raises(TypeError, match=re.escape("refuses to store a document whose value there is null")):
+
+        class Nullable(bsonic.Model, collection="text_language_null"):
+            title: Attr[str]
+            language: Attr[Literal["english", "french"] | None] = field(default=None)
+            search = bsonic.Index(bsonic.text("title"))
 
 
 def test_text_and_2dsphere_indexes_are_never_redundant() -> None:

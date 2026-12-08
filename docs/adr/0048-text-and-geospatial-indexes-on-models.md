@@ -44,7 +44,7 @@ such a document.
   0040](0040-codecs-declared-once-per-type.md)), so fields, pydantic models, conditions and
   documents without a model store them the same way, and no Rust is needed. They are checked as
   they are made, by MongoDB's rules for 2dsphere indexes: longitude then latitude in range, finite
-  numbers, two positions or more in a line, closed rings of four or more with three distinct
+  numbers, two different positions or more in a line, closed rings of four or more with three distinct
   positions. Coordinates are kept as floats, which is what a read returns, so values round-trip
   exactly; an altitude is refused, since MongoDB's queries ignore it and a third number would not
   survive a 2D comparison. A `bsonic.Document` subclass would have made them mutable, with

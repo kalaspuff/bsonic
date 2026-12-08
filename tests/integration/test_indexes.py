@@ -788,6 +788,39 @@ async def test_a_second_text_index_is_refused_as_mongodb_refuses_it(models: bson
     assert raised.value.code == 85
 
 
+async def test_a_second_text_index_on_other_keys_is_refused(collection: bsonic.Collection) -> None:
+    await collection.create_indexes([bsonic.Index(bsonic.text("x"), "a", name="one")])
+    message = 'only one text index per collection allowed, found existing text index "one"'
+    with pytest.raises(bsonic.BsonicError, match=message) as raised:
+        await collection.create_indexes([bsonic.Index("b", bsonic.text("y"), name="two")])
+    assert getattr(raised.value, "code", None) == 67
+    await collection.drop_index("one")
+    with pytest.raises(bsonic.BsonicError, match="only one text index per collection allowed") as raised:
+        await collection.create_indexes(
+            [bsonic.Index(bsonic.text("x"), name="one"), bsonic.Index("b", bsonic.text("y"))]
+        )
+    assert getattr(raised.value, "code", None) == 67
+    assert [index["name"] for index in await collection.list_indexes()] == ["_id_"]
+
+
+class Translated(bsonic.Model, collection="translated"):
+    title: Attr[str]
+    language: Attr[Literal["english", "french"] | None] = field(default=None, store_none=False)
+
+    search = bsonic.Index(bsonic.text("title"))
+
+
+async def test_an_optional_language_field_leaves_none_out_of_the_document(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Translated)
+    note = await Translated.create(models, title="bonjour", language=None)
+    assert (await Translated.get(models, note.id)) == note
+    note.language = "french"
+    await note.save()
+    note.language = None
+    await note.save()  # $unset
+    assert (await Translated.get(models, note.id)) == note
+
+
 async def test_documents_a_text_or_2dsphere_index_cannot_hold_are_refused(models: bsonic.Client) -> None:
     await models.ensure_indexes(Note)
     collection = models.model(Note).collection
