@@ -6,7 +6,7 @@ import re
 import sys
 import types
 from datetime import datetime, timedelta
-from typing import Any, ClassVar
+from typing import Any, ClassVar, override
 
 import pytest
 
@@ -142,6 +142,80 @@ def test_a_unique_optional_epoch_millis_field_indexes_only_the_documents_that_ha
     assert index.unique
     # Stored as a number, so two documents without one (null) do not collide.
     assert index.partial_filter == {"last_seen": {"$type": ["double", "int", "long"]}}
+
+
+class Tag:
+    """A class stored by the codec of its type (``__bsonic_codec__``), as a string."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Tag]]
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class TagCodec(bsonic.Codec["Tag"]):
+    @override
+    def validate(self, value: object) -> Tag:
+        if not isinstance(value, Tag):
+            raise ValueError("expected a Tag")
+        return value
+
+    @override
+    def encode(self, value: Tag) -> str:
+        return value.name
+
+    @override
+    def decode(self, value: object) -> Tag:
+        return Tag(str(value))
+
+
+Tag.__bsonic_codec__ = TagCodec()
+
+#: Every BSON type but null and undefined: what a value of a codec or of ``Any`` may be stored as.
+VALUE_TYPES = [
+    "array",
+    "binData",
+    "bool",
+    "date",
+    "dbPointer",
+    "decimal",
+    "double",
+    "int",
+    "javascript",
+    "javascriptWithScope",
+    "long",
+    "maxKey",
+    "minKey",
+    "object",
+    "objectId",
+    "regex",
+    "string",
+    "symbol",
+    "timestamp",
+]
+
+
+def test_a_unique_optional_or_array_field_of_values_of_any_type_indexes_only_the_documents_that_have_one() -> None:
+    class Labelled(bsonic.Model, collection="labelled"):
+        tag: Attr[Tag | None] = field(default=None, unique=True)
+        tags: Attr[list[Tag]] = field(default_factory=list, unique=True)
+        own: Attr[Tag | None] = field(default=None, unique=True, codec=TagCodec())
+        anything: Attr[Any] = field(default=None, unique=True)
+        required: Attr[Tag] = field(default_factory=lambda: Tag("x"), unique=True)
+
+    indexes = declared(Labelled)
+    # A codec stores any value, so the filter names every type but null (an array's elements: not
+    # an array either, which {"$type": "array"} would match while empty).
+    assert indexes["Labelled.tag"].partial_filter == {"tag": {"$type": VALUE_TYPES}}
+    assert indexes["Labelled.own"].partial_filter == {"own": {"$type": VALUE_TYPES}}
+    assert indexes["Labelled.anything"].partial_filter == {"anything": {"$type": VALUE_TYPES}}
+    elements = [kind for kind in VALUE_TYPES if kind != "array"]
+    assert indexes["Labelled.tags"].partial_filter == {"tags": {"$type": elements}}
+    assert indexes["Labelled.required"].partial_filter is None  # every document has one
+    # Equalities add the types, so that the query planner can use the partial index.
+    assert (Labelled.tag == Tag("a")).to_filter() == {"tag": {"$eq": "a", "$type": VALUE_TYPES}}
+    assert Labelled.tags.contains(Tag("a")).to_filter() == {"tags": {"$eq": "a", "$type": elements}}
+    assert (Labelled.tag == None).to_filter() == {"tag": {"$eq": None}}  # noqa: E711
 
 
 def test_a_partial_filter_or_a_collation_adds_a_hash_to_the_name() -> None:

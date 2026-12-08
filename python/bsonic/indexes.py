@@ -518,6 +518,30 @@ def _stored(cls: type, dotted: str, where: str) -> tuple[str, Any]:
 
 #: The forms of types stored as BSON arrays (``TypeSpec.form``).
 _ARRAY_FORMS: Final = frozenset({"list", "tuple", "set", "frozenset"})
+#: The BSON types of a value whose type is not known (``Any``, a codec's stored value): every type
+#: but null and undefined, which a unique index takes for a missing value. An array's elements
+#: leave out ``array`` too, since ``{"$type": "array"}`` matches an empty array, which has no element.
+_VALUE_TYPES: Final = (
+    "array",
+    "binData",
+    "bool",
+    "date",
+    "dbPointer",
+    "decimal",
+    "double",
+    "int",
+    "javascript",
+    "javascriptWithScope",
+    "long",
+    "maxKey",
+    "minKey",
+    "object",
+    "objectId",
+    "regex",
+    "string",
+    "symbol",
+    "timestamp",
+)
 
 
 def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
@@ -530,9 +554,11 @@ def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
     The partial filter ``{path: {"$type": types}}`` leaves those documents out of the index;
     for an array, the types are its elements', which the index holds.
 
+    A value whose types are not known (``Any``, or the value a codec stores) can be of any type
+    but null: the filter names every other type (:data:`_VALUE_TYPES`).
+
     Returns:
-        The types, or ``None`` when every document has a value, or the types are not known
-        (``Any``).
+        The types, or ``None`` when every document has a value.
     """
     names = dotted.split(".")
     path: Any = type.__getattribute__(cls, "__bsonic_paths__")[names[0]]
@@ -542,19 +568,20 @@ def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
         absent = absent or parent is None or parent.nullable or _base(parent).form != "document"
         path = getattr(path, name)
     spec = path._type()
-    if spec is None:
-        return None
-    absent = absent or spec.nullable
-    base = _base(spec)
-    if base.form in _ARRAY_FORMS:
-        absent = True
-        spec = base.element
-        if spec is None:
-            return None
+    elements = False
+    if spec is not None:
+        base = _base(spec)
+        absent = absent or spec.nullable or base.form == "any"  # Any holds None too
+        elements = base.form in _ARRAY_FORMS
+        if elements:
+            absent = True
+            spec = base.element
     if not absent:
         return None
+    if spec is None or "*" in spec.bson:
+        return [kind for kind in _VALUE_TYPES if not (elements and kind == "array")]
     kinds = sorted(spec.bson - {"null"})
-    return kinds if kinds and "*" not in kinds else None
+    return kinds or None
 
 
 def _stored_as_millis(cls: type, dotted: str) -> bool:
