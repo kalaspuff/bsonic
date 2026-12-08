@@ -398,6 +398,23 @@ def test_register_codec_refuses_a_second_codec_and_a_declared_one() -> None:
     with pytest.raises(TypeError, match="has a codec registered already"):
         bsonic.register_codec(Lib, LibCodec(2))
 
+    # Slots, private ones too (stored as _SlotCodec__fmt).
+    class Slotted:
+        pass
+
+    class SlotCodec(bsonic.Codec[Slotted]):
+        __slots__ = ("__fmt", "unit")
+
+        def __init__(self, fmt: str, unit: str = "s") -> None:
+            self.__fmt = fmt
+            self.unit = unit
+
+    bsonic.register_codec(Slotted, SlotCodec("iso"))
+    bsonic.register_codec(Slotted, SlotCodec("iso"))
+    for other in (SlotCodec("epoch"), SlotCodec("iso", "ms")):
+        with pytest.raises(TypeError, match="has a codec registered already"):
+            bsonic.register_codec(Slotted, other)
+
     # Classes that a function makes share their name, and keep their settings in a closure.
     def make_codec(scale: int) -> bsonic.Codec[Any]:
         class Scaled(bsonic.Codec[Any]):

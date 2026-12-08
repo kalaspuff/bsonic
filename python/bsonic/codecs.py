@@ -432,9 +432,20 @@ def _attributes(codec: object) -> dict[str, Any]:
     for cls in type(codec).__mro__:
         slots = cls.__dict__.get("__slots__", ())
         for slot in (slots,) if isinstance(slots, str) else slots:
-            if slot not in ("__dict__", "__weakref__") and hasattr(codec, slot):
-                found[slot] = getattr(codec, slot)
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            name = _mangled(cls, slot)
+            if hasattr(codec, name):
+                found[name] = getattr(codec, name)
     return found
+
+
+def _mangled(cls: type, name: str) -> str:
+    """The name a private attribute (``__fmt``) of ``cls`` is stored under (``_C__fmt``), as Python mangles it."""
+    owner = cls.__name__.lstrip("_")
+    if name.startswith("__") and not name.endswith("__") and owner:
+        return f"_{owner}{name}"
+    return name
 
 
 def _stored_by_bsonic(cls: type) -> str | None:
