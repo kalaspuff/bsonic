@@ -282,8 +282,11 @@ for (checked with Strawberry 0.345 on a model that has all of them):
 
 - **A stored computed field** is not among the fields `strawberry.auto` reads (pydantic keeps
   computed fields out of `model_fields`): declare it with its type, `total_cents: int`.
-- **GraphQL has no `Literal`**: declare a `Literal["draft", "sent"]` field as `str` (or as an
-  enum), and the `kind` tag of an embedded model as `str`.
+- **GraphQL has no `Literal`**: declare a `Literal["draft", "sent"]` field as `str` (or make the
+  model's field an `enum.Enum`, which becomes a GraphQL enum), and the `kind` tag of an embedded
+  model as `str`. A `strawberry.auto` field of a `Literal`, written in the model or behind a
+  `type Status = Literal[...]` alias, alone or in an optional or a list, is refused by
+  `bsonic.strawberry.type()` and `input()` when the class is declared, with this advice.
 - **A union of tagged embedded models** is a GraphQL union of their types, each made with
   `strawberry.experimental.pydantic.type` like the model's own, and a list of embedded models is
   `strawberry.auto` once its type is declared:

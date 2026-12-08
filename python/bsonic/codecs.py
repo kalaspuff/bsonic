@@ -73,8 +73,15 @@ class Codec[T]:
     def decode(self, value: Any) -> T:
         """Converts a stored value back.
 
+        Any exception it raises (a ``KeyError`` of a document that lacks a key as much as a
+        ``ValueError``) says that the stored value cannot be read: the read raises
+        ``DocumentDecodeError``, which names the field (and the exception's type, unless it is a
+        ``ValueError`` or a ``TypeError``, whose message is taken as it is), or follows the query's
+        ``on_decode_error``. ``MemoryError``, and what is not an ``Exception``
+        (``KeyboardInterrupt``), stop the read.
+
         Raises:
-            ValueError: The stored value cannot be read (``DocumentDecodeError`` names the field).
+            ValueError: The stored value cannot be read; the message says what was expected.
         """
         return value
 
