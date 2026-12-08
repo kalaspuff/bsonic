@@ -63,6 +63,12 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   finished the commit, which goes on without its caller
   ([#253](https://github.com/kalaspuff/bsonic/issues/253)).
 
+- **A model class that bsonic refused is no model of its base's hierarchy**: a subclass refused when
+  it was defined (one that changes its base's delete rule, say) stayed among its base's subclasses
+  while something held it, such as the traceback of its error, and building the base's repository,
+  which a cascade does, raised the refusal again; it is now left out
+  ([#292](https://github.com/kalaspuff/bsonic/issues/292)).
+
 ### Performance
 
 - **The `"deny"` checks of a large cascade scale with it**: checked before anything is sent

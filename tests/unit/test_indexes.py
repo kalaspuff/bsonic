@@ -614,6 +614,50 @@ def test_models_defined_in_functions_are_left_out_unless_asked_for() -> None:
     assert scratch in bsonic.declared_models(module=__name__, local=True)
 
 
+def test_the_indexes_of_a_subclass_are_checked_when_it_is_defined() -> None:
+    class Pet(bsonic.Model, collection="pets_checked_at_definition"):
+        name: Attr[str] = field(default="")
+
+    with pytest.raises(TypeError, match=r"Dog.by_nothing: Dog has no field 'nonexistent'"):
+
+        class Dog(Pet, entity="dog"):
+            by_nothing = bsonic.Index("nonexistent")
+
+    class Cat(Pet, entity="cat"):  # the refused Dog is no subclass of Pet's: its index is not Cat's error
+        by_name = bsonic.Index("name")
+
+    assert [index.keys for index in model_indexes(Cat)] == [(("name", 1),)]
+
+
+def test_the_indexes_of_a_pydantic_subclass_are_checked_when_it_is_defined() -> None:
+    pytest.importorskip("pydantic")
+
+    class Bird(bsonic.PydanticModel, collection="birds_checked_at_definition"):
+        name: str = ""
+
+    with pytest.raises(TypeError, match=r"has no field 'nonexistent'"):
+
+        class Crow(Bird, entity="crow"):
+            by_nothing = bsonic.Index("nonexistent")
+
+
+def test_a_refused_model_class_still_held_is_no_declared_model() -> None:
+    class Kennel(bsonic.Model, collection="kennels_refused"):
+        name: Attr[str] = field(default="")
+
+    with pytest.raises(TypeError, match=r"has no field 'nonexistent'") as refused:
+
+        class Refused(Kennel, entity="refused"):
+            by_nothing = bsonic.Index("nonexistent")
+
+    held = refused.value  # the traceback holds the class: Python still lists it as a subclass
+    assert [klass.__name__ for klass in type.__subclasses__(Kennel)] == ["Refused"]
+    declared = bsonic.declared_models(local=True)
+    assert Kennel in declared
+    assert not any(model.__name__ == "Refused" for model in declared)
+    del held
+
+
 def test_pydantic_models_are_registered_too() -> None:
     pytest.importorskip("pydantic")
 

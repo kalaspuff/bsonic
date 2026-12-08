@@ -78,7 +78,9 @@ def _model_classes() -> Iterator[type]:
         pending = [*reversed(type.__subclasses__(root))]
         while pending:
             klass = pending.pop()
-            if "__bsonic_infos__" in type.__getattribute__(klass, "__dict__"):
+            # Created to the end: a class that bsonic refused stays among its base's subclasses
+            # while something holds it (the traceback of its error), and is no model.
+            if type.__getattribute__(klass, "__dict__").get("__bsonic_created__"):
                 yield klass
             pending.extend(reversed(type.__subclasses__(klass)))
 
@@ -445,6 +447,10 @@ def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
 
     root = collection_root(cls)
     classes = [root, *(klass for klass in _subclasses(root) if not _abstract(klass))]
+    if cls not in classes and not _abstract(cls):
+        # A class being defined is no subclass bsonic counts until it is created: its own
+        # indexes are checked now, with those of its collection.
+        classes.append(cls)
     declared: list[DeclaredIndex] = []
     for klass in classes:
         scope = _entity_filter(klass, root)
