@@ -286,7 +286,10 @@ bsonic.changed(article)  # frozenset of the fields save() would write ("title", 
   `@client.hook("after_save", User)` (a model and its subclasses) or `@client.hook("after_delete")`
   (every model) on a function `(instance, context: bsonic.HookContext)`, sync or async (`after_load`
   sync). They run after the model's own hooks, at the same points, in every repository of that
-  client; `context` has `operation` (`"create"`, `"put"`, `"save"`, `"update"`, `"delete"`,
+  client, for writes of instances only: a write by id or filter (`users.delete(user_id)`,
+  `delete_many()`) and the documents a delete rule deletes or changes run none, so an audit log
+  deletes the instance, `await (await users.get_or_raise(user_id)).delete()` (the recipe in section
+  18, "An audit log"). `context` has `operation` (`"create"`, `"put"`, `"save"`, `"update"`, `"delete"`,
   `"load"`), `model`, `client` and `session` (write in the same transaction with
   `(context.session or context.client).model(Event)`). `client.hook(point, User, fn)` returns a
   function that removes it; `without_hooks("fn")` skips it by its function's name or `name=`.
@@ -315,14 +318,17 @@ await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
 orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
 loaded = await Order.find(client).fetch(Order.customer, Order.tags).all()  # loaded with the read
 name = loaded[0].customer.value.name if loaded[0].customer.value else None  # typed: Customer | None
-adas = await Order.find(client).join(Order.customer, Customer.name == "Ada").all()  # filter by the customer
+adas = await (
+    Order.find(client).join(Order.customer, Customer.name == "Ada").fetch(Order.tags).all()
+)  # filter by the customer; join() loads only Order.customer, fetch() the other references
 ```
 
 - A reference loads only when asked, and the query that reads asks best: `.fetch(Order.customer,
   Order.lines.product)` loads the paths (one `$in` per target model per batch; `first()`/`one()`
   one aggregate), then `order.customer.value` is the `Customer` (no cast). `Order.customer.name`
   is no path: filter with `.join(Order.customer, Customer.name == "Ada")` (one aggregate, typed
-  results, references loaded; sort and pages by `Order`'s fields only). For instances read
+  results, the joined reference loaded: `fetch()` the others in the same query, or reading their
+  `.value` raises `RefNotFetchedError`; sort and pages by `Order`'s fields only). For instances read
   before: `fetch()` one, `fetch_refs()` many (list endpoints, GraphQL DataLoaders: never `fetch()`
   in a loop). `lookup(Order.customer, into=...)` in aggregations (groups, sorts by the target's
   fields). Saves never cascade: save each instance.
@@ -334,6 +340,10 @@ adas = await Order.find(client).join(Order.customer, Customer.name == "Ada").all
   (`rules=False` opts out). `"deny"` raises `bsonic.ReferencedError`. Import the models' modules at
   start-up (`bsonic.import_models("app.models")`), or a process that never imported a referring
   model skips its rule.
+- A cascade deletes (and `"nullify"`/`"pull"` change) the referring documents by filter: their
+  hooks do not run, the model's or the client's (no `after_delete`, no audit entry), and nothing
+  deletes the GridFS files they name. Read what they hold before the delete: section 12, "Files
+  (GridFS)", deletes a folder's documents and their files.
 - `fetch()` reads through the client passed, else what read the holder, else the default client;
   a dangling reference fetches `None`. `ref.value` without a fetch raises `RefNotFetchedError`.
 - Fields also take the instance or the id at run time (`Order(customer=ada)`), checked against the
@@ -455,7 +465,7 @@ actions; values are checked by the field when they are built.
 | `User.address.city == "Oslo"` | `address.city` (nested paths are checked against the class) |
 | `User.tags.contains("x")`, `.contains_all([...])`, `.contains_any([...])`, `.size() == 2` | array element, `$all`, `$in`, `$size` |
 | `User.lines.elem_match(Line.sku == "x", Line.qty >= 2)` | `$elemMatch` |
-| `User.email.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)` | escaped `$regex`: safe for user input |
+| `User.email.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)`; case-sensitive, each takes `ignore_case=True` | escaped `$regex`: safe for user input |
 | `User.email.regex("^ada", ignore_case=True)` | `$regex` of a `LiteralString` pattern |
 | `a & b`, `a \| b`, `~a`; `bsonic.and_()`, `or_()`, `not_()` | `$and`, `$or`, `$not`/`$nor` |
 | `bsonic.F("legacy.code")` | an undeclared key (a `LiteralString`) |
@@ -644,7 +654,8 @@ bsonic.set_default_client(None)  # clears it
   was applied (do not retry it).
 - Hooks run around writes of instances (`before_save` on create/put/save, `before_update` on
   update and the increment family, `before_delete`), the client's (`client.hook()`) after the
-  model's; writes by id or filter run none.
+  model's; writes by id or filter (`users.delete(user_id)`, `delete_many()`), and the documents a
+  delete rule deletes or changes, run none.
 
 ## 7. Unique values and versions
 
@@ -686,9 +697,9 @@ old_cart = await Cart.create(client)
 -->
 <!-- check -->
 ```python
-result = await users.batch_create(new_users)  # result.created
-await users.batch_put(users_to_write)  # .created, .replaced
-await users.batch_delete([user, other_id])  # .deleted
+result = await users.batch_create(new_users)  # result.created: how many (an int)
+await users.batch_put(users_to_write)  # .created, .replaced (counts)
+await users.batch_delete([user, other_id])  # .deleted (a count)
 
 async with client.batch_writer() as batch:  # any models, sent when the block ends (or flush())
     batch.create(order)
@@ -854,10 +865,11 @@ async for chunk in avatars.download(file_id):  # streamed, about 8 MiB per batch
     ...
 image = await avatars.read(file_id, start=0, end=1024)  # or the whole file
 async with avatars.download(file_id) as download:  # opens it, closes it at the end of the block
-    download.file.length  # GridFSFile: id, filename, length, chunk_size, upload_date, metadata
+    download.file.length  # a GridFSFile[ObjectId]: id, filename, length, chunk_size, upload_date, metadata
     # or: file = await download.open(), then iterate, close() in a finally (a streamed response)
 latest = await avatars.read_by_name("ada.png", revision=-1)
 files = await avatars.find({"metadata.user": {"$eq": user_id}}, sort={"uploadDate": -1}).to_list()
+record: bsonic.GridFSFile[bsonic.ObjectId] = await avatars.get(file_id)  # GridFSFileNotFoundError when missing
 await avatars.rename(file_id, "ada-2.png")
 await avatars.delete(file_id)
 reports = client.gridfs("reports", id_type=str)  # ids of another type: given to upload(id=...)
@@ -866,9 +878,44 @@ reports = client.gridfs("reports", id_type=str)  # ids of another type: given to
 Files are stored as every driver's GridFS stores them (PyMongo reads them, and the other way
 round). Memory stays flat whatever the file's size (an upload adds about 30 MiB at its peak, a
 download about 14 MiB); an upload writes its files document last (a partial file is never
-visible), and deletes its chunks when it is cancelled or its source raises. A model refers to
-a file with an `ObjectId` field; deleting the document does not delete the file. The first write of
-an empty bucket creates its indexes; `await bucket.ensure_indexes()` as a deployment step.
+visible), and deletes its chunks when it is cancelled or its source raises. `GridFSFile` is
+generic in the bucket's id type: annotate `bsonic.GridFSFile[bsonic.ObjectId]` (`[str]` for
+`id_type=str`), as strict type checkers refuse the bare name. The first write of an empty bucket
+creates its indexes; `await bucket.ensure_indexes()` as a deployment step.
+
+A model refers to a file with an `ObjectId` field; deleting the document does not delete the file,
+and neither does an `after_delete` hook when a delete rule deletes the document (a cascade runs no
+hooks). Delete the files where the documents are deleted, after them (a file left over is garbage a
+cleanup can find; a document whose file is gone is a broken link), reading their ids first when a
+cascade deletes the documents:
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
+```python
+class Folder(bsonic.Model, collection="folders"):
+    name: Attr[str]
+
+
+class Attachment(bsonic.Model, collection="attachments"):
+    folder: Attr[bsonic.Ref[Folder]] = field(on_delete="cascade", index=True)
+    file_id: Attr[bsonic.ObjectId]
+
+
+async def delete_folder(client: bsonic.Client, folder: Folder) -> None:
+    files = client.gridfs("attachments")
+    file_ids = await Attachment.find(client, Attachment.folder == folder).distinct(Attachment.file_id)
+    await folder.delete()  # the cascade deletes its attachments, by filter: no hook of theirs runs
+    for file_id in file_ids:  # then their files
+        await files.delete(file_id)
+
+
+folder = await Folder.create(client, name="Q4")
+file_id = await client.gridfs("attachments").upload("report.pdf", b"%PDF...")
+await Attachment.create(client, folder=bsonic.Ref(folder), file_id=file_id)
+await delete_folder(client, folder)
+```
 
 ## 13. Read preference and concerns
 
@@ -1024,12 +1071,21 @@ async def test_signup_refuses_a_taken_email() -> None:
     with pytest.raises(bsonic.UniqueConstraintError):
         await User.create(email="ada@example.com", name="Bob")
     assert await User.find().count() == 1  # each test has a fresh in-memory MongoDB
+
+
+async def test_signup_stores_the_name(bsonic_client: bsonic.Client) -> None:  # annotated for strict checkers
+    await User.create(bsonic_client, email="grace@example.com", name="Grace")
+    stored = await bsonic_client.collection("users").find_one({"email": "grace@example.com"})
+    assert stored is not None and stored["name"] == "Grace"  # the document as stored, in the test's database
 ```
 
 - Fixtures: `bsonic_client` (a client of its own for each test, closed after it), `bsonic_use`
   (that client inside `bsonic.use()`; every test when `bsonic_use = true`), `bsonic_store` (the
   test's `testing.MemoryStore`, to share between clients) and `bsonic_client_options` (override it
-  to return `Client` keyword arguments). A test that needs the client takes `bsonic_client`.
+  to return `Client` keyword arguments). A test that needs the client takes `bsonic_client:
+  bsonic.Client` (annotated: pyright's strict mode refuses an unknown parameter), and reads what it
+  wrote through `bsonic_client.collection("users")`, which is in the test's own database (a server
+  run names it `bsonic_test_...`: never `client["test"]`).
 - Against a server: `--bsonic-uri mongodb://...` or `BSONIC_TEST_URI`; the same tests, each in a
   database of its own that is dropped after it. `@pytest.mark.bsonic_server("reason")` skips a test
   unless one is given (for what the in-memory MongoDB refuses).
@@ -1335,6 +1391,57 @@ async def read_attachment(client: bsonic.Client, task_id: bsonic.ObjectId, file_
 task_id = bsonic.ObjectId()
 file_id = await attach(client, task_id, "notes.txt", b"hello")
 assert await read_attachment(client, task_id, file_id) == b"hello"
+```
+
+### An audit log
+
+Hooks of the client (`client.hook()`, section 3) keep an audit log without touching the models.
+They see writes of instances only, so the handler that deletes reads the document and deletes the
+instance (`await (await docs.get_or_raise(doc_id)).delete()`, or `docs.delete(instance)`): a delete
+by id (`docs.delete(doc_id)`) or by filter, and the documents a delete rule deletes or changes, run
+no hook and write no entry. Before a delete that cascades, read the ids of the documents it will
+delete and write their entries yourself (as section 12 reads the ids of their files). An import
+skips the log with `without_hooks()`.
+
+<!-- check: alone -->
+```python
+from datetime import datetime
+from typing import Any
+
+import bsonic
+from bsonic import Attr, field
+
+
+class Doc(bsonic.Model, collection="docs"):
+    title: Attr[str]
+
+
+class AuditEntry(bsonic.Model, collection="audit"):
+    operation: Attr[str]  # "create", "save", "update", "delete", ...
+    model: Attr[str]
+    target: Attr[Any]  # the id of the document written
+    at: Attr[datetime] = bsonic.created_at()
+
+
+@client.hook("after_save", Doc)  # create, put and save
+@client.hook("after_update", Doc)
+@client.hook("after_delete", Doc)
+async def audit(doc: Doc, context: bsonic.HookContext) -> None:
+    entries = (context.session or context.client).model(AuditEntry)  # in the write's transaction, if any
+    await entries.create(AuditEntry(operation=context.operation, model=context.model.__name__, target=doc.id))
+
+
+docs = client.model(Doc)
+doc = await Doc.create(client, title="Plan")  # an entry
+await (await docs.get_or_raise(doc.id)).delete()  # an entry: the instance is deleted
+other = await Doc.create(client, title="Draft")  # an entry
+await docs.delete(other.id)  # by id: no hook runs, no entry
+await docs.without_hooks().batch_create([Doc(title=f"Imported {n}") for n in range(3)])  # no entries
+assert [entry.operation for entry in await AuditEntry.find(client).sort(AuditEntry.id).all()] == [
+    "create",
+    "delete",
+    "create",
+]
 ```
 
 ### FastAPI: the client, and tests that need no server

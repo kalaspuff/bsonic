@@ -50,6 +50,29 @@ a dependency of the package (the plugin imports it, so enable it where pytest is
 | `bsonic_store` | The test's in-memory MongoDB (`bsonic.testing.MemoryStore`), for clients that share it; the test is skipped when the tests run on a server |
 | `bsonic_client_options` | The keyword arguments of the client (`default_database`, `timeout`, `retry_writes`, ...), empty unless you override the fixture |
 
+Annotate the fixtures a test takes (`bsonic_client: bsonic.Client`, `bsonic_use: bsonic.Client`,
+`bsonic_store: bsonic.testing.MemoryStore`): pytest passes them by name, so a type checker knows
+their types only from the annotation, and pyright's strict mode refuses an unknown parameter. What a
+test wrote is in the test's own database (on a server, one named for the test: never
+`client["test"]`), which the client's collections are in:
+
+<!-- check-setup
+from bsonic import Attr
+
+
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str]
+-->
+<!-- check: alone -->
+```python
+async def test_signup_stores_the_email(bsonic_client: bsonic.Client) -> None:
+    await Member.create(bsonic_client, email="ada@example.com")
+    stored = await bsonic_client.collection("members").find_one({"email": "ada@example.com"})
+    assert stored is not None  # the document as stored, without the model
+```
+
+The plugin's options:
+
 | Option | Where | What it does |
 | --- | --- | --- |
 | `bsonic_use` | configuration, or `--bsonic-use` | Run every test inside `bsonic.use(client)` |
@@ -115,7 +138,7 @@ import pytest
 <!-- check: alone -->
 ```python
 @pytest.mark.bsonic_server("uses $facet")
-async def test_dashboard_facets(bsonic_use) -> None: ...
+async def test_dashboard_facets(bsonic_use: bsonic.Client) -> None: ...
 ```
 
 They are skipped unless a connection string is given. `bsonic_store` skips its tests on a

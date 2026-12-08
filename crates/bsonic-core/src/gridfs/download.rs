@@ -83,10 +83,11 @@ impl fmt::Debug for Pieces {
 /// The download of a stored file, or of the bytes `start..end` of it ([`Bucket::download`]).
 ///
 /// Opening it sends a `find` of the chunks it needs (`files_id` with `$eq`, `n` in range, in the
-/// order of `n`, as many as there are), in batches of about [`BATCH_BYTES`]; [`Download::next`]
-/// hands out each batch's chunks (the first without I/O, then a `getMore` each), checking that
-/// each is the next one and has the size the file's `length` and `chunkSize` give it. A file
-/// without data, or an empty range, sends nothing.
+/// order of `n`, one more than it needs, which only a chunk stored twice fills), in batches of
+/// about [`BATCH_BYTES`]; [`Download::next`] hands out each batch's chunks (the first without
+/// I/O, then a `getMore` each), checking that each is the next one and has the size the file's
+/// `length` and `chunkSize` give it, and that no chunk of the range comes after the last one. A
+/// file without data, or an empty range, sends nothing.
 ///
 /// Dropping it, after a read that failed or was cancelled too, closes its cursor on the server.
 pub struct Download {
@@ -149,13 +150,21 @@ impl Download {
             return Ok(download);
         }
         let count = end_n - first_n;
-        let per_batch = (BATCH_BYTES as u64 / size).clamp(1, count);
+        // One chunk more than it needs: in a bucket without the unique index of the chunks (other
+        // tools may leave it out), the last chunk may be stored twice, which only a chunk after the
+        // last one shows. The last batch has room for it (a chunk or two more per batch, where the
+        // chunks would fill whole batches), so that the server closes the cursor with it rather
+        // than leaving a getMore to tell that there is none: as many round trips as without it.
+        let mut per_batch = (BATCH_BYTES as u64 / size).clamp(1, count + 1);
+        while count.is_multiple_of(per_batch) {
+            per_batch += 1; // ends by count + 1 at the latest
+        }
         let mut filter = equal_to(cstr!("files_id"), &file.id);
         filter.append(cstr!("n"), rawdoc! { "$gte": first_n as i64, "$lt": end_n as i64 });
         let request = FindRequest {
             filter,
             sort: Some(rawdoc! { "n": 1 }),
-            limit: Some(count as i64),
+            limit: Some(count as i64 + 1),
             batch_size: Some(per_batch as u32),
             ..FindRequest::default()
         };
@@ -199,6 +208,16 @@ impl Download {
                 }
             };
             let pieces = self.check(batch)?;
+            if self.is_exhausted() {
+                // The chunk after the last one, if the cursor still has one: a duplicate of the last.
+                self.first = None;
+                if let Some(mut cursor) = self.cursor.take()
+                    && !cursor.is_exhausted()
+                    && let Some(batch) = self.client.get_more(cursor.as_mut(), self.session.as_ref()).await?
+                {
+                    self.check_after_last(&batch)?;
+                }
+            }
             if !pieces.is_empty() {
                 return Ok(Some(pieces));
             }
@@ -219,8 +238,8 @@ impl Download {
             let base = array.as_bytes().as_ptr() as usize;
             for element in array {
                 if self.is_exhausted() {
-                    // Chunks beyond the file's length: the specification lets them be.
-                    break;
+                    self.after_last(element.ok())?;
+                    continue;
                 }
                 let n = self.next_n;
                 let document = element
@@ -266,6 +285,30 @@ impl Download {
             }
         }
         Ok(Pieces { batch, ranges, bytes })
+    }
+
+    /// Checks the chunks of `batch` after the last one the download needs: one of them is a chunk
+    /// of the range stored twice (the find reads no chunk past it), unless its number is not a
+    /// whole number in the range (chunks beyond the file's length: the specification lets them be).
+    fn check_after_last(&self, batch: &Batch) -> std::result::Result<(), DownloadError> {
+        for element in batch.documents()? {
+            self.after_last(element.ok())?;
+        }
+        Ok(())
+    }
+
+    /// Checks a chunk after the last one the download needs (see [`Download::check_after_last`]).
+    fn after_last(&self, element: Option<RawBsonRef<'_>>) -> std::result::Result<(), DownloadError> {
+        let first_n = self.start / u64::from(self.file.chunk_size);
+        let stored_n = element
+            .and_then(|element| element.as_document())
+            .and_then(|document| document.get("n").ok().flatten())
+            .and_then(whole_number)
+            .and_then(|n| u64::try_from(n).ok());
+        match stored_n {
+            Some(n) if (first_n..self.end_n).contains(&n) => Err(self.corrupt(n, "is stored twice")),
+            _ => Ok(()),
+        }
     }
 
     fn missing(&self) -> DownloadError {

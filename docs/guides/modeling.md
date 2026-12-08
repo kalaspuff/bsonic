@@ -737,9 +737,29 @@ OpenTelemetry as the delete's.
 **On a standalone server**, which has no transactions, a delete that rules apply to raises
 `UnsupportedTopologyError` before anything runs. `atomic=False` applies them without a
 transaction: the `"deny"` rules are checked first, then the document is deleted, then the other
-rules are written, and a failure part way leaves what was written: the error that follows the
-delete has a note saying what was deleted and that its rules were not all applied. Development servers are best run
+rules are written, level by level. A document that changed after it was read is kept, and so is
+what refers to it: a `delete_many()` deletes only the documents that still meet its filter, and a
+cascade only those that still refer to what it deletes, and the rules below apply to what they
+deleted only (a document that one cascade kept and another deleted gets its rules). A failure part
+way leaves what was written: the error that follows the delete has a note saying what was deleted
+and that its rules were not all applied. A `delete_many()` or `find_one_and_delete()` whose delete
+was applied but not acknowledged (`WriteConcernError`) or has an unknown outcome
+(`WriteOutcomeUnknownError`, or a cancellation once it was sent) deleted, or may have deleted,
+documents whose rules nothing will apply: its error has a note saying so (`find_one_and_delete()`'s
+names the document's id) (an instance's `delete()` applies them when a later write finds it
+applied, [Repositories](repositories.md)). Development servers are best run
 as a single-node replica set ([Deployment](deployment.md)), where deletes behave as in production.
+
+**The rules follow the class they refer to.** `Ref[Author]` applies its rule to the deletes of
+`Author` and its subclasses. Another model of the same collection that is not one of them
+(`class AuthorName(bsonic.Model, collection="authors")`, a narrower view of the same documents)
+would delete them without the rules, so its deletes raise `TypeError` before anything is written,
+naming the rules: delete through `Author`, or with `rules=False` to skip them on purpose. A cascade
+that reaches the documents of such a collection is refused the same way, and so is a delete through
+either model when rules refer to both: have every reference to those documents refer to one of
+the models. (An abstract base,
+[ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md), shares a shape between models
+of different collections; two models of one collection share their documents, and so their rules.)
 
 **The rules come from the models that exist.** The rule of `Book.author` is known once the class
 `Book` exists, that is once its module was imported: a worker that deletes authors without ever
@@ -950,6 +970,11 @@ report = await client.ensure_indexes(Member)  # a deployment step: creates what 
   The same goes for every unique key that a document can lack: a field of an optional embedded
   document (`"work.city"`), a path through an array (`"reviews.author"`, which an empty array
   lacks), and an array field, whose index holds its elements (`{"aliases": {"$type": "string"}}`).
+  A field whose values a codec stores, or of `Any`, can be stored as any type, so its filter names
+  every BSON type but null and undefined. The elements of such an array may be arrays themselves (a
+  codec that stores `[x, y]`), which no `$type` but `array` matches, and an empty array matches
+  that: its filter takes the arrays that have a first element (`{"points.0": {"$exists": true}}`),
+  and `contains()` on it adds that condition.
   The query planner uses such an index only for a filter that implies its partial filter, so
   `Member.handle == "ada"` compiles to `{"handle": {"$eq": "ada", "$type": "string"}}`, and
   `contains()` on such an array adds the `$type` too; it changes no result, and without it a lookup
@@ -1113,8 +1138,11 @@ class Money:
     cents: int
     currency: str
 -->
-<!-- check: alone -->
+<!-- check: alone, strict -->
 ```python
+from typing import Any, cast
+
+
 class MoneyCodec(bsonic.Codec[Money]):
     def validate(self, value: object) -> Money:
         if not isinstance(value, Money):
@@ -1127,12 +1155,24 @@ class MoneyCodec(bsonic.Codec[Money]):
     def decode(self, value: object) -> Money:
         if not isinstance(value, dict):
             raise ValueError("expected a document")
-        return Money(value["cents"], value["currency"])
+        document = cast("dict[str, Any]", value)  # isinstance() leaves its keys and values unknown
+        return Money(document["cents"], document["currency"])
 
 
 class Invoice(bsonic.Model, collection="invoices"):
     total: Attr[Money] = field(codec=MoneyCodec())
 ```
+
+`isinstance(value, dict)` narrows `object` to a `dict` of unknown keys and values, which pyright's
+strict mode refuses to pass on (`reportUnknownArgumentType`): the `cast()` says what the codec
+reads, and the codecs of this page pass strict mode as they are.
+
+A stored value that `decode()` cannot read, whatever it raises (the `KeyError` of a document
+without `cents` here, or a `ValueError`), is a document that does not fit its field: the read
+raises `DocumentDecodeError`, naming the field, the codec and the exception (with its type, unless
+it is a `ValueError` or a `TypeError`: `total: Money cannot read the stored value: KeyError: 'cents'`),
+or does what its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+`MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
 
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
@@ -1143,7 +1183,7 @@ A type that many fields hold (a timestamp class, a money type, an id wrapper) de
 once, rather than on each field. A class of the application's own declares it on itself, as
 `__bsonic_codec__`:
 
-<!-- check: script -->
+<!-- check: script, strict -->
 ```python
 import asyncio
 from typing import ClassVar
@@ -1207,10 +1247,11 @@ asyncio.run(main())
 A class the application does not own (a library's, the standard library's) is registered instead,
 with `bsonic.register_codec(cls, codec)`, as the application starts:
 
-<!-- check: script -->
+<!-- check: script, strict -->
 ```python
 import asyncio
 from fractions import Fraction
+from typing import cast
 
 import bsonic
 from bsonic import Attr
@@ -1226,9 +1267,10 @@ class FractionCodec(bsonic.Codec[Fraction]):
         return [value.numerator, value.denominator]
 
     def decode(self, value: object) -> Fraction:
-        if not isinstance(value, list) or len(value) != 2:
+        if not isinstance(value, list):
             raise ValueError("expected [numerator, denominator]")
-        return Fraction(value[0], value[1])
+        numerator, denominator = cast("list[int]", value)  # a ValueError unless there are two
+        return Fraction(numerator, denominator)
 
 
 bsonic.register_codec(Fraction, FractionCodec())  # before the model classes that hold Fraction
@@ -1279,8 +1321,9 @@ Either way:
   pydantic model, an embedded document or a projection's class created before it stores in another
   way, naming its fields. A field of a parameterized generic class (`Box[int]`) is stored with the
   codec of its class (`Box`). A second codec for a
-  registered class is refused too (the same one again is fine): documents written already hold
-  the first one's form.
+  registered class is refused too: documents written already hold the first one's form. The same
+  codec again is fine, and so is an instance of its class with the same attributes, as a module
+  that registers is imported twice or reloaded (`importlib.reload`) makes it; the first stays.
 
 See [ADR 0040](../adr/0040-codecs-declared-once-per-type.md) for why the registry is process-wide.
 

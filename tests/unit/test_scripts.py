@@ -571,6 +571,41 @@ def test_the_guides_check_builds_a_program_of_each_page() -> None:
     assert "    def helper() -> int:" in body
 
 
+def test_the_guides_check_type_checks_strict_blocks_with_pyright_strict(monkeypatch: pytest.MonkeyPatch) -> None:
+    guides = load("check_guides")
+    page = guides.ROOT / "docs" / "guides" / "modeling.md"
+    lines = [
+        "<!-- check: script, strict -->",
+        "```python",
+        "print(1)",
+        "```",
+        "<!-- check: alone, strict -->",
+        "```python",
+        "x = 1",
+        "```",
+        "<!-- check: alone -->",
+        "```python",
+        "y = 2",
+        "```",
+    ]
+    monkeypatch.setattr(Path, "read_text", lambda self, encoding=None: "\n".join(lines))
+    programs = guides.collect(page)
+    assert [(program.script, program.alone, program.strict) for program in programs] == [
+        (True, False, True),
+        (False, True, True),
+        (False, True, False),
+    ]
+    assert [guides.source(program).splitlines()[1] == "# pyright: strict" for program in programs] == [
+        True,
+        True,
+        False,
+    ]
+    # Strict mode is for a program of its own: the page's shared program has blocks that are not.
+    monkeypatch.setattr(Path, "read_text", lambda self, encoding=None: "<!-- check: strict -->\n```python\nz = 3\n```")
+    with pytest.raises(SystemExit, match="'strict' needs 'script' or 'alone'"):
+        guides.collect(page)
+
+
 def test_the_soak_test_tells_a_steady_state_from_a_leak() -> None:
     soak = load("soak")
 

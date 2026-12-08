@@ -10,7 +10,7 @@ import os
 import sysconfig
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -59,7 +59,7 @@ async def test_files_of_every_size_go_up_and_come_back(
 async def test_files_documents_and_chunks_are_those_of_the_specification(
     bucket: bsonic.GridFSBucket[bsonic.ObjectId],
 ) -> None:
-    before = datetime.now(UTC).replace(microsecond=0)
+    before = datetime.now(UTC) - timedelta(seconds=1)
     file_id = await bucket.upload(
         "ada.png", data(CHUNK + 10), metadata={"user": "ada", "tags": ["a"]}, chunk_size=CHUNK
     )
@@ -67,7 +67,7 @@ async def test_files_documents_and_chunks_are_those_of_the_specification(
     assert list(stored) == ["_id", "length", "chunkSize", "uploadDate", "filename", "metadata"]
     assert stored["_id"] == file_id
     assert (stored["length"], stored["chunkSize"], stored["filename"]) == (CHUNK + 10, CHUNK, "ada.png")
-    assert before <= stored["uploadDate"] <= datetime.now(UTC)
+    assert before <= stored["uploadDate"] <= datetime.now(UTC) + timedelta(seconds=1)  # room for clocks (#205)
     assert stored["metadata"] == {"user": "ada", "tags": ["a"]}
     chunks = await bucket.chunks.find({}, sort={"n": 1}).to_list()
     assert [list(chunk) for chunk in chunks] == [["_id", "files_id", "n", "data"]] * 2
@@ -494,8 +494,31 @@ async def test_an_abort_that_fails_is_noted_on_the_error(
     async with fail_points.fail(["delete"], errorCode=2):
         with pytest.raises(ValueError, match="the source failed") as caught:
             await bucket.upload("noted", source())
-    assert "could not delete the chunks the GridFS upload wrote" in caught.value.__notes__[0]
     assert await bucket.files.count_documents({}) == 0
+    # The note names the chunks left behind (with the id bsonic made, which the caller never saw),
+    # and how to delete them.
+    left = await bucket.chunks.find_one({})
+    assert left is not None
+    (note,) = caught.value.__notes__
+    assert note.startswith("bsonic could not delete what the GridFS upload wrote (")
+    assert f"its chunks stay in {database.name}.noted.chunks with files_id the file id {left['files_id']!r}" in note
+    assert "Delete them with bucket.delete(id)" in note
+    assert "bucket.chunks.delete_many({'files_id': {'$eq': id}})" in note
+    # As it says: delete() deletes them, though no files document has the id.
+    with pytest.raises(bsonic.GridFSFileNotFoundError):
+        await bucket.delete(left["files_id"])
+    assert await counts(bucket) == (0, 0)
+
+    # An id the caller gave is theirs: the note leaves it out.
+    named = client.database(database.name).gridfs("named", id_type=str)
+    async with fail_points.fail(["delete"], errorCode=2):
+        with pytest.raises(ValueError, match="the source failed") as caught:
+            await named.upload("given", source(), id="ada-passport-scan")
+    (note,) = caught.value.__notes__
+    assert "with files_id the upload's file id (the id= it was given)" in note
+    assert "ada-passport-scan" not in note
+    await named.chunks.delete_many({"files_id": {"$eq": "ada-passport-scan"}})  # as it says
+    assert await counts(named) == (0, 0)
 
 
 async def test_a_failed_write_raises_its_error_and_leaves_chunks_no_download_finds(
@@ -624,6 +647,24 @@ async def test_closing_again_after_a_close_cancelled_once_it_wrote_the_file_retu
     assert await counts(bucket) == (0, 0)
 
 
+async def test_a_cancelled_write_took_the_bytes_that_length_counts_and_the_upload_goes_on_after_them(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("partial")
+    await bucket.ensure_indexes()
+    content = data(20 * MIB)
+    upload = bucket.open_upload("partial", chunk_size=MIB)
+    # write() sends a batch of chunks once about 8 MiB are ready: it is cancelled while the server holds it.
+    async with fail_points.fail(["insert"], times=1, blockConnection=True, blockTimeMS=300):
+        await cancel_once_held(upload.write(content), fail_points)
+    taken = upload.length
+    assert 0 < taken < len(content)  # part of it: not all, not nothing
+    await upload.write(content[taken:])  # the rest, after what it took
+    file = await upload.close()
+    assert file.length == len(content)
+    assert await bucket.read(upload.id) == content
+
+
 async def test_closing_again_after_a_cancelled_close_stores_the_file_once(
     bucket: bsonic.GridFSBucket[Any],
 ) -> None:
@@ -663,6 +704,37 @@ async def test_a_corrupt_file_fails_its_download(bucket: bsonic.GridFSBucket[Any
     with pytest.raises(GridFSCorruptFileError, match="its length is not a whole number of bytes") as caught:
         await bucket.get(file_id)
     assert caught.value.n is None
+
+
+@pytest.mark.parametrize(
+    ("chunks", "chunk_size", "start", "end"),
+    [
+        (10, 100, None, None),  # one batch
+        (10, 100, 0, 450),  # a range: its last chunk
+        (20, MIB, None, None),  # batches of 8 MiB, the duplicate in the last
+        (16, MIB, None, None),  # as many chunks as two whole batches of 8 MiB would hold
+    ],
+)
+async def test_a_duplicated_last_chunk_fails_the_download_in_a_bucket_without_indexes(
+    client: bsonic.Client, database: bsonic.Database, chunks: int, chunk_size: int, start: int | None, end: int | None
+) -> None:
+    # A file another tool stored, in a bucket without the unique index of the chunks: the last
+    # chunk stored twice (with other data) is as corrupt as a chunk in the middle stored twice.
+    bucket = client.database(database.name).gridfs("unindexed")
+    content = data(chunks * chunk_size)
+    file_id = bsonic.ObjectId()
+    await bucket.files.insert_one(
+        {"_id": file_id, "length": len(content), "chunkSize": chunk_size, "uploadDate": datetime.now(UTC)}
+    )
+    for n in range(chunks):
+        await bucket.chunks.insert_one(
+            {"files_id": file_id, "n": n, "data": content[n * chunk_size : (n + 1) * chunk_size]}
+        )
+    last = (chunks if end is None else -(-end // chunk_size)) - 1
+    await bucket.chunks.insert_one({"files_id": file_id, "n": last, "data": bytes(chunk_size)})
+    with pytest.raises(GridFSCorruptFileError, match=rf"chunk {last} of {chunks} is stored twice") as caught:
+        await bucket.read(file_id, start=start, end=end)
+    assert (caught.value.id, caught.value.n) == (file_id, last)
 
 
 @pytest.mark.parametrize("how", ["read", "iterate"])
@@ -885,6 +957,17 @@ async def test_every_command_is_an_operation_the_client_records(database: bsonic
     ]
     assert [record.documents_read for record in usage.records] == [1, 32, 5]
     assert sum(record.bytes_read for record in usage.records[1:]) > len(content)
+    # Chunks that would fill whole batches (16 of 1 MiB, in batches of 8 MiB) take as many round
+    # trips: the reads ask for one chunk more (a duplicate of the last), and each batch has room for it.
+    whole = data(16 * MIB)
+    file_id = await bucket.upload("whole", whole, chunk_size=MIB)
+    with bsonic.collect() as usage:
+        assert await bucket.read(file_id) == whole
+    assert [(record.operation, record.documents_read) for record in usage.records] == [
+        ("find_one", 1),
+        ("find", 9),
+        ("get_more", 7),
+    ]
 
 
 @pytest.mark.parametrize("how", ["read", "iterate"])

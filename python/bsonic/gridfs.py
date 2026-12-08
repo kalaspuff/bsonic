@@ -815,6 +815,7 @@ class GridFSUpload[I]:
         "_failed",
         "_file",
         "_filename",
+        "_generated",
         "_id",
         "_metadata",
         "_session",
@@ -834,6 +835,8 @@ class GridFSUpload[I]:
             raise TypeError(f"filename must be a str, got {type(filename).__name__}")
         if metadata is not None and not isinstance(metadata, Mapping):
             raise TypeError(f"metadata must be a mapping, got {type(metadata).__name__}")
+        # bsonic makes the id, which the caller of bucket.upload() never sees: a note of an error may name it.
+        self._generated = id is None
         if id is None:
             if bucket._id_type not in (ObjectId, object):
                 raise TypeError(
@@ -875,7 +878,7 @@ class GridFSUpload[I]:
 
     @property
     def length(self) -> int:
-        """The bytes written so far."""
+        """The bytes written so far (taken by :meth:`write`, also by a write that was cancelled)."""
         return 0 if self._core is None else self._core.length
 
     @property
@@ -922,10 +925,7 @@ class GridFSUpload[I]:
                     if self._core is not None:
                         self._core.discard()
                 else:
-                    await self._abort_noted(
-                        refused,
-                        "they have the id of the file that refused it, so delete(id) would delete that file too",
-                    )
+                    await self._abort_noted(refused, duplicate=True)
             raise refused from error
 
     def _exists(self, error: BsonicError) -> BsonicError:
@@ -951,6 +951,10 @@ class GridFSUpload[I]:
 
     async def write(self, data: Buffer) -> None:
         """Writes the next bytes of the file: whole chunks are written once about 8 MiB of them are ready.
+
+        A write that is cancelled may have taken part of ``data`` (:attr:`length` counts the bytes
+        the upload took): go on with the bytes after them, or :meth:`abort` the upload; writing
+        ``data`` again would store its first bytes twice.
 
         Raises:
             TypeError: ``data`` is not bytes-like.
@@ -1051,20 +1055,40 @@ class GridFSUpload[I]:
             if self._core is not None:
                 self._core.discard()
             return
-        await self._abort_noted(
-            error, "delete(id) with the upload's id removes them, unless another file of the bucket has that id"
-        )
+        await self._abort_noted(error)
 
-    async def _abort_noted(self, error: BaseException, advice: str) -> None:
-        """Aborts the upload in a task of its own (a cancellation leaves it running), noting a failure on ``error``."""
+    async def _abort_noted(self, error: BaseException, *, duplicate: bool = False) -> None:
+        """Aborts the upload in a task of its own (a cancellation leaves it running), noting a failure on ``error``.
+
+        The note names where the chunks stay and how to delete them. It names the file id only when
+        bsonic made it (an ``ObjectId``, which the caller of :meth:`GridFSBucket.upload` never sees):
+        an id the caller gave may be a value of theirs, which errors leave out.
+        """
         task = asyncio.get_running_loop().create_task(self.abort(), name="bsonic-gridfs-abort")
         task.add_done_callback(_retrieve)
         await asyncio.wait((task,))
         if not task.cancelled() and (failure := task.exception()) is not None:
-            error.add_note(
-                f"bsonic could not delete the chunks the GridFS upload wrote ({type(failure).__name__}: {failure}): "
-                + advice
+            error.add_note(self._left_behind(failure, duplicate=duplicate))
+
+    def _left_behind(self, failure: BaseException, *, duplicate: bool) -> str:
+        """The note of an abort that failed: the chunks the upload left, and how to delete them."""
+        chunks = self._bucket._chunks.full_name
+        id = f"the file id {self._id!r}" if self._generated else "the upload's file id (the id= it was given)"
+        note = (
+            f"bsonic could not delete what the GridFS upload wrote ({type(failure).__name__}: {failure}): its chunks "
+            f"stay in {chunks} with files_id {id}, and its files document if it wrote one"
+        )
+        if duplicate:
+            return (
+                f"{note}. Another file of bucket {self._bucket._name} has that id, and those chunks differ from its "
+                "chunks only by their _id: delete them by _id, never with bucket.delete(id) or by files_id, which "
+                "would delete that file's chunks too"
             )
+        return (
+            f"{note}. Delete them with bucket.delete(id), which deletes the chunks even when no files document "
+            "has the id (and then raises GridFSFileNotFoundError), or with "
+            "bucket.chunks.delete_many({'files_id': {'$eq': id}})"
+        )
 
     async def __aenter__(self) -> Self:
         return self

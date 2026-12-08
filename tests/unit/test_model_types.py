@@ -7,11 +7,12 @@ import struct
 import uuid
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, override
 
 import pytest
 
 import bsonic
+import bsonic.testing
 from bsonic import Attr, Binary, DocumentDecodeError, InvalidDocumentError, ObjectId, ValidationError, _core, field
 from bsonic._schema import schema_of
 from bsonic.expressions import compile_filter, compile_update
@@ -470,6 +471,63 @@ def test_codecs_convert_values() -> None:
         invoice.total = 5  # type: ignore[assignment]
     with pytest.raises(DocumentDecodeError, match="total: Money cannot read the stored value: expected a document"):
         Invoice.from_document({**document, "total": 5})
+
+
+class StrictMoneyCodec(MoneyCodec):
+    """Reads documents without checking them first, as the example of the codecs module does."""
+
+    @override
+    def decode(self, value: object) -> Money:
+        return Money(value["cents"], value["currency"])  # type: ignore[index]
+
+
+class StrictInvoice(bsonic.Model, collection="strict_invoices"):
+    name: Attr[str]
+    total: Attr[Money] = field(codec=StrictMoneyCodec())
+
+
+async def test_any_exception_a_codec_raises_on_a_stored_value_is_a_problem_of_the_field() -> None:
+    # A KeyError (or any exception but ValueError and TypeError) names the field, the codec and
+    # the exception's type, and on_decode_error() skips the document as it does any other problem.
+    expected = r"total: StrictMoney cannot read the stored value: KeyError: 'cents'"
+    with pytest.raises(DocumentDecodeError, match=expected):
+        StrictInvoice.from_document({"_id": ObjectId(), "name": "bad", "total": {"no": "cents"}})
+    async with bsonic.testing.memory_client() as client:
+        invoices = client.model(StrictInvoice)
+        await invoices.create(StrictInvoice(name="good", total=Money(5, "SEK")))
+        await invoices.collection.insert_one({"name": "bad", "total": {"no": "cents"}})
+        with pytest.raises(DocumentDecodeError, match="KeyError: 'cents'"):
+            await invoices.find().all()
+        assert [invoice.name for invoice in await invoices.find().on_decode_error("skip").all()] == ["good"]
+
+
+class Stop(BaseException):
+    """Not an ``Exception``, as ``KeyboardInterrupt`` and ``SystemExit`` are not."""
+
+
+class FailingCodec(MoneyCodec):
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    @override
+    def decode(self, value: object) -> Money:
+        raise self.error
+
+
+@pytest.mark.parametrize("error", [MemoryError(), Stop()], ids=["MemoryError", "BaseException"])
+async def test_memory_errors_and_what_is_not_an_exception_stop_a_read_whatever_on_decode_error_says(
+    error: BaseException,
+) -> None:
+    class Failing(bsonic.Model, collection="failing"):
+        total: Attr[Money] = field(codec=FailingCodec(error))
+
+    with pytest.raises(type(error)):
+        Failing.from_document({"_id": ObjectId(), "total": {"cents": 1, "currency": "SEK"}})
+    async with bsonic.testing.memory_client() as client:
+        failing = client.model(Failing)
+        await failing.collection.insert_one({"total": {"cents": 1, "currency": "SEK"}})
+        with pytest.raises(type(error)):
+            await failing.find().on_decode_error("skip").all()
 
 
 def test_uuid_codec_reads_both_representations() -> None:

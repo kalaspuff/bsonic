@@ -173,10 +173,17 @@ first = await avatars.read_by_name("ada.png", revision=0)
 
 ## Finding files
 
-`get()` reads the record of a file, `find()` those a filter matches, as `GridFSFile` records:
+`get()` reads the record of a file, `find()` those a filter matches, as `GridFSFile` records.
+`GridFSFile` is generic in the bucket's id type: a function that returns one is annotated
+`bsonic.GridFSFile[bsonic.ObjectId]` (`GridFSFile[str]` for a bucket of `id_type=str`), since
+pyright's strict mode refuses the bare name and then every use of its value:
 
 <!-- check -->
 ```python
+async def avatars_of(user: bsonic.ObjectId) -> list[bsonic.GridFSFile[bsonic.ObjectId]]:
+    return await avatars.find({"metadata.user": {"$eq": user}}, sort={"uploadDate": -1}).to_list()
+
+
 file = await avatars.get(file_id)
 file.id, file.filename, file.length, file.chunk_size, file.upload_date, file.metadata
 
@@ -223,9 +230,41 @@ image = await avatars.read(avatar.file_id)
 ```
 
 Deleting the document does not delete the file, and nothing deletes files implicitly: delete the
-file where the document is deleted (`await avatars.delete(avatar.file_id)` next to
-`await avatar.delete(client)`), or in an `after_delete` hook. Delete the document first: a file
-without a document is garbage a cleanup can find, a document whose file is gone is a broken link.
+file where the document is deleted (`await avatars.delete(avatar.file_id)` after
+`await avatar.delete()`). Delete the document first: a file without a document is garbage a
+cleanup can find, a document whose file is gone is a broken link. An `after_delete` hook does it
+only for deletes of instances: a delete by id or by filter runs no hooks, and neither do the
+documents that a [delete rule](modeling.md#delete-rules) deletes. When a cascade deletes the
+documents (the attachments of a folder), read the ids of their files first, then delete the
+folder, then the files:
+
+<!-- check -->
+```python
+class Folder(bsonic.Model, collection="folders"):
+    name: Attr[str]
+
+
+class Attachment(bsonic.Model, collection="attachments"):
+    folder: Attr[bsonic.Ref[Folder]] = bsonic.field(on_delete="cascade", index=True)
+    file_id: Attr[bsonic.ObjectId]
+
+
+async def delete_folder(folder: Folder) -> None:
+    attachments = client.gridfs("attachments")
+    file_ids = await Attachment.find(client, Attachment.folder == folder).distinct(Attachment.file_id)
+    await folder.delete()  # the cascade deletes the attachments by filter: no hook of theirs runs
+    for file_id in file_ids:  # then their files
+        await attachments.delete(file_id)
+
+
+folder = await Folder.create(client, name="Q4")
+report_id = await client.gridfs("attachments").upload("report.pdf", data)
+await Attachment.create(client, folder=bsonic.Ref(folder), file_id=report_id)
+await delete_folder(folder)
+```
+
+An attachment added to the folder between the read and the delete leaves its file behind, as
+garbage for a cleanup to find.
 
 ## Cancelled and failed uploads
 
@@ -241,6 +280,11 @@ acknowledged: no download ever finds a file whose chunks are not all there.
   leaves what it wrote: `close()` again finishes the upload and returns the file, also when the
   cancelled close had written the files document already (the file is read back, not written
   twice), and `abort()` deletes it.
+* A `write()` of an upload of `open_upload()` that is cancelled outside an `async with` block may
+  have taken part of its bytes (those before the batch of chunks it was sending, and that batch,
+  which the server may have stored): `upload.length` counts the bytes the upload took. Writing the
+  same bytes again would store them twice; write what follows them (`data[upload.length - before:]`,
+  where `before` is the length before the cancelled write), or `abort()` the upload.
 * An upload whose write fails (a network error, a timeout, a write the server refused) raises that
   error and leaves the chunks it wrote, as the GridFS specification asks: the failure that stopped
   it would likely stop a cleanup too. Without a files document no download finds them;
