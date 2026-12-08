@@ -123,7 +123,8 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
   `"deny"` refuses with the new `bsonic.ReferencedError` (a `ConditionalCheckFailedError` that
   names the model and the field), nothing deleted. Batches refuse such deletes before any I/O,
   `rules=False` deletes without the rules, and `atomic=False` applies them without a transaction,
-  which a standalone server otherwise refuses (`UnsupportedTopologyError`). The rules are those of
+  which a standalone server otherwise refuses (`UnsupportedTopologyError`; an `atomic=False` delete
+  whose outcome was unknown writes its rules when a later `delete()` finds it applied). The rules are those of
   the model classes that exist: `bsonic.import_models("myapp.models")` imports a package's modules
   as a process starts. The index lint warns (`"delete_rule"`) about a field with a rule that no
   index starts with. A model that no rule refers to deletes as before, with one command
