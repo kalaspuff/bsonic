@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal, assert_type
 
 import bsonic
-from bsonic import Attr, IndexEntry, IndexReport, Query, field
+from bsonic import Attr, IndexEntry, IndexReport, Query, field, geo
 
 
 class Member(bsonic.Model, collection="members"):
@@ -23,6 +23,16 @@ class Member(bsonic.Model, collection="members"):
     newest_first = bsonic.Index("org_id", bsonic.desc("joined"))
     numbered = bsonic.Index("number", partial_filter=bsonic.F("number") > 0, name="numbered")
     forget = bsonic.Index("joined", expire_after=timedelta(days=365), collation={"locale": "en"})
+
+
+class Article(bsonic.Model, collection="articles"):
+    title: Attr[str]
+    body: Attr[str]
+    place: Attr[geo.Point | None] = field(default=None)
+    area: Attr[geo.Geometry | None] = field(default=None)
+
+    search = bsonic.Index(bsonic.text("title"), bsonic.text("body"), weights={"title": 10}, default_language="english")
+    by_place = bsonic.Index(bsonic.geosphere("place"))
 
 
 class Order(bsonic.Model, collection="orders"):
@@ -42,6 +52,14 @@ def declarations() -> None:
     bsonic.Index({"org_id": 1, "number": -1})
     bsonic.Index([("org_id", 1), ("number", -1)])
     bsonic.ShardKey(bsonic.hashed("customer_id"))
+
+    assert_type(bsonic.text("title"), tuple[str, Literal["text"]])
+    assert_type(bsonic.geosphere("place"), tuple[str, Literal["2dsphere"]])
+    assert_type(Article.search.weights, Mapping[str, int] | None)
+    assert_type(Article.search.default_language, str | None)
+    assert_type(Article.search.language_override, str | None)
+    bsonic.Index(bsonic.text("title"), weights={"title": 1.5})  # type: ignore[dict-item]
+    bsonic.Index(bsonic.text("title"), default_language=None, language_override="idiom")
 
     bsonic.ShardKey(bsonic.desc("customer_id"))  # type: ignore[arg-type]
     bsonic.Index("email", unique="yes")  # type: ignore[arg-type]

@@ -17,6 +17,7 @@ use super::depth;
 use super::display::{self, Length};
 use super::error::{Error, Result, codes};
 use super::expression::{Context, Expression};
+use super::geo;
 use super::path::{Leaf, Path, any_value, is_all_digits};
 use super::regex::Regex;
 use super::value::{Arr, Doc, Value, type_from_name, type_from_number};
@@ -397,6 +398,58 @@ pub(crate) enum Test {
     Size(i64),
     ElemMatchObject(Box<Node>),
     ElemMatchValue(Vec<Node>),
+    Geo(Box<GeoTest>),
+}
+
+/// `$geoWithin` or `$geoIntersects` of a region: the engine answers for stored points (GeoJSON
+/// `Point` and `MultiPoint` values, and legacy coordinate pairs), and refuses the query for other
+/// stored geometries and for a point too close to the region's boundary to tell its side.
+#[derive(Clone, Debug)]
+pub(crate) struct GeoTest {
+    /// `$geoWithin` (every point inside) rather than `$geoIntersects` (one point inside).
+    within: bool,
+    region: geo::Region,
+}
+
+impl GeoTest {
+    fn operator(&self) -> &'static str {
+        if self.within { "$geoWithin" } else { "$geoIntersects" }
+    }
+
+    fn matches(&self, value: Value<'_>, cx: &Cx<'_>) -> bool {
+        if !matches!(value, Value::Document(_) | Value::Array(_)) {
+            return false;
+        }
+        // A value that is no geometry matches nothing, as on a server without an index (with a
+        // 2dsphere index, no such value is stored).
+        let Ok(geometry) = geo::stored("", value) else { return false };
+        let Some(points) = geo::points(&geometry) else {
+            let _ = cx.exhausted.set(Error::not_implemented(format!(
+                "{} of stored {} values (only points)",
+                self.operator(),
+                geo::kind(&geometry)
+            )));
+            return false;
+        };
+        let (mut inside, mut outside, mut boundary) = (false, false, false);
+        for point in points {
+            match self.region.side(*point) {
+                geo::Side::Inside => inside = true,
+                geo::Side::Outside => outside = true,
+                geo::Side::Boundary => boundary = true,
+            }
+        }
+        let decided = if self.within { outside || !boundary } else { inside || !boundary };
+        if !decided {
+            let _ = cx.exhausted.set(Error::not_implemented(format!(
+                "{} of a point within a centimeter of the region's boundary, whose side only S2's exact \
+                 predicates tell",
+                self.operator()
+            )));
+            return false;
+        }
+        if self.within { !outside } else { inside }
+    }
 }
 
 /// What matching reads besides the values: the collation, and the refusal of the first regular
@@ -519,6 +572,7 @@ impl Test {
                     .any(|element| conditions.iter().all(|condition| condition.matches_single(Some(element), cx))),
                 _ => false,
             },
+            Test::Geo(test) => value.is_some_and(|value| test.matches(value, cx)),
         }
     }
 }
@@ -640,6 +694,7 @@ impl Node {
                 Test::Exists => 12,
                 Test::In(_) => 13,
                 Test::Type(_) => 20,
+                Test::Geo(_) => 21,
             },
             Node::Not(_) => 18,
             Node::Nor(_) => 19,
@@ -1070,8 +1125,9 @@ impl<'o> Parser<'o> {
             }
             "$regex" => leaf(Test::Regex(Box::new(parse_regex_document(context)?))),
             "$not" | "$elemMatch" | "$all" => unreachable!("{key} is parsed by `operators`"),
-            "$within" | "$geoWithin" | "$geoIntersects" | "$near" | "$nearSphere" | "$geoNear" | "$minDistance"
-            | "$maxDistance" | "$bitsAllClear" | "$bitsAllSet" | "$bitsAnyClear" | "$bitsAnySet" => {
+            "$within" | "$geoWithin" | "$geoIntersects" => leaf(Test::Geo(Box::new(parse_geo(key, value)?))),
+            "$near" | "$nearSphere" | "$geoNear" | "$minDistance" | "$maxDistance" | "$bitsAllClear"
+            | "$bitsAllSet" | "$bitsAnyClear" | "$bitsAnySet" => {
                 Err(Error::not_implemented(format!("the {key} query operator")))
             }
             _ if key.starts_with("$_internal") && is_internal_path_operator(&key[1..]) => {
@@ -1307,6 +1363,77 @@ fn parse_regex_document(context: Doc<'_>) -> Result<Regex> {
         }
     }
     Regex::new(pattern, options)
+}
+
+/// `$geoWithin` (`$within`) of a `$geometry` polygon or multipolygon or of a `$centerSphere`, and
+/// `$geoIntersects` of a `$geometry` polygon or multipolygon. Other forms (`$box`, `$polygon`,
+/// `$center`, big polygons with a `crs`, other geometries), and those a server would refuse, are
+/// refused by name: the engine does not reproduce what S2 answers or says of them.
+fn parse_geo(key: &str, value: Value<'_>) -> Result<GeoTest> {
+    let within = key != "$geoIntersects";
+    let refuse = |what: &str| Err(Error::not_implemented(format!("{key} of {what}")));
+    let Value::Document(operand) = value else { return refuse("a value that is not a document") };
+    let mut entries = operand.iter();
+    let (Some((name, shape)), None) = (entries.next(), entries.next()) else {
+        return refuse("a document of other than one operator");
+    };
+    let region = match (name, shape) {
+        ("$geometry", Value::Document(geometry)) => {
+            if geometry.get("crs").is_some() {
+                return refuse("a polygon with a crs (a big polygon)");
+            }
+            let parsed = match geo::stored("$geometry", shape) {
+                Ok(parsed) => parsed,
+                Err(message) => return refuse(&format!("a $geometry MongoDB refuses ({message})")),
+            };
+            match geo::Region::polygons(&parsed) {
+                Ok(region) => region,
+                Err(geo::Unanswered::Unsupported(what)) => return refuse(&what),
+                // S2's refusals, with the rings as the query gives them.
+                Err(geo::Unanswered::InvalidLoop { polygon, ring, reason }) => {
+                    let shown = shown_ring(geometry, polygon, ring);
+                    return Err(Error::bad_value(format!("Loop is not valid: {shown} {reason}")));
+                }
+                Err(geo::Unanswered::NotAHole { polygon, ring }) => {
+                    return Err(Error::bad_value(format!(
+                        "Secondary loops not contained by first exterior loop - secondary loops must be holes: {} \
+                         first loop: {}",
+                        shown_ring(geometry, polygon, ring),
+                        shown_ring(geometry, polygon, 0)
+                    )));
+                }
+            }
+        }
+        ("$centerSphere", Value::Array(array)) if within && array.len() == 2 => {
+            let center = array.get(0).and_then(geo::query_position);
+            let radius = array.get(1).filter(|radius| radius.is_number()).map(geo::as_f64);
+            match (center, radius) {
+                (Some(center), Some(radius)) if radius.is_finite() && radius >= 0.0 => geo::Region::cap(center, radius),
+                _ => return refuse("a $centerSphere MongoDB refuses"),
+            }
+        }
+        (name, _) => return refuse(name),
+    };
+    Ok(GeoTest { within, region })
+}
+
+/// A ring of a `$geometry`'s polygon as MongoDB shows it in its errors: as the query gives it.
+fn shown_ring(geometry: Doc<'_>, polygon: usize, ring: usize) -> String {
+    let mut coordinates = geometry.get("coordinates");
+    if matches!(geometry.get("type"), Some(Value::String("MultiPolygon"))) {
+        coordinates = coordinates.and_then(|value| element(value, polygon));
+    }
+    coordinates
+        .and_then(|value| element(value, ring))
+        .map(|value| display::value(value, Length::Short))
+        .unwrap_or_default()
+}
+
+fn element(value: Value<'_>, index: usize) -> Option<Value<'_>> {
+    match value {
+        Value::Array(array) => array.get(index),
+        _ => None,
+    }
 }
 
 /// `parseMOD`.
