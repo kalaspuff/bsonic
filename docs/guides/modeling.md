@@ -1309,7 +1309,9 @@ or does what its `on_decode_error` says ([Documents that do not fit](repositorie
 `null` itself; only a field of `Any` or `object` hands `None` to its codec. A field stored by a codec whose default is `None` while its type does not allow `None`
 (`total: Attr[Money] = field(default=None)`, or a pydantic `total: Money = None`) is refused when
 the class is created, also when the codec's `validate()` or the type's own pydantic schema takes
-`None`: declare it `Money | None`.
+`None`: declare it `Money | None`. So is a pydantic field of a type bsonic stores as pydantic dumps
+it, or as a secret (`website: HttpUrl = None`, `password: SecretStr = None`), whose write would fail
+the same way: `HttpUrl | None`.
 
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).

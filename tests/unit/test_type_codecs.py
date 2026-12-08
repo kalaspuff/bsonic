@@ -902,6 +902,27 @@ def test_a_pydantic_codec_field_whose_default_is_none_must_allow_none() -> None:
     assert Fine().due is None
 
 
+def test_a_pydantic_field_stored_as_pydantic_dumps_it_whose_default_is_none_must_allow_none() -> None:
+    # A write of None failed with InvalidDocumentError (expected str, got NoneType).
+    import pydantic
+
+    with pytest.raises(TypeError, match=r"Site\.website: the default is None, .*declare it HttpUrl \| None"):
+
+        class Site(bsonic.PydanticModel, collection="type_codec_late"):
+            website: pydantic.HttpUrl = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Login\.password: the default is None, .*declare it SecretStr \| None"):
+
+        class Login(bsonic.PydanticModel, collection="type_codec_late"):
+            password: pydantic.SecretStr = None  # type: ignore[assignment]
+
+    class Fine(bsonic.PydanticModel, collection="type_codec_late"):
+        website: pydantic.HttpUrl | None = None
+        password: pydantic.SecretStr | None = None
+
+    assert Fine().to_document()["website"] is None
+
+
 class AnyCodec(bsonic.Codec[Any]):
     """A codec of a field that may hold anything, None too: it stores None as it likes."""
 

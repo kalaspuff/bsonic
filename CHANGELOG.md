@@ -13,7 +13,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **A codec field that defaults to `None` declares `None` in its type**
   ([#319](https://github.com/kalaspuff/bsonic/issues/319)): `due: Moment = None` (pydantic) or
   `due: Attr[Moment] = field(default=None)` of a type stored by a codec is refused when the class is
-  created; write `Moment | None`.
+  created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
+  (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
+  `Moment | None` (`HttpUrl | None`).
 
 ### Features
 
@@ -54,8 +56,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   or its type's) whose default was `None` while its type did not allow `None` was accepted when the
   codec's `validate()` or the type's pydantic schema took `None`, and a write then handed `None` to
   the codec's `encode()`, which failed with whatever it raised (`'NoneType' object has no attribute
-  ...`), far from the declaration. Such a class is now refused when it is created, with a message
-  that says to declare `X | None`, which stores `None` as `null`
+  ...`), far from the declaration; a pydantic field of a type bsonic stores as pydantic dumps it
+  (`website: HttpUrl = None`, `EmailStr`, `SecretStr`) failed the same way (`expected str, got
+  NoneType`). Such a class is now refused when it is created, with a message that says to declare
+  `X | None`, which stores `None` as `null`
   ([#319](https://github.com/kalaspuff/bsonic/issues/319)).
 
 ### Bug fixes
