@@ -4,8 +4,10 @@ bsonic's in-memory query engine (`bsonic_core::mql`, [ADR 0008](../adr/0008-quer
 answers as MongoDB 7.0 and 8.0 do. Its differential tests (`crates/bsonic-core/tests/mql_differential`)
 run each case on the engine and on a real `mongod` and compare the answers: documents byte for byte
 (field order included), errors by code and message, and the matched and modified counts and
-upserted `_id` of updates. The cases cover finds, updates, aggregation pipelines and `distinct`. CI runs them
-against MongoDB 7.0.48 and 8.0.38.
+upserted `_id` of updates. The cases cover finds, updates, aggregation pipelines and `distinct`. Cases that
+declare indexes (the `index` group) also run on the in-memory MongoDB with those indexes, which reads
+the documents an index finds for a query's equalities and `$in`s ([ADR 0047](../adr/0047-in-memory-queries-read-through-indexes.md)),
+and its answers must be the server's too. CI runs them against MongoDB 7.0.48 and 8.0.38.
 
 The two logs record every hand-written case as the server answered it: the documents, the request
 and the answer. Where the logs differ, the releases differ.
@@ -22,7 +24,7 @@ each against each release.
 
 | Group | Cases | What they cover |
 | --- | --- | --- |
-| `filter` | 496 | Comparison across types (numbers by value, arrays by element and as a whole, `null` and missing fields), `$in`/`$nin`, `$exists`, `$type`, `$size`, `$all`, `$elemMatch`, `$mod`, `$regex` (and the syntax of PCRE2 the engine translates), `$not`, `$and`/`$or`/`$nor`, `$expr` (the truth of its value, its errors while it runs and when the optimizer folds it, and the order in which the server evaluates the conditions beside it), paths through arrays and array positions, and the errors of malformed filters |
+| `filter` | 511 | Comparison across types (numbers by value, arrays by element and as a whole, `null` and missing fields), `$in`/`$nin`, `$exists`, `$type`, `$size`, `$all`, `$elemMatch`, `$mod`, `$regex` (and the syntax of PCRE2 the engine translates), `$not`, `$and`/`$or`/`$nor`, `$expr` (the truth of its value, its errors while it runs and when the optimizer folds it, and the order in which the server evaluates the conditions beside it), paths through arrays and array positions, and the errors of malformed filters |
 | `find` | 129 | Sort order across types, arrays (least or greatest element), missing fields, positions, parallel arrays, directions, `$natural`, the order of equal keys, skips and limits (a limit changes which equal keys come first, and without a sort stops the scan before the documents it does not need, which an `$expr` that would fail on them never reaches), the `_id` lookup that sorts nothing, the order in which a find reports its errors, and how deep a find may nest |
 | `projection` | 138 | Inclusion and exclusion (and how they may mix), `_id`, dotted paths and paths through arrays, path collisions, how long paths may grow across sub-projections, `$slice` (both forms), `$elemMatch`, computed fields and the order they come in, and the order in which a find reports the errors of its filter, sort and projection |
 | `expression` | 235 | The aggregation expressions a projection computes: arithmetic (the widest type, overflow, dates and decimals), comparison, logic, strings (dates and timestamps as strings too), arrays, variables (`$$CURRENT` rebound too), accumulators, what the server folds before it runs, and the errors of each |
@@ -34,6 +36,7 @@ each against each release.
 | `slots` | 61 | Where MongoDB 8.0 runs `$group` and `$lookup` in its slot-based engine and what that engine answers differently (below): arithmetic, errors of its own, accumulators, and what keeps a pipeline in the classic engine |
 | `let` | 47 | The `let` variables of `aggregate`: each evaluated once, in order, before any document is read (their errors come after the names of the stages and before the stages are parsed), the variables before it visible, field paths refused (`4890500`); stages read them, and paths into them, as constants the optimizer folds, and so is `$$NOW`; their names as `$let` takes them, the system variables they may not set (`4738901`), `CURRENT`, which they may; and the slot-based engine they leave a `$group` in |
 | `distinct` | 32 | `distinct`: what a field gives (an array its elements, an array inside it one value, a missing field nothing, `null` a value), paths through embedded documents, arrays of documents and positions, equal values of several numeric types (the first read is kept), the order the values come in (MongoDB's order of comparison, not the order read), the query (and its errors while it runs), and what the command refuses: its fields' types (named `distinct.` on 7.0 and `distinctCommandRequest.` on 8.0), the key as a field path, checked after the query |
+| `index` | 76 | Reads through the index of `_id` and through other indexes, on the in-memory MongoDB too: equalities and `$in`s of numbers of every type (signed zeros, NaN of both types, a long beyond 2^53 and the nearest double, a decimal and the double it prints as), arrays (an element, and the array whole, which an index holds as its elements), `null` and missing fields, regular expressions beside values, strings and symbols, documents (their fields' order), MinKey and MaxKey, an empty `$in`, conditions beside them, under `$and` and `$or`, `$nin` and `$not`; paths through arrays and numeric parts, compound, sparse, partial, hidden and collated indexes; updates, an upsert and an aggregate's leading `$match` |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
 

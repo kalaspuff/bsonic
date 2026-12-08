@@ -63,6 +63,13 @@ pub struct Case {
     /// Documents are compared in any order: the server returns the groups of `$group` in the
     /// order of its hash table.
     pub any_order: bool,
+    /// The indexes of the collection, as `createIndexes` takes them (`{key: {a: 1}, name: "a_1"}`):
+    /// a case with indexes also runs on the in-memory MongoDB, which reads the documents an index
+    /// (or the index of `_id`) finds for the query's equalities, and must answer as the server
+    /// does.
+    pub indexes: Vec<Document>,
+    /// The case also runs on the in-memory MongoDB (as every case with indexes does).
+    pub memory: bool,
 }
 
 /// A `find` case.
@@ -75,6 +82,8 @@ pub fn find(name: impl Into<String>, documents: &[Document], filter: Document) -
         refused: false,
         unordered: false,
         any_order: false,
+        indexes: Vec::new(),
+        memory: false,
     }
 }
 
@@ -95,6 +104,8 @@ pub fn update(name: impl Into<String>, documents: &[Document], filter: Document,
         refused: false,
         unordered: false,
         any_order: false,
+        indexes: Vec::new(),
+        memory: false,
     }
 }
 
@@ -113,6 +124,8 @@ pub fn aggregate_values(name: impl Into<String>, documents: &[Document], pipelin
         refused: false,
         unordered: false,
         any_order: false,
+        indexes: Vec::new(),
+        memory: false,
     }
 }
 
@@ -126,6 +139,8 @@ pub fn distinct(name: impl Into<String>, documents: &[Document], key: impl Into<
         refused: false,
         unordered: false,
         any_order: false,
+        indexes: Vec::new(),
+        memory: false,
     }
 }
 
@@ -220,6 +235,26 @@ impl Case {
     /// Compares the documents in any order.
     pub fn any_order(mut self) -> Self {
         self.any_order = true;
+        self
+    }
+
+    /// An index of the collection: its key pattern, with the options of `createIndexes`
+    /// (`sparse`, `partialFilterExpression`, `hidden`, `collation`, ...), named after its keys.
+    /// The server returns what it reads through an index in the order of its keys, which the
+    /// in-memory MongoDB does not: a case that finds documents through one compares them in any
+    /// order, unless it sorts them.
+    pub fn with_index(mut self, keys: Document, options: Document) -> Self {
+        let name: Vec<String> = keys.iter().map(|(field, kind)| format!("{field}_{}", shell(kind))).collect();
+        let mut spec = doc! {"key": keys, "name": name.join("_")};
+        spec.extend(options);
+        self.indexes.push(spec);
+        self.memory = true;
+        self
+    }
+
+    /// Also runs on the in-memory MongoDB, which must answer as the server does.
+    pub fn in_memory(mut self) -> Self {
+        self.memory = true;
         self
     }
 }
@@ -643,6 +678,18 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
     for (name, documents) in &case.collections {
         reset(database, name, documents);
     }
+    if case.indexes.is_empty() {
+        return server_answer(database, case);
+    }
+    command(database, doc! {"createIndexes": "c", "indexes": case.indexes.clone()})
+        .unwrap_or_else(|error| panic!("cannot create the indexes of {}: {}", case.name, describe(&error)));
+    let answer = server_answer(database, case);
+    command(database, doc! {"dropIndexes": "c", "index": "*"})
+        .unwrap_or_else(|error| panic!("cannot drop the indexes of {}: {}", case.name, describe(&error)));
+    answer
+}
+
+fn server_answer(database: &Database, case: &Case) -> Answer {
     match &case.request {
         Request::Find(find) => {
             let mut request = doc! {"find": "c", "filter": find.filter.clone()};
@@ -753,6 +800,156 @@ pub fn run_on_engine(case: &Case, version: mql::Version, database: &str) -> Answ
         }
         Request::Distinct { key, query } => {
             engine_distinct(&case.documents, key, query.as_ref(), &options).unwrap_or_else(Answer::from)
+        }
+    }
+}
+
+/// Runs a case on the in-memory MongoDB of the release, as on a collection `c` of `database`
+/// with the case's indexes: through its backend, which reads the documents an index finds.
+pub fn run_on_memory(case: &Case, version: mql::Version, database: &str) -> Answer {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+    runtime.block_on(memory_answer(case, version, database))
+}
+
+async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> Answer {
+    use bsonic_core::backend::memory::{MemoryOptions, MemoryStore};
+    use bsonic_core::backend::{
+        AggregateRequest, Backend, DistinctRequest, FindRequest, IndexSpec, QueryOptions, Update as Change,
+        UpdateRequest,
+    };
+    use bsonic_core::{ClientConfig, Namespace, ServerVersion};
+
+    let raw = |document: &Document| bson::RawDocumentBuf::try_from(document).expect("raw BSON");
+    let server_version = match version {
+        mql::Version::V7_0 => ServerVersion::new(7, 0, 0),
+        mql::Version::V8_0 => ServerVersion::new(8, 0, 0),
+    };
+    let store = MemoryStore::new(MemoryOptions { server_version, ..MemoryOptions::default() }).expect("a store");
+    let backend = store.backend(&ClientConfig::default());
+    let namespace = Namespace::new(database, "c");
+    let collections = std::iter::once(("c", &case.documents))
+        .chain(case.collections.iter().map(|(name, documents)| (name.as_str(), documents)));
+    for (name, documents) in collections {
+        if !documents.is_empty() {
+            let documents = documents.iter().map(raw).collect();
+            backend.insert_many(&Namespace::new(database, name), documents, true, None).await.expect("inserted");
+        }
+    }
+    let specs = case
+        .indexes
+        .iter()
+        .map(|spec| IndexSpec {
+            keys: raw(spec.get_document("key").expect("a key pattern")),
+            name: spec.get_str("name").ok().map(str::to_owned),
+            unique: spec.get_bool("unique").ok(),
+            sparse: spec.get_bool("sparse").ok(),
+            partial_filter: spec.get_document("partialFilterExpression").ok().map(raw),
+            hidden: spec.get_bool("hidden").ok(),
+            collation: spec.get_document("collation").ok().map(raw),
+            ..IndexSpec::default()
+        })
+        .collect();
+    backend.create_indexes(&namespace, specs).await.expect("the indexes");
+    let answer = |error: bsonic_core::Error| match error.code {
+        Some(code) => Answer::Error { code, message: error.message.clone() },
+        None => Answer::NotImplemented(error.message.clone()),
+    };
+    let documents_of = |page: bsonic_core::CursorPage| -> Vec<Document> {
+        assert!(page.cursor.is_none(), "the first batch holds every document");
+        let batch = page.batch.documents().expect("a batch");
+        batch
+            .into_iter()
+            .map(|value| value.expect("a value").as_document().expect("a document").try_into().expect("BSON"))
+            .collect()
+    };
+    match &case.request {
+        Request::Find(find) => {
+            let request = FindRequest {
+                filter: raw(&find.filter),
+                projection: find.projection.as_ref().map(raw),
+                sort: find.sort.as_ref().map(raw),
+                skip: find.skip.map(|skip| u64::try_from(skip).expect("a skip of at least 0")),
+                limit: find.limit,
+                batch_size: Some(100_000),
+                options: QueryOptions { collation: find.collation.as_ref().map(raw), ..QueryOptions::default() },
+                ..FindRequest::default()
+            };
+            match backend.find(&namespace, request, None).await {
+                Ok(page) => Answer::Documents(documents_of(page)),
+                Err(error) => answer(error),
+            }
+        }
+        Request::Update(update) => {
+            let change = match &update.update {
+                Bson::Document(document) => Change::Document(raw(document)),
+                Bson::Array(stages) => Change::Pipeline(
+                    stages.iter().map(|stage| raw(stage.as_document().expect("a stage document"))).collect(),
+                ),
+                other => return Answer::NotImplemented(format!("an update of {other}")),
+            };
+            let request = UpdateRequest {
+                filter: raw(&update.filter),
+                update: change,
+                many: update.multi,
+                upsert: update.upsert,
+                array_filters: update.array_filters.as_ref().map(|filters| filters.iter().map(raw).collect()),
+                options: QueryOptions { collation: update.collation.as_ref().map(raw), ..QueryOptions::default() },
+            };
+            let result = backend.update(&namespace, request, None).await;
+            let all = FindRequest {
+                sort: Some(bson::rawdoc! {"_id": 1}),
+                batch_size: Some(100_000),
+                ..FindRequest::default()
+            };
+            let documents = documents_of(backend.find(&namespace, all, None).await.expect("the documents"));
+            match result {
+                Ok(output) => Answer::Updated {
+                    matched: i64::try_from(output.matched_count).expect("a count"),
+                    modified: i64::try_from(output.modified_count).expect("a count"),
+                    upserted: output.upserted_id.map(|id| Bson::try_from(id).expect("an _id")),
+                    documents,
+                },
+                Err(error) => match error.code {
+                    Some(code) => Answer::WriteError { code, message: error.message.clone(), documents },
+                    None => Answer::NotImplemented(error.message.clone()),
+                },
+            }
+        }
+        Request::Aggregate { pipeline, collation, variables } => {
+            let Some(stages) = pipeline.iter().map(|stage| stage.as_document().map(raw)).collect::<Option<Vec<_>>>()
+            else {
+                return Answer::NotImplemented("a stage that is not a document".to_owned());
+            };
+            let request = AggregateRequest {
+                pipeline: stages,
+                batch_size: Some(100_000),
+                let_vars: variables.as_ref().map(raw),
+                options: QueryOptions { collation: collation.as_ref().map(raw), ..QueryOptions::default() },
+                ..AggregateRequest::default()
+            };
+            match backend.aggregate(&namespace, request, None).await {
+                Ok(page) => Answer::Documents(documents_of(page)),
+                Err(error) => answer(error),
+            }
+        }
+        Request::Distinct { key, query } => {
+            let filter = match query {
+                None => bson::RawDocumentBuf::new(),
+                Some(Bson::Document(query)) => raw(query),
+                Some(_) => return Answer::NotImplemented("a query that is not a document".to_owned()),
+            };
+            let Bson::String(key) = key else {
+                return Answer::NotImplemented("a key that is not a string".to_owned());
+            };
+            let request =
+                DistinctRequest { key: key.clone(), filter, max_time: None, options: QueryOptions::default() };
+            match backend.distinct(&namespace, request, None).await {
+                Ok(values) => {
+                    let values = bson::Array::try_from(values.as_ref()).expect("the values");
+                    Answer::Documents(vec![doc! {"values": values}])
+                }
+                Err(error) => answer(error),
+            }
         }
     }
 }
@@ -950,8 +1147,10 @@ pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document
     let started = Instant::now();
     let mut server = normalize(run_on_server(&target.database, case), case.unordered);
     let mut engine = normalize(run_on_engine(case, target.version, target.database.name()), case.unordered);
+    let mut memory =
+        case.memory.then(|| normalize(run_on_memory(case, target.version, target.database.name()), case.unordered));
     if case.any_order {
-        for answer in [&mut server, &mut engine] {
+        for answer in [&mut server, &mut engine].into_iter().chain(memory.as_mut()) {
             if let Answer::Documents(documents) = answer {
                 documents.sort_by_key(bytes);
             }
@@ -967,6 +1166,9 @@ pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document
     for (name, documents) in &case.collections {
         let _ = writeln!(log, "collection {name}: {}", shell_documents(documents));
     }
+    for index in &case.indexes {
+        let _ = writeln!(log, "index: {}", shell_document(index));
+    }
     let _ = writeln!(log, "{}", describe_request(&case.request));
     let _ = writeln!(log, "answer: {}", describe(&server));
     if case.refused {
@@ -978,6 +1180,13 @@ pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document
             Answer::NotImplemented(_) => None,
             other => Some(format!("the engine was to refuse this, and answered {}", describe(&other))),
         }
+    } else if let Some(memory) = memory.as_ref().filter(|memory| !same(memory, &server, case.unordered)) {
+        Some(format!(
+            "{}\n  server: {}\n  in-memory MongoDB, with the indexes: {}",
+            describe_request(&case.request),
+            describe(&server),
+            describe(memory)
+        ))
     } else if same(&engine, &server, case.unordered) {
         None
     } else {

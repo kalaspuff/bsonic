@@ -53,6 +53,15 @@ what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
   42.2 ms of client CPU rather than 49.3 ms, and 100,000 take 499 ms rather than 764 ms; the
   constructor, `model_validate()`, nested models and request bodies refuse those keys as before
   (pydantic 2.13 and later; [#244](https://github.com/kalaspuff/bsonic/issues/244)).
+- **The in-memory MongoDB reads through indexes**: a query, update, delete, count, `distinct` or
+  aggregate whose filter has an equality or a `$in` on `_id` or on the first field of an index reads
+  only the documents the index holds with those values, and a `$in` matches through its values
+  sorted, rather than comparing each value with every one of its list. A `$in` of 1,000 `_id`s on a
+  collection of 100,000 documents takes 1.5 ms rather than 870 ms (about 20 ms by a field without an
+  index), and an `atomic=False` delete whose rules cascade to 50,000 documents 0.16 s rather than
+  10 s; the answers stay MongoDB's, held to 7.0 and 8.0 by the differential tests
+  ([ADR 0047](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0047-in-memory-queries-read-through-indexes.md),
+  [#297](https://github.com/kalaspuff/bsonic/issues/297)).
 
 ## [0.3.0] - 2026-12-08
 

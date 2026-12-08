@@ -17,7 +17,7 @@ use super::depth;
 use super::display::{self, Length};
 use super::error::{Error, Result, codes};
 use super::expression::{Context, Expression};
-use super::path::{Leaf, Path, any_value};
+use super::path::{Leaf, Path, any_value, is_all_digits};
 use super::regex::Regex;
 use super::value::{Arr, Doc, Value, type_from_name, type_from_number};
 use super::{Options, Version};
@@ -202,6 +202,23 @@ impl Filter {
         compatible
     }
 
+    /// The conditions on a path that every matching document meets, at the top level of the
+    /// filter or under `$and`, whose values an index finds exactly: an equality (`{a: 1}`,
+    /// `$eq`) or a `$in` of values none of which is null, an array or a regular expression (null
+    /// also matches a missing field, an array also the array whole, which an index holds as its
+    /// elements, and a regular expression matches by pattern), on a path without a numeric part
+    /// (which may name a position in an array). A document matches only if one of its index keys
+    /// on the path equals one of the values (as [`compare`] compares them, numbers across types),
+    /// so the records an index holds with those keys are every candidate. None with a collation
+    /// other than the simple one, which compares strings as an index does not.
+    pub(crate) fn lookups(&self) -> Vec<(&Path, Vec<&Bson>)> {
+        let mut found = Vec::new();
+        if self.collator.is_simple() {
+            lookups(&self.root, &mut found);
+        }
+        found
+    }
+
     /// The equality conditions that every matching document meets, as the server's query
     /// optimizer leaves them for an upsert to copy: `{a: 1}`, `$eq`, `$in` of one value, the
     /// values of `$all`, and an `$or` of equal values on one path, at the top level or under
@@ -220,6 +237,53 @@ impl Filter {
             _ => Vec::new(),
         }
     }
+}
+
+/// Adds the conditions of [`Filter::lookups`] in `node`.
+fn lookups<'a>(node: &'a Node, found: &mut Vec<(&'a Path, Vec<&'a Bson>)>) {
+    match node {
+        Node::And(children) => {
+            for child in children {
+                lookups(child, found);
+            }
+        }
+        Node::Leaf { path, test } if !path.is_empty() && !path.parts().iter().any(|part| is_all_digits(part)) => {
+            let values: Option<Vec<&Bson>> = match test {
+                Test::Compare(Op::Eq, value, _) => Some(vec![value]),
+                Test::In(set) if set.regexes.is_empty() && !set.has_null => Some(set.values.iter().collect()),
+                _ => None,
+            };
+            if let Some(values) = values
+                && values.iter().all(|value| looked_up_exactly(value))
+            {
+                found.push((path, values));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether an equality with `value` matches exactly the documents with an index key equal to it
+/// (`Indexability::isExactBoundsGenerating`, and no symbol, which an index holds as a string).
+fn looked_up_exactly(value: &Bson) -> bool {
+    matches!(
+        value,
+        Bson::Int32(_)
+            | Bson::Int64(_)
+            | Bson::Double(_)
+            | Bson::Decimal128(_)
+            | Bson::String(_)
+            | Bson::Document(_)
+            | Bson::Boolean(_)
+            | Bson::DateTime(_)
+            | Bson::Timestamp(_)
+            | Bson::ObjectId(_)
+            | Bson::Binary(_)
+            | Bson::JavaScriptCode(_)
+            | Bson::JavaScriptCodeWithScope(_)
+            | Bson::MinKey
+            | Bson::MaxKey
+    )
 }
 
 /// A condition as the server's optimizer (`MatchExpression::optimize`) leaves it, as far as an
@@ -369,6 +433,45 @@ pub(crate) struct InSet {
     regexes: Vec<Regex>,
     has_null: bool,
     null_matches: NullMatches,
+    /// The values but null, in the order [`compare`] gives them with the simple collation, each
+    /// once (`None` with another collation): a value of the document is one of them if a binary
+    /// search finds it, which reads `log n` of them rather than all.
+    sorted: Option<Vec<Bson>>,
+}
+
+impl InSet {
+    /// Sorts the values for [`InSet::contains`], when strings compare as bytes.
+    fn seal(&mut self, collator: &Collator) {
+        if !collator.is_simple() {
+            return;
+        }
+        let mut sorted: Vec<Bson> = self.values.iter().filter(|value| !matches!(value, Bson::Null)).cloned().collect();
+        sorted.sort_by(|a, b| compare(a.into(), b.into(), collator));
+        sorted.dedup_by(|a, b| compare((&*a).into(), (&*b).into(), collator).is_eq());
+        self.sorted = Some(sorted);
+    }
+
+    /// Whether `value` equals a value of the set, as `$eq` compares them (the regular expressions
+    /// aside). Null and undefined match only the set's null; any other value only a value of the
+    /// set of its canonical type that [`compare`] finds equal, which the sorted values find.
+    fn contains(&self, value: Value<'_>, collator: &Collator) -> bool {
+        let rank = super::value::canonical_rank(value.element_type());
+        let null_rank = super::value::canonical_rank(ElementType::Null);
+        let undefined_rank = super::value::canonical_rank(ElementType::Undefined);
+        match &self.sorted {
+            Some(sorted) if collator.is_simple() => {
+                if rank == null_rank || rank == undefined_rank {
+                    self.has_null && compare_matches(Op::Eq, Some(value), &Bson::Null, self.null_matches, collator)
+                } else {
+                    sorted.binary_search_by(|candidate| compare(candidate.into(), value, collator)).is_ok()
+                }
+            }
+            _ => self
+                .values
+                .iter()
+                .any(|candidate| compare_matches(Op::Eq, Some(value), candidate, self.null_matches, collator)),
+        }
+    }
 }
 
 /// The types of `$type`.
@@ -394,10 +497,7 @@ impl Test {
             }
             Test::In(set) => {
                 let Some(value) = value else { return set.has_null };
-                set.values
-                    .iter()
-                    .any(|candidate| compare_matches(Op::Eq, Some(value), candidate, set.null_matches, cx.collator))
-                    || set.regexes.iter().any(|regex| regex_matches(regex, value, cx))
+                set.contains(value, cx.collator) || set.regexes.iter().any(|regex| regex_matches(regex, value, cx))
             }
             Test::Regex(regex) => value.is_some_and(|value| regex_matches(regex, value, cx)),
             Test::Exists => value.is_some(),
@@ -915,6 +1015,7 @@ impl<'o> Parser<'o> {
                     regexes: Vec::new(),
                     has_null: false,
                     null_matches: self.null_matches(),
+                    sorted: None,
                 };
                 for element in array.iter() {
                     if is_expression_document(element, false) {
@@ -935,6 +1036,7 @@ impl<'o> Parser<'o> {
                         other => set.values.push(other.to_bson()),
                     }
                 }
+                set.seal(&self.options.collator);
                 let node = Node::Leaf { path: path.clone(), test: Test::In(set) };
                 Ok(Some(if key == "$nin" { Node::Not(Box::new(node)) } else { node }))
             }
@@ -1389,6 +1491,142 @@ mod tests {
         assert!(matches(doc! {"a": [3, 1]}, doc! {"a": [3, 1]}));
         assert!(matches(doc! {"a": {"$eq": 1.0}}, doc! {"a": 1_i64}));
         assert!(!matches(doc! {"a": 1}, doc! {"a": "1"}));
+    }
+
+    /// A pool of values that MongoDB compares across types: numbers of every type, signed zeros
+    /// and NaNs, strings and symbols, documents, arrays, null, undefined, MinKey and MaxKey.
+    fn pool() -> Vec<Bson> {
+        let decimal = |text: &str| Bson::Decimal128(text.parse().unwrap());
+        vec![
+            Bson::Int32(5),
+            Bson::Int64(5),
+            Bson::Double(5.0),
+            decimal("5.00"),
+            Bson::Double(5.5),
+            Bson::Int64(9_007_199_254_740_993),
+            Bson::Double(9_007_199_254_740_992.0),
+            Bson::Double(0.1),
+            decimal("0.1"),
+            Bson::Double(0.0),
+            Bson::Double(-0.0),
+            decimal("-0"),
+            Bson::Int32(0),
+            Bson::Double(f64::NAN),
+            decimal("NaN"),
+            Bson::Double(f64::INFINITY),
+            Bson::String("a".into()),
+            Bson::Symbol("a".into()),
+            Bson::String("b".into()),
+            Bson::Document(doc! {"x": 1}),
+            Bson::Document(doc! {"x": 1.0}),
+            Bson::Document(doc! {"y": 1}),
+            Bson::Array(vec![Bson::Int32(5), Bson::String("a".into())]),
+            Bson::Array(vec![]),
+            Bson::Null,
+            Bson::Undefined,
+            Bson::MinKey,
+            Bson::MaxKey,
+            Bson::Boolean(false),
+            Bson::ObjectId(bson::oid::ObjectId::from_bytes([1; 12])),
+        ]
+    }
+
+    #[test]
+    fn in_matches_through_its_sorted_values_as_equality_with_each_does() {
+        let pool = pool();
+        // Lists of the pool's values that can stand in `$in` (not undefined), of every length.
+        let listed: Vec<Bson> = pool.iter().filter(|value| !matches!(value, Bson::Undefined)).cloned().collect();
+        let lists: Vec<Vec<Bson>> = (0..listed.len())
+            .map(|start| listed.iter().cycle().skip(start).step_by(3).take(start % 9 + 1).cloned().collect())
+            .chain([listed.clone(), Vec::new()])
+            .collect();
+        let documents: Vec<Document> = pool
+            .iter()
+            .map(|value| doc! {"a": value.clone()})
+            .chain([doc! {}, doc! {"a": [1, [5], {"x": 1}]}, doc! {"a": [Bson::Null]}])
+            .collect();
+        for version in [Version::V7_0, Version::V8_0] {
+            let options = Options::new(version);
+            for list in &lists {
+                let filter = Filter::parse(&doc! {"a": {"$in": list.clone()}}, &options).unwrap();
+                let Node::Leaf { test: Test::In(set), .. } = filter.root() else { panic!("a $in") };
+                assert!(set.sorted.is_some(), "the simple collation sorts the values");
+                for document in &documents {
+                    let each = list.iter().any(|value| {
+                        Filter::parse(&doc! {"a": {"$eq": value.clone()}}, &options).unwrap().matches(document).unwrap()
+                    });
+                    assert_eq!(filter.matches(document).unwrap(), each, "{list:?} on {document} ({version:?})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_keeps_its_regular_expressions_beside_its_sorted_values() {
+        let regex =
+            Bson::RegularExpression(bson::Regex { pattern: bson::cstr!("^b").into(), options: bson::cstr!("").into() });
+        let filter = doc! {"a": {"$in": [5, regex.clone(), null]}};
+        assert!(matches(filter.clone(), doc! {"a": "bc"}));
+        assert!(matches(filter.clone(), doc! {"a": 5.0}));
+        assert!(matches(filter.clone(), doc! {"a": regex}));
+        assert!(matches(filter.clone(), doc! {}));
+        assert!(!matches(filter, doc! {"a": "cb"}));
+    }
+
+    fn lookups(filter: Document) -> Vec<(String, Vec<Bson>)> {
+        let parsed = Filter::parse(&filter, &Options::new(Version::V8_0)).unwrap();
+        parsed
+            .lookups()
+            .into_iter()
+            .map(|(path, values)| (path.dotted(), values.into_iter().cloned().collect()))
+            .collect()
+    }
+
+    #[test]
+    fn equalities_and_ins_of_exact_values_are_lookups() {
+        let id = bson::oid::ObjectId::new();
+        let one = |path: &str, value: Bson| vec![(path.to_owned(), vec![value])];
+        assert_eq!(lookups(doc! {"_id": id}), one("_id", Bson::ObjectId(id)));
+        assert_eq!(lookups(doc! {"_id": {"$eq": id}}), one("_id", Bson::ObjectId(id)));
+        assert_eq!(lookups(doc! {"_id": {"a": 1}}), one("_id", Bson::Document(doc! {"a": 1})));
+        assert_eq!(lookups(doc! {"a.b": {"$in": [1, "x"]}}), vec![("a.b".to_owned(), vec![1.into(), "x".into()])]);
+        assert_eq!(lookups(doc! {"a": {"$in": []}}), vec![("a".to_owned(), vec![])]);
+        // Beside other conditions, which still apply to the documents found.
+        assert_eq!(
+            lookups(doc! {"_id": {"$eq": 1, "$ne": 2}, "version": 3, "b": {"$gt": 1}}),
+            vec![("_id".to_owned(), vec![1.into()]), ("version".to_owned(), vec![3.into()])]
+        );
+        assert_eq!(
+            lookups(doc! {"$and": [{"a": 1}, {"$and": [{"b": {"$in": [2]}}]}]}),
+            vec![("a".to_owned(), vec![1.into()]), ("b".to_owned(), vec![2.into()])]
+        );
+    }
+
+    #[test]
+    fn what_matches_more_than_index_keys_equal_to_a_value_is_no_lookup() {
+        let regex =
+            Bson::RegularExpression(bson::Regex { pattern: bson::cstr!("a").into(), options: bson::cstr!("").into() });
+        for filter in [
+            doc! {},
+            doc! {"a": null},
+            doc! {"a": {"$in": [1, null]}},
+            doc! {"a": regex.clone()},
+            doc! {"a": {"$in": [1, regex]}},
+            doc! {"a": [1, 2]},
+            doc! {"a": {"$in": [1, [2]]}},
+            doc! {"a": Bson::Symbol("x".into())},
+            doc! {"a.0": 1},
+            doc! {"a.0.b": {"$in": [1]}},
+            doc! {"a": {"$gt": 1}},
+            doc! {"a": {"$ne": 1}},
+            doc! {"a": {"$nin": [1]}},
+            doc! {"a": {"$not": {"$eq": 1}}},
+            doc! {"a": {"$elemMatch": {"$eq": 1}}},
+            doc! {"$or": [{"a": 1}, {"a": 2}]},
+            doc! {"$nor": [{"a": 1}]},
+        ] {
+            assert_eq!(lookups(filter.clone()), vec![], "{filter}");
+        }
     }
 
     #[test]

@@ -154,8 +154,10 @@ data, never held across an `.await`, so that commands are atomic, and answers as
 the driver answer: the server's codes, messages and labels, and the driver's retries of reads,
 writes and commits. Documents are raw BSON in records that keep their versions: transactions
 read a snapshot, their writes hold their records until they end (another transaction's write
-conflicts, a write outside one waits), and queries scan their collections, whose indexes are
-kept for what they refuse and for the order of a hinted one. Faults (`failCommand`, and
+conflicts, a write outside one waits), and queries read the documents that the index of `_id`, or
+another index of the path, holds for the values of their equalities and `$in`s, and scan their
+collections otherwise ([ADR 0047](adr/0047-in-memory-queries-read-through-indexes.md)); indexes are
+also kept for what they refuse and for the order of a hinted one. Faults (`failCommand`, and
 `inject_fault()` for lost answers and latency) apply to each attempt. What it does not implement
 it refuses with `ErrorKind::Unsupported`, naming it.
 

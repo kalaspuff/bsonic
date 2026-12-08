@@ -477,6 +477,81 @@ documents: as above
 find: { filter: { a: { $in: [ { $ref: "c", $id: 1 } ] } } }
 answer: []
 
+### filter/in/in-numbers-compare-by-value-across-types
+documents: as above
+find: { filter: { a: { $in: [ Long(1), Decimal128('2.50'), -1.0 ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 9, a: [ 1, 2 ] }, { _id: 40, a: Long(-1) } ]
+
+### filter/in/in-signed-zeros-are-equal
+documents: as above
+find: { filter: { a: { $in: [ Decimal128('-0E+3') ] } } }
+answer: [ { _id: 24, a: -0.0 } ]
+
+### filter/in/in-nan-of-either-type
+documents: as above
+find: { filter: { a: { $in: [ Decimal128('NaN'), 7 ] } } }
+answer: [ { _id: 14, a: NaN }, { _id: 26, a: Decimal128('NaN') } ]
+
+### filter/in/in-large-long-is-not-the-nearest-double
+documents: as above
+find: { filter: { a: { $in: [ Long(9007199254740992) ] } } }
+answer: [ { _id: 32, a: 9007199254740992.0 } ]
+
+### filter/in/in-double-is-not-the-decimal-it-prints-as
+documents: as above
+find: { filter: { a: { $in: [ 0.1, Decimal128('2.5') ] } } }
+answer: [ { _id: 5, a: 2.5 }, { _id: 34, a: 0.1 } ]
+
+### filter/in/in-string-matches-symbol
+documents: as above
+find: { filter: { a: { $in: [ "abc", "1" ] } } }
+answer: [ { _id: 6, a: "1" }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") } ]
+
+### filter/in/in-symbol-matches-string
+documents: as above
+find: { filter: { a: { $in: [ Symbol("abc") ] } } }
+answer: [ { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") } ]
+
+### filter/in/in-documents-compare-field-order
+documents: as above
+find: { filter: { a: { $in: [ { c: 2, b: 1 }, { b: 2 } ] } } }
+answer: [ { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 36, a: { c: 2, b: 1 } } ]
+
+### filter/in/in-array-and-elements
+documents: as above
+find: { filter: { a: { $in: [ [ 1, 2 ], 3, [ null ] ] } } }
+answer: [ { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 27, a: [ null ] } ]
+
+### filter/in/in-maxkey-and-minkey
+documents: as above
+find: { filter: { a: { $in: [ MaxKey, MinKey ] } } }
+answer: [ { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 39, a: [ MinKey, 5 ] } ]
+
+### filter/in/in-null-and-values
+documents: as above
+find: { filter: { a: { $in: [ 5, null, "x" ] } } }
+answer: [ { _id: 7, a: null }, { _id: 8 }, { _id: 17, a: undefined }, { _id: 27, a: [ null ] }, { _id: 39, a: [ MinKey, 5 ] } ]
+
+### filter/in/nin-null-and-values
+documents: as above
+find: { filter: { a: { $nin: [ 5, null, 1.0, "abc" ] } } }
+answer: [ { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 40, a: Long(-1) } ]
+
+### filter/in/in-regexes-and-values
+documents: as above
+find: { filter: { a: { $in: [ /^A/i, 2.5, /b/ ] } } }
+answer: [ { _id: 5, a: 2.5 }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") } ]
+
+### filter/in/in-duplicates
+documents: as above
+find: { filter: { a: { $in: [ 1, 1.0, Decimal128('1'), "abc", "abc" ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") } ]
+
+### filter/in/in-many-values-of-every-type
+documents: as above
+find: { filter: { a: { $in: [ MinKey, Long(1), 2.5, Decimal128('NaN'), -0.0, Long(9007199254740993), 0.1, "abc", "1", { b: 1, c: 2 }, [ 1, 2 ], true, Date(0), Timestamp(1, 1), ObjectId('000000000000000000000001'), BinData(0, '0102'), Code("x"), MaxKey, -1, Infinity ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+
 ### filter/exists/exists-true
 documents: as above
 find: { filter: { a: { $exists: true } } }
@@ -2494,7 +2569,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 6, a: "1" }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 18, a: Date(0) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 26, a: Decimal128('NaN') }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') } ]
+answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 8 }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 34, a: 0.1 }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -9021,4 +9096,442 @@ answer: error 2: unknown operator: $bogus
 documents: as above
 distinct: { key: null }
 answer: error 40414: BSON field 'distinct.key' is missing but a required field
+
+## index
+
+### index/id-eq-of-another-numeric-type
+documents: [ { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 }, { _id: -0.0, a: 5 }, { _id: NaN, a: 6 }, { _id: "1", a: 7 }, { _id: { x: 1 }, a: 8 }, { _id: { x: 1, y: 2 }, a: 9 }, { _id: Long(9007199254740993), a: 10 }, { _id: MinKey, a: 11 }, { _id: true, a: 12 } ]
+find: { filter: { _id: 3 } }
+answer: [ { _id: 3.0, a: 3 } ]
+
+### index/id-eq-decimal-of-a-double
+documents: as above
+find: { filter: { _id: Decimal128('3.0') } }
+answer: [ { _id: 3.0, a: 3 } ]
+
+### index/id-in-numbers-of-every-type
+documents: as above
+find: { filter: { _id: { $in: [ 1.0, 2, Decimal128('3'), Long(4), 99 ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 } ]
+
+### index/id-in-signed-zero
+documents: as above
+find: { filter: { _id: { $in: [ 0 ] } } }
+answer: [ { _id: -0.0, a: 5 } ]
+
+### index/id-in-nan
+documents: as above
+find: { filter: { _id: { $in: [ Decimal128('NaN') ] } } }
+answer: [ { _id: NaN, a: 6 } ]
+
+### index/id-in-large-long-is-not-the-nearest-double
+documents: as above
+find: { filter: { _id: { $in: [ 9007199254740992.0 ] } } }
+answer: []
+
+### index/id-in-documents-of-equal-fields
+documents: as above
+find: { filter: { _id: { $in: [ { x: 1.0 } ] } } }
+answer: [ { _id: { x: 1 }, a: 8 } ]
+
+### index/id-in-string-is-not-a-number
+documents: as above
+find: { filter: { _id: { $in: [ "1", 7 ] } } }
+answer: [ { _id: "1", a: 7 } ]
+
+### index/id-in-minkey
+documents: as above
+find: { filter: { _id: { $in: [ MinKey ] } } }
+answer: [ { _id: MinKey, a: 11 } ]
+
+### index/id-in-beside-other-conditions
+documents: as above
+find: { filter: { _id: { $in: [ 1, 2, 3, 4 ] }, a: { $gte: 2 } } }
+answer: [ { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 } ]
+
+### index/id-in-and-eq-of-another-value
+documents: as above
+find: { filter: { _id: { $in: [ 1, 2 ] }, a: 3 } }
+answer: []
+
+### index/id-in-under-and
+documents: as above
+find: { filter: { $and: [ { _id: { $in: [ 1, 2, 3 ] } }, { _id: { $in: [ 3.0, 4 ] } } ] } }
+answer: [ { _id: 3.0, a: 3 } ]
+
+### index/id-in-under-or
+documents: as above
+find: { filter: { $or: [ { _id: 1 }, { _id: { $in: [ 2, 3 ] } } ] } }
+answer: [ { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 } ]
+
+### index/id-in-empty
+documents: as above
+find: { filter: { _id: { $in: [] } } }
+answer: []
+
+### index/id-in-regex
+documents: as above
+find: { filter: { _id: { $in: [ /^1/, 2 ] } } }
+answer: [ { _id: Long(2), a: 2 }, { _id: "1", a: 7 } ]
+
+### index/id-in-null-matches-nothing-here
+documents: as above
+find: { filter: { _id: { $in: [ null, 1 ] } } }
+answer: [ { _id: 1, a: 1 } ]
+
+### index/eq-numbers-of-every-type
+documents: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: 1 } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] } ]
+
+### index/eq-decimal-operand
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: Decimal128('1.0') } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] } ]
+
+### index/in-numbers-of-every-type
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ Long(1), 2.5, Decimal128('-1') ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 40, a: Long(-1) }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] } ]
+
+### index/in-signed-zeros
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 0 ] } } }
+answer: [ { _id: 24, a: -0.0 } ]
+
+### index/eq-negative-zero
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: -0.0 } }
+answer: [ { _id: 24, a: -0.0 } ]
+
+### index/in-nan-of-both-types
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ NaN ] } } }
+answer: [ { _id: 14, a: NaN }, { _id: 26, a: Decimal128('NaN') } ]
+
+### index/eq-decimal-nan
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: Decimal128('NaN') } }
+answer: [ { _id: 14, a: NaN }, { _id: 26, a: Decimal128('NaN') } ]
+
+### index/in-large-long-is-not-the-nearest-double
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ Long(9007199254740993) ] } } }
+answer: [ { _id: 31, a: Long(9007199254740993) } ]
+
+### index/in-nearest-double-is-not-the-large-long
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 9007199254740992.0 ] } } }
+answer: [ { _id: 32, a: 9007199254740992.0 } ]
+
+### index/in-decimal-is-not-the-nearest-double
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ Decimal128('0.1') ] } } }
+answer: [ { _id: 33, a: Decimal128('0.1') } ]
+
+### index/in-infinity
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ Infinity, -Infinity ] } } }
+answer: [ { _id: 25, a: Infinity } ]
+
+### index/in-matches-array-elements
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 2, 3 ] } } }
+answer: [ { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] } ]
+
+### index/in-of-an-array-matches-the-array-whole
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ [ 1, 2 ] ] } } }
+answer: [ { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] } ]
+
+### index/eq-array-matches-the-array-whole
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: [ 1, 2 ] } }
+answer: [ { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] } ]
+
+### index/eq-empty-array
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: [] } }
+answer: [ { _id: 12, a: [] } ]
+
+### index/in-null-matches-missing-and-null
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ null, 5 ] } } }
+answer: [ { _id: 8 }, { _id: 7, a: null }, { _id: 17, a: undefined }, { _id: 27, a: [ null ] }, { _id: 39, a: [ MinKey, 5 ] } ]
+
+### index/in-regex-beside-values
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ /^a/, 1 ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] } ]
+
+### index/in-string-matches-symbol
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ "abc" ] } } }
+answer: [ { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") } ]
+
+### index/eq-symbol-matches-string
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: Symbol("abc") } }
+answer: [ { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") } ]
+
+### index/in-documents-compare-field-order
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ { b: 1, c: 2 } ] } } }
+answer: [ { _id: 35, a: { b: 1, c: 2 } } ]
+
+### index/in-document-of-an-array-element
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ { b: 2 } ] } } }
+answer: [ { _id: 28, a: [ { b: 1 }, { b: 2 } ] } ]
+
+### index/in-minkey-and-maxkey
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ MinKey, MaxKey ] } } }
+answer: [ { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 39, a: [ MinKey, 5 ] } ]
+
+### index/in-empty
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [] } } }
+answer: []
+
+### index/in-duplicates
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 1, 1.0, Long(1), "abc", "abc" ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] } ]
+
+### index/in-beside-other-conditions
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 1, "abc" ] }, _id: { $gt: 2 } } }
+answer: [ { _id: 3, a: 1.0 }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] } ]
+
+### index/in-on-two-indexed-paths
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 1, 2.5 ] }, _id: { $in: [ 1, 5, 6, 7 ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 5, a: 2.5 } ]
+
+### index/in-under-and
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { $and: [ { a: { $in: [ 1, "abc" ] } }, { a: { $in: [ 1.0, 2.5 ] } } ] } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] } ]
+
+### index/in-under-or
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { $or: [ { a: 1 }, { a: "abc" } ] } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] } ]
+
+### index/nin-reads-every-document
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $nin: [ 1, "abc" ] } } }
+answer: [ { _id: 8 }, { _id: 7, a: null }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 13, a: true }, { _id: 12, a: [] }, { _id: 21, a: /ab/i }, { _id: 6, a: "1" }, { _id: 30, a: Code("x") }, { _id: 22, a: BinData(0, '0102') }, { _id: 5, a: 2.5 }, { _id: 14, a: NaN }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 34, a: 0.1 }, { _id: 40, a: Long(-1) }, { _id: 11, a: { b: 1 } }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 26, a: Decimal128('NaN') }, { _id: 33, a: Decimal128('0.1') }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] } ]
+
+### index/not-in-reads-every-document
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $not: { $in: [ 1 ] } } } }
+answer: [ { _id: 8 }, { _id: 7, a: null }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 13, a: true }, { _id: 12, a: [] }, { _id: 21, a: /ab/i }, { _id: 6, a: "1" }, { _id: 30, a: Code("x") }, { _id: 22, a: BinData(0, '0102') }, { _id: 5, a: 2.5 }, { _id: 14, a: NaN }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 29, a: Symbol("abc") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 34, a: 0.1 }, { _id: 40, a: Long(-1) }, { _id: 11, a: { b: 1 } }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 26, a: Decimal128('NaN') }, { _id: 33, a: Decimal128('0.1') }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] } ]
+
+### index/in-under-elem-match
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $elemMatch: { $in: [ 1, 2 ] } } } }
+answer: [ { _id: 9, a: [ 1, 2 ] } ]
+
+### index/in-every-type-at-once
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 1, Long(1), 1.0, Decimal128('1.00'), 2.5, "1", [ 1, 2 ], [ [ 1, 2 ], 3 ], { b: 1 }, [], true, NaN, MinKey, MaxKey, Date(0), Timestamp(1, 1), ObjectId('000000000000000000000001'), /ab/i, BinData(0, '0102'), "abc", -0.0, Infinity, Decimal128('NaN'), [ null ], [ { b: 1 }, { b: 2 } ], Symbol("abc"), Code("x"), Long(9007199254740993), 9007199254740992.0, Decimal128('0.1'), 0.1, { b: 1, c: 2 }, { c: 2, b: 1 }, BinData(4, '00000000000000000000000000000000'), Code("y", { v: 1 }), [ MinKey, 5 ], Long(-1) ] } } }
+answer: [ { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 13, a: true }, { _id: 1, a: 1 }, { _id: 12, a: [] }, { _id: 21, a: /ab/i }, { _id: 6, a: "1" }, { _id: 30, a: Code("x") }, { _id: 22, a: BinData(0, '0102') }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 14, a: NaN }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 29, a: Symbol("abc") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 34, a: 0.1 }, { _id: 40, a: Long(-1) }, { _id: 11, a: { b: 1 } }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 4, a: Decimal128('1.00') }, { _id: 26, a: Decimal128('NaN') }, { _id: 33, a: Decimal128('0.1') }, { _id: 9, a: [ 1, 2 ] }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] } ]
+
+### index/in-sorted-by-another-field
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 1, 2, "abc" ] } }, sort: { _id: -1 } }
+answer: [ { _id: 29, a: Symbol("abc") }, { _id: 23, a: "abc" }, { _id: 9, a: [ 1, 2 ] }, { _id: 4, a: Decimal128('1.00') }, { _id: 3, a: 1.0 }, { _id: 2, a: Long(1) }, { _id: 1, a: 1 } ]
+
+### index/in-limited-after-a-sort
+documents: as above
+index: { key: { a: 1 }, name: "a_1" }
+find: { filter: { a: { $in: [ 1, 2, "abc" ] } }, sort: { _id: 1 }, skip: 1, limit: 2 }
+answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 } ]
+
+### index/dotted-eq-through-arrays
+documents: [ { _id: 1, a: { b: 1 } }, { _id: 2, a: { b: [ 1, 2 ] } }, { _id: 3, a: [ { b: 1 }, { b: 3 } ] }, { _id: 4, a: [ { b: [ 1 ] }, { c: 1 } ] }, { _id: 5, a: [ 1, 2 ] }, { _id: 6, a: [ [ { b: 1 } ] ] }, { _id: 7, a: { "0": { b: 1 } } }, { _id: 8, a: [ { "0": { b: 2 } }, { b: 5 } ] }, { _id: 9, a: 1 }, { _id: 10, a: null }, { _id: 11 }, { _id: 12, a: [ null, { b: null } ] }, { _id: 13, a: { b: { c: [ 1, { d: 2 } ] } } }, { _id: 14, a: [ { b: { c: 1 } }, { b: [ { c: 2 }, { c: [ 3 ] } ] } ] }, { _id: 15, a: [ [ 1, 2 ], [ 3 ] ] }, { _id: 16, a: [] }, { _id: 17, a: [ {} ] }, { _id: 18, a: { b: [] } }, { _id: 19, a: [ { b: 1 }, 2, { b: 2 } ] }, { _id: 20, a: { "1": "one", "01": "zero-one" } }, { _id: 21, a: [ "x", "y", "z" ] }, { _id: 22, a: [ [], [ [ 2 ] ] ] }, { _id: 23, "": 1, a: { "": 2 } } ]
+index: { key: { "a.b": 1 }, name: "a.b_1" }
+find: { filter: { "a.b": 1 } }
+answer: [ { _id: 1, a: { b: 1 } }, { _id: 2, a: { b: [ 1, 2 ] } }, { _id: 3, a: [ { b: 1 }, { b: 3 } ] }, { _id: 19, a: [ { b: 1 }, 2, { b: 2 } ] }, { _id: 4, a: [ { b: [ 1 ] }, { c: 1 } ] } ]
+
+### index/dotted-in-through-arrays
+documents: as above
+index: { key: { "a.b": 1 }, name: "a.b_1" }
+find: { filter: { "a.b": { $in: [ 2, 3 ] } } }
+answer: [ { _id: 2, a: { b: [ 1, 2 ] } }, { _id: 3, a: [ { b: 1 }, { b: 3 } ] }, { _id: 19, a: [ { b: 1 }, 2, { b: 2 } ] } ]
+
+### index/dotted-in-of-an-array
+documents: as above
+index: { key: { "a.b": 1 }, name: "a.b_1" }
+find: { filter: { "a.b": { $in: [ [ 1, 2 ] ] } } }
+answer: [ { _id: 2, a: { b: [ 1, 2 ] } } ]
+
+### index/dotted-in-null
+documents: as above
+index: { key: { "a.b": 1 }, name: "a.b_1" }
+find: { filter: { "a.b": { $in: [ null, 3 ] } } }
+answer: [ { _id: 11 }, { _id: 10, a: null }, { _id: 9, a: 1 }, { _id: 17, a: [ {} ] }, { _id: 23, "": 1, a: { "": 2 } }, { _id: 12, a: [ null, { b: null } ] }, { _id: 7, a: { "0": { b: 1 } } }, { _id: 20, a: { "1": "one", "01": "zero-one" } }, { _id: 3, a: [ { b: 1 }, { b: 3 } ] }, { _id: 4, a: [ { b: [ 1 ] }, { c: 1 } ] }, { _id: 8, a: [ { "0": { b: 2 } }, { b: 5 } ] } ]
+
+### index/numeric-part-may-name-a-position
+documents: [ { _id: 1, a: [ { b: 1 }, { b: 3 } ] }, { _id: 2, a: { "0": { b: 1 } } }, { _id: 3, a: [ { b: 3 }, { b: 1 } ] }, { _id: 4, a: [ [ { b: 1 } ] ] }, { _id: 5, a: { "0": { b: [ 1, 2 ] } } }, { _id: 6, a: [ { c: 1 } ] } ]
+index: { key: { "a.0.b": 1 }, name: "a.0.b_1" }
+find: { filter: { "a.0.b": 1 } }
+answer: [ { _id: 2, a: { "0": { b: 1 } } }, { _id: 4, a: [ [ { b: 1 } ] ] }, { _id: 1, a: [ { b: 1 }, { b: 3 } ] }, { _id: 5, a: { "0": { b: [ 1, 2 ] } } } ]
+
+### index/numeric-part-in
+documents: as above
+index: { key: { "a.0.b": 1 }, name: "a.0.b_1" }
+find: { filter: { "a.0.b": { $in: [ 1, 3 ] } } }
+answer: [ { _id: 2, a: { "0": { b: 1 } } }, { _id: 4, a: [ [ { b: 1 } ] ] }, { _id: 1, a: [ { b: 1 }, { b: 3 } ] }, { _id: 3, a: [ { b: 3 }, { b: 1 } ] }, { _id: 5, a: { "0": { b: [ 1, 2 ] } } } ]
+
+### index/compound-first-field
+documents: [ { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1.0, b: 2 }, { _id: 3, a: [ 1, 2 ], b: 3 }, { _id: 4, a: 2, b: [ 1, 2 ] }, { _id: 5, b: 1 }, { _id: 6, a: null, b: 1 }, { _id: 7, a: { c: 1 }, b: MaxKey }, { _id: 8, a: 1, b: MinKey } ]
+index: { key: { a: 1, b: -1 }, name: "a_1_b_-1" }
+find: { filter: { a: { $in: [ 1, 2 ] } } }
+answer: [ { _id: 8, a: 1, b: MinKey }, { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1.0, b: 2 }, { _id: 3, a: [ 1, 2 ], b: 3 }, { _id: 4, a: 2, b: [ 1, 2 ] } ]
+
+### index/compound-both-fields
+documents: as above
+index: { key: { a: 1, b: -1 }, name: "a_1_b_-1" }
+find: { filter: { a: 1, b: 2 } }
+answer: [ { _id: 2, a: 1.0, b: 2 } ]
+
+### index/compound-second-field-alone
+documents: as above
+index: { key: { a: 1, b: -1 }, name: "a_1_b_-1" }
+find: { filter: { b: { $in: [ 1 ] } } }
+answer: [ { _id: 5, b: 1 }, { _id: 6, a: null, b: 1 }, { _id: 1, a: 1, b: 1 }, { _id: 4, a: 2, b: [ 1, 2 ] } ]
+
+### index/compound-first-field-of-minkey-and-maxkey-keys
+documents: as above
+index: { key: { a: 1, b: -1 }, name: "a_1_b_-1" }
+find: { filter: { a: 1, b: { $in: [ MinKey, 1 ] } } }
+answer: [ { _id: 8, a: 1, b: MinKey }, { _id: 1, a: 1, b: 1 } ]
+
+### index/compound-document-key
+documents: as above
+index: { key: { a: 1, b: -1 }, name: "a_1_b_-1" }
+find: { filter: { a: { c: 1 } } }
+answer: [ { _id: 7, a: { c: 1 }, b: MaxKey } ]
+
+### index/sparse-eq
+documents: [ { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 0 }, { _id: 3, a: 1 }, { _id: 4 }, { _id: 5, a: null }, { _id: 6, a: "abc" }, { _id: 7, a: "ABC" }, { _id: 8, a: [ 1, "Abc" ] } ]
+index: { key: { a: 1 }, name: "a_1", sparse: true }
+find: { filter: { a: 1 } }
+answer: [ { _id: 3, a: 1 }, { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 0 }, { _id: 8, a: [ 1, "Abc" ] } ]
+
+### index/sparse-in
+documents: as above
+index: { key: { a: 1 }, name: "a_1", sparse: true }
+find: { filter: { a: { $in: [ 1, "abc" ] } } }
+answer: [ { _id: 3, a: 1 }, { _id: 6, a: "abc" }, { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 0 }, { _id: 8, a: [ 1, "Abc" ] } ]
+
+### index/sparse-null-matches-what-it-leaves-out
+documents: as above
+index: { key: { a: 1 }, name: "a_1", sparse: true }
+find: { filter: { a: null } }
+answer: [ { _id: 4 }, { _id: 5, a: null } ]
+
+### index/sparse-in-null
+documents: as above
+index: { key: { a: 1 }, name: "a_1", sparse: true }
+find: { filter: { a: { $in: [ null, 1 ] } } }
+answer: [ { _id: 4 }, { _id: 5, a: null }, { _id: 3, a: 1 }, { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 0 }, { _id: 8, a: [ 1, "Abc" ] } ]
+
+### index/partial-eq-matches-what-it-leaves-out
+documents: as above
+index: { key: { a: 1 }, name: "a_1", partialFilterExpression: { b: { $gt: 0 } } }
+find: { filter: { a: 1 } }
+answer: [ { _id: 3, a: 1 }, { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 0 }, { _id: 8, a: [ 1, "Abc" ] } ]
+
+### index/partial-in
+documents: as above
+index: { key: { a: 1 }, name: "a_1", partialFilterExpression: { b: { $gt: 0 } } }
+find: { filter: { a: { $in: [ 1, "abc" ] } } }
+answer: [ { _id: 3, a: 1 }, { _id: 6, a: "abc" }, { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 0 }, { _id: 8, a: [ 1, "Abc" ] } ]
+
+### index/hidden-eq
+documents: as above
+index: { key: { a: 1 }, name: "a_1", hidden: true }
+find: { filter: { a: 1 } }
+answer: [ { _id: 3, a: 1 }, { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 0 }, { _id: 8, a: [ 1, "Abc" ] } ]
+
+### index/collated-eq-compares-strings-as-bytes
+documents: as above
+index: { key: { a: 1 }, name: "a_1", collation: { locale: "en", strength: 2 } }
+find: { filter: { a: "abc" } }
+answer: [ { _id: 6, a: "abc" } ]
+
+### index/collated-in-compares-strings-as-bytes
+documents: as above
+index: { key: { a: 1 }, name: "a_1", collation: { locale: "en", strength: 2 } }
+find: { filter: { a: { $in: [ "abc", "abC", 1 ] } } }
+answer: [ { _id: 3, a: 1 }, { _id: 6, a: "abc" }, { _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 0 }, { _id: 8, a: [ 1, "Abc" ] } ]
+
+### index/update-many-in
+documents: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+index: { key: { a: 1 }, name: "a_1" }
+update: { q: { a: { $in: [ 1, 2.5, "abc" ] } }, u: { $set: { hit: true } }, multi: true }
+answer: matched 8, modified 8; documents: [ { _id: 1, a: 1, hit: true }, { _id: 2, a: Long(1), hit: true }, { _id: 3, a: 1.0, hit: true }, { _id: 4, a: Decimal128('1.00'), hit: true }, { _id: 5, a: 2.5, hit: true }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ], hit: true }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc", hit: true }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc"), hit: true }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+
+### index/update-many-id-in
+documents: [ { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 }, { _id: -0.0, a: 5 }, { _id: NaN, a: 6 }, { _id: "1", a: 7 }, { _id: { x: 1 }, a: 8 }, { _id: { x: 1, y: 2 }, a: 9 }, { _id: Long(9007199254740993), a: 10 }, { _id: MinKey, a: 11 }, { _id: true, a: 12 } ]
+update: { q: { _id: { $in: [ 1.0, 2, Decimal128('3') ] } }, u: { $inc: { a: 10 } }, multi: true }
+answer: matched 3, modified 3; documents: [ { _id: MinKey, a: 11 }, { _id: NaN, a: 6 }, { _id: -0.0, a: 5 }, { _id: 1, a: 11 }, { _id: Long(2), a: 12 }, { _id: 3.0, a: 13 }, { _id: Decimal128('4.00'), a: 4 }, { _id: Long(9007199254740993), a: 10 }, { _id: "1", a: 7 }, { _id: { x: 1 }, a: 8 }, { _id: { x: 1, y: 2 }, a: 9 }, { _id: true, a: 12 } ]
+
+### index/update-one-id-eq
+documents: as above
+update: { q: { _id: 2.0, a: 2 }, u: { $inc: { a: 10 } } }
+answer: matched 1, modified 1; documents: [ { _id: MinKey, a: 11 }, { _id: NaN, a: 6 }, { _id: -0.0, a: 5 }, { _id: 1, a: 1 }, { _id: Long(2), a: 12 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 }, { _id: Long(9007199254740993), a: 10 }, { _id: "1", a: 7 }, { _id: { x: 1 }, a: 8 }, { _id: { x: 1, y: 2 }, a: 9 }, { _id: true, a: 12 } ]
+
+### index/upsert-of-an-id-in-of-one
+documents: as above
+update: { q: { _id: { $in: [ 99 ] } }, u: { $set: { a: 0 } }, upsert: true }
+answer: matched 0, modified 0, upserted 99; documents: [ { _id: MinKey, a: 11 }, { _id: NaN, a: 6 }, { _id: -0.0, a: 5 }, { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 }, { _id: 99, a: 0 }, { _id: Long(9007199254740993), a: 10 }, { _id: "1", a: 7 }, { _id: { x: 1 }, a: 8 }, { _id: { x: 1, y: 2 }, a: 9 }, { _id: true, a: 12 } ]
+
+### index/aggregate-leading-match-in
+documents: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+index: { key: { a: 1 }, name: "a_1" }
+aggregate: [ { $match: { a: { $in: [ 1, "abc", [ 1, 2 ] ] } } }, { $project: { a: 1 } } ]
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") }, { _id: 4, a: Decimal128('1.00') }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] } ]
+
+### index/aggregate-id-in-in-the-order-of-id
+documents: [ { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 }, { _id: -0.0, a: 5 }, { _id: NaN, a: 6 }, { _id: "1", a: 7 }, { _id: { x: 1 }, a: 8 }, { _id: { x: 1, y: 2 }, a: 9 }, { _id: Long(9007199254740993), a: 10 }, { _id: MinKey, a: 11 }, { _id: true, a: 12 } ]
+aggregate: [ { $match: { _id: { $in: [ 4, 3, 2, 1 ] } } }, { $project: { a: 1 } } ]
+answer: [ { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 } ]
 

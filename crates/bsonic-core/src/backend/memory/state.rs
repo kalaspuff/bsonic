@@ -215,10 +215,49 @@ impl Collection {
             .collect()
     }
 
-    /// The records whose latest version or pending change has `_id` equal to `id`: what the
-    /// unique index of `_id` finds.
-    pub(super) fn by_id(&self, id: &Bson) -> Vec<u64> {
-        self.indexes[0].find(std::slice::from_ref(id))
+    /// The records that may hold a document matching every one of `lookups` (paths and the
+    /// values one of which a matching document has there, [`crate::mql::filter::Filter::lookups`]),
+    /// found through the index of `_id` or another index whose first field is the path, in the
+    /// collection's order: those of the lookup that finds the fewest. `None` when no index finds
+    /// any of them: every record may.
+    pub(super) fn candidates(&self, lookups: &[(&crate::mql::path::Path, Vec<&Bson>)]) -> Option<Vec<u64>> {
+        let mut fewest: Option<Vec<u64>> = None;
+        for (path, values) in lookups {
+            let path = path.dotted();
+            let Some(index) = self.indexes.iter().find(|index| index.looks_up(&path)) else { continue };
+            let mut records = Vec::new();
+            for value in values {
+                index.lookup(value, &mut records);
+            }
+            if fewest.as_ref().is_none_or(|fewest| records.len() < fewest.len()) {
+                fewest = Some(records);
+            }
+        }
+        let mut records = fewest?;
+        records.sort_unstable();
+        records.dedup();
+        Some(records)
+    }
+
+    /// The documents `reader` sees of the records [`Collection::candidates`] gave (sorted), in the
+    /// collection's order: what [`Collection::scan`] gives of them, and of every record whose
+    /// version that `reader` sees is not one the indexes hold (a snapshot older than the record's
+    /// latest change), whose keys the indexes do not know.
+    pub(super) fn read(&self, candidates: &[u64], reader: Reader) -> Vec<(u64, Stored)> {
+        if reader == Reader::Latest {
+            return candidates
+                .iter()
+                .filter_map(|id| Some((*id, Arc::clone(self.records.get(id)?.latest()?))))
+                .collect();
+        }
+        self.records
+            .iter()
+            .filter_map(|(id, record)| {
+                let document = record.read(reader)?;
+                let indexed = record.current().any(|current| Arc::ptr_eq(current, document));
+                (!indexed || candidates.binary_search(id).is_ok()).then(|| (*id, Arc::clone(document)))
+            })
+            .collect()
     }
 
     /// The record.

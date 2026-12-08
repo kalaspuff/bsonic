@@ -542,7 +542,12 @@ bsonic), the medians of 2,000 calls of each, in four runs (a range where the run
 | `find` of 10 of 2,001 documents, by a field without an index | 218-219 µs | 288-303 µs |
 
 Most of the in-memory time is the trip between asyncio and the Rust runtime that every call
-makes, as it does to a server. bsonic's integration tests take about 3.5 s on the in-memory
+makes, as it does to a server. A query with an equality or a `$in` on `_id` or on the first field
+of an index reads only the documents the index holds with those values, as a server does: on the
+same machine, a `find`, `update_many` or `delete_many` by a `$in` of 1,000 `_id`s takes 1.5 to 5 ms
+of a collection of 100,000 documents (about 20 ms by a field without an index), and a delete whose
+delete rules cascade to 50,000 documents with `atomic=False` about 0.16 s
+(`scripts/benchmark_memory.py`). bsonic's integration tests take about 3.5 s on the in-memory
 MongoDB (`pytest -n 4`: 224 passed, and 76 that need a server or another topology skipped).
 
 ## Testing models without I/O

@@ -1,0 +1,62 @@
+# 0047: In-memory queries read the documents an index finds for their equalities
+
+Status: Accepted
+
+## Context
+
+[ADR 0019](0019-in-memory-mongodb.md) had the in-memory MongoDB scan its collections: indexes were
+kept for what they refuse and for the order of a hinted one, and only a write by `_id` read its one
+document through the index of `_id`. A `$in` also compared each value of a document with every value
+of its list. A command with a `$in` of 1,000 values against a collection of 100,000 documents cost
+about 100 million comparisons, 870 ms on the release build; an `atomic=False` delete whose cascade
+deletes 50,000 documents sends its reads and deletes in chunks of 1,000 ids, which grew with the
+square of the cascade: 10 s, against about 1.2 s on a local `mongod`
+([issue #297](https://github.com/kalaspuff/bsonic/issues/297)). Applications test on the in-memory
+MongoDB, so tests of real-sized data crawled.
+
+What a faster read may not do is answer otherwise: the engine's comparison rules (numbers across
+types, signed zeros, NaN, arrays matched by an element and as a whole, `null` matching a missing
+field, regular expressions in `$in`, symbols, collations) have to hold exactly.
+
+## Decision
+
+* **A `$in` matches through its values sorted.** The parser sorts the values of a `$in` but `null`
+  in MongoDB's order of comparison ([`compare`](../../crates/bsonic-core/src/mql/compare.rs), with
+  the simple collation), each once, and a value of a document is one of them when a binary search
+  finds one that compares equal: `log n` comparisons rather than `n`. That order is the one `$eq`
+  matches by (equal means the same canonical type and `compare` equal), so the answer is the same;
+  `null` and undefined values match only the list's `null` as before, regular expressions stay
+  beside the sorted values, and a collation other than the simple one would compare the list's
+  values one by one (the engine refuses such collations today, [ADR 0025](0025-in-memory-collations.md)).
+* **A query reads the records an index finds.** Every index keeps its entries (unique indexes did
+  already): the records whose latest version or pending change has each key. The filter names the
+  conditions an index finds exactly (`Filter::lookups`): at its top level or under `$and`, an
+  equality or a `$in` of values that are not `null`, arrays, regular expressions or symbols, on a
+  path without a numeric part. The index of `_id`, or another whose first field is the path and
+  that holds every document that may match (not partial, not hidden, no collation; a sparse index
+  leaves out only documents without its fields), gives the records with a key whose first part
+  equals one of the values, and of several such conditions the one that finds the fewest is read.
+  The full filter still runs on each of them, so a candidate too many changes nothing, and a
+  condition an index cannot find exactly reads every record, as before. Finds, counts, `distinct`,
+  updates, deletes, `findAndModify` and an aggregate's leading `$match` read this way; a hint reads
+  what it names.
+* **Snapshots read what the indexes no longer hold.** A transaction or a snapshot read sees
+  versions older than the latest: a record whose version it sees is not one the indexes hold is
+  read whatever its keys, so that a document changed or deleted since the snapshot is still found
+  by the value it had. This also brought the lookup by `_id` of a write to transactions, which
+  scanned before.
+* **Held to the server.** The differential tests run cases with indexes on the in-memory MongoDB
+  too (`index/...`), on 7.0 and 8.0, for each rule above, and the cases of `$in` on the engine.
+
+## Consequences
+
+* On the sandbox VM, a find, update or delete by a `$in` of 1,000 values takes 1.5 to 5 ms on a
+  collection of 100,000 documents when an index (or `_id`) holds the path, and about 20 ms when none
+  does, against 870 ms; the 50,000-document cascade takes about 0.16 s rather than 10 s
+  (`scripts/benchmark_memory.py`; the pull request has the numbers of both builds).
+* Writes keep the entries of every index, not only unique ones: a little more work per write for
+  each index a collection has.
+* A query whose filter an index answers no longer runs on the other documents, so an `$expr` that
+  would fail on one of them no longer fails the query, as on a server that reads through the index.
+  The documents still come in the collection's order, not the index's (the parity notes list that
+  difference).
