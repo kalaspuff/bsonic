@@ -965,7 +965,13 @@ async def test_max_cascade_is_a_count_of_documents_or_none_checked_before_any_io
     client = bsonic.Client("mongodb://127.0.0.1:9/app")  # nothing listens: refused before any request
     shops = client.model(Shop)
     shop = Shop.from_document({"_id": bsonic.ObjectId(), "name": "x"})
-    for value, error in (("10", TypeError), (True, TypeError), (1.5, TypeError), (-1, ValueError)):
+    cases: list[tuple[Any, type[Exception]]] = [
+        ("10", TypeError),
+        (True, TypeError),
+        (1.5, TypeError),
+        (-1, ValueError),
+    ]
+    for value, error in cases:
         for delete in (
             lambda: shops.delete(shop.id, max_cascade=value),  # noqa: B023
             lambda: shops.delete_many(Shop.name == "x", max_cascade=value),  # noqa: B023
@@ -973,8 +979,8 @@ async def test_max_cascade_is_a_count_of_documents_or_none_checked_before_any_io
             lambda: shops.find_one_and_delete(Shop.name == "x", max_cascade=value),  # noqa: B023
         ):
             with pytest.raises(error, match=r"max_cascade"):
-                await delete()  # type: ignore[arg-type]
+                await delete()
         with pytest.raises(error, match=r"max_cascade"):
-            client.transaction().delete(shop, max_cascade=value)  # type: ignore[arg-type]
+            client.transaction().delete(shop, max_cascade=value)
         with pytest.raises(error, match=r"max_cascade"):
-            client.transaction().delete_many(Shop.name == "x", max_cascade=value)  # type: ignore[arg-type]
+            client.transaction().delete_many(Shop.name == "x", max_cascade=value)
