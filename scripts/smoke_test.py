@@ -15,16 +15,21 @@ datetimes, the default client and the rules across fields that ``update()`` runs
 third what 0.3.0 adds: references loaded with the read (``fetch()``) and filtered through
 (``join()``), delete rules, a GridFS bucket, a codec registered once per type, the hooks of the
 client, ``schema_of()``, ``Binary`` fields, ``store_none=False``, ``Page.has_more`` and
-``delete(returning=False)``; and that ``bsonic guide`` prints a shipped guide.
+``delete(returning=False)``; a fourth what 0.4.0 adds: the hooks of the client on a mixin,
+``get_or_raise()`` on the class and the calls that now name the right one, ``max_cascade=``, and
+``bsonic ensure-indexes``; and that ``bsonic guide`` prints a shipped guide.
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
+import os
 import platform
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from datetime import datetime  # noqa: TC003 (models read their annotations at run time)
 from fractions import Fraction
 from importlib import resources
@@ -83,6 +88,14 @@ class Novel(bsonic.Model, collection="novels"):
 
 class Edition(bsonic.Model, collection="editions"):
     writer: Attr[bsonic.Ref[Writer]] = field(on_delete="deny", index=True)
+
+
+class Stamped:
+    """A mixin: a hook of the client for it reaches every model that inherits it."""
+
+
+class Memo(bsonic.Model, Stamped, collection="memos"):
+    text: Attr[str]
 
 
 class Attachment(bsonic.Model, collection="attachments", store_none=False):
@@ -257,6 +270,117 @@ async def new_features() -> None:
         await bucket.delete(file_id)
 
 
+async def newer_features() -> None:
+    """Touches what 0.4.0 adds to 0.3.0, each once."""
+    async with bsonic.testing.memory_client() as client:
+        # A hook of the client for a mixin runs for the models that inherit it, and for no other.
+        seen: list[str] = []
+
+        def audit(item: Stamped, context: bsonic.HookContext) -> None:
+            seen.append(f"{context.operation} {type(item).__name__}")
+
+        remove = client.hook("after_save", Stamped, audit)
+        memo = await Memo.create(client, text="remember")
+        await Customer.create(client, name="Hopper")
+        remove()
+        await Memo.create(client, text="forget")
+        assert seen == ["create Memo"], seen
+        # get_or_raise() on the class, and a delete by id on the class names the call that does it.
+        assert await Memo.get_or_raise(client, memo.id) == memo
+        refused: Exception | None = None
+        try:
+            await Memo.get_or_raise(client, bsonic.ObjectId())
+        except bsonic.DocumentNotFoundError as error:
+            refused = error
+        assert refused is not None, "get_or_raise() of an id that is not stored returned"
+        wrong: list[TypeError] = []
+        try:
+            await Memo.delete(client, memo.id)  # type: ignore[call-overload]
+        except TypeError as error:
+            wrong.append(error)
+        try:
+            await client.model(Memo).create(text="remember")  # type: ignore[call-overload]
+        except TypeError as error:
+            wrong.append(error)
+        assert len(wrong) == 2, "a call that names the right one was not refused"
+        assert "client.model(Memo).delete(id)" in str(wrong[0]), wrong[0]
+        assert "Memo.create(client" in str(wrong[1]), wrong[1]
+        # max_cascade= bounds what the cascades of a delete may delete, and refuses before deleting.
+        atwood = await Writer.create(client, name="Atwood")
+        for title in ("Surfacing", "Cat's Eye", "Oryx and Crake"):
+            await Novel.create(client, writer=bsonic.Ref(atwood), title=title)
+        writers = client.model(Writer)
+        bounded: bsonic.ReferencedError | None = None
+        try:
+            await writers.delete(atwood, max_cascade=2)
+        except bsonic.ReferencedError as error:
+            bounded = error
+        assert bounded is not None, "a cascade past max_cascade= went through"
+        assert "max_cascade=2" in str(bounded), bounded
+        assert await Writer.find(client).count() == 1
+        assert await Novel.find(client).count() == 3
+        await writers.delete(atwood, max_cascade=3)
+        assert await Novel.find(client).count() == 0, "the cascade left a novel behind"
+        assert await writers.delete(await Writer.create(client, name="Lessing"), max_cascade=None) is not None
+
+
+async def ensure_indexes_command() -> None:
+    """`bsonic ensure-indexes` plans, creates and verifies the indexes of the models of a module."""
+    from bsonic import __main__ as command
+
+    with tempfile.TemporaryDirectory() as directory:
+        write_module(directory)
+        sys.path.insert(0, directory)
+        try:
+            async with bsonic.testing.memory_client() as client:
+                for options, status, text in (
+                    ({"plan": True}, command.DIFFERS, "create"),
+                    ({}, command.IN_SYNC, "created"),
+                    ({"verify": True, "strict": True}, command.IN_SYNC, ""),
+                    ({"plan": True}, command.IN_SYNC, ""),
+                ):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = await command.ensure_indexes(client, ["smoke_indexed_models"], out=out, err=err, **options)
+                    assert code == status, (options, code, out.getvalue(), err.getvalue())
+                    assert text in out.getvalue(), (options, out.getvalue())
+                    assert "smoke_handles" in out.getvalue() or not text, out.getvalue()
+        finally:
+            sys.path.remove(directory)
+            sys.modules.pop("smoke_indexed_models", None)
+
+
+def write_module(directory: str) -> None:
+    Path(directory, "smoke_indexed_models.py").write_text(
+        "from __future__ import annotations\n"
+        "import bsonic\n"
+        "from bsonic import Attr, field\n\n\n"
+        'class Handle(bsonic.Model, collection="smoke_handles"):\n'
+        "    name: Attr[str] = field(unique=True)\n",
+        encoding="utf-8",
+    )
+
+
+def ensure_indexes_line() -> None:
+    """The command line of `bsonic ensure-indexes`: its help, and the exit status 2 of a run that cannot start."""
+    from bsonic import __main__ as command
+
+    environment = {name: value for name, value in os.environ.items() if name != command.URI_ENV}
+    helped = subprocess.run(
+        [sys.executable, "-I", "-m", "bsonic", "ensure-indexes", "--help"], capture_output=True, text=True, check=True
+    ).stdout
+    assert "--plan" in helped, helped
+    assert "--verify" in helped, helped
+    started = subprocess.run(
+        [sys.executable, "-I", "-m", "bsonic", "ensure-indexes", "smoke_indexed_models"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+    )
+    assert started.returncode == 2, (started.returncode, started.stderr)
+    assert command.URI_ENV in started.stderr, started.stderr
+
+
 def main(argv: list[str]) -> None:
     assert bsonic.__version__ == _core.CORE_VERSION, (_core.CORE_VERSION, bsonic.__version__)
     # The wheel is the one built for this interpreter (version-specific, not abi3).
@@ -308,6 +432,9 @@ def main(argv: list[str]) -> None:
     asyncio.run(models())
     asyncio.run(features())
     asyncio.run(new_features())
+    asyncio.run(newer_features())
+    asyncio.run(ensure_indexes_command())
+    ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):
         assert not sys._is_gil_enabled(), "using bsonic turned the GIL on"
     python = sys.version.split()[0] + ("t, without the GIL" if free_threaded else "")
