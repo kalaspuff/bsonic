@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
     from bsonic._schema import FieldSpec, TypeSpec
     from bsonic.errors import ValidationError
+    from bsonic.expr import Expression
 
 __all__ = [
     "Attr",
@@ -110,6 +111,13 @@ class _Value[V](Protocol):
     def _bsonic_value_(self) -> V | None: ...
 
 
+class _Of[V](Protocol):
+    """An operand whose values are ``V``, never ``None`` (``_Value[V]`` takes ``V | None`` too)."""
+
+    @property
+    def _bsonic_value_(self) -> V: ...
+
+
 class _Elements[E](Protocol):
     @property
     def _bsonic_value_(self) -> MutableSequence[E] | tuple[E, ...] | MutableSet[E] | frozenset[E] | None: ...
@@ -123,6 +131,251 @@ class _Sequence[E](Protocol):
 class _Set[E](Protocol):
     @property
     def _bsonic_value_(self) -> MutableSet[E] | frozenset[E] | None: ...
+
+
+# ---- operands of aggregation expressions -------------------------------------------------------
+
+
+def _expressions() -> Any:
+    """The module :mod:`bsonic.expr`, which builds expressions (imported when first needed: it imports this one)."""
+    from bsonic import expr
+
+    return expr
+
+
+class _Operand[T]:
+    """What paths and :class:`~bsonic.Expression` share: the operators that build aggregation expressions.
+
+    ``Order.price * Order.qty`` is an ``Expression[float]``: the overloads give the result's type
+    from the operands' value types (``_Of``: never ``None``; ``_Value``: maybe ``None``, which makes
+    the result maybe ``None``, as MongoDB gives null for a null operand). Operands are paths,
+    expressions and constants, which become ``$literal`` values. See :mod:`bsonic.expr`.
+    """
+
+    __slots__ = ()
+
+    if TYPE_CHECKING:
+
+        @property
+        def _bsonic_value_(self) -> T:
+            """The type of the values, for type checkers (see the protocols above)."""
+            raise NotImplementedError
+
+    @overload
+    def __add__(self: _Of[int], other: int | _Of[int], /) -> Expression[int]: ...
+    @overload
+    def __add__(self: _Of[int], other: Decimal | _Of[Decimal], /) -> Expression[Decimal]: ...
+    @overload
+    def __add__(self: _Of[float], other: float | _Of[float], /) -> Expression[float]: ...
+    @overload
+    def __add__(self: _Of[Decimal], other: Decimal | int | _Of[Decimal] | _Of[int], /) -> Expression[Decimal]: ...
+    @overload
+    def __add__(self: _Of[datetime], other: timedelta | _Of[timedelta], /) -> Expression[datetime]: ...
+    @overload
+    def __add__(self: _Of[timedelta], other: _Of[datetime], /) -> Expression[datetime]: ...
+    @overload
+    def __add__(self: _Of[timedelta], other: timedelta | _Of[timedelta], /) -> Expression[timedelta]: ...
+    @overload
+    def __add__(self: _Of[str], other: str | _Of[str], /) -> Expression[str]: ...
+    @overload
+    def __add__(self: _Value[int], other: int | _Value[int], /) -> Expression[int | None]: ...
+    @overload
+    def __add__(self: _Value[int], other: Decimal | _Value[Decimal], /) -> Expression[Decimal | None]: ...
+    @overload
+    def __add__(self: _Value[float], other: float | _Value[float], /) -> Expression[float | None]: ...
+    @overload
+    def __add__(
+        self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int], /
+    ) -> Expression[Decimal | None]: ...
+    @overload
+    def __add__(self: _Value[datetime], other: timedelta | _Value[timedelta], /) -> Expression[datetime | None]: ...
+    @overload
+    def __add__(self: _Value[timedelta], other: _Value[datetime], /) -> Expression[datetime | None]: ...
+    @overload
+    def __add__(self: _Value[timedelta], other: timedelta | _Value[timedelta], /) -> Expression[timedelta | None]: ...
+    @overload
+    def __add__(self: _Value[str], other: str | _Value[str], /) -> Expression[str | None]: ...
+    def __add__(self, other: Any, /) -> Expression[Any]:
+        """``$add`` of numbers, a duration to a datetime or to a duration; ``$concat`` of strings."""
+        return _expressions()._arithmetic("+", self, other)
+
+    @overload
+    def __radd__(self: _Of[int], other: int, /) -> Expression[int]: ...
+    @overload
+    def __radd__(self: _Of[int], other: Decimal, /) -> Expression[Decimal]: ...
+    @overload
+    def __radd__(self: _Of[float], other: float, /) -> Expression[float]: ...
+    @overload
+    def __radd__(self: _Of[Decimal], other: Decimal | int, /) -> Expression[Decimal]: ...
+    @overload
+    def __radd__(self: _Of[timedelta], other: datetime, /) -> Expression[datetime]: ...
+    @overload
+    def __radd__(self: _Of[timedelta], other: timedelta, /) -> Expression[timedelta]: ...
+    @overload
+    def __radd__(self: _Of[str], other: str, /) -> Expression[str]: ...
+    @overload
+    def __radd__(self: _Value[int], other: int, /) -> Expression[int | None]: ...
+    @overload
+    def __radd__(self: _Value[int], other: Decimal, /) -> Expression[Decimal | None]: ...
+    @overload
+    def __radd__(self: _Value[float], other: float, /) -> Expression[float | None]: ...
+    @overload
+    def __radd__(self: _Value[Decimal], other: Decimal | int, /) -> Expression[Decimal | None]: ...
+    @overload
+    def __radd__(self: _Value[timedelta], other: datetime, /) -> Expression[datetime | None]: ...
+    @overload
+    def __radd__(self: _Value[timedelta], other: timedelta, /) -> Expression[timedelta | None]: ...
+    @overload
+    def __radd__(self: _Value[str], other: str, /) -> Expression[str | None]: ...
+    def __radd__(self, other: Any, /) -> Expression[Any]:
+        """``constant + self``."""
+        return _expressions()._arithmetic("r+", self, other)
+
+    @overload
+    def __sub__(self: _Of[int], other: int | _Of[int], /) -> Expression[int]: ...
+    @overload
+    def __sub__(self: _Of[int], other: Decimal | _Of[Decimal], /) -> Expression[Decimal]: ...
+    @overload
+    def __sub__(self: _Of[float], other: float | _Of[float], /) -> Expression[float]: ...
+    @overload
+    def __sub__(self: _Of[Decimal], other: Decimal | int | _Of[Decimal] | _Of[int], /) -> Expression[Decimal]: ...
+    @overload
+    def __sub__(self: _Of[datetime], other: datetime | _Of[datetime], /) -> Expression[timedelta]: ...
+    @overload
+    def __sub__(self: _Of[datetime], other: timedelta | _Of[timedelta], /) -> Expression[datetime]: ...
+    @overload
+    def __sub__(self: _Of[timedelta], other: timedelta | _Of[timedelta], /) -> Expression[timedelta]: ...
+    @overload
+    def __sub__(self: _Value[int], other: int | _Value[int], /) -> Expression[int | None]: ...
+    @overload
+    def __sub__(self: _Value[int], other: Decimal | _Value[Decimal], /) -> Expression[Decimal | None]: ...
+    @overload
+    def __sub__(self: _Value[float], other: float | _Value[float], /) -> Expression[float | None]: ...
+    @overload
+    def __sub__(
+        self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int], /
+    ) -> Expression[Decimal | None]: ...
+    @overload
+    def __sub__(self: _Value[datetime], other: datetime | _Value[datetime], /) -> Expression[timedelta | None]: ...
+    @overload
+    def __sub__(self: _Value[datetime], other: timedelta | _Value[timedelta], /) -> Expression[datetime | None]: ...
+    @overload
+    def __sub__(self: _Value[timedelta], other: timedelta | _Value[timedelta], /) -> Expression[timedelta | None]: ...
+    def __sub__(self, other: Any, /) -> Expression[Any]:
+        """``$subtract`` of numbers or durations; of two datetimes, the duration between them."""
+        return _expressions()._arithmetic("-", self, other)
+
+    @overload
+    def __rsub__(self: _Of[int], other: int, /) -> Expression[int]: ...
+    @overload
+    def __rsub__(self: _Of[int], other: Decimal, /) -> Expression[Decimal]: ...
+    @overload
+    def __rsub__(self: _Of[float], other: float, /) -> Expression[float]: ...
+    @overload
+    def __rsub__(self: _Of[Decimal], other: Decimal | int, /) -> Expression[Decimal]: ...
+    @overload
+    def __rsub__(self: _Of[datetime], other: datetime, /) -> Expression[timedelta]: ...
+    @overload
+    def __rsub__(self: _Of[timedelta], other: timedelta, /) -> Expression[timedelta]: ...
+    @overload
+    def __rsub__(self: _Value[int], other: int, /) -> Expression[int | None]: ...
+    @overload
+    def __rsub__(self: _Value[int], other: Decimal, /) -> Expression[Decimal | None]: ...
+    @overload
+    def __rsub__(self: _Value[float], other: float, /) -> Expression[float | None]: ...
+    @overload
+    def __rsub__(self: _Value[Decimal], other: Decimal | int, /) -> Expression[Decimal | None]: ...
+    @overload
+    def __rsub__(self: _Value[datetime], other: datetime, /) -> Expression[timedelta | None]: ...
+    @overload
+    def __rsub__(self: _Value[timedelta], other: timedelta, /) -> Expression[timedelta | None]: ...
+    def __rsub__(self, other: Any, /) -> Expression[Any]:
+        """``constant - self``."""
+        return _expressions()._arithmetic("r-", self, other)
+
+    @overload
+    def __mul__(self: _Of[int], other: int | _Of[int], /) -> Expression[int]: ...
+    @overload
+    def __mul__(self: _Of[int], other: Decimal | _Of[Decimal], /) -> Expression[Decimal]: ...
+    @overload
+    def __mul__(self: _Of[float], other: float | _Of[float], /) -> Expression[float]: ...
+    @overload
+    def __mul__(self: _Of[Decimal], other: Decimal | int | _Of[Decimal] | _Of[int], /) -> Expression[Decimal]: ...
+    @overload
+    def __mul__(self: _Value[int], other: int | _Value[int], /) -> Expression[int | None]: ...
+    @overload
+    def __mul__(self: _Value[int], other: Decimal | _Value[Decimal], /) -> Expression[Decimal | None]: ...
+    @overload
+    def __mul__(self: _Value[float], other: float | _Value[float], /) -> Expression[float | None]: ...
+    @overload
+    def __mul__(
+        self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int], /
+    ) -> Expression[Decimal | None]: ...
+    def __mul__(self, other: Any, /) -> Expression[Any]:
+        """``$multiply`` of numbers."""
+        return _expressions()._arithmetic("*", self, other)
+
+    @overload
+    def __rmul__(self: _Of[int], other: int, /) -> Expression[int]: ...
+    @overload
+    def __rmul__(self: _Of[int], other: Decimal, /) -> Expression[Decimal]: ...
+    @overload
+    def __rmul__(self: _Of[float], other: float, /) -> Expression[float]: ...
+    @overload
+    def __rmul__(self: _Of[Decimal], other: Decimal | int, /) -> Expression[Decimal]: ...
+    @overload
+    def __rmul__(self: _Value[int], other: int, /) -> Expression[int | None]: ...
+    @overload
+    def __rmul__(self: _Value[int], other: Decimal, /) -> Expression[Decimal | None]: ...
+    @overload
+    def __rmul__(self: _Value[float], other: float, /) -> Expression[float | None]: ...
+    @overload
+    def __rmul__(self: _Value[Decimal], other: Decimal | int, /) -> Expression[Decimal | None]: ...
+    def __rmul__(self, other: Any, /) -> Expression[Any]:
+        """``constant * self``."""
+        return _expressions()._arithmetic("r*", self, other)
+
+    @overload
+    def __truediv__(self: _Of[int], other: Decimal | _Of[Decimal], /) -> Expression[Decimal]: ...
+    @overload
+    def __truediv__(self: _Of[Decimal], other: Decimal | int | _Of[Decimal] | _Of[int], /) -> Expression[Decimal]: ...
+    @overload
+    def __truediv__(self: _Of[float], other: float | _Of[float], /) -> Expression[float]: ...
+    @overload
+    def __truediv__(self: _Value[int], other: Decimal | _Value[Decimal], /) -> Expression[Decimal | None]: ...
+    @overload
+    def __truediv__(
+        self: _Value[Decimal], other: Decimal | int | _Value[Decimal] | _Value[int], /
+    ) -> Expression[Decimal | None]: ...
+    @overload
+    def __truediv__(self: _Value[float], other: float | _Value[float], /) -> Expression[float | None]: ...
+    def __truediv__(self, other: Any, /) -> Expression[Any]:
+        """``$divide`` of numbers: a float (a ``Decimal`` of ``Decimal`` values), as ``/`` gives in Python."""
+        return _expressions()._arithmetic("/", self, other)
+
+    @overload
+    def __rtruediv__(self: _Of[int], other: Decimal, /) -> Expression[Decimal]: ...
+    @overload
+    def __rtruediv__(self: _Of[Decimal], other: Decimal | int, /) -> Expression[Decimal]: ...
+    @overload
+    def __rtruediv__(self: _Of[float], other: float, /) -> Expression[float]: ...
+    @overload
+    def __rtruediv__(self: _Value[int], other: Decimal, /) -> Expression[Decimal | None]: ...
+    @overload
+    def __rtruediv__(self: _Value[Decimal], other: Decimal | int, /) -> Expression[Decimal | None]: ...
+    @overload
+    def __rtruediv__(self: _Value[float], other: float, /) -> Expression[float | None]: ...
+    def __rtruediv__(self, other: Any, /) -> Expression[Any]:
+        """``constant / self``."""
+        return _expressions()._arithmetic("r/", self, other)
+
+    def if_null[V](self: _Value[V], default: V | _Of[V], /) -> Expression[V]:
+        """``{"$ifNull": [self, default]}``: ``default`` where the value is null or missing.
+
+        ``Order.discount.if_null(0)`` is an ``Expression[float]`` of a ``float | None`` field: the
+        default takes ``None`` out of the type. The default is checked and encoded by the value's type.
+        """
+        return cast("Expression[V]", _expressions()._if_null(self, default))
 
 
 # ---- paths -------------------------------------------------------------------------------------
@@ -373,7 +626,7 @@ def _index(value: Any) -> int:
     return value
 
 
-class Path[T]:
+class Path[T](_Operand[T]):
     """A typed path to a field of a model, a value inside it, or (with :func:`F`) any key.
 
     Paths compare into conditions (``User.age >= 18``), and their methods build conditions,
@@ -390,13 +643,6 @@ class Path[T]:
     _spec: TypeSpec | None
     _root: int
     _array: bool
-
-    if TYPE_CHECKING:
-
-        @property
-        def _bsonic_value_(self) -> T:
-            """The type of the path's values, for type checkers (see the protocols above)."""
-            raise NotImplementedError
 
     def __init__(self, model: type, name: str, stored: str, *, relative: bool = False) -> None:
         """The path of the field ``name`` of ``model``, stored as ``stored`` (models create these).
@@ -2094,6 +2340,43 @@ class _Context:
         if self.prefix:
             return f"{self.prefix}.{key}" if key else self.prefix
         return key
+
+    def operand(self, path: Path[Any], what: str) -> str:
+        """``"$stored.path"``: the path as a field path of an aggregation expression, checked for this context.
+
+        An expression reads a path through an array as the list of its elements' values, and an
+        index (``tags.0``) as a field name, which the path's type does not say: both are refused, as
+        are the paths of an array's elements (``elem_match()``, ``pull()``, ``where()``), since
+        ``$expr`` reads fields from the top of the document only.
+
+        Raises:
+            TypeError: The path cannot be read by an expression here.
+        """
+        if path._root == _ELEMENT or self.documents is not None:
+            raise TypeError(
+                f"{what}: {path!r} is inside elem_match(), pull() or where(), and expressions ($expr) read the fields "
+                "of the document itself: compare the element's fields with values there, or use the expression at "
+                "the top of the filter"
+            )
+        if path._positional():
+            raise TypeError(f"{what}: {path!r} names elements for updates (each(), where()), not a value")
+        key = self.key(path)
+        if not self.lenient:
+            stored = path._stored
+            for depth in range(1, len(stored)):
+                parent = _unwrap(_type_at(path, stored[:depth]))
+                if parent is None or parent.form not in _ARRAYS:
+                    continue
+                segment = stored[depth]
+                if isinstance(segment, str) and segment.isdigit() and parent.form in ("list", "tuple"):
+                    raise TypeError(
+                        f"{what}: {path!r} names an element by its position, which expressions read as a field name"
+                    )
+                raise TypeError(
+                    f"{what}: {path!r} goes through the array {'.'.join(map(str, stored[:depth]))!r}, which "
+                    "expressions read as the list of its elements' values"
+                )
+        return f"${key}"
 
     def _identifier(self, matching: _Matching) -> str:
         filters = self.filters

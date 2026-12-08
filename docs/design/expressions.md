@@ -99,9 +99,9 @@ Example 2 needs no guard and example 3 does: below, under "Missing values".
 
 ## Typing
 
-Checked on a prototype that pyright, mypy and pyrefly agree on
-([tests/typecheck/prototype_expressions.py](../../tests/typecheck/prototype_expressions.py), run by
-`scripts/check_typing.py`; the real classes replace it):
+Checked first on a prototype, now on the real classes, which pyright, mypy and pyrefly agree on
+([tests/typecheck/check_expr.py](../../tests/typecheck/check_expr.py), run by
+`scripts/check_typing.py`):
 
 * **Protocols of the value type, not the class.** A path is a `Path[T]` and an expression an
   `Expression[T]`; operators and functions take operands by what their values are, two protocols

@@ -1,0 +1,423 @@
+"""Aggregation expressions: what arithmetic of paths and ``bsonic.expr`` compile to, and what they refuse."""
+
+from __future__ import annotations
+
+import enum
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Any, Literal
+
+import pytest
+
+import bsonic
+from bsonic import Attr, Expression, F, ValidationError, expr, field
+
+
+class Status(enum.StrEnum):
+    NEW = "new"
+    PAID = "paid"
+
+
+class Line(bsonic.Document):
+    sku: Attr[str]
+    qty: Attr[int] = field(default=1)
+
+
+class Address(bsonic.Document):
+    city: Attr[str] = field(default="Oslo")
+    zip: Attr[int] = field(default=0)
+
+
+class Order(bsonic.Model, collection="orders"):
+    price: Attr[float]
+    qty: Attr[int]
+    discount: Attr[float | None] = field(default=None)
+    balance: Attr[Decimal] = field(default=Decimal(0))
+    name: Attr[str] = field(default="", stored_name="n")
+    note: Attr[str | None] = field(default=None)
+    status: Attr[Status] = field(default=Status.NEW)
+    paid_at: Attr[datetime]
+    shipped_at: Attr[datetime | None] = field(default=None)
+    day: Attr[date | None] = field(default=None)
+    window: Attr[timedelta] = field(default=timedelta(0))
+    tags: Attr[list[str]] = field(default_factory=list)
+    lines: Attr[list[Line]] = field(default_factory=list)
+    address: Attr[Address | None] = field(default=None)
+    home: Attr[Address] = field(default_factory=Address)
+    counts: Attr[dict[str, int]] = field(default_factory=dict)
+    flag: Attr[bool] = field(default=False)
+    token: Attr[str] = field(default="", secret=True)
+    seen: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())
+
+
+class User(bsonic.Model, collection="users"):
+    age: Attr[int]
+
+
+def compiled(expression: Expression[Any]) -> Any:
+    return expression.to_expression()
+
+
+# ---- arithmetic ---------------------------------------------------------------------------------
+
+
+def test_arithmetic_of_paths_and_constants() -> None:
+    assert compiled(Order.price * Order.qty) == {"$multiply": ["$price", "$qty"]}
+    assert compiled(Order.qty + 1) == {"$add": ["$qty", {"$literal": 1}]}
+    assert compiled(2 + Order.qty) == {"$add": [{"$literal": 2}, "$qty"]}
+    assert compiled(Order.price - Order.qty) == {"$subtract": ["$price", "$qty"]}
+    assert compiled(10 - Order.qty) == {"$subtract": [{"$literal": 10}, "$qty"]}
+    assert compiled(Order.price / 2) == {"$divide": ["$price", {"$literal": 2}]}
+    assert compiled(1.5 / Order.price) == {"$divide": [{"$literal": 1.5}, "$price"]}
+    assert compiled(3 * Order.balance) == {"$multiply": [{"$literal": 3}, "$balance"]}
+    assert compiled(Order.balance * Decimal("1.5")) == {"$multiply": ["$balance", {"$literal": Decimal("1.5")}]}
+
+
+def test_stored_names_and_embedded_documents() -> None:
+    assert compiled(Order.name + "!") == {"$concat": ["$n", {"$literal": "!"}]}
+    assert compiled(Order.address.zip + 1) == {"$add": ["$address.zip", {"$literal": 1}]}
+    assert compiled(F("other") * 2) == {"$multiply": ["$other", {"$literal": 2}]}
+
+
+def test_chains_of_one_operator_are_flattened() -> None:
+    assert compiled(Order.price * Order.qty * 2) == {"$multiply": ["$price", "$qty", {"$literal": 2}]}
+    assert compiled(Order.name + " " + Order.name) == {"$concat": ["$n", {"$literal": " "}, "$n"]}
+    assert compiled(Order.qty - 1 - 1) == {"$subtract": [{"$subtract": ["$qty", {"$literal": 1}]}, {"$literal": 1}]}
+    assert compiled(Order.qty + (Order.qty + 1)) == {"$add": ["$qty", {"$add": ["$qty", {"$literal": 1}]}]}
+
+
+def test_result_types() -> None:
+    assert (Order.price * Order.qty)._type.name == "float"  # type: ignore[union-attr]
+    assert (Order.qty * 2)._type.name == "int"  # type: ignore[union-attr]
+    assert (Order.qty / 2)._type.name == "float"  # type: ignore[union-attr]
+    assert (Order.balance / 2)._type.name == "Decimal"  # type: ignore[union-attr]
+    assert (Order.price - Order.discount)._type.name == "float | None"  # type: ignore[union-attr]
+    assert (Order.shipped_at - Order.paid_at)._type.name == "timedelta | None"  # type: ignore[union-attr]
+    assert (F("x") * 2)._type is None
+
+
+def test_dates_and_durations() -> None:
+    assert compiled(Order.paid_at + timedelta(days=1)) == {"$add": ["$paid_at", {"$literal": 86_400_000}]}
+    assert compiled(Order.paid_at - Order.window) == {"$subtract": ["$paid_at", "$window"]}
+    assert compiled(Order.shipped_at - Order.paid_at) == {"$subtract": ["$shipped_at", "$paid_at"]}
+    when = datetime(2026, 1, 2, tzinfo=UTC)
+    assert compiled(when - Order.paid_at) == {"$subtract": [{"$literal": when}, "$paid_at"]}
+    assert compiled(Order.window + Order.paid_at) == {"$add": ["$window", "$paid_at"]}
+
+
+def test_strings_that_look_like_paths_or_operators_stay_values() -> None:
+    assert compiled(Order.name + "$where") == {"$concat": ["$n", {"$literal": "$where"}]}
+    assert compiled(expr.concat(Order.name, "$$ROOT")) == {"$concat": ["$n", {"$literal": "$$ROOT"}]}
+    assert compiled(expr.year(Order.paid_at, timezone="$n")) == {
+        "$year": {"date": "$paid_at", "timezone": {"$literal": "$n"}}
+    }
+    assert compiled(Order.discount.if_null(0)) == {"$ifNull": ["$discount", {"$literal": 0.0}]}
+
+
+@pytest.mark.parametrize(
+    ("build", "message"),
+    [
+        (lambda: Order.name + 1, "no \\+ of str and int"),  # type: ignore[operator]
+        (lambda: Order.qty + "1", "no \\+ of int and str"),  # type: ignore[operator]
+        (lambda: Order.name * 2, "no \\* of str and int"),  # type: ignore[operator]
+        (lambda: Order.paid_at * 2, "no \\* of datetime and int"),  # type: ignore[operator]
+        (lambda: Order.paid_at + Order.paid_at, "no \\+ of datetime and datetime"),  # type: ignore[operator]
+        (lambda: Order.flag + 1, "not bools"),
+        (lambda: Order.qty + True, "not bools"),
+        (lambda: Order.qty + None, "None is no operand"),  # type: ignore[operator]
+        (lambda: Order.qty + (Order.qty > 1), "a condition is no number"),  # type: ignore[operator]
+        (lambda: Order.qty + {"a": 1}, "arithmetic takes numbers"),  # type: ignore[operator]
+        (lambda: Order.seen + timedelta(1), "has a codec"),
+        (lambda: Order.status + "x", None),
+    ],
+)
+def test_refused_arithmetic(build: Any, message: str | None) -> None:
+    if message is None:  # a str enum is a string to MongoDB
+        assert compiled(build()) == {"$concat": ["$status", {"$literal": "x"}]}
+        return
+    with pytest.raises(TypeError, match=message):
+        build()
+
+
+def test_a_division_by_a_constant_zero_is_refused() -> None:
+    with pytest.raises(ValueError, match="division by zero"):
+        _ = Order.price / 0
+    with pytest.raises(ValueError, match="divisor of 0"):
+        expr.mod(Order.qty, 0)
+
+
+def test_constants_are_checked() -> None:
+    with pytest.raises(ValueError, match="aware"):
+        _ = Order.paid_at - datetime(2026, 1, 1)
+
+
+# ---- paths that expressions cannot read ---------------------------------------------------------
+
+
+def test_paths_through_arrays_and_positions_are_refused() -> None:
+    with pytest.raises(TypeError, match="goes through the array 'lines'"):
+        compiled(Order.lines.qty + 1)
+    with pytest.raises(TypeError, match="by its position"):
+        compiled(expr.concat(Order.tags[0], "x"))
+    with pytest.raises(TypeError, match="each\\(\\), where\\(\\)"):
+        compiled(Order.lines.each().qty + 1)
+    with pytest.raises(TypeError, match="relative to Line documents"):
+        compiled(Line.qty + 1)
+
+
+# ---- if_null and cond ---------------------------------------------------------------------------
+
+
+def test_if_null() -> None:
+    assert compiled(Order.note.if_null("")) == {"$ifNull": ["$note", {"$literal": ""}]}
+    assert compiled(Order.discount.if_null(Order.price)) == {"$ifNull": ["$discount", "$price"]}
+    assert (Order.discount.if_null(0))._type.name == "float"  # type: ignore[union-attr]
+    assert compiled(Order.window.if_null(timedelta(seconds=1))) == {"$ifNull": ["$window", {"$literal": 1000}]}
+    assert compiled((Order.price - Order.discount).if_null(0.0)) == {
+        "$ifNull": [{"$subtract": ["$price", "$discount"]}, {"$literal": 0.0}]
+    }
+    with pytest.raises(ValidationError, match=r"Order\.discount"):
+        Order.discount.if_null("none")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="changes nothing"):
+        Order.discount.if_null(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="do not mix"):
+        Order.discount.if_null(Order.name)  # type: ignore[arg-type]
+
+
+def test_cond_translates_conditions_with_the_meaning_they_have_in_filters() -> None:
+    assert compiled(expr.cond(Order.qty >= 100, then="bulk", otherwise="single")) == {
+        "$cond": {
+            "if": {"$gte": ["$qty", {"$literal": 100}]},
+            "then": {"$literal": "bulk"},
+            "else": {"$literal": "single"},
+        }
+    }
+    # A filter's $lt matches no null or missing value: the expression says so.
+    assert compiled(expr.cond(Order.discount < 5, then=1, otherwise=0))["$cond"]["if"] == {
+        "$and": [{"$gt": ["$discount", None]}, {"$lt": ["$discount", {"$literal": 5.0}]}]
+    }
+    assert compiled(expr.cond(Order.qty < 5, then=1, otherwise=0))["$cond"]["if"] == {"$lt": ["$qty", {"$literal": 5}]}
+    # == None matches null and missing.
+    assert compiled(expr.cond(Order.note == None, then=1, otherwise=0))["$cond"]["if"] == {  # noqa: E711
+        "$eq": [{"$ifNull": ["$note", None]}, None]
+    }
+    test = (Order.status.is_in([Status.PAID]) & Order.note.exists()) | ~(Order.qty != 1)
+    assert compiled(expr.cond(test, then=1, otherwise=0))["$cond"]["if"] == {
+        "$or": [
+            {
+                "$and": [
+                    {"$in": [{"$ifNull": ["$status", None]}, {"$literal": ["paid"]}]},
+                    {"$ne": [{"$type": "$note"}, "missing"]},
+                ]
+            },
+            {"$not": [{"$ne": ["$qty", {"$literal": 1}]}]},
+        ]
+    }
+    assert compiled(expr.cond(Order.qty.not_in([1, 2]), then=1, otherwise=0))["$cond"]["if"] == {
+        "$not": [{"$in": [{"$ifNull": ["$qty", None]}, {"$literal": [1, 2]}]}]
+    }
+
+
+def test_cond_reads_values_below_a_document_or_dict_that_may_be_missing_as_missing() -> None:
+    # address may be None or missing, and counts may lack the key: so may the values below them.
+    assert compiled(expr.cond(Order.address.zip < 5, then=1, otherwise=0))["$cond"]["if"] == {
+        "$and": [{"$gt": ["$address.zip", None]}, {"$lt": ["$address.zip", {"$literal": 5}]}]
+    }
+    assert compiled(expr.cond(Order.counts["a"] <= 5, then=1, otherwise=0))["$cond"]["if"] == {
+        "$and": [{"$gt": ["$counts.a", None]}, {"$lte": ["$counts.a", {"$literal": 5}]}]
+    }
+    assert compiled(expr.cond(Order.address.zip == None, then=1, otherwise=0))["$cond"]["if"] == {  # noqa: E711
+        "$eq": [{"$ifNull": ["$address.zip", None]}, None]
+    }
+    # home is never None: its fields are there
+    assert compiled(expr.cond(Order.home.zip < 5, then=1, otherwise=0))["$cond"]["if"] == {
+        "$lt": ["$home.zip", {"$literal": 5}]
+    }
+    assert (Order.address.zip + 1)._type.name == "int | None"  # type: ignore[union-attr]
+    with pytest.raises(TypeError, match="may be None"):
+        expr.str_len(Order.address.city)
+    assert compiled(expr.str_len(Order.home.city)) == {"$strLenCP": "$home.city"}
+
+
+def test_cond_types_and_encodes_branches_by_each_other() -> None:
+    expression = expr.cond(Order.qty > 1, then=Order.window, otherwise=timedelta(seconds=2))
+    assert compiled(expression)["$cond"]["else"] == {"$literal": 2000}
+    assert expression._type.name == "timedelta"  # type: ignore[union-attr]
+    mixed = expr.cond(Order.qty > 1, then=1, otherwise=2.5)
+    assert mixed._type.name == "float"  # type: ignore[union-attr]
+    nullable = expr.cond(Order.qty > 1, then=Order.price, otherwise=None)
+    assert nullable._type.name == "float | None"  # type: ignore[union-attr]
+    # numbers of different types: the result is the widest, each branch keeps its own values
+    widened = expr.cond(Order.qty > 1, then=Order.qty, otherwise=Order.qty * 1.5)
+    assert widened._type.name == "float"  # type: ignore[union-attr]
+    assert expr.cond(Order.qty > 1, then=Order.qty, otherwise=1.5)._type.name == "float"  # type: ignore[union-attr]
+    assert compiled(expr.cond(Order.qty > 1, then=Order.balance, otherwise=1))["$cond"]["else"] == {"$literal": 1}
+    assert expr.cond(Order.qty > 1, then=Order.balance, otherwise=1)._type.name == "Decimal"  # type: ignore[union-attr]
+    # a str enum beside a str: strings
+    strings = expr.cond(Order.qty > 1, then=Order.status, otherwise=Order.name)
+    assert compiled(strings)["$cond"]["else"] == "$n"
+    assert strings._type.name == "str"  # type: ignore[union-attr]
+    assert compiled(expr.cond(Order.qty > 1, then=Order.status, otherwise="paid"))["$cond"]["else"] == {
+        "$literal": "paid"
+    }
+    with pytest.raises(TypeError, match="does not take"):
+        expr.cond(Order.qty > 1, then=Order.status, otherwise="lost")
+    with pytest.raises(TypeError, match="do not mix"):
+        expr.cond(Order.qty > 1, then=Order.price, otherwise=Order.name)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="does not take"):
+        expr.cond(Order.qty > 1, then=Order.price, otherwise="x")
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        lambda: Order.tags.contains("x"),
+        lambda: Order.lines.sku == "x",
+        lambda: Order.name.starts_with("a"),
+        lambda: Order.tags.size() > 1,
+        lambda: bsonic.raw_filter({"a": 1}),
+    ],
+)
+def test_cond_refuses_conditions_without_an_expression_form(condition: Any) -> None:
+    with pytest.raises(TypeError, match="expression"):
+        expr.cond(condition(), then=1, otherwise=0)
+
+
+# ---- functions -----------------------------------------------------------------------------------
+
+
+def test_date_functions() -> None:
+    assert compiled(expr.year(Order.paid_at)) == {"$year": "$paid_at"}
+    assert compiled(expr.day(Order.day, timezone="+02:00")) == {
+        "$dayOfMonth": {"date": "$day", "timezone": {"$literal": "+02:00"}}
+    }
+    assert compiled(expr.date_add(Order.paid_at, 30, "day")) == {
+        "$dateAdd": {"startDate": "$paid_at", "unit": "day", "amount": {"$literal": 30}}
+    }
+    assert compiled(expr.date_diff(Order.paid_at, Order.shipped_at, "week", start_of_week="monday")) == {
+        "$dateDiff": {"startDate": "$paid_at", "endDate": "$shipped_at", "unit": "week", "startOfWeek": "monday"}
+    }
+    assert compiled(expr.date_trunc(Order.paid_at, "hour", bin_size=6, timezone="Europe/Oslo")) == {
+        "$dateTrunc": {"date": "$paid_at", "unit": "hour", "binSize": 6, "timezone": {"$literal": "Europe/Oslo"}}
+    }
+    assert compiled(expr.now()) == "$$NOW"
+    assert compiled(expr.year(expr.now())) == {"$year": "$$NOW"}
+    assert expr.month(Order.shipped_at)._type.name == "int | None"  # type: ignore[union-attr]
+
+
+def test_date_functions_refuse_misuse() -> None:
+    with pytest.raises(TypeError, match="datetime"):
+        expr.year(Order.name)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unit= takes one of"):
+        expr.date_add(Order.paid_at, 1, "days")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="amount= takes an int"):
+        expr.date_add(Order.paid_at, 1.5, "day")  # type: ignore[call-overload]
+    with pytest.raises(ValueError, match="start_of_week= applies"):
+        expr.date_diff(Order.paid_at, Order.paid_at, "day", start_of_week="monday")
+    with pytest.raises(ValueError, match="bin_size"):
+        expr.date_trunc(Order.paid_at, "day", bin_size=0)
+    with pytest.raises(TypeError, match="timezone="):
+        expr.year(Order.paid_at, timezone="")
+    with pytest.raises(TypeError, match="has a codec"):
+        expr.year(Order.seen)
+
+
+def test_string_functions() -> None:
+    assert compiled(expr.lower(Order.name)) == {"$toLower": "$n"}
+    assert compiled(expr.upper(Order.status)) == {"$toUpper": "$status"}
+    assert compiled(expr.trim(Order.note, chars=" -")) == {"$trim": {"input": "$note", "chars": {"$literal": " -"}}}
+    assert compiled(expr.substr(Order.name, 1, 3)) == {"$substrCP": ["$n", {"$literal": 1}, {"$literal": 3}]}
+    assert compiled(expr.str_len(Order.note.if_null(""))) == {"$strLenCP": {"$ifNull": ["$note", {"$literal": ""}]}}
+    assert expr.lower(Order.note)._type.name == "str"  # type: ignore[union-attr]
+    assert expr.concat(Order.name, Order.note)._type.name == "str | None"  # type: ignore[union-attr]
+    with pytest.raises(TypeError, match="if_null"):
+        expr.str_len(Order.note)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="of a str"):
+        expr.lower(Order.qty)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="at least one"):
+        expr.concat()
+    with pytest.raises(ValueError, match="start"):
+        expr.substr(Order.name, -1, 2)
+
+
+def test_number_functions() -> None:
+    assert compiled(expr.abs(Order.qty)) == {"$abs": "$qty"}
+    assert compiled(expr.floor(Order.price)) == {"$floor": "$price"}
+    assert compiled(expr.ceil(Order.balance)) == {"$ceil": "$balance"}
+    assert compiled(expr.round(Order.price, 2)) == {"$round": ["$price", 2]}
+    assert compiled(expr.mod(Order.qty, 3)) == {"$mod": ["$qty", {"$literal": 3}]}
+    assert compiled(expr.mod(Order.price, Order.qty)) == {"$mod": ["$price", "$qty"]}
+    assert expr.mod(Order.price, Order.qty)._type.name == "float"  # type: ignore[union-attr]
+    with pytest.raises(ValueError, match="places"):
+        expr.round(Order.price, 100)
+    with pytest.raises(TypeError, match="of a number"):
+        expr.abs(Order.name)  # type: ignore[arg-type]
+
+
+def test_size() -> None:
+    assert compiled(expr.size(Order.tags)) == {"$size": "$tags"}
+    assert compiled(expr.size(F("maybe"))) == {"$size": {"$ifNull": ["$maybe", {"$literal": []}]}}
+    with pytest.raises(TypeError, match="list or a set"):
+        expr.size(Order.name)  # type: ignore[arg-type]
+
+
+# ---- repr ----------------------------------------------------------------------------------------
+
+
+def test_repr_and_secrets() -> None:
+    assert repr(Order.qty + 1) == "Expression({'$add': ['$qty', {'$literal': 1}]})"
+    assert repr(Order.token + "abc") == "Expression({'$concat': ['$token', {'$literal': <secret>}]})"
+    assert compiled(Order.token + "abc") == {"$concat": ["$token", {"$literal": "abc"}]}
+    assert "Expression" in repr(Order.lines.qty + 1)  # a repr never raises
+
+
+def test_paths_of_two_models_compile_until_a_query_checks_them() -> None:
+    assert compiled(Order.qty + User.age) == {"$add": ["$qty", "$age"]}
+
+
+class Cat(bsonic.Document):
+    kind: Attr[Literal["cat"]] = field(default="cat")
+    name: Attr[str] = field(default="")
+    lives: Attr[int] = field(default=9)
+
+
+class Dog(bsonic.Document):
+    kind: Attr[Literal["dog"]] = field(default="dog")
+    name: Attr[str] = field(default="")
+    breed: Attr[str] = field(default="")
+    toy: Attr[str | None] = field(default=None)
+
+
+class Owner(bsonic.Model, collection="owners"):
+    pet: Attr[Cat | Dog]
+    balance: Attr[Decimal] = field(default=Decimal(0))
+    saved: Attr[Decimal | None] = field(default=None)
+    ratio: Attr[float] = field(default=0.0)
+
+
+def test_paths_that_only_some_types_of_a_union_have_may_be_missing() -> None:
+    # Owner.pet.lives is missing where the pet is a Dog: an expression reads it as null.
+    assert expr.cond(Owner.pet.lives < 5, then="few", otherwise="many").to_expression()["$cond"]["if"] == {
+        "$and": [{"$gt": ["$pet.lives", None]}, {"$lt": ["$pet.lives", {"$literal": 5}]}]
+    }
+    with pytest.raises(TypeError, match=r"Owner\.pet\.breed may be None"):
+        expr.str_len(Owner.pet.breed)  # a Cat has no breed
+    expr.str_len(Owner.pet.name)  # every pet has a name
+    named = (Owner.pet.name + "!")._type
+    assert named is not None
+    assert not named.nullable
+
+
+def test_cond_refuses_decimal_beside_float() -> None:
+    # The float branch would give doubles, which a Decimal field refuses when it reads them.
+    with pytest.raises(TypeError, match="one value is Decimal and the other float"):
+        expr.cond(Owner.balance > 0, then=Owner.balance, otherwise=1.5)
+    expr.cond(Owner.balance > 0, then=Owner.balance, otherwise=Decimal("1.5"))
+    expr.cond(Owner.balance > 0, then=Owner.balance, otherwise=1)  # Decimal fields read ints
+    with pytest.raises(TypeError, match="one value is Decimal and the other float"):
+        Owner.saved.if_null(Owner.ratio)  # type: ignore[arg-type]
+    Owner.saved.if_null(Owner.balance)
+    # A float default of an int gives doubles where the int is missing: the result is a float.
+    widened = Owner.pet.lives.if_null(Owner.ratio)._type
+    assert widened is not None
+    assert (widened.form, widened.nullable) == ("float", False)

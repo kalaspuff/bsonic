@@ -46,6 +46,7 @@ from bsonic import cursor as cursor
 from bsonic import database as database
 from bsonic import errors as errors
 from bsonic import events as events
+from bsonic import expr as expr
 from bsonic import expressions as expressions
 from bsonic import geo as geo
 from bsonic import gridfs as gridfs
@@ -166,6 +167,7 @@ from bsonic.errors import (
     WriteOutcomeUnknownError,
 )
 from bsonic.events import Event, EventHook, EventKind, LoggingConfig
+from bsonic.expr import Expression
 from bsonic.expressions import (
     Attr,
     Condition,
@@ -293,6 +295,7 @@ __all__ = [
     "EventKind",
     "ExecutionPlan",
     "ExplainVerbosity",
+    "Expression",
     "F",
     "FailedWrite",
     "FieldError",

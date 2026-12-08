@@ -33,6 +33,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   [modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md#text-and-geospatial-indexes),
   [ADR 0048](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0048-text-and-geospatial-indexes-on-models.md),
   [#146](https://github.com/kalaspuff/bsonic/issues/146)).
+- **Typed aggregation expressions** ([ADR 0049](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0049-typed-aggregation-expressions.md)):
+  arithmetic of paths builds a `bsonic.Expression[T]` (`Order.price * Order.qty` is an
+  `Expression[float]`), `path.if_null(default)` is `$ifNull`, and `bsonic.expr` holds `cond()`,
+  date parts and date arithmetic, string and number functions, `mod()`, `size()` and `now()`.
+  pyright, mypy and pyrefly follow the value types (numbers stay numbers, `str + int` is refused,
+  a nullable operand makes a nullable result), every constant is a `$literal`, and
+  `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
 
 ### Bug fixes
 
