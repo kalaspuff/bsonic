@@ -416,8 +416,10 @@ assert await Order.find(client, (Order.name == "") & (Order.price * Order.qty > 
   with the text `$where`.
 * **Where MongoDB refuses `$expr`, bsonic refuses it first** with `TypeError`, when the condition
   is built: in `elem_match()`, `pull()` and `where()` (`$expr` reads the top-level document, not an
-  element's fields), and in a partial index's filter; and when an upsert is planned, before
-  anything is sent (MongoDB refuses `$expr` in the query of an upsert).
+  element's fields), in the conditions of `join()` (which go in an `$elemMatch` of the documents
+  it looks up: compare them in an aggregation's `match()` after a `lookup()`), and in a partial
+  index's filter; and when an upsert is planned, before anything is sent (MongoDB refuses `$expr`
+  in the query of an upsert).
 
 ## Values from user input
 

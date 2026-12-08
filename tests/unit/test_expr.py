@@ -639,17 +639,22 @@ def test_paths_of_two_models_compile_until_a_query_checks_them() -> None:
 
 class Cat(bsonic.Document):
     kind: Attr[Literal["cat"]] = field(default="cat")
+    name: Attr[str] = field(default="")
     lives: Attr[int] = field(default=9)
 
 
 class Dog(bsonic.Document):
     kind: Attr[Literal["dog"]] = field(default="dog")
+    name: Attr[str] = field(default="")
     breed: Attr[str] = field(default="")
+    toy: Attr[str | None] = field(default=None)
 
 
 class Owner(bsonic.Model, collection="owners"):
     pet: Attr[Cat | Dog]
     balance: Attr[Decimal] = field(default=Decimal(0))
+    saved: Attr[Decimal | None] = field(default=None)
+    ratio: Attr[float] = field(default=0.0)
 
 
 def test_paths_that_only_some_types_of_a_union_have_may_be_missing() -> None:
@@ -659,11 +664,18 @@ def test_paths_that_only_some_types_of_a_union_have_may_be_missing() -> None:
     }
     with pytest.raises(TypeError, match=r"Owner\.pet\.breed may be None"):
         expr.str_len(Owner.pet.breed)  # a Cat has no breed
+    expr.str_len(Owner.pet.name)  # every pet has a name
+    named = (Owner.pet.name + "!")._type
+    assert named is not None
+    assert not named.nullable
 
 
 def test_cond_refuses_decimal_beside_float() -> None:
     # The float branch would give doubles, which a Decimal field refuses when it reads them.
-    with pytest.raises(TypeError, match="one branch is Decimal and the other float"):
+    with pytest.raises(TypeError, match="one value is Decimal and the other float"):
         expr.cond(Owner.balance > 0, then=Owner.balance, otherwise=1.5)
     expr.cond(Owner.balance > 0, then=Owner.balance, otherwise=Decimal("1.5"))
     expr.cond(Owner.balance > 0, then=Owner.balance, otherwise=1)  # Decimal fields read ints
+    with pytest.raises(TypeError, match="one value is Decimal and the other float"):
+        Owner.saved.if_null(Owner.ratio)  # type: ignore[arg-type]
+    Owner.saved.if_null(Owner.balance)
