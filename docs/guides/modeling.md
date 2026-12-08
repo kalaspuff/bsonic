@@ -950,6 +950,11 @@ report = await client.ensure_indexes(Member)  # a deployment step: creates what 
   The same goes for every unique key that a document can lack: a field of an optional embedded
   document (`"work.city"`), a path through an array (`"reviews.author"`, which an empty array
   lacks), and an array field, whose index holds its elements (`{"aliases": {"$type": "string"}}`).
+  A field whose values a codec stores, or of `Any`, can be stored as any type, so its filter names
+  every BSON type but null and undefined. The elements of such an array may be arrays themselves (a
+  codec that stores `[x, y]`), which no `$type` but `array` matches, and an empty array matches
+  that: its filter takes the arrays that have a first element (`{"points.0": {"$exists": true}}`),
+  and `contains()` on it adds that condition.
   The query planner uses such an index only for a filter that implies its partial filter, so
   `Member.handle == "ada"` compiles to `{"handle": {"$eq": "ada", "$type": "string"}}`, and
   `contains()` on such an array adds the `$type` too; it changes no result, and without it a lookup
