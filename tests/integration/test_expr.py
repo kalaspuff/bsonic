@@ -286,3 +286,93 @@ async def test_comparisons_select_what_writes_change(shipped: bsonic.Client) -> 
     assert (await Order.find(shipped, Order.note == "checked").one()).qty == 1
     assert await orders.delete_many(Order.price * Order.qty > 5) == 2
     assert {order.qty for order in await Order.find(shipped).all()} == {1, 3}
+
+
+# ---- set(): pipeline updates --------------------------------------------------------------------
+
+
+class Stock(bsonic.Model, collection="stocks"):
+    sku: Attr[str]
+    price: Attr[float]
+    qty: Attr[int] = field(default=0, ge=0, le=100)
+    total: Attr[float] = field(default=0.0)
+    label: Attr[str] = field(default="")
+    note: Attr[str | None] = field(default=None)
+    checked_at: Attr[datetime | None] = field(default=None)
+    updated_at: Attr[datetime] = bsonic.updated_at()
+    version: Attr[str] = bsonic.version()
+
+
+@pytest.fixture
+async def stocks(models: bsonic.Client) -> bsonic.Client:
+    await models.model(Stock).batch_create(
+        [Stock(sku="a", price=2.5, qty=4, note="x"), Stock(sku="b", price=10.0, qty=1)]
+    )
+    return models
+
+
+async def stock(client: bsonic.Client, sku: str) -> Stock:
+    return await Stock.find(client, Stock.sku == sku).one()
+
+
+async def test_set_computes_values_from_the_document(stocks: bsonic.Client) -> None:
+    repository = stocks.model(Stock)
+    a = await stock(stocks, "a")
+    version, updated_at = a.version, a.updated_at
+    result = await repository.update(
+        a,
+        Stock.total.set(Stock.price * Stock.qty),
+        Stock.label.set(expr.upper(Stock.sku) + "-$where"),
+        Stock.note.remove(),
+    )
+    assert (result.total, result.label, result.note) == (10.0, "A-$where", None)
+    assert (a.total, a.label) == (10.0, "A-$where")  # the instance holds the stored result
+    assert a.version != version
+    assert a.updated_at >= updated_at
+    assert (await repository.get_or_raise(a.id)).total == 10.0
+    b = await stock(stocks, "b")
+    # each expression reads the document as it was before the update
+    by_id = await repository.update(b.id, Stock.qty.set(Stock.qty + 1), Stock.total.set(Stock.price * Stock.qty))
+    assert (by_id.qty, by_id.total) == (2, 10.0)
+
+
+async def test_set_guards_the_bounds_of_the_field(stocks: bsonic.Client) -> None:
+    repository = stocks.model(Stock)
+    a = await stock(stocks, "a")
+    with pytest.raises(bsonic.ValidationError, match="bounds"):
+        await repository.update(a, Stock.qty.set(Stock.qty * 100))
+    assert (await repository.get_or_raise(a.id)).qty == 4
+    # update_many changes the documents whose result is within the bounds: b (1 * 30), not a (4 * 30)
+    result = await repository.update_many(Stock.price > 0, Stock.qty.set(Stock.qty * 30))
+    assert result.modified_count == 1
+    assert {item.sku: item.qty for item in await Stock.find(stocks).all()} == {"a": 4, "b": 30}
+
+
+async def test_writes_by_filter_set_computed_values(stocks: bsonic.Client) -> None:
+    repository = stocks.model(Stock)
+    result = await repository.update_many(Stock.qty >= 1, Stock.total.set(Stock.price * Stock.qty))
+    assert result.modified_count == 2
+    assert {item.sku: item.total for item in await Stock.find(stocks).all()} == {"a": 10.0, "b": 10.0}
+    before = datetime.now(UTC) - timedelta(seconds=5)
+    found = await repository.find_one_and_update(Stock.sku == "b", Stock.checked_at.set(expr.now()))
+    assert found is not None
+    assert found.checked_at is not None
+    assert before <= found.checked_at <= datetime.now(UTC) + timedelta(seconds=5)
+    await Stock.find(stocks, Stock.sku == "a").update(Stock.label.set(Stock.sku + Stock.sku))
+    assert (await stock(stocks, "a")).label == "aa"
+
+
+async def test_batches_and_transactions_send_pipeline_updates(stocks: bsonic.Client, topology: str) -> None:
+    a, b = await stock(stocks, "a"), await stock(stocks, "b")
+    async with stocks.batch_writer() as batch:
+        batch.update(a, Stock.total.set(Stock.price * Stock.qty))
+        batch.update(b, Stock.label.set(Stock.sku + "!"))
+    assert batch.result == bsonic.BatchWriteResult(updated=2)
+    assert (await stock(stocks, "a")).total == 10.0
+    assert (await stock(stocks, "b")).label == "b!"
+    if topology == "standalone":
+        return  # transactions need a replica set or a sharded cluster
+    a = await stock(stocks, "a")
+    async with stocks.transaction() as transaction:
+        transaction.update(a, Stock.qty.set(Stock.qty + 1), Stock.total.set(Stock.price * (Stock.qty + 1)))
+    assert (a.qty, a.total) == (5, 12.5)

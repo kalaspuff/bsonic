@@ -1201,15 +1201,19 @@ class Path[T](_Operand[T]):
     # ---- update actions ---------------------------------------------------------------------
 
     @overload
-    def set(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
+    def set(self: _Value[Decimal], value: Decimal | int | _Of[Decimal] | _Of[int], /) -> UpdateAction: ...
     @overload
-    def set(self, value: T, /) -> UpdateAction: ...
+    def set(self, value: T | _Of[T], /) -> UpdateAction: ...
     def set(self, value: Any, /) -> UpdateAction:
         """``$set``: the value, validated by the field's type, constraints and validators.
 
         ``set(None)`` of a field that leaves ``None`` out of the document (``store_none=False``)
-        is a ``$unset``.
+        is a ``$unset``. Of another path or an expression (``Order.total.set(Order.price *
+        Order.qty)``), MongoDB computes the value from the document: the update is sent as a
+        pipeline, the field's type must hold the expression's values, and its bounds become guards.
         """
+        if isinstance(value, _Operand):
+            return _expressions()._set(self, value)
         if value is None:
             field = self._field_spec()
             if field is not None and field.omit_none:
@@ -2656,6 +2660,18 @@ class _Guard(NamedTuple):
     error: FieldError
 
 
+class _Computed:
+    """The value of a ``set()`` that MongoDB computes from the document: a path or an expression.
+
+    An update that holds one is sent as a pipeline (:func:`compile_update`).
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: _Operand[Any]) -> None:
+        self.value = value
+
+
 class _Pull:
     """The condition of a ``pull()``, compiled relative to the elements."""
 
@@ -2766,12 +2782,13 @@ class CompiledUpdate(NamedTuple):
     """An update, ready to send.
 
     Attributes:
-        update: The update document (``{"$set": {...}, ...}``), values encoded.
+        update: The update document (``{"$set": {...}, ...}``), values encoded; or, when an
+            action sets an expression, the stages of a pipeline (``[{"$set": {...}}, {"$unset": [...]}]``).
         array_filters: The ``arrayFilters`` of its ``where()`` paths (empty without).
         guards: Conditions the document must meet, each with the error to raise when it does not.
     """
 
-    update: dict[str, dict[str, Any]]
+    update: dict[str, dict[str, Any]] | list[dict[str, Any]]
     array_filters: list[dict[str, Any]]
     guards: list[tuple[Condition, FieldError]]
 
@@ -2792,6 +2809,10 @@ def compile_update(
     Raises:
         ValueError: Two actions change the same field, or one changes a field inside another's.
     """
+    if not isinstance(actions, (tuple, list)):
+        actions = tuple(actions)
+    if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
+        return _compile_pipeline(actions, model, lenient)
     filters: dict[_Matching, tuple[str, dict[str, Any]]] = {}
     context = _Context(model, update=True, lenient=lenient, filters=filters)
     update: dict[str, dict[str, Any]] = {}
@@ -2846,3 +2867,63 @@ def compile_update(
         raise ValueError("an update needs at least one action")
     array_filters = [compiled for _, compiled in filters.values()]
     return CompiledUpdate(update, array_filters, guards)
+
+
+def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:
+    """The pipeline of an update whose actions set expressions: one ``$set`` stage, then one ``$unset``.
+
+    Each expression of the ``$set`` stage reads the document as it was before the update, and
+    the values set beside them are ``$literal`` s. A pipeline takes no update operators, so
+    actions other than ``set()`` and ``remove()`` are refused, and so are paths that a stage
+    reads otherwise than an update operator does (an index, or through an array).
+
+    Raises:
+        TypeError: An action has no form in a pipeline.
+        ValueError: Two actions change the same field, or one changes a field inside another's.
+    """
+    context = _Context(model, lenient=lenient)
+    sets: dict[str, Any] = {}
+    unsets: list[str] = []
+    guards: list[tuple[Condition, FieldError]] = []
+    written: list[tuple[tuple[str, ...], Path[Any]]] = []
+    computed = next(action for action in actions if type(action._value) is _Computed)
+    for action in actions:
+        if not isinstance(action, UpdateAction):
+            raise TypeError(f"expected update actions (User.name.set(...)), got {type(action).__name__}")
+        if isinstance(action, _RawUpdate):
+            raise TypeError(
+                f"{computed!r} sets an expression, which makes the update a pipeline, and raw_update() holds update "
+                "operators, which a pipeline does not take: send them in updates of their own"
+            )
+        path = action.path
+        assert path is not None
+        if action.operator not in ("$set", "$unset"):
+            hint = f" ({path!r}.set({path!r} + ...) for an increment)" if action.operator == "$inc" else ""
+            raise TypeError(
+                f"{action!r}: {computed!r} sets an expression, which makes the update a pipeline, and a pipeline "
+                f"takes set() and remove() only{hint}; send the other actions in an update of their own"
+            )
+        key = context.operand(path, f"{path!r} in an update that sets an expression")[1:]
+        parts = tuple(key.split("."))
+        for other, other_path in written:
+            if _overlap(parts, other):
+                raise ValueError(
+                    f"{action!r} and the change of {other_path!r} change the same field: MongoDB refuses such an update"
+                )
+        written.append((parts, path))
+        value = action._value
+        if action.operator == "$unset":
+            unsets.append(key)
+        elif type(value) is _Computed:
+            operand: Any = value.value
+            sets[key] = context.operand(operand, "set()") if isinstance(operand, Path) else operand._compile(context)
+        else:
+            sets[key] = {"$literal": _SECRET if lenient and _hides(path) else value}
+        if action._guard is not None:
+            guards.append((action._guard.condition, action._guard.error))
+    stages: list[dict[str, Any]] = []
+    if sets:
+        stages.append({"$set": sets})
+    if unsets:
+        stages.append({"$unset": unsets})
+    return CompiledUpdate(stages, [], guards)

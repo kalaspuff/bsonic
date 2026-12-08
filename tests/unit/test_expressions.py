@@ -96,6 +96,7 @@ def where(condition: bsonic.Condition) -> dict[str, Any]:
 
 def updated(*actions: bsonic.UpdateAction) -> dict[str, Any]:
     compiled = compile_update(actions, User)
+    assert isinstance(compiled.update, dict)
     return {key: {path: plain(value) for path, value in fields.items()} for key, fields in compiled.update.items()}
 
 
@@ -287,7 +288,9 @@ def test_sizes_of_nested_arrays() -> None:
 
 def test_pull_of_arrays_compares_whole_elements() -> None:
     def pulled(action: bsonic.UpdateAction) -> dict[str, Any]:
-        return plain(dict(compile_update([action], Grid).update))
+        update = compile_update([action], Grid).update
+        assert isinstance(update, dict)
+        return plain(update)
 
     assert pulled(Grid.rows.pull(lambda row: row.size() == 0)) == {"$pull": {"rows": {"$size": 0}}}
     assert pulled(Grid.rows.pull(lambda row: row.contains(5))) == {"$pull": {"rows": {"$eq": 5}}}

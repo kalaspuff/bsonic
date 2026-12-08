@@ -250,9 +250,9 @@ An update whose actions hold an expression is sent as a pipeline (`update`'s `u`
   on a value the client never sees, and refuse an expression.
 * **Rules across fields** (`@bsonic.validator`) run before an update whose actions all set values,
   on the instance as the update would leave it. With an expression bsonic cannot know the result,
-  so they do not run, as for increments; models whose rules read the field refuse it, as stored
-  properties do (bsonic computes those from the document, and cannot compute an expression's
-  value).
+  so they do not run, as for increments. Models with stored properties refuse a pipeline update of
+  an instance, as they refuse a `raw_pipeline()` today (bsonic computes those from the document,
+  and cannot compute an expression's value).
 * **Through every write**: `update()` and `find_one_and_update()` of a repository, a model and an
   instance, `update_many()`, `BatchWriter.update()` (a pipeline is an update statement of
   `bulkWrite` like another) and transactions' `update()`, which share the compiler. `save()`

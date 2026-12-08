@@ -300,8 +300,8 @@ What bsonic sends, the way a server answers it:
 
 - **Documents**: `insert_one` and `insert_many` (ordered or not), `find` with filters, sorts,
   projections, `skip`, `limit`, `batch_size`, hints and `max_time`, cursors read batch by batch,
-  `find_one`, `update_one` and `update_many` with every update operator but `$bit`, and array
-  filters, `replace_one`, upserts, `delete_one` and `delete_many`, `find_one_and_update`,
+  `find_one`, `update_one` and `update_many` with every update operator but `$bit`, array
+  filters and pipelines (`$set`, `$project`, `$unset`, `$replaceWith`), `replace_one`, upserts, `delete_one` and `delete_many`, `find_one_and_update`,
   `find_one_and_replace` and `find_one_and_delete`, `count_documents`, `distinct` (a hint from
   8.0, as 7.0 has none), and aggregation pipelines. The query engine and its parity with MongoDB are described in
   [Parity of the query engine](../parity/README.md): query operators (`$expr` included), update
@@ -367,8 +367,7 @@ answers with a guess.
   have one, since no query uses it. A server compares strings with ICU 57.1, whose ordering of
   about 100 locales the engine would have to reproduce exactly; [ADR
   0025](../adr/0025-in-memory-collations.md) says why it refuses them instead.
-- Pipeline-style updates (an update given as a list of stages), the `$bit` update operator,
-  positional (`$`) updates and projections, and sorts by `$meta`.
+- The `$bit` update operator, positional (`$`) updates and projections, and sorts by `$meta`.
 - The query operators `$where`, `$text`, `$jsonSchema`, `$sampleRate`, the geospatial and the
   bitwise ones; text, geospatial and wildcard indexes.
 - Stages other than those [above](#what-it-covers): among them `$facet`, `$bucket`,

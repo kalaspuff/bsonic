@@ -25,15 +25,19 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload, override
 
 from bsonic._schema import Invalid, resolve_type
+from bsonic.errors import FieldError
 from bsonic.expressions import (
     _ANY,
     _SECRET,
     Condition,
     Path,
+    UpdateAction,
     _And,
+    _Computed,
     _condition,
     _Context,
     _Field,
+    _Guard,
     _hides,
     _is_text,
     _Not,
@@ -51,7 +55,7 @@ if TYPE_CHECKING:
     from datetime import date, datetime, timedelta
 
     from bsonic._core import EncodedValue
-    from bsonic._schema import TypeSpec
+    from bsonic._schema import FieldSpec, TypeSpec
 
 __all__ = [
     "Expression",
@@ -664,6 +668,124 @@ def _comparison(operator: str, left: object, right: object) -> Condition:
     else:
         constant = _like(right, info.spec, shown)
     return _Comparison(operator, left, constant, info.nullable, False)
+
+
+# ---- set(): updates that MongoDB computes -------------------------------------------------------
+
+
+#: The forms of values a field of each form holds: an int stays an int in a float or Decimal field,
+#: which reads it back as its own type.
+_HOLDS: Final[dict[str, frozenset[str]]] = {
+    "int": frozenset({"int"}),
+    "float": frozenset({"int", "float"}),
+    "decimal": frozenset({"int", "decimal"}),
+    "str": frozenset({"str", "text"}),
+    "bool": frozenset({"bool"}),
+    "datetime": frozenset({"datetime"}),
+    "date": frozenset({"date"}),
+    "timedelta": frozenset({"timedelta"}),
+}
+
+
+def _set(path: Path[Any], value: object) -> UpdateAction:
+    """``path.set(value)`` of a path or an expression: a value that MongoDB computes, in a pipeline update.
+
+    The field's type must hold the values, and its bounds become a guard (``$expr``) that the
+    update's filter checks against the same document the update reads.
+    """
+    what = f"{path!r}.set()"
+    operand = _operand(value, what)
+    path._writable("set")
+    _Context(None).operand(path, what)  # a stage reads a path otherwise than an operator: refuse those now
+    field = path._field_spec()
+    target = _info_of_spec(path._type())
+    result = _info(operand)
+    assert result is not None
+    _refuse_forms(result, operand, what)
+    _refuse_forms(target, path, what)
+    _check_holds(path, target, result, what)
+    if result.nullable and not target.nullable:
+        raise TypeError(
+            f"{what}: {operand!r} may be None (null or missing), which {path!r} does not take: give it a default with "
+            "if_null()"
+        )
+    parts: list[Condition] = []
+    messages: list[str] = []
+    if field is not None:
+        _refuse_checks(path, field, target, what)
+        info = field.info
+        for bound, operator, name in (
+            (info.ge, "$gte", "ge"),
+            (info.gt, "$gt", "gt"),
+            (info.le, "$lte", "le"),
+            (info.lt, "$lt", "lt"),
+        ):
+            if bound is not None:
+                parts.append(_comparison(operator, operand, bound))
+                messages.append(f"{name}={bound!r}")
+        if info.min_length is not None or info.max_length is not None:
+            text = _if_null(operand, "") if result.nullable else operand
+            length = Expression("$strLenCP", (text,), _spec("int", False), "one")
+            for bound, operator, name in (
+                (info.min_length, "$gte", "min_length"),
+                (info.max_length, "$lte", "max_length"),
+            ):
+                if bound is not None:
+                    parts.append(_comparison(operator, length, bound))
+                    messages.append(f"{name}={bound!r}")
+    guard = None
+    if parts:
+        condition: Condition = parts[0] if len(parts) == 1 else _And(parts)
+        if result.nullable:  # None passes the bounds, as it does when set as a value
+            condition = _Or((_comparison("$eq", operand, None), condition))
+        error = FieldError(path._python, f"would be outside its bounds ({', '.join(messages)})", None)
+        parent = path._parent_guard()
+        if parent is not None:
+            condition = _And((parent.condition, condition))
+        guard = _Guard(condition, error)
+    else:
+        guard = path._parent_guard()
+    return UpdateAction("$set", path, _Computed(operand), guard)
+
+
+def _check_holds(path: Path[Any], target: _Info, result: _Info, what: str) -> None:
+    """Refuses an expression whose values the field's type does not hold."""
+    if target.form == "any":
+        return
+    if result.form == "any":
+        held = _unwrap(target.spec)
+        raise TypeError(
+            f"{what}: the values of the expression are of any type, which bsonic cannot check against "
+            f"{held.name if held is not None else target.form}: compute from typed fields"
+        )
+    if result.form in _HOLDS.get(target.form, ()):
+        return
+    held, given = _unwrap(target.spec), _unwrap(result.spec)
+    if held is not None and given is not None and held.form == given.form and held.name == given.name:
+        return  # a value of the same type (a document, a list, an enum)
+    shown = given.name if given is not None else result.form
+    raise TypeError(f"{what}: {path!r} is {held.name if held is not None else target.form}, and the values are {shown}")
+
+
+def _refuse_checks(path: Path[Any], field: FieldSpec, target: _Info, what: str) -> None:
+    """Refuses a field whose checks bsonic cannot make of a value it never sees (bounds become guards)."""
+    info = field.info
+    if info.validators or info.pattern is not None or info.subtype is not None:
+        raise TypeError(
+            f"{what}: {path!r} has validators or a pattern, which bsonic cannot run on a value that MongoDB computes; "
+            "read the document, compute the value and set() it"
+        )
+    if (info.min_length is not None or info.max_length is not None) and target.form not in ("str", "text"):
+        raise TypeError(f"{what}: bsonic checks the length of computed strings only, and {path!r} has a length bound")
+    check = field.check
+    if type(check).__module__ == "bsonic._pydantic":
+        from bsonic._pydantic import field_is_plain  # pydantic models only: pydantic is installed
+
+        if not field_is_plain(check.model, check.name):  # pyright: ignore[reportAttributeAccessIssue]
+            raise TypeError(
+                f"{what}: {path!r} has pydantic constraints or validators, which bsonic cannot run on a value that "
+                "MongoDB computes; read the document, compute the value and set() it"
+            )
 
 
 # ---- conditions as boolean expressions ----------------------------------------------------------
