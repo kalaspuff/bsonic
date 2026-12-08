@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar, override
+from typing import Any, ClassVar, Literal, override
 
 import pytest
 
 import bsonic
-from bsonic import Attr, F, ObjectId, field
+from bsonic import Attr, F, ObjectId, field, geo
 
 
 class Member(bsonic.Model, collection="members"):
@@ -735,3 +735,117 @@ async def test_verify_indexes_refuses_one_misspelled_module_among_several(models
     with pytest.raises(bsonic.ConfigurationError, match=r"no models found in module 'tests\.nowhere'") as raised:
         await models.verify_indexes(module=[__name__, "tests.nowhere"])
     assert __name__ not in str(raised.value)
+
+
+# ---- text and 2dsphere indexes ---------------------------------------------------------------------
+
+
+class Note(bsonic.Model, collection="notes"):
+    title: Attr[str]
+    body: Attr[str] = field(default="")
+    lang: Attr[Literal["english", "french", "none"]] = field(default="english", stored_name="language")
+    place: Attr[geo.Point | None] = field(default=None)
+    area: Attr[geo.Geometry | None] = field(default=None)
+
+    search = bsonic.Index(bsonic.text("title"), bsonic.text("body"), weights={"title": 5}, default_language="none")
+    by_place = bsonic.Index(bsonic.geosphere("place"))
+    by_area_title = bsonic.Index(bsonic.geosphere("area"), "title")
+
+
+async def test_ensure_indexes_creates_text_and_2dsphere_indexes_as_mongodb_lists_them(models: bsonic.Client) -> None:
+    report = await models.ensure_indexes(Note)
+    assert names(report.created) == {"title_text_body_text", "place_2dsphere", "area_2dsphere_title_1"}
+    found = await indexes(models, Note)
+    search = found["title_text_body_text"]
+    assert search["key"] == {"_fts": "text", "_ftsx": 1}
+    assert search["weights"] == {"body": 1, "title": 5}
+    assert search["default_language"] == "none"
+    assert search["language_override"] == "language"
+    assert found["place_2dsphere"]["key"] == {"place": "2dsphere"}
+    sphere_version = 4 if await models.server_version() >= (9, 0) else 3  # 9.0 builds version 4
+    assert found["place_2dsphere"]["2dsphereIndexVersion"] == sphere_version
+    assert found["area_2dsphere_title_1"]["key"] == {"area": "2dsphere", "title": 1}
+
+    again = await models.ensure_indexes(Note)
+    assert again.created == ()
+    assert names(again.unchanged) == names(report.created)
+
+
+async def test_a_text_index_with_other_weights_is_a_conflict(models: bsonic.Client) -> None:
+    collection = models.model(Note).collection
+    await collection.create_indexes(
+        [bsonic.Index(bsonic.text("title"), bsonic.text("body"), default_language="none")]
+    )  # every weight 1
+    with pytest.raises(bsonic.IndexConflictError, match=r"the index title_text_body_text \(Note.search\) exists with"):
+        await models.ensure_indexes(Note)
+
+
+async def test_a_second_text_index_is_refused_as_mongodb_refuses_it(models: bsonic.Client) -> None:
+    collection = models.model(Note).collection
+    await collection.create_indexes([bsonic.Index(bsonic.text("body"), name="other")])
+    with pytest.raises(bsonic.IndexConflictError, match="MongoDB refused an index beside one that exists") as raised:
+        await models.ensure_indexes(Note)
+    assert raised.value.code == 85
+
+
+async def test_a_second_text_index_on_other_keys_is_refused(collection: bsonic.Collection) -> None:
+    await collection.create_indexes([bsonic.Index(bsonic.text("x"), "a", name="one")])
+    message = 'only one text index per collection allowed, found existing text index "one"'
+    with pytest.raises(bsonic.BsonicError, match=message) as raised:
+        await collection.create_indexes([bsonic.Index("b", bsonic.text("y"), name="two")])
+    assert getattr(raised.value, "code", None) == 67
+    await collection.drop_index("one")
+    with pytest.raises(bsonic.BsonicError, match="only one text index per collection allowed") as raised:
+        await collection.create_indexes(
+            [bsonic.Index(bsonic.text("x"), name="one"), bsonic.Index("b", bsonic.text("y"))]
+        )
+    assert getattr(raised.value, "code", None) == 67
+    assert [index["name"] for index in await collection.list_indexes()] == ["_id_"]
+
+
+class Translated(bsonic.Model, collection="translated"):
+    title: Attr[str]
+    language: Attr[Literal["english", "french"] | None] = field(default=None, store_none=False)
+
+    search = bsonic.Index(bsonic.text("title"))
+
+
+async def test_an_optional_language_field_leaves_none_out_of_the_document(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Translated)
+    note = await Translated.create(models, title="bonjour", language=None)
+    assert (await Translated.get(models, note.id)) == note
+    note.language = "french"
+    await note.save()
+    note.language = None
+    await note.save()  # $unset
+    assert (await Translated.get(models, note.id)) == note
+
+
+async def test_the_language_of_documents_on_a_text_key_path_is_checked(collection: bsonic.Collection) -> None:
+    # Why bsonic checks the language fields of embedded documents along a text key's path.
+    await collection.create_indexes([bsonic.Index(bsonic.text("comments.body"))])
+    with pytest.raises(bsonic.WriteError, match="language override unsupported: en-US") as raised:
+        await collection.insert_one({"comments": [{"body": "x", "language": "en-US"}]})
+    assert raised.value.code == 17262
+    await collection.insert_one({"notes": [{"body": "x", "language": "en-US"}], "comments": [{"body": "y"}]})
+
+
+async def test_documents_a_text_or_2dsphere_index_cannot_hold_are_refused(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Note)
+    collection = models.model(Note).collection
+    geo_code = 510 if await models.server_version() >= (9, 0) else 16755  # 9.0: "Could not extract geo keys"
+    with pytest.raises(bsonic.WriteError, match="language override unsupported: en-US") as raised:
+        await collection.insert_one({"title": "x", "language": "en-US"})
+    assert raised.value.code == 17262
+    with pytest.raises(bsonic.WriteError, match="Longitude/latitude is out of bounds, lng: 200 lat: 1") as raised:
+        await collection.insert_one({"title": "x", "place": {"type": "Point", "coordinates": [200, 1]}})
+    assert raised.value.code == geo_code
+    with pytest.raises(bsonic.WriteError, match="Loop is not closed") as raised:
+        await collection.insert_one(
+            {"title": "x", "area": {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1]]]}}
+        )
+    assert raised.value.code == geo_code
+    note = await Note.create(
+        models, title="ok", place=geo.Point(1, 2), area=geo.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)])
+    )
+    assert (await Note.get(models, note.id)) == note

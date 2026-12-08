@@ -1,0 +1,69 @@
+# 0048: Text and geospatial indexes on models, and GeoJSON values
+
+Status: Accepted
+
+## Context
+
+[ADR 0015](0015-indexes-declared-on-models.md) left text and geospatial indexes to
+`Collection.create_indexes()` until text search and geo queries existed, and models had no type for
+the GeoJSON values that 2dsphere indexes and geospatial queries read
+([issue #146](https://github.com/kalaspuff/bsonic/issues/146)). An application that searched text
+or places wrote raw indexes, raw filters and dicts of coordinates, none of them checked before the
+server saw them: a ring left open, latitude before longitude, a second text index, a language
+override field holding `"en-US"` all fail at the server, at deployment or at the first write of
+such a document.
+
+## Decision
+
+* **Keys, not index classes.** `bsonic.text("title")` and `bsonic.geosphere("place")` are key
+  helpers like `bsonic.desc()` and `bsonic.hashed()` (`("title", "text")`, `("place", "2dsphere")`),
+  and `bsonic.Index` takes the text options, `weights=`, `default_language=` and
+  `language_override=`, which it refuses on indexes without text keys. A compound index mixes them
+  with ordinary keys as MongoDB allows, and one `Index` type keeps one place for names, partial
+  filters, `ensure_indexes()`, `plan_indexes()`, `verify_indexes()` and `bsonic ensure-indexes`.
+  The design's `bsonic.TextIndex`/`bsonic.GeoIndex` would have duplicated all of it for three
+  options.
+* **What MongoDB refuses, refused when the class is created**, checked against MongoDB 7.0 to 9.0:
+  one text index per collection (across the models that share it), text keys side by side, one
+  plugin kind (hashed, text or 2dsphere) per index, weights from 1 to 99,999 naming text keys, a
+  known default language, a language override that is a top-level name; text keys on `str` fields
+  or lists of them (or `Any`), 2dsphere keys on fields of `bsonic.geo` values (or `Any`, or a
+  codec's). bsonic refuses more than MongoDB where the result would surprise: unique and TTL text or
+  2dsphere indexes, a collated text index (MongoDB refuses that too), `2d` keys (legacy pairs on a
+  flat plane, which models have no type for), a list of geometries at a 2dsphere key (MongoDB reads
+  an array there as one legacy pair, so a list of points is refused by the server), and a model
+  field stored at the language override that is not a `Literal` of MongoDB's languages (any other
+  value there makes MongoDB refuse the document's write).
+* **Compared as MongoDB lists them.** A text index is listed as `{"_fts": "text", "_ftsx": 1}` with
+  its other keys around it, every weight (1 for those not given) and both languages;
+  `ensure_indexes()` compares the declaration in that form, so a text index declared as it is
+  listed is unchanged and one with other weights is a conflict, as other options are.
+* **GeoJSON values are codec classes, not documents or kinds.** `bsonic.geo` has `Point`,
+  `MultiPoint`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon` and their base
+  `Geometry`: immutable, hashable values with `__bsonic_codec__` ([ADR
+  0040](0040-codecs-declared-once-per-type.md)), so fields, pydantic models, conditions and
+  documents without a model store them the same way, and no Rust is needed. They are checked as
+  they are made, by MongoDB's rules for 2dsphere indexes: longitude then latitude in range, finite
+  numbers, two different positions or more in a line, closed rings of four or more with three distinct
+  positions. Coordinates are kept as floats, which is what a read returns, so values round-trip
+  exactly; an altitude is refused, since MongoDB's queries ignore it and a third number would not
+  survive a 2D comparison. A `bsonic.Document` subclass would have made them mutable, with
+  `type` a field any value could set; a `Kind` in the encoder would have cost Rust for what a codec
+  does as fast. `GeometryCollection` is left out: no index or query needs it.
+* **The in-memory MongoDB creates text and 2dsphere indexes**, lists them as a server does
+  (`textIndexVersion: 3`, `2dsphereIndexVersion: 3`) and refuses the documents a server refuses
+  with the server's codes and messages: a language override that is not a known language (17262)
+  or not a string (17261), and a value at a 2dsphere key that is no geometry, out of bounds or
+  malformed (16755). It does not reproduce S2's check of a polygon's edges (crossing edges,
+  duplicate vertices of a loop), which a server applies as it indexes one: tests of such values
+  need a server. Unique, TTL and collated ones, and hints of them, are refused by name.
+
+## Consequences
+
+* A model declares the index its searches need next to its fields, and a deployment step creates
+  or verifies it with the others; a typo, a second text index or an open ring fails at import or
+  where the value is made, not at the server.
+* Changing a text index's weights or languages is a new index (`name=`) or a drop by hand, as
+  changing other options is.
+* MongoDB Atlas Search indexes, recommended over text indexes where they exist, stay reachable only
+  through raw pipelines.

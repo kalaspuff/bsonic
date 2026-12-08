@@ -474,6 +474,9 @@ struct IndexArg<'py> {
     partial_filter: Option<Bound<'py, PyAny>>,
     hidden: Option<bool>,
     collation: Option<Bound<'py, PyAny>>,
+    weights: Option<Bound<'py, PyAny>>,
+    default_language: Option<String>,
+    language_override: Option<String>,
 }
 
 impl IndexArg<'_> {
@@ -496,6 +499,9 @@ impl IndexArg<'_> {
             partial_filter: optional(self.partial_filter.as_ref(), "partial_filter")?,
             hidden: self.hidden,
             collation: optional(self.collation.as_ref(), "collation")?,
+            weights: optional(self.weights.as_ref(), "weights")?,
+            default_language: self.default_language,
+            language_override: self.language_override,
         })
     }
 }

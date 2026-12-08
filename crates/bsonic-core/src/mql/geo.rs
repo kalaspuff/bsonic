@@ -1,0 +1,368 @@
+//! Geometries as MongoDB reads them from stored documents (`GeometryContainer::parseFromStorage`):
+//! GeoJSON objects and legacy coordinate pairs, checked as a `2dsphere` index checks the values it
+//! holds, with the server's messages.
+//!
+//! What a geometry is checked for is what MongoDB's parser checks before S2 does: the types,
+//! numbers within the ranges of longitude and latitude, enough positions, and closed rings. The
+//! validity S2 checks on top (rings that cross themselves, holes outside their polygon) is not
+//! checked here.
+
+use super::display::{self, Length};
+use super::value::{Arr, Doc, Value, type_name};
+
+/// A position: longitude and latitude, in degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    /// Degrees east, from -180 to 180.
+    pub lng: f64,
+    /// Degrees north, from -90 to 90.
+    pub lat: f64,
+}
+
+/// A geometry of a stored document.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Geometry {
+    /// A GeoJSON `Point`, or a legacy coordinate pair (`[lng, lat]`, `{x: lng, y: lat}`).
+    Point(Point),
+    /// A GeoJSON `MultiPoint`.
+    MultiPoint(Vec<Point>),
+    /// A GeoJSON `LineString`.
+    LineString(Vec<Point>),
+    /// A GeoJSON `MultiLineString`.
+    MultiLineString(Vec<Vec<Point>>),
+    /// A GeoJSON `Polygon`: its rings, the exterior first, each closed.
+    Polygon(Vec<Vec<Point>>),
+    /// A GeoJSON `MultiPolygon`.
+    MultiPolygon(Vec<Vec<Vec<Point>>>),
+    /// A GeoJSON `GeometryCollection`.
+    Collection(Vec<Geometry>),
+}
+
+/// The GeoJSON types MongoDB knows.
+const TYPES: [&str; 7] =
+    ["Point", "LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"];
+
+/// The geometry of a value a `2dsphere` index holds, or why MongoDB cannot index it (the text after
+/// `Can't extract geo keys: <document>  `). `name` is the field's name, which the message of a
+/// value that is neither an array nor a document shows.
+pub fn stored(name: &str, value: Value<'_>) -> Result<Geometry, String> {
+    match value {
+        Value::Array(array) => legacy(value, array.get(0), array.get(1)),
+        Value::Document(document) => match document.get("type") {
+            Some(Value::String(kind)) if TYPES.contains(&kind) => geojson(kind, document),
+            _ => {
+                let mut values = document.iter().map(|(_, value)| value);
+                let (first, second) = (values.next(), values.next());
+                if first.is_some_and(|value| value.is_number()) && second.is_some_and(|value| value.is_number()) {
+                    legacy(value, first, second)
+                } else {
+                    Err(format!("unknown GeoJSON type: {}", display::document(document, Length::Short)))
+                }
+            }
+        },
+        other => {
+            Err(format!("geo element must be an array or object: {}", display::element(name, other, Length::Short)))
+        }
+    }
+}
+
+/// A legacy coordinate pair, which a `2dsphere` index takes when it is a position on the sphere.
+fn legacy(value: Value<'_>, first: Option<Value<'_>>, second: Option<Value<'_>>) -> Result<Geometry, String> {
+    let point = numbers(first, second)?;
+    if !in_bounds(point) {
+        return Err(format!("can't project geometry into spherical CRS: {}", display::value(value, Length::Short)));
+    }
+    Ok(Geometry::Point(point))
+}
+
+/// The first two values of a point, which must be numbers (`parseFlatPoint`).
+fn numbers(first: Option<Value<'_>>, second: Option<Value<'_>>) -> Result<Point, String> {
+    let number = |value: Option<Value<'_>>| match value {
+        Some(value) if value.is_number() => Ok(as_f64(value)),
+        Some(value) => Err(format!(
+            "Point must only contain numeric elements, instead got type {}",
+            type_name(value.element_type())
+        )),
+        None => Err("Point must only contain numeric elements, instead got type missing".to_owned()),
+    };
+    Ok(Point { lng: number(first)?, lat: number(second)? })
+}
+
+/// A number as a double.
+pub(crate) fn as_f64(value: Value<'_>) -> f64 {
+    match value {
+        Value::Double(number) => number,
+        Value::Int32(number) => f64::from(number),
+        Value::Int64(number) => number as f64,
+        Value::Decimal128(number) => super::decimal::Dec::from(number).to_f64(),
+        _ => f64::NAN,
+    }
+}
+
+fn in_bounds(point: Point) -> bool {
+    (-180.0..=180.0).contains(&point.lng) && (-90.0..=90.0).contains(&point.lat)
+}
+
+/// A GeoJSON position (`parseGeoJSONCoordinate`): two numbers, finite, within bounds.
+fn position(value: Option<Value<'_>>) -> Result<Point, String> {
+    let point = match value {
+        Some(Value::Array(array)) => numbers(array.get(0), array.get(1))?,
+        Some(Value::Document(document)) => {
+            let mut values = document.iter().map(|(_, value)| value);
+            let first = values.next();
+            numbers(first, values.next())?
+        }
+        Some(other) => {
+            return Err(format!(
+                "Point must be an array or object, instead got type {}",
+                type_name(other.element_type())
+            ));
+        }
+        None => return Err("Point must be an array or object, instead got type missing".to_owned()),
+    };
+    if !point.lng.is_finite() || !point.lat.is_finite() {
+        return Err("Point coordinates must be finite numbers".to_owned());
+    }
+    if !in_bounds(point) {
+        return Err(format!(
+            "Longitude/latitude is out of bounds, lng: {} lat: {}",
+            display::printf_g(point.lng, 6),
+            display::printf_g(point.lat, 6)
+        ));
+    }
+    Ok(point)
+}
+
+/// The positions of an array of them.
+fn positions(array: Arr<'_>) -> Result<Vec<Point>, String> {
+    array.iter().map(|value| position(Some(value))).collect()
+}
+
+/// `value` as an array, or MongoDB's refusal of what it holds instead.
+fn array<'a>(value: Option<Value<'a>>, what: &str) -> Result<Arr<'a>, String> {
+    match value {
+        Some(Value::Array(array)) => Ok(array),
+        Some(other) => Err(format!("{what} must be an array, instead got type {}", type_name(other.element_type()))),
+        None => Err(format!("{what} must be an array, instead got type missing")),
+    }
+}
+
+/// The positions without the repeats of the one before (`eraseDuplicatePoints`).
+fn distinct(points: &[Point]) -> Vec<Point> {
+    let mut kept: Vec<Point> = Vec::with_capacity(points.len());
+    for point in points {
+        if kept.last() != Some(point) {
+            kept.push(*point);
+        }
+    }
+    kept
+}
+
+fn line(array: Arr<'_>) -> Result<Vec<Point>, String> {
+    let points = positions(array)?;
+    let count = distinct(&points).len();
+    if count < 2 {
+        return Err(format!(
+            "GeoJSON LineString must have at least 2 vertices, instead got {count} vertices: {}",
+            display::value(Value::Array(array), Length::Short)
+        ));
+    }
+    Ok(points)
+}
+
+fn polygon(array: Arr<'_>) -> Result<Vec<Vec<Point>>, String> {
+    if array.is_empty() {
+        return Err("Polygon has no loops.".to_owned());
+    }
+    let mut rings = Vec::with_capacity(array.len());
+    for ring in array.iter() {
+        let Value::Array(ring) = ring else {
+            return Err(format!(
+                "Polygon coordinates must be an array, instead got type {}",
+                type_name(ring.element_type())
+            ));
+        };
+        let points = positions(ring)?;
+        let shown = || display::value(Value::Array(ring), Length::Short);
+        if points.is_empty() {
+            return Err(format!("Loop has no vertices: {}", shown()));
+        }
+        if points.first() != points.last() {
+            return Err(format!("Loop is not closed, first vertex does not equal last vertex: {}", shown()));
+        }
+        let unique = distinct(&points).len() - 1;
+        if unique < 3 {
+            return Err(format!(
+                "Loop must have at least 3 different vertices, {unique} unique vertices were provided: {}",
+                shown()
+            ));
+        }
+        rings.push(points);
+    }
+    Ok(rings)
+}
+
+fn non_empty<T>(items: Vec<T>, kind: &str) -> Result<Vec<T>, String> {
+    if items.is_empty() {
+        return Err(format!("{kind} coordinates must have at least 1 element"));
+    }
+    Ok(items)
+}
+
+/// A GeoJSON object of a type MongoDB knows.
+fn geojson(kind: &str, document: Doc<'_>) -> Result<Geometry, String> {
+    if kind == "GeometryCollection" {
+        let geometries = array(document.get("geometries"), "GeometryCollection geometries")?;
+        let mut parsed = Vec::with_capacity(geometries.len());
+        for geometry in geometries.iter() {
+            match geometry {
+                Value::Document(inner) => match inner.get("type") {
+                    Some(Value::String(kind)) if TYPES.contains(&kind) && kind != "GeometryCollection" => {
+                        parsed.push(geojson(kind, inner)?);
+                    }
+                    _ => {
+                        return Err(format!("unknown GeoJSON type: {}", display::document(inner, Length::Short)));
+                    }
+                },
+                other => {
+                    return Err(format!(
+                        "Element {} of \"geometries\" is not an object, instead got type {}",
+                        parsed.len(),
+                        type_name(other.element_type())
+                    ));
+                }
+            }
+        }
+        return Ok(Geometry::Collection(parsed));
+    }
+    let coordinates = document.get("coordinates");
+    Ok(match kind {
+        "Point" => Geometry::Point(position(coordinates)?),
+        "MultiPoint" => {
+            Geometry::MultiPoint(non_empty(positions(array(coordinates, "MultiPoint coordinates")?)?, "MultiPoint")?)
+        }
+        "LineString" => Geometry::LineString(line(array(coordinates, "LineString coordinates")?)?),
+        "MultiLineString" => {
+            let lines = array(coordinates, "MultiLineString coordinates")?;
+            let mut parsed = Vec::with_capacity(lines.len());
+            for item in lines.iter() {
+                parsed.push(line(array(Some(item), "LineString coordinates")?)?);
+            }
+            Geometry::MultiLineString(non_empty(parsed, "MultiLineString")?)
+        }
+        "Polygon" => Geometry::Polygon(polygon(array(coordinates, "Polygon coordinates")?)?),
+        _ => {
+            let polygons = array(coordinates, "MultiPolygon coordinates")?;
+            let mut parsed = Vec::with_capacity(polygons.len());
+            for item in polygons.iter() {
+                parsed.push(polygon(array(Some(item), "Polygon coordinates")?)?);
+            }
+            Geometry::MultiPolygon(non_empty(parsed, "MultiPolygon")?)
+        }
+    })
+}
+
+/// The values at `path` that a geospatial index holds: through the documents of arrays on the
+/// way, and a value at the path as it is (an array there is a legacy coordinate pair). Missing
+/// values, nulls and empty documents or arrays hold no geometry.
+pub fn values_at<'a>(document: Doc<'a>, path: &str, out: &mut Vec<Value<'a>>) {
+    let parts: Vec<&str> = path.split('.').collect();
+    walk(Value::Document(document), &parts, out);
+}
+
+fn walk<'a>(value: Value<'a>, parts: &[&str], out: &mut Vec<Value<'a>>) {
+    let Some((first, rest)) = parts.split_first() else {
+        match value {
+            Value::Null | Value::Undefined => {}
+            Value::Document(document) if document.is_empty() => {}
+            Value::Array(array) if array.is_empty() => {}
+            value => out.push(value),
+        }
+        return;
+    };
+    match value {
+        Value::Document(document) => {
+            if let Some(next) = document.get(first) {
+                walk(next, rest, out);
+            }
+        }
+        Value::Array(array) => {
+            for element in array.iter() {
+                if let Value::Document(_) = element {
+                    walk(element, parts, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::{Bson, doc};
+
+    use super::*;
+
+    fn parse(value: Bson) -> Result<Geometry, String> {
+        stored("loc", Value::from(&value))
+    }
+
+    #[test]
+    fn points_are_checked_as_mongodb_checks_them() {
+        let point = |lng: f64, lat: f64| Geometry::Point(Point { lng, lat });
+        assert_eq!(parse(Bson::Document(doc! {"type": "Point", "coordinates": [1, 2]})), Ok(point(1.0, 2.0)));
+        assert_eq!(parse(Bson::Document(doc! {"type": "Point", "coordinates": [1, 2, 3]})), Ok(point(1.0, 2.0)));
+        assert_eq!(parse(bson::bson!([1.5, -2])), Ok(point(1.5, -2.0)));
+        assert_eq!(parse(Bson::Document(doc! {"x": 1, "y": 2})), Ok(point(1.0, 2.0)));
+        assert_eq!(
+            parse(Bson::Document(doc! {"type": "Point", "coordinates": [200, 0]})),
+            Err("Longitude/latitude is out of bounds, lng: 200 lat: 0".to_owned())
+        );
+        assert_eq!(
+            parse(Bson::Document(doc! {"type": "Point", "coordinates": ["a", 2]})),
+            Err("Point must only contain numeric elements, instead got type string".to_owned())
+        );
+        assert_eq!(
+            parse(Bson::Document(doc! {"type": "Point"})),
+            Err("Point must be an array or object, instead got type missing".to_owned())
+        );
+        assert_eq!(
+            parse(bson::bson!([200, 0])),
+            Err("can't project geometry into spherical CRS: [ 200, 0 ]".to_owned())
+        );
+        assert_eq!(
+            parse(Bson::Document(doc! {"type": "point", "coordinates": [1, 2]})),
+            Err(r#"unknown GeoJSON type: { type: "point", coordinates: [ 1, 2 ] }"#.to_owned())
+        );
+        assert_eq!(parse(Bson::Int32(5)), Err("geo element must be an array or object: loc: 5".to_owned()));
+    }
+
+    #[test]
+    fn lines_and_polygons_need_their_positions() {
+        assert_eq!(
+            parse(Bson::Document(doc! {"type": "LineString", "coordinates": [[1, 2], [1, 2]]})),
+            Err("GeoJSON LineString must have at least 2 vertices, instead got 1 vertices: [ [ 1, 2 ], [ 1, 2 ] ]"
+                .to_owned())
+        );
+        assert_eq!(
+            parse(Bson::Document(doc! {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1]]]})),
+            Err("Loop is not closed, first vertex does not equal last vertex: [ [ 0, 0 ], [ 1, 0 ], [ 1, 1 ], [ 0, 1 ] ]"
+                .to_owned())
+        );
+        assert_eq!(
+            parse(Bson::Document(doc! {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 0], [0, 0]]]})),
+            Err(
+                "Loop must have at least 3 different vertices, 2 unique vertices were provided: [ [ 0, 0 ], [ 1, 0 ], \
+                 [ 1, 0 ], [ 0, 0 ] ]"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            parse(Bson::Document(doc! {"type": "MultiPolygon", "coordinates": []})),
+            Err("MultiPolygon coordinates must have at least 1 element".to_owned())
+        );
+        assert!(
+            parse(Bson::Document(doc! {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]})).is_ok()
+        );
+    }
+}

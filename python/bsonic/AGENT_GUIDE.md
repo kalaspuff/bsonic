@@ -404,8 +404,17 @@ class Member(bsonic.Model, collection="members"):
   `report.warnings`) about indexes that start with the id or that another index starts with;
   remove them, or `Index(..., allow="redundant")` / `allow="id_prefix"` keeps one.
 - Index rules (64 per collection, one hashed key, TTL on one field, allowed partial filter
-  operators) are checked when the class is created. Text, geospatial and wildcard indexes are
-  created with `Collection.create_indexes()`.
+  operators) are checked when the class is created. Text keys `bsonic.text("title")` (on `str` or
+  `list[str]` fields, one text index per collection, `weights={"title": 10}`, `default_language=`,
+  `language_override=`; a model field stored at the override, `language` by default, must be a
+  `Literal` of MongoDB's languages, with `store_none=False` if optional) and 2dsphere keys `bsonic.geosphere("place")` (on `bsonic.geo`
+  fields) are declared the same way; `2d` and wildcard indexes are created with
+  `Collection.create_indexes()`.
+- GeoJSON values: `from bsonic import geo`, fields of `geo.Point`, `geo.Polygon`, `geo.Geometry`
+  (any), ...; `geo.Point(longitude=10.75, latitude=59.91)` (keywords: a swapped pair still validates), `geo.Polygon(exterior, *holes)` with closed rings,
+  checked when made (ranges, finite numbers, ring lengths), stored as GeoJSON objects; fields also
+  take the GeoJSON mapping. Store several in one field as `geo.MultiPoint`/`geo.MultiPolygon`, not
+  a list.
 - `shard_key = bsonic.ShardKey("customer_id", "id")` makes its fields immutable and filters writes
   on them; calls by id take its values as keywords (`orders.get(order_id, customer_id=c)`).
   `client.shard_collection(Order)` shards on test clusters.
@@ -1133,7 +1142,7 @@ async def client():
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
   one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text`,
-  geospatial and bitwise operators, text, geospatial and wildcard indexes, positional (`$`)
+  geospatial and bitwise operators, `2d` and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not
   implement yet. Its clock is the real one (`created_at` and `updated_at` are real timestamps, so two
   writes in one millisecond can share one: a test that needs `updated_at` to move waits a few

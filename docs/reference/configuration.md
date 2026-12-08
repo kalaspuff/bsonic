@@ -169,7 +169,7 @@ takes the same options), or declared on a model as a class attribute
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `keys` | required | Positional: field names (ascending), `bsonic.desc("f")`, `bsonic.hashed("f")`, `(field, kind)` pairs, or one mapping or list of pairs. Kinds: `1`, `-1`, `"hashed"`, and on collections `"text"`, `"2dsphere"`, `"2d"`. On a model, field names or dotted paths, which bsonic translates to stored names |
+| `keys` | required | Positional: field names (ascending), `bsonic.desc("f")`, `bsonic.hashed("f")`, `bsonic.text("f")`, `bsonic.geosphere("f")`, `(field, kind)` pairs, or one mapping or list of pairs. Kinds: `1`, `-1`, `"hashed"`, `"text"`, `"2dsphere"`, and on collections `"2d"`. On a model, field names or dotted paths, which bsonic translates to stored names; text keys are on `str` fields (or lists of them) and side by side, `2dsphere` keys on [`bsonic.geo`](../guides/modeling.md#geojson-values) fields, one text index per collection |
 | `name` | `None` | The index's name (default: MongoDB's, made of its keys, `email_1`; on a model, an index with a partial filter or a collation adds 8 hex digits of their hash) |
 | `unique` | `None` | Refuse a second document with the same key (`DuplicateKeyError`; for a model, `UniqueConstraintError`) |
 | `sparse` | `None` | Leave out documents that lack the indexed fields (not on models: a partial filter does more) |
@@ -178,6 +178,9 @@ takes the same options), or declared on a model as a class attribute
 | `hidden` | `None` | Hide the index from the query planner (it is still maintained) |
 | `collation` | `None` | The index's collation (language-aware string comparison) |
 | `allow` | `()` | Models only: the index lint warnings to silence for this index, `"id_prefix"` and `"redundant"`, one or several ([the lint](../guides/modeling.md#the-index-lint)) |
+| `weights` | `None` | Text indexes: the weight of each text field, a whole number from 1 to 99,999 (`{"title": 10}`; 1 for the others): a search's score adds up each field's matches times its weight |
+| `default_language` | `None` (`"english"`) | Text indexes: the language that stems words and drops stop words (`"none"`, `"english"`, `"french"`, ..., or their two-letter codes) |
+| `language_override` | `None` (`"language"`) | Text indexes: the top-level field of a document that names its own language. MongoDB refuses to store a document whose value there is no language it knows (`"en-US"`); on a model, a field stored there must be a `Literal` of MongoDB's languages |
 
 ## `ShardKey(...)`
 

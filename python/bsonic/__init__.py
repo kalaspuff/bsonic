@@ -47,6 +47,7 @@ from bsonic import database as database
 from bsonic import errors as errors
 from bsonic import events as events
 from bsonic import expressions as expressions
+from bsonic import geo as geo
 from bsonic import gridfs as gridfs
 from bsonic import hooks as hooks
 from bsonic import indexes as indexes
@@ -192,8 +193,10 @@ from bsonic.indexes import (
     ShardKey,
     declared_models,
     desc,
+    geosphere,
     hashed,
     import_models,
+    text,
 )
 from bsonic.middleware import CallNext, Middleware, Request, Response
 from bsonic.models import (
@@ -418,6 +421,7 @@ __all__ = [
     "fetch_refs",
     "field",
     "first",
+    "geosphere",
     "hashed",
     "id_field",
     "import_models",
@@ -433,6 +437,7 @@ __all__ = [
     "schema_of",
     "set_default_client",
     "stored",
+    "text",
     "ttl",
     "undeclared",
     "updated_at",

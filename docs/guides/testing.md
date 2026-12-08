@@ -370,7 +370,12 @@ answers with a guess.
 - Pipeline-style updates (an update given as a list of stages), the `$bit` update operator,
   positional (`$`) updates and projections, and sorts by `$meta`.
 - The query operators `$where`, `$text`, `$jsonSchema`, `$sampleRate`, the geospatial and the
-  bitwise ones; text, geospatial and wildcard indexes.
+  bitwise ones; `2d` and wildcard indexes, and hints of text and 2dsphere indexes. Text and
+  2dsphere indexes are created, listed as a server lists them, and refuse the documents a server
+  would: a language override that is no language MongoDB knows, and a value at a 2dsphere key that
+  is no GeoJSON geometry or legacy pair, or out of bounds. A server also refuses polygons whose
+  edges cross, which the in-memory MongoDB stores. Unique, TTL and collated text and 2dsphere
+  indexes are refused.
 - Stages other than those [above](#what-it-covers): among them `$facet`, `$bucket`,
   `$bucketAuto`, `$sortByCount`, `$sample`, `$out`, `$merge`, `$unionWith`, `$graphLookup`,
   `$geoNear`, `$setWindowFields`, `$densify`, `$fill`, `$redact`, `$search` and
