@@ -6,12 +6,12 @@ import re
 import sys
 import types
 from datetime import datetime, timedelta
-from typing import Any, ClassVar, override
+from typing import Any, ClassVar, Literal, override
 
 import pytest
 
 import bsonic
-from bsonic import Attr, F, ObjectId, field
+from bsonic import Attr, F, ObjectId, field, geo
 from bsonic._schema import schema_of
 from bsonic.indexes import DeclaredIndex, model_indexes
 
@@ -99,6 +99,27 @@ def test_index_keys_are_names_pairs_a_mapping_or_a_list_of_pairs() -> None:
         (lambda: bsonic.Index("a", collation="en"), TypeError, "collation must be a mapping"),  # type: ignore[arg-type]
         (lambda: bsonic.desc(3), TypeError, "desc() takes a field name"),  # type: ignore[arg-type]
         (lambda: bsonic.hashed(""), TypeError, "hashed() takes a field name"),
+        (lambda: bsonic.text(""), TypeError, "text() takes a field name"),
+        (lambda: bsonic.geosphere(3), TypeError, "geosphere() takes a field name"),  # type: ignore[arg-type]
+        (lambda: bsonic.Index("a", weights={"a": 2}), ValueError, "weights= is an option of text indexes"),
+        (lambda: bsonic.Index("a", default_language="french"), ValueError, "default_language= is an option of text"),
+        (
+            lambda: bsonic.Index(bsonic.text("a"), weights={"a": 100_000}),
+            ValueError,
+            "the weight of 'a' must be from 1 to 99999, got 100000",
+        ),
+        (lambda: bsonic.Index(bsonic.text("a"), weights={"a": 1.5}), TypeError, "the weight of 'a' must be an int"),  # type: ignore[dict-item]
+        (lambda: bsonic.Index(bsonic.text("a"), weights=["a"]), TypeError, "weights must be a mapping"),  # type: ignore[arg-type]
+        (
+            lambda: bsonic.Index(bsonic.text("a"), default_language="klingon"),
+            ValueError,
+            "default_language must be a language of MongoDB's text search",
+        ),
+        (
+            lambda: bsonic.Index(bsonic.text("a"), language_override="meta.lang"),
+            ValueError,
+            "language_override must be the name of a top-level field",
+        ),
         (lambda: bsonic.ShardKey("a", bsonic.desc("b")), ValueError, "shard key 'b' must be ranged (1) or hashed"),  # type: ignore[arg-type]
         (
             lambda: bsonic.ShardKey(bsonic.hashed("a"), bsonic.hashed("b")),
@@ -349,7 +370,30 @@ def test_the_shard_key_gets_an_index_unless_another_starts_with_it() -> None:
     [
         ({"by": bsonic.Index("nmae")}, "M.by: M has no field 'nmae'; did you mean 'name'?"),
         ({"by": bsonic.Index("name.first")}, "M.by: "),
-        ({"by": bsonic.Index(("name", "text"))}, "model indexes take ascending, descending and hashed keys"),
+        ({"by": bsonic.Index(("name", "2d"))}, "model indexes take no 2d keys"),
+        (
+            {"by": bsonic.Index(bsonic.text("name"), bsonic.hashed("other"))},
+            "an index has one kind of hashed, text keys",
+        ),
+        ({"by": bsonic.Index(bsonic.text("name"), unique=True)}, "a text index cannot be unique"),
+        ({"by": bsonic.Index(bsonic.geosphere("name"), expire_after=5)}, "a 2dsphere index cannot be a TTL index"),
+        ({"by": bsonic.Index(bsonic.text("name"), collation={"locale": "en"})}, "text indexes take no collation"),
+        (
+            {"by": bsonic.Index(bsonic.text("name"), "id", bsonic.text("other"))},
+            "the text keys of an index are side by side",
+        ),
+        (
+            {"by": bsonic.Index(bsonic.text("name"), weights={"other": 2})},
+            "weights= names 'other', which is no text key of the index",
+        ),
+        (
+            {"a": bsonic.Index(bsonic.text("name")), "b": bsonic.Index(bsonic.text("other"))},
+            "M.b: a collection has one text index, and M.a declares one already",
+        ),
+        (
+            {"by": bsonic.Index(bsonic.geosphere("name"))},
+            "bsonic.geosphere('name') indexes GeoJSON values, and M.name is str",
+        ),
         ({"by": bsonic.Index(bsonic.hashed("name"), bsonic.hashed("other"))}, "an index has at most one hashed key"),
         ({"by": bsonic.Index(bsonic.hashed("name"), unique=True)}, "hashed indexes cannot be unique"),
         ({"by": bsonic.Index("name", sparse=True)}, "model indexes have no sparse="),
@@ -930,6 +974,196 @@ async def test_models_without_lint_give_no_warnings() -> None:
             warnings.simplefilter("error")
             report = await client.ensure_indexes(Clean)
         assert report.warnings == ()
+
+
+# ---- text and 2dsphere indexes ---------------------------------------------------------------------
+
+
+class Stop(bsonic.Document):
+    name: Attr[str]
+    location: Attr[geo.Point]
+
+
+class Article(bsonic.Model, collection="articles"):
+    title: Attr[str]
+    body: Attr[str]
+    tags: Attr[list[str]] = field(default_factory=list, stored_name="t")
+    lang: Attr[Literal["english", "french"]] = field(default="english", stored_name="language")
+    place: Attr[geo.Point | None] = field(default=None, stored_name="at")
+    area: Attr[geo.Geometry | None] = field(default=None)
+    stops: Attr[list[Stop]] = field(default_factory=list)
+
+    search = bsonic.Index(bsonic.text("title"), bsonic.text("tags"), weights={"title": 10}, default_language="french")
+    by_place = bsonic.Index(bsonic.geosphere("place"))
+    by_area_title = bsonic.Index(bsonic.geosphere("area"), "title")
+    by_stop = bsonic.Index(bsonic.geosphere("stops.location"))
+
+
+def test_text_and_2dsphere_indexes_take_stored_names_and_mongodb_names() -> None:
+    indexes = declared(Article)
+    search = indexes["Article.search"]
+    assert search.name == "title_text_t_text"
+    assert search.keys == (("title", "text"), ("t", "text"))
+    assert search.weights == {"title": 10, "t": 1}
+    assert search.default_language == "french"
+    assert search.language_override is None
+    assert search.to_core()["weights"] == {"title": 10}  # weights of 1 are MongoDB's default
+    assert indexes["Article.by_place"].name == "at_2dsphere"
+    assert indexes["Article.by_area_title"].keys == (("area", "2dsphere"), ("title", 1))
+    assert indexes["Article.by_stop"].keys == (("stops.location", "2dsphere"),)
+
+
+def test_a_text_index_compares_as_listindexes_shows_it() -> None:
+    from bsonic.indexes import differences
+
+    search = declared(Article)["Article.search"]
+    existing = {
+        "key": {"_fts": "text", "_ftsx": 1},
+        "name": "title_text_t_text",
+        "weights": {"t": 1, "title": 10},
+        "default_language": "french",
+        "language_override": "language",
+        "textIndexVersion": 3,
+    }
+    assert differences(search, existing) == []
+    assert differences(search, {**existing, "weights": {"t": 1, "title": 5}}) == ["weights"]
+    assert differences(search, {**existing, "default_language": "english"}) == ["default_language"]
+    assert differences(search, {**existing, "language_override": "idiom"}) == ["language_override"]
+    assert differences(search, {**existing, "key": {"t": 1, "_fts": "text", "_ftsx": 1}}) == ["key"]
+    place = declared(Article)["Article.by_place"]
+    assert differences(place, {"key": {"at": "2dsphere"}, "name": "at_2dsphere", "2dsphereIndexVersion": 3}) == []
+
+
+def test_text_keys_are_on_text_fields() -> None:
+    with pytest.raises(TypeError, match=re.escape("bsonic.text('count') indexes words, and M.count is int")):
+
+        class M(bsonic.Model, collection="text_int"):
+            count: Attr[int]
+            by = bsonic.Index(bsonic.text("count"))
+
+
+def test_2dsphere_keys_are_on_geo_fields_and_not_on_lists_of_them() -> None:
+    class Ok(bsonic.Model, collection="geo_ok"):
+        anything: Attr[Any]
+        point: Attr[geo.Point] = field(codec=geo.GeometryCodec(geo.Point))
+        by_anything = bsonic.Index(bsonic.geosphere("anything"))
+        by_point = bsonic.Index(bsonic.geosphere("point"))
+
+    assert len(model_indexes(Ok)) == 2
+    with pytest.raises(TypeError, match=re.escape("M.points is list[Point], and MongoDB reads an array at a 2dsphere")):
+
+        class M(bsonic.Model, collection="geo_list"):
+            points: Attr[list[geo.Point]]
+            by = bsonic.Index(bsonic.geosphere("points"))
+
+
+def test_a_field_where_mongodb_reads_the_language_holds_only_its_languages() -> None:
+    message = "N.language is stored as 'language', the text index's language_override (by default 'language')"
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class N(bsonic.Model, collection="text_language"):
+            title: Attr[str]
+            language: Attr[str] = field(default="en-US")
+            search = bsonic.Index(bsonic.text("title"))
+
+    class Renamed(bsonic.Model, collection="text_language_renamed"):
+        title: Attr[str]
+        language: Attr[str] = field(default="en-US")
+        idiom: Attr[Literal["en", "fr"] | None] = field(default=None, store_none=False)
+        search = bsonic.Index(bsonic.text("title"), language_override="idiom")
+
+    assert declared(Renamed)["Renamed.search"].language_override == "idiom"
+
+    # MongoDB refuses a null there too (17261): an optional field leaves None out of the document.
+    with pytest.raises(TypeError, match=re.escape("refuses to store a document whose value there is null")):
+
+        class Nullable(bsonic.Model, collection="text_language_null"):
+            title: Attr[str]
+            language: Attr[Literal["english", "french"] | None] = field(default=None)
+            search = bsonic.Index(bsonic.text("title"))
+
+
+def test_the_language_field_of_a_subclass_sharing_the_collection_is_checked() -> None:
+    class Post(bsonic.Model, collection="text_language_polymorphic"):
+        title: Attr[str]
+        search = bsonic.Index(bsonic.text("title"))
+
+    message = "Translated.language is stored as 'language', the text index's language_override"
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class Translated(Post, entity="translated"):
+            language: Attr[str] = field(default="en-US")
+
+    class Fine(Post, entity="fine"):
+        language: Attr[Literal["english", "french"]] = field(default="english")
+
+    assert declared(Fine)["Post.search"].language_override is None
+
+
+def test_the_language_field_of_documents_on_a_text_key_path_is_checked() -> None:
+    class Comment(bsonic.Document):
+        body: Attr[str]
+        language: Attr[str] = field(default="en-US")
+
+    class Thread(bsonic.Model, collection="text_language_embedded"):
+        title: Attr[str]
+        comments: Attr[list[Comment]] = field(default_factory=list)
+
+    message = "Comment.language is stored as 'language' in the documents at 'comments', on the path of the text key"
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class Indexed(Thread, entity="indexed"):
+            search = bsonic.Index(bsonic.text("comments.body"))
+
+    class Remark(bsonic.Document):
+        body: Attr[str]
+        language: Attr[Literal["english", "none"] | None] = field(default=None)  # stored as null
+
+    message = "Remark.language is stored as 'language' in the documents at 'remarks'"
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class Remarked(bsonic.Model, collection="text_language_embedded_null"):
+            remarks: Attr[list[Remark]] = field(default_factory=list)
+            search = bsonic.Index(bsonic.text("remarks.body"))
+
+    class Note(bsonic.Document):
+        body: Attr[str]
+        language: Attr[str] = field(default="en-US")
+
+    class Noted(bsonic.Model, collection="text_language_embedded_other"):
+        notes: Attr[list[Note]] = field(default_factory=list)
+        title: Attr[str] = field(default="")
+        search = bsonic.Index(bsonic.text("title"))  # notes is on no text key's path: not read
+
+    assert declared(Noted)["Noted.search"].language_override is None
+
+
+def test_text_and_2dsphere_indexes_are_never_redundant() -> None:
+    from bsonic.indexes import lint_indexes
+
+    class Lint(bsonic.Model, collection="text_lint"):
+        title: Attr[str]
+        place: Attr[geo.Point]
+        search = bsonic.Index(bsonic.text("title"))
+        by_title = bsonic.Index("title")
+        by_place = bsonic.Index(bsonic.geosphere("place"))
+        by_place_title = bsonic.Index(bsonic.geosphere("place"), "title")
+
+    assert lint_indexes("db.text_lint", model_indexes(Lint)) == []
+
+
+async def test_ensure_indexes_creates_text_and_2dsphere_indexes_once() -> None:
+    async with bsonic.testing.memory_client() as client:
+        report = await client.ensure_indexes(Article)
+        assert {entry.name for entry in report.created} == {
+            "title_text_t_text",
+            "at_2dsphere",
+            "area_2dsphere_title_1",
+            "stops.location_2dsphere",
+        }
+        again = await client.ensure_indexes(Article)
+        assert again.created == ()
+        assert len(again.unchanged) == 4
 
 
 async def test_unrelated_models_on_one_collection_have_all_their_indexes_ensured() -> None:

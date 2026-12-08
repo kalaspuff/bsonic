@@ -404,8 +404,17 @@ class Member(bsonic.Model, collection="members"):
   `report.warnings`) about indexes that start with the id or that another index starts with;
   remove them, or `Index(..., allow="redundant")` / `allow="id_prefix"` keeps one.
 - Index rules (64 per collection, one hashed key, TTL on one field, allowed partial filter
-  operators) are checked when the class is created. Text, geospatial and wildcard indexes are
-  created with `Collection.create_indexes()`.
+  operators) are checked when the class is created. Text keys `bsonic.text("title")` (on `str` or
+  `list[str]` fields, one text index per collection, `weights={"title": 10}`, `default_language=`,
+  `language_override=`; a model field stored at the override, `language` by default, must be a
+  `Literal` of MongoDB's languages, with `store_none=False` if optional) and 2dsphere keys `bsonic.geosphere("place")` (on `bsonic.geo`
+  fields) are declared the same way; `2d` and wildcard indexes are created with
+  `Collection.create_indexes()`.
+- GeoJSON values: `from bsonic import geo`, fields of `geo.Point`, `geo.Polygon`, `geo.Geometry`
+  (any), ...; `geo.Point(longitude=10.75, latitude=59.91)` (keywords: a swapped pair still validates), `geo.Polygon(exterior, *holes)` with closed rings,
+  checked when made (ranges, finite numbers, ring lengths), stored as GeoJSON objects; fields also
+  take the GeoJSON mapping. Store several in one field as `geo.MultiPoint`/`geo.MultiPolygon`, not
+  a list.
 - `shard_key = bsonic.ShardKey("customer_id", "id")` makes its fields immutable and filters writes
   on them; calls by id take its values as keywords (`orders.get(order_id, customer_id=c)`).
   `client.shard_collection(Order)` shards on test clusters.
@@ -470,6 +479,8 @@ actions; values are checked by the field when they are built.
 | `User.lines.elem_match(Line.sku == "x", Line.qty >= 2)` | `$elemMatch` |
 | `User.email.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)`; case-sensitive, each takes `ignore_case=True` | escaped `$regex`: safe for user input |
 | `User.email.regex("^ada", ignore_case=True)` | `$regex` of a `LiteralString` pattern |
+| `bsonic.text_search("flat white -decaf")`, `.sort(bsonic.text_score())` | `$text` (needs a text index; the search is a value, safe for user input); best first |
+| `Cafe.location.near(point, max_distance=500)`, `.within(polygon)`, `.within_distance(point, 500)`, `.intersects(geometry)` | `$near` (nearest first, meters, 2dsphere index), `$geoWithin`, `$centerSphere`, `$geoIntersects` |
 | `a & b`, `a \| b`, `~a`; `bsonic.and_()`, `or_()`, `not_()` | `$and`, `$or`, `$not`/`$nor` |
 | `bsonic.F("legacy.code")` | an undeclared key (a `LiteralString`) |
 | `bsonic.path(User, name, allow=(User.email, User.age))` | a path chosen by an API client, through an allowlist |
@@ -478,6 +489,15 @@ actions; values are checked by the field when they are built.
 
 A condition is not a `bool`: `and`, `or`, `not` and `if condition` raise `TypeError`.
 `condition.to_filter()` shows the filter (and passes it to a `Collection`).
+
+Text search and places follow MongoDB's rules, checked when built: one `text_search()` per query,
+never under `~` (use `-word` in the search), with `hint()` or beside `near()`;
+`sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
+`match(bsonic.text_search(...))` comes first and `project(Hit, score=bsonic.text_score())` reads the
+score. One `near()` per query, never under `|`/`~`, in `count()`, `join()`, an aggregation or pages
+without a `sort()`: on a field of points use `within_distance(center, meters)` there (the same
+documents); on lines and polygons it finds only shapes entirely inside the circle, so use a
+`$geoNear` stage (`aggregate().stage(bsonic.raw_pipeline([{"$geoNear": ...}]))`).
 
 Update actions: `set(v)`, `remove()`, `increment(n)`, `decrement(n)`, `add(n)` (numbers),
 `mul(n)`, `min(v)`, `max(v)`, `append([...])`, `prepend([...])`, `push(*v, slice=, sort=)`,
@@ -1132,8 +1152,9 @@ async def client():
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
-  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text`,
-  geospatial and bitwise operators, text, geospatial and wildcard indexes, positional (`$`)
+  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
+  `$near` (`near()`), geospatial operators on stored lines and polygons, bitwise operators, `2d`
+  and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not
   implement yet. Its clock is the real one (`created_at` and `updated_at` are real timestamps, so two
   writes in one millisecond can share one: a test that needs `updated_at` to move waits a few

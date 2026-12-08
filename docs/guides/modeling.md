@@ -195,6 +195,7 @@ A field's annotation decides how its values are stored:
 | `bsonic.Ref[M]`, a reference to a document of the model `M` | `M`'s id, as `M`'s id is stored | an `M` instance, or its id ([References](#references-between-models)) |
 | `X \| None` | `X`, or null | |
 | `X \| Y` | `X` or `Y` | |
+| `bsonic.geo.Point`, `bsonic.geo.Polygon`, ... | GeoJSON object ([GeoJSON values](#geojson-values)) | its GeoJSON object, as a mapping |
 | `Any`, `bsonic.JsonValue` | any BSON value, as the client decodes it | |
 
 Datetimes must be aware (`datetime.now(UTC)`), and like timedeltas they keep milliseconds, as
@@ -212,6 +213,48 @@ A stored document is checked as it is read: a value of another type makes the re
 `DocumentDecodeError`, which names the field and the stored BSON type. A read takes what other
 writers store for the same value: a whole double in an `int` field, an integer in a `float` or
 `Decimal` field (when it is exact).
+
+### GeoJSON values
+
+`bsonic.geo` holds GeoJSON geometries, stored as GeoJSON objects (`{"type": "Point",
+"coordinates": [10.75, 59.91]}`), which MongoDB's geospatial queries and 2dsphere indexes read:
+`Point`, `MultiPoint`, `LineString`, `MultiLineString`, `Polygon` and `MultiPolygon`, and
+`Geometry`, any of them.
+
+<!-- check-setup
+from bsonic import Attr, field, geo
+-->
+<!-- check: alone, raises ValueError -->
+```python
+class Shop(bsonic.Model, collection="shops"):
+    name: Attr[str]
+    location: Attr[geo.Point]
+    area: Attr[geo.Geometry | None] = field(default=None)
+
+
+square = geo.Polygon([(10.7, 59.9), (10.8, 59.9), (10.8, 60.0), (10.7, 60.0), (10.7, 59.9)])
+oslo = geo.Point(longitude=10.75, latitude=59.91)  # keywords: a swapped pair would still validate
+shop = await Shop.create(client, name="corner", location=oslo, area=square)
+assert shop.location.longitude == 10.75
+assert geo.Geometry.from_geojson({"type": "Point", "coordinates": [10.75, 59.91]}) == shop.location
+geo.Polygon([(0, 0), (1, 0), (1, 1)])  # ValueError: the exterior ring needs at least 4 positions, got 3
+```
+
+A geometry is an immutable value, checked as it is made: positions are a longitude from -180 to 180
+and a latitude from -90 to 90, in that order (GeoJSON's, and MongoDB's), as finite numbers, which
+are stored as doubles; a line has two different positions or more, and a polygon's rings four or
+more, three of them different and the last the same as the first (its holes follow its exterior
+ring: `geo.Polygon(exterior, *holes)`).
+Fields take a geometry or its GeoJSON object as a mapping, and a field of `geo.Point` refuses other
+geometries; a read checks the stored value the same way. Positions have two coordinates: an
+altitude is refused, since MongoDB's queries ignore it. A `bbox` member, which other tools write
+and MongoDB ignores, is read and left out: a write of the value stores none. MongoDB also checks a polygon's edges on
+a sphere as it stores one in a 2dsphere index, and refuses edges that cross each other: bsonic does
+not, and such a write raises the server's error.
+
+The classes declare their codec themselves ([Codecs of types](#codecs-of-types)), so they work in
+pydantic models and in documents without a model too (`collection.insert_one({"where":
+geo.Point(1, 2)})`), and pydantic's JSON schemas and JSON output take their GeoJSON form.
 
 ### Validation
 
@@ -980,8 +1023,9 @@ report = await client.ensure_indexes(Member)  # a deployment step: creates what 
   than the paths, which do not exist yet while the class body runs. Indexes are declared on models:
   a field of an embedded document class takes no `unique=`, `index=` or `bsonic.ttl()`, and the
   models that embed it declare `bsonic.Index("address.city", ...)`; an abstract class's fields may,
-  for the models that inherit them. Text and geospatial indexes are created with
-  `Collection.create_indexes()`.
+  for the models that inherit them. Text and 2dsphere keys take `bsonic.text()` and
+  `bsonic.geosphere()` ([Text and geospatial indexes](#text-and-geospatial-indexes)); `2d` and
+  wildcard indexes are created with `Collection.create_indexes()`.
 - **Names** are MongoDB's own (`org_id_1_number_1`), so that indexes created by hand or by other
   tools are recognized. An index with a partial filter or a collation adds 8 hex digits of a hash
   of them (`number_1_3f9a0c2e`), since indexes on the same keys with other options need other
@@ -1067,6 +1111,58 @@ garbage collector has freed it, which may be well after the function returned. E
 defined in a function by naming it: `client.ensure_indexes(Local)`. The [pytest
 plugin](testing.md#the-pytest-plugin) ensures the indexes of the models it is configured for before
 each test.
+
+### Text and geospatial indexes
+
+`bsonic.text()` names the text keys of an index, which MongoDB's `$text` searches, and
+`bsonic.geosphere()` its 2dsphere key, which geospatial queries use on [GeoJSON
+values](#geojson-values):
+
+<!-- check-setup
+from typing import Literal
+
+from bsonic import Attr, field, geo
+-->
+<!-- check: alone -->
+```python
+class Post(bsonic.Model, collection="posts"):
+    title: Attr[str]
+    body: Attr[str]
+    tags: Attr[list[str]] = field(default_factory=list)
+    language: Attr[Literal["english", "french", "none"]] = field(default="english")
+    place: Attr[geo.Point | None] = field(default=None)
+
+    search = bsonic.Index(bsonic.text("title"), bsonic.text("body"), bsonic.text("tags"), weights={"title": 10})
+    nearby = bsonic.Index(bsonic.geosphere("place"))
+
+
+report = await client.ensure_indexes(Post)
+assert [entry.name for entry in report.created] == ["title_text_body_text_tags_text", "place_2dsphere"]
+```
+
+- **Text keys** are on `str` fields, or lists of them, and side by side in an index (other keys may
+  come before or after them). A collection has one text index, so the models that share one declare
+  it once. `weights=` multiplies the score of a field's matches (a whole number from 1 to 99,999; 1
+  for the others), and `default_language=` is the language that stems words and drops stop words
+  (`"english"` by default, `"none"` for neither).
+- **The language override.** A document names its own language in its `language` field
+  (`language_override=` names another): MongoDB refuses to store a document whose value there is no
+  language it knows (`"en-US"`, a number or null), so a model field stored there must be a `Literal`
+  of MongoDB's languages, as `language` above, and an optional one must leave `None` out of the
+  document (`field(default=None, store_none=False)`). MongoDB reads the same field of the embedded
+  documents on a text key's path (the `Comment`s of `bsonic.text("comments.body")`), and the
+  index holds the documents of the subclasses that share the collection: their fields stored there
+  are checked too.
+- **A 2dsphere key** is on a field of `bsonic.geo` values (`geo.Point`, `geo.Geometry`, ...), and
+  MongoDB refuses to store a document whose value there is no GeoJSON geometry. A list of them is
+  refused: MongoDB would read an array there as one legacy pair of coordinates. A model that stores
+  several geometries in a field declares a `geo.MultiPoint` or a `geo.MultiPolygon`.
+- **Neither is unique, a TTL index or collated** on a model, and `2d` keys (legacy pairs on a
+  flat plane) are left to `Collection.create_indexes()`.
+- **Compared as MongoDB lists them.** MongoDB lists a text index's keys as `{"_fts": "text",
+  "_ftsx": 1}` with every weight, and `ensure_indexes()` compares those, the weights and the
+  languages with what the model declares: changing them takes a new index (`name=`) or dropping the
+  old one, as with other options. The index lint leaves text and 2dsphere indexes alone.
 
 ### The index lint
 
