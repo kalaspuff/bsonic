@@ -675,9 +675,12 @@ asyncio.run(main())
   values must agree; alone, the update's filter guards it with the stored field (read as reads
   read it: under an old name of `read_names` too, or as its default), so a document whose stored
   member would no longer be the one it chooses is not changed (`ValidationError` from an update of
-  one document). Other actions on either, a computed value, `set_on_insert()` of one
-  alone and one alone through `each()` are refused, and so is an upsert that would insert one
-  beside the other as the instance or its default has it.
+  one document). Other actions on either, a computed value, `set_on_insert()` of the union alone
+  and one alone through `each()` are refused, and so is an upsert that would insert the union
+  beside the field as the instance or its default has it. An upsert that sets the field alone with
+  `set_on_insert()` inserts the union as the instance or its default has it (`None` takes any
+  value), checked against the field's value; one that sets it alone with `set()` is refused, since
+  a document that its guard skips would be inserted again.
 - **Partial reads** read both or neither: `only(Page.content)` reads `layout` with it and
   `only(Page.layout)` reads `content`, and the unions that `layout` also chooses (so that a `save()`
   checks them together), and `exclude()` of

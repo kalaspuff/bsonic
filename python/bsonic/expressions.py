@@ -3413,7 +3413,7 @@ def compile_update(
             actions = _chosen_members(actions, lenient)
         if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
             # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
-            chosen = _chosen_guards(actions)
+            chosen = _chosen_guards(actions) if not lenient else []
             compiled = _compile_pipeline(actions, model, lenient)
             compiled.guards.extend(chosen)
             return compiled
@@ -3469,7 +3469,8 @@ def compile_update(
             guards.append((action._guard.condition, action._guard.error))
     if not update:
         raise ValueError("an update needs at least one action")
-    guards.extend(_chosen_guards(actions))
+    if not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
+        guards.extend(_chosen_guards(actions))
     array_filters = [compiled for _, compiled in filters.values()]
     return CompiledUpdate(update, array_filters, guards)
 
@@ -3511,15 +3512,9 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
                 if hasattr(other, "_given"):
                     given = other._given
                 elif not lenient:  # a computed value or another operator: no value that chooses a member
-                    method = {"$set": ".set()", "$setOnInsert": ".set_on_insert()", "$unset": ".remove()"}
-                    named = (
-                        f"{other_path!r}{method[other.operator]}"
-                        if other.operator in method
-                        else f"{other.operator} of {other_path!r}"
-                    )
                     raise ValueError(
-                        f"{named}: {sibling.name} chooses the member of {field.name} ({field.type.name}), and an "
-                        "update changes them with set() of values, which bsonic checks agree"
+                        f"{_named(other)}: {sibling.name} chooses the member of {field.name} ({field.type.name}), "
+                        "and an update changes them with set() of values, which bsonic checks agree"
                     )
         if given is _UNRESOLVED:
             if lenient:  # repr() of the action alone
@@ -3556,8 +3551,10 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
 
     Raises:
         ValueError: Both are set, to values that disagree; or one is changed otherwise than by
-            ``set()`` alone (a computed value, ``remove()``, a rename, ``set_on_insert()`` of one
-            without the other, or through ``$[]``/``$[x]`` without the other).
+            ``set()`` alone (a computed value, ``remove()``, a rename, ``set_on_insert()`` of the
+            union without the field, or of the field alone inside an embedded document, or through
+            ``$[]``/``$[x]`` without the other); ``set_on_insert()`` of the field alone at the top
+            level is taken, and the upsert checks the union it inserts.
     """
     pairs: dict[tuple[tuple[_Segment, ...], int], tuple[Chosen, dict[str, UpdateAction]]] = {}
     for action in actions:
@@ -3584,7 +3581,8 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
                 fine = True  # reads None, which any value of the field takes
             if not fine:
                 raise ValueError(
-                    f"{action!r}: {pair}, and an update changes them with set() of values, which bsonic checks agree"
+                    f"{_named(action)}: {pair}, and an update changes them with set() of values, which bsonic checks "
+                    "agree"
                 )
         union_action = found.get("union")
         sibling_action = found.get("sibling")
@@ -3593,7 +3591,9 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
                 union_action.operator,
                 sibling_action.operator,
             ):
-                raise ValueError(f"{union_action!r} and {sibling_action!r}: {pair}: set both, or set_on_insert() both")
+                raise ValueError(
+                    f"{_named(union_action)} and {_named(sibling_action)}: {pair}: set both, or set_on_insert() both"
+                )
             member = getattr(union_action, "_given", None)
             if member is None:
                 continue
@@ -3614,13 +3614,17 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
         alone = "union" if union_action is not None else "sibling"
         other = sibling.name if alone == "union" else union.name
         if action.operator == "$setOnInsert":
+            if alone == "sibling" and len(path._stored) == 1:
+                # Documents that exist keep their pair, and an upsert's insert checks the union it gets
+                # (its default, or the instance's) against the value (Repository._complete()).
+                continue
             raise ValueError(
-                f"{action!r}: {pair}, and an insert would store {path._python} without {other} to agree with: "
-                f"set_on_insert() {other} too"
+                f"{_named(action)}: {pair}, and an insert would store {path._python} without {other} to agree "
+                f"with: set_on_insert() {other} too"
             )
         if path._positional():
             raise ValueError(
-                f"{action!r}: {pair}, which bsonic checks in the one document it changes, and cannot check in "
+                f"{_named(action)}: {pair}, which bsonic checks in the one document it changes, and cannot check in "
                 f"several elements at once: set {other} with it"
             )
         parent = path._stored[:-1]
@@ -3691,6 +3695,19 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             )
         guards.append((condition, error))
     return guards
+
+
+#: The methods of paths that build the update operators that :func:`_named` names.
+_ACTION_METHODS: Final = {"$set": "set", "$setOnInsert": "set_on_insert", "$unset": "remove"}
+
+
+def _named(action: UpdateAction) -> str:
+    """An action in a message of :func:`compile_update`: ``Page.layout.set()``, ``$inc of Page.views``.
+
+    Never the action's repr, which compiles it alone, and so could raise the same error again.
+    """
+    method = _ACTION_METHODS.get(action.operator)
+    return f"{action.path!r}.{method}()" if method is not None else f"{action.operator} of {action.path!r}"
 
 
 def _read_as(paths: Sequence[Path[Any]], holds: Callable[[Path[Any]], Condition], missing: bool) -> Condition:
