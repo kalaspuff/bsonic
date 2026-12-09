@@ -185,7 +185,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
 | `bsonic.Ref[Customer]` (lists, `\| None`) | the referenced document's id, in the type of its id (see References) |
 | `bsonic.Ref[Post] \| bsonic.Ref[Photo]` (lists, `\| None`) | `{"model": "Post", "id": ...}`: a reference to one of several models; `refers_to(Post)` filters by model |
-| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called by bsonic with each stored document as a dict, and with what a write of an instance or an update action stores, which is refused when it would read back as another member, and by pydantic with a member's instance (or a dict of input) when a model is built: the function handles both) |
+| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called by bsonic with each stored document as a dict, and with what a write of an instance or an update action stores, which is refused when it would read back as another member (an update action of a part of a member is refused: set the member whole), and by pydantic with a member's instance (or a dict of input) when a model is built: the function handles both) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
 | other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins). A codec never sees `None` but on a field of `Any` or `object`: a field that defaults to `None` is `Attr[X | None]` (pydantic: `X | None = None`), and `X = None` is refused when the class is created |
@@ -200,7 +200,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `immutable=True` | Cannot change once stored |
 | `secret=True`, `repr=False` | Kept out of `repr()` (secret values also out of the reprs of conditions, updates and queries; a secret field, or a document that holds one, cannot sort pages or be a `bsonic.path()` target) |
 | `codec=`, `discriminator=`, `description=` | A codec; which `Literal` field tells a union of documents apart (or a function that returns the class of a stored document, given it as a dict); documentation |
-| `chosen_by=("layout", {"grid": Grid, "stack": Stack})` | A union of documents whose member another field of the same document chooses (declared before it, a `Literal` or an enum; pydantic: `Annotated[Grid \| Stack, bsonic.ChosenBy(...)]`): nothing more is stored, writes refuse a member the field does not choose, and an update sets both, or one alone guarded by the stored field |
+| `chosen_by=("layout", {"grid": Grid, "stack": Stack})` | A union of documents whose member another field of the same document chooses (declared before it, a `Literal` or an enum; pydantic: `Annotated[Grid \| Stack, bsonic.ChosenBy(...)]` at the top of the annotation, with any `\| None` inside it): nothing more is stored, writes refuse a member the field does not choose, and an update sets both, or one alone guarded by the stored field |
 
 - Defaults go in `field(default=...)` (type checkers refuse a bare `= 0`). A field without a
   default is required; `X | None` makes `None` a value, not a default. A default of `None` needs
@@ -545,7 +545,8 @@ A condition is not a `bool`: `and`, `or`, `not` and `if condition` raise `TypeEr
 
 Text search and places follow MongoDB's rules, checked when built: one `text_search()` per query,
 never under `~` (use `-word` in the search), with `hint()` or beside `near()`, and under `|` never
-beside a comparison of two fields or of a computed value or an array's size (an index must answer
+beside a comparison of two fields or of a computed value, `!=` of an expression, an array's size, or
+`~` of an `|` of several conditions or of such a comparison (an index must answer
 each other condition of the `|`: `_id`, or a field with an index; MongoDB refuses the rest when sent);
 `sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
 `match(bsonic.text_search(...))` comes first, `sort(bsonic.text_score())` ranks the matches (an

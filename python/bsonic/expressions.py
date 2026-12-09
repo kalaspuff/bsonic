@@ -430,6 +430,14 @@ def _documents_of(spec: TypeSpec | None) -> tuple[type, ...]:
     return ()
 
 
+def _told_by_function(spec: TypeSpec | None) -> bool:
+    """Whether ``spec`` (or its elements) is a union of documents told apart by a discriminator function."""
+    spec = _unwrap(spec)
+    if spec is not None and spec.form in _ARRAYS:
+        spec = _unwrap(spec.element)
+    return spec is not None and spec.form == "tagged" and len(spec.kind) > 4 and spec.kind[4] is not None
+
+
 def _ref_target(spec: TypeSpec | None) -> type | None:
     """The model that references of ``spec`` point to (a reference, or a list, tuple or set of them; else ``None``)."""
     if spec is not None and spec.form in _ARRAYS:
@@ -634,7 +642,7 @@ class Path[T](_Operand[T]):
     ``"_id"``). Paths are immutable; ``==`` builds a condition, so paths are hashed by identity.
     """
 
-    __slots__ = ("_array", "_field", "_model", "_python", "_root", "_spec", "_stored", "_unique")
+    __slots__ = ("_array", "_chooser", "_field", "_model", "_python", "_root", "_spec", "_stored", "_unique")
 
     _model: type | None
     _python: str
@@ -643,6 +651,9 @@ class Path[T](_Operand[T]):
     _spec: TypeSpec | None
     _root: int
     _array: bool
+    #: The path of a union told apart by a discriminator function that this path goes into a member
+    #: of (``None``: none), whose parts update actions leave alone (:meth:`_writable`).
+    _chooser: Path[Any] | None
 
     def __init__(self, model: type, name: str, stored: str, *, relative: bool = False) -> None:
         """The path of the field ``name`` of ``model``, stored as ``stored`` (models create these).
@@ -658,6 +669,7 @@ class Path[T](_Operand[T]):
         self._root = _RELATIVE if relative else _ABSOLUTE
         self._array = False
         self._unique: Any = _UNRESOLVED
+        self._chooser = None
 
     @staticmethod
     def _make(
@@ -678,6 +690,7 @@ class Path[T](_Operand[T]):
         path._root = root
         path._array = array
         path._unique = _UNRESOLVED
+        path._chooser = None
         return path
 
     # ---- what the path is -------------------------------------------------------------------
@@ -727,10 +740,14 @@ class Path[T](_Operand[T]):
         self, python: str, stored: _Segment, field: FieldSpec | None, spec: TypeSpec | None, *, through: bool = False
     ) -> Path[Any]:
         """A path inside this one; ``through``: a field of the elements of this array (any element)."""
-        return Path._make(self._model, self._root, python, (*self._stored, stored), field, spec, self._array or through)
+        path = Path._make(self._model, self._root, python, (*self._stored, stored), field, spec, self._array or through)
+        path._chooser = self._chooser
+        return path
 
     def _untyped(self, python: str, stored: str) -> Path[Any]:
-        return Path._make(self._model, self._root, python, (*self._stored, stored), None, None, self._array)
+        path = Path._make(self._model, self._root, python, (*self._stored, stored), None, None, self._array)
+        path._chooser = self._chooser
+        return path
 
     def _element(self) -> Path[Any]:
         """The path of the array's elements, relative to an element (for elem_match(), pull(), where())."""
@@ -848,7 +865,10 @@ class Path[T](_Operand[T]):
                     f"{self!r}.{name}: the documents of {spec.name} declare {name!r} differently; "
                     f'name it with bsonic.F("{".".join(map(str, self._stored))}.{other.stored}")'
                 )
-        return self._child(f"{self._python}.{name}", field.stored, field, field.type, through=base.form in _ARRAYS)
+        path = self._child(f"{self._python}.{name}", field.stored, field, field.type, through=base.form in _ARRAYS)
+        if path._chooser is None and _told_by_function(base):  # (the outermost: only it may be set whole)
+            path._chooser = self
+        return path
 
     # Concrete self types rather than the protocols of the methods below: pyright does not match
     # protocol self types in subscripts (`path[0]`), only in calls.
@@ -958,6 +978,9 @@ class Path[T](_Operand[T]):
             # So that the query planner can use the field's partial unique index (of an array, its
             # elements' types: an array value has none of them).
             return _Field(self, (("$eq", self._encode(other)), ("$type", typed)))
+        if base is not None and base.form == "tagged" and self._field is not None and self._field.chosen is not None:
+            # Its stored form cannot tell the member: an upsert's insert checks it as given (pinned_values()).
+            return _Equal(self, (("$eq", self._encode(other)),), other)
         return _Field(self, (("$eq", self._encode(other)),))
 
     @overload  # type: ignore[override]
@@ -1414,6 +1437,8 @@ class Path[T](_Operand[T]):
         field = self._field  # resolved by _validated()
         if field is not None and field.paired:
             action._given = value  # a union whose member a field chooses, or that field: compile_update() pairs them
+            if field.chosen is not None and isinstance(value, Mapping):
+                action._value = _Unchosen(value, action._value)
         return action
 
     @overload
@@ -1436,6 +1461,8 @@ class Path[T](_Operand[T]):
         field = self._field
         if field is not None and field.paired:
             action._given = value
+            if field.chosen is not None and isinstance(value, Mapping):
+                action._value = _Unchosen(value, action._value)
         return action
 
     def remove(self) -> UpdateAction:
@@ -1732,6 +1759,16 @@ class Path[T](_Operand[T]):
             )
         if self._root == _ELEMENT:
             raise TypeError(f"{self!r}.{what}(): an element's path is for conditions only")
+        chooser = self._chooser
+        if chooser is not None:
+            union = chooser._type()
+            assert union is not None
+            raise TypeError(
+                f"{self!r}.{what}(): {chooser!r} is {union.name}, told apart by a discriminator function "
+                "of the whole stored document, and a change of a part of it could make it read back as another "
+                f"member, or as none: set {chooser!r} to a whole member ({chooser!r}.set(...)), or change the "
+                "instance and save() it"
+            )
         field = self._field_spec()
         if field is not None and len(self._stored) == 1 and self._root == _ABSOLUTE:
             if field.role == "id":
@@ -2630,6 +2667,60 @@ class _Field(Condition):
         return {key: document} if key else document
 
 
+class _Equal(_Field):
+    """An equality that keeps the value given (of a union whose member a field chooses, ``chosen_by=``)."""
+
+    __slots__ = ("given",)
+
+    def __init__(self, path: Path[Any], operators: tuple[tuple[str, Any], ...], given: Any) -> None:
+        super().__init__(path, operators)
+        self.given = given
+
+
+def pinned_values(condition: Condition) -> dict[str, Any]:
+    """What an upsert's insert takes from a filter's equalities on the fields of a ``chosen_by=`` pair.
+
+    MongoDB copies a filter's top-level equalities (and those of its top-level ``&``) into the
+    document an upsert inserts. This gives them by stored name, for top-level fields that choose
+    the member of a union (their values, as the field's type holds them) and for such unions (as
+    given, so that their member is known; left out where the given value is no member, and so
+    cannot be told).
+    """
+    found: dict[str, Any] = {}
+    pending = [condition]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, _And):
+            pending.extend(part.parts)
+            continue
+        if not isinstance(part, _Field):
+            continue
+        path = part.path
+        if len(path._stored) != 1 or path._root != _ABSOLUTE:
+            continue
+        if path._field is _UNRESOLVED and path._model is None:
+            continue
+        field = path._field_spec()
+        if field is None or not field.paired:
+            continue
+        equal = dict(part.operators).get("$eq", _UNRESOLVED)
+        if equal is _UNRESOLVED:
+            continue
+        if field.chosen is not None:
+            if isinstance(part, _Equal):
+                if type(part.given) not in field.chosen.by_tag.values():
+                    continue
+                equal = part.given
+            elif equal is not None:
+                continue
+        else:
+            tag = _plain(equal)
+            stored = cast("dict[Any, Any]", field.type.kind[3])  # {tag: value}, of an enum's or a literal's kind
+            equal = stored.get(tag, tag)
+        found[field.stored] = equal
+    return found
+
+
 class _Near(_Field):
     """``$near``: a query has one, at its top level or under ``&`` (MongoDB's rule)."""
 
@@ -2664,8 +2755,9 @@ class _TextSearch(Condition):
         return {"$text": dict(self.operand)}
 
 
-#: The comparisons of ``$expr`` that MongoDB answers from an index where they compare a field with a constant.
-_INDEXED_COMPARISONS: Final = frozenset({"$eq", "$ne", "$lt", "$lte", "$gt", "$gte"})
+#: The comparisons of ``$expr`` that MongoDB answers from an index where they compare a field with a constant
+#: (never ``$ne``: 7.0 and 9.0 find no plan for it beside ``$text``).
+_INDEXED_COMPARISONS: Final = frozenset({"$eq", "$lt", "$lte", "$gt", "$gte"})
 
 
 def _never_indexed(document: Mapping[str, Any]) -> bool:
@@ -2674,7 +2766,10 @@ def _never_indexed(document: Mapping[str, Any]) -> bool:
     MongoDB refuses ``$text`` under ``$or`` unless an index answers every other clause
     (``NoQueryExecutionPlans``). An ``$and`` needs one of its parts answered, an ``$or`` all of
     them; an ``$expr`` is answered where it compares a field with a constant (MongoDB rewrites
-    those into index bounds), and ``$size`` never is. Anything else may be: ``False`` when unsure.
+    those into index bounds; ``$ne`` never is), and ``$size`` never is. A ``$nor`` is answered
+    only where it negates one condition, and never one that holds a ``$size`` or an ``$expr``
+    other than an equality (7.0 answers none, 9.0 an equality). Anything else may be: ``False``
+    when unsure.
     """
     entries = [(key, value) for key, value in document.items() if key != "$comment"]
     if not entries:
@@ -2683,8 +2778,12 @@ def _never_indexed(document: Mapping[str, Any]) -> bool:
 
 
 def _never_indexed_entry(key: str, value: Any) -> bool:
-    if key in ("$and", "$nor"):  # a $nor is an $and of negations, and an index may answer a negation
+    if key == "$and":
         return isinstance(value, list) and bool(value) and all(_never_indexed(part) for part in value)
+    if key == "$nor":  # an index answers the negation of one condition at most
+        if not isinstance(value, list) or not value:
+            return False
+        return len(value) > 1 or any(_never_indexed(part) or _never_negated(part) for part in value)
     if key == "$or":
         return isinstance(value, list) and any(_never_indexed(part) for part in value)
     if key == "$expr":
@@ -2697,6 +2796,26 @@ def _never_indexed_entry(key: str, value: Any) -> bool:
             for operator, operand in value.items()
         )
     return False
+
+
+def _never_negated(document: Any) -> bool:
+    """Whether no index answers the negation of a compiled filter (a part of a ``$nor``), whatever the indexes.
+
+    MongoDB 7.0 and 9.0 find no plan for a ``$nor`` beside ``$text`` where its part holds an
+    ``$expr`` other than an equality of a field and a constant, or a ``$size``, at any depth.
+    """
+    return isinstance(document, Mapping) and any(_never_negated_entry(key, value) for key, value in document.items())
+
+
+def _never_negated_entry(key: str, value: Any) -> bool:
+    if key == "$expr":
+        return not (isinstance(value, Mapping) and set(value) == {"$eq"} and _expression_indexed(value))
+    if key in ("$and", "$or", "$nor"):
+        return isinstance(value, list) and any(_never_negated(part) for part in value)
+    if key.startswith("$") or not isinstance(value, Mapping) or not value or not _is_operators(value):
+        return False
+    negated = value.get("$not")
+    return "$size" in value or (isinstance(negated, Mapping) and "$size" in negated)
 
 
 def _expression_indexed(expression: Any) -> bool:
@@ -2853,9 +2972,10 @@ class _Or(Condition):
                 if not _has(part, (_TextSearch, _Raw)) and _never_indexed(compiled):
                     raise TypeError(
                         "MongoDB takes bsonic.text_search() under | only where an index answers each other condition, "
-                        f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr) "
-                        "and an array's size never are. Combine it with & instead, or find the documents of each "
-                        "side in a query of its own"
+                        f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr), "
+                        "!= of an expression, an array's size, and ~ of an | of several conditions or of such a "
+                        "comparison never are. Combine it with & instead, or find the documents of each side in a "
+                        "query of its own"
                     )
         return {"$or": parts}
 
@@ -3009,8 +3129,9 @@ def text_search(
     A query has one text search, never under ``~``, inside ``elem_match()``, beside ``near()``
     or with ``hint()``; in an aggregation, its ``match()`` is the first stage. Under ``|``, an
     index must answer each other condition (``_id``, or a field with an index of its own), else
-    MongoDB refuses the query when it is sent; a comparison of two fields or of a computed value
-    and an array's size, which no index answers, are refused when the query is built.
+    MongoDB refuses the query when it is sent; a comparison of two fields or of a computed value,
+    ``!=`` of an expression, an array's size, and ``~`` of an ``|`` of several conditions or of
+    such a comparison, which no index answers, are refused when the query is built.
 
     Args:
         text: What to search for.
@@ -3186,6 +3307,21 @@ class _Computed:
         self.value = value
 
 
+class _Unchosen:
+    """The value of a ``set()`` of a dict to a union whose member another field chooses (``chosen_by=``).
+
+    The member it builds is the one that the value the update sets that field to chooses, as
+    validation of an instance builds it: :func:`compile_update` builds it (:func:`_chosen_members`).
+    """
+
+    __slots__ = ("given", "picked")
+
+    def __init__(self, given: Mapping[str, Any], picked: Any) -> None:
+        self.given = given
+        #: What the first member that takes it stores (shown by ``repr()`` of the action alone).
+        self.picked = picked
+
+
 class _Pull:
     """The condition of a ``pull()``, compiled relative to the elements."""
 
@@ -3320,21 +3456,31 @@ def _overlap(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
 
 
 def compile_update(
-    actions: Iterable[UpdateAction], model: type | None = None, *, lenient: bool = False
+    actions: Iterable[UpdateAction],
+    model: type | None = None,
+    *,
+    lenient: bool = False,
+    pinned: Mapping[str, Any] | None = None,
 ) -> CompiledUpdate:
     """The update document, array filters and guards of ``actions``, for documents of ``model``.
+
+    ``pinned`` are the values that an upsert's filter gives the fields of ``chosen_by=`` pairs
+    (:func:`pinned_values`): what one of a pair set alone is checked against, rather than guarded with.
 
     Raises:
         ValueError: Two actions change the same field, or one changes a field inside another's.
     """
     if not isinstance(actions, (tuple, list)):
         actions = tuple(actions)
-    if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
-        # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
-        chosen = _chosen_guards(actions)
-        compiled = _compile_pipeline(actions, model, lenient)
-        compiled.guards.extend(chosen)
-        return compiled
+    if any(isinstance(action, UpdateAction) and type(action._value) in _LATER for action in actions):
+        if any(isinstance(action, UpdateAction) and type(action._value) is _Unchosen for action in actions):
+            actions = _chosen_members(actions, lenient)
+        if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
+            # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
+            chosen = _chosen_guards(actions, pinned) if not lenient else []
+            compiled = _compile_pipeline(actions, model, lenient)
+            compiled.guards.extend(chosen)
+            return compiled
     filters: dict[_Matching, tuple[str, dict[str, Any]]] = {}
     context = _Context(model, update=True, lenient=lenient, filters=filters)
     update: dict[str, dict[str, Any]] = {}
@@ -3387,22 +3533,99 @@ def compile_update(
             guards.append((action._guard.condition, action._guard.error))
     if not update:
         raise ValueError("an update needs at least one action")
-    guards.extend(_chosen_guards(actions))
+    if not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
+        guards.extend(_chosen_guards(actions, pinned))
     array_filters = [compiled for _, compiled in filters.values()]
     return CompiledUpdate(update, array_filters, guards)
 
 
-def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, FieldError]]:
+#: The values of update actions that :func:`compile_update` completes with the other actions.
+_LATER: Final = (_Computed, _Unchosen)
+
+
+def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[UpdateAction]:
+    """``actions``, where a union whose member a field chooses is set to a dict, set to that member.
+
+    The member is the one that the value the update sets the field to chooses, built from the
+    dict as validation of an instance builds it.
+
+    Raises:
+        ValueError: The update does not set the field, or changes it otherwise than by set() of a value.
+        ValidationError: The member refuses the dict.
+    """
+    built = list(actions)
+    for index, action in enumerate(built):
+        value = action._value if isinstance(action, UpdateAction) else None
+        if type(value) is not _Unchosen:
+            continue
+        path = action.path
+        assert path is not None
+        field = path._field_spec()
+        assert field is not None
+        chosen = field.chosen
+        assert chosen is not None
+        sibling = chosen.sibling
+        given: Any = _UNRESOLVED
+        for other in actions:
+            other_path = other.path if isinstance(other, UpdateAction) else None
+            if (
+                other_path is not None
+                and other_path._stored[:-1] == path._stored[:-1]
+                and other_path._field_spec() is sibling
+            ):
+                if hasattr(other, "_given"):
+                    given = other._given
+                elif not lenient:  # a computed value or another operator: no value that chooses a member
+                    raise ValueError(
+                        f"{_named(other)}: {sibling.name} chooses the member of {field.name} ({field.type.name}), "
+                        "and an update changes them with set() of values, which bsonic checks agree"
+                    )
+        if given is _UNRESOLVED:
+            if lenient:  # repr() of the action alone
+                built[index] = UpdateAction(action.operator, path, value.picked)
+                continue
+            members = " or ".join(dict.fromkeys(member.__name__ for member in chosen.by_tag.values()))
+            what, verb = ("set", "set") if action.operator == "$set" else ("set_on_insert", "set_on_insert()")
+            raise ValueError(
+                f"{path!r}.{what}() of a dict: {sibling.name} chooses which member of {field.type.name} it builds, and "
+                f"the update does not {verb} {sibling.name}: {verb} {path!r} to an instance of {members}, or {verb} "
+                f"{sibling.name} with it"
+            )
+        member = chosen.member(given)
+        validate = getattr(member, "model_validate", None)  # dicts are pydantic's: native members refuse them
+        assert validate is not None
+        try:
+            instance = validate(value.given)
+        except ValueError as error:
+            from bsonic._pydantic import problems_without_input
+
+            # pydantic's own text quotes the input (values may be personal data): its problems only.
+            raise _invalid(path, Invalid(problems_without_input(error)), value.given) from None
+        built[index] = path.set(instance) if action.operator == "$set" else path.set_on_insert(instance)
+    return built
+
+
+def _chosen_guards(
+    actions: Sequence[UpdateAction], pinned: Mapping[str, Any] | None = None
+) -> list[tuple[Condition, FieldError]]:
     """The guards that keep a union and the field that chooses its member (``chosen_by=``) in agreement.
 
     Setting both checks that the field's value chooses the union's member; setting one alone
-    guards it with the document's stored field (the stored member stays the one it chooses): a
-    document that disagrees is not changed, and an update of one document raises ``ValidationError``.
+    guards it with the document's stored field (the stored member stays the one it chooses), read
+    as reads take it (an old name of ``read_names`` too, or its default): a document that disagrees
+    is not changed, and an update of one document raises ``ValidationError``.
+
+    In an upsert whose filter gives the other one by an equality (``pinned``), the one set alone
+    is checked against that value instead: the filter already holds every document it changes to
+    it (no guard repeats the equality, which MongoDB refuses in an upsert), and its insert gets it.
 
     Raises:
         ValueError: Both are set, to values that disagree; or one is changed otherwise than by
-            ``set()`` alone (a computed value, ``remove()``, a rename, ``set_on_insert()`` of one
-            without the other, or through ``$[]``/``$[x]`` without the other).
+            ``set()`` alone (a computed value, ``remove()``, a rename, ``set_on_insert()`` of the
+            union without the field, or of the field alone inside an embedded document, or through
+            ``$[]``/``$[x]`` without the other); or one is set alone to a value that disagrees with
+            the other's in ``pinned``. ``set_on_insert()`` of the field alone at the top level is
+            taken, and the upsert checks the union it inserts.
     """
     pairs: dict[tuple[tuple[_Segment, ...], int], tuple[Chosen, dict[str, UpdateAction]]] = {}
     for action in actions:
@@ -3429,7 +3652,8 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
                 fine = True  # reads None, which any value of the field takes
             if not fine:
                 raise ValueError(
-                    f"{action!r}: {pair}, and an update changes them with set() of values, which bsonic checks agree"
+                    f"{_named(action)}: {pair}, and an update changes them with set() of values, which bsonic checks "
+                    "agree"
                 )
         union_action = found.get("union")
         sibling_action = found.get("sibling")
@@ -3438,7 +3662,9 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
                 union_action.operator,
                 sibling_action.operator,
             ):
-                raise ValueError(f"{union_action!r} and {sibling_action!r}: {pair}: set both, or set_on_insert() both")
+                raise ValueError(
+                    f"{_named(union_action)} and {_named(sibling_action)}: {pair}: set both, or set_on_insert() both"
+                )
             member = getattr(union_action, "_given", None)
             if member is None:
                 continue
@@ -3458,35 +3684,73 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
         assert path is not None
         alone = "union" if union_action is not None else "sibling"
         other = sibling.name if alone == "union" else union.name
+        if pinned and len(path._stored) == 1 and (sibling.stored if alone == "union" else union.stored) in pinned:
+            if alone == "union":
+                # The filter holds the documents it changes (and its insert) to its value of the field.
+                value = pinned[sibling.stored]
+                member = getattr(action, "_given", None)
+                chosen_member = chosen.member(value)
+                if member is not None and chosen_member is not type(member):
+                    raise ValueError(
+                        f"{path!r} is set to a {type(member).__name__}, and the filter's equality gives {sibling.name} "
+                        f"{value!r}, which chooses {chosen_member.__name__ if chosen_member else 'no member'}: set "
+                        f"{union.name} to a {chosen_member.__name__ if chosen_member else 'member it chooses'}, or "
+                        f"put {sibling.name} == "
+                        f"{' or '.join(repr(value) for value in chosen.values_of(type(member)))} in the filter"
+                    )
+                continue
+            # The insert gets the filter's union: the value set must choose its member.
+            given = pinned[union.stored]
+            value = action._given
+            chosen_member = chosen.member(value)
+            if given is not None and chosen_member is not type(given):
+                raise ValueError(
+                    f"the filter's equality gives {path._owner()}{union.name} a {type(given).__name__}, and {path!r} "
+                    f"is set to {value!r}, which chooses "
+                    f"{chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
+                    f"{' or '.join(repr(value) for value in chosen.values_of(type(given)))}"
+                )
+            if action.operator == "$setOnInsert":
+                continue  # documents that exist keep their pair
         if action.operator == "$setOnInsert":
+            if alone == "sibling" and len(path._stored) == 1:
+                # Documents that exist keep their pair, and an upsert's insert checks the union it gets
+                # (its default, or the instance's) against the value (Repository._complete()).
+                continue
             raise ValueError(
-                f"{action!r}: {pair}, and an insert would store {path._python} without {other} to agree with: "
-                f"set_on_insert() {other} too"
+                f"{_named(action)}: {pair}, and an insert would store {path._python} without {other} to agree "
+                f"with: set_on_insert() {other} too"
             )
         if path._positional():
             raise ValueError(
-                f"{action!r}: {pair}, which bsonic checks in the one document it changes, and cannot check in "
+                f"{_named(action)}: {pair}, which bsonic checks in the one document it changes, and cannot check in "
                 f"several elements at once: set {other} with it"
             )
         parent = path._stored[:-1]
         prefix = path._python.rpartition(".")[0]
-        sibling_path = Path._make(
-            path._model,
-            path._root,
-            f"{prefix}.{sibling.name}" if prefix else sibling.name,
-            (*parent, sibling.stored),
-            sibling,
-            sibling.type,
-            path._array,
-        )
+        # The field's key, then its old names (read_names), where reads take it from.
+        sibling_paths = [
+            Path._make(
+                path._model,
+                path._root,
+                f"{prefix}.{sibling.name}" if prefix else sibling.name,
+                (*parent, key),
+                sibling,
+                sibling.type,
+                path._array,
+            )
+            for key in (sibling.stored, *sibling.info.read_names)
+        ]
         if alone == "union":
             member = getattr(action, "_given", None)
             if action.operator == "$unset" or member is None:
                 continue  # None: any value of the field takes it
             values = chosen.values_of(type(member))
-            condition: Condition = sibling_path.is_in(values)
-            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is type(member):
-                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
+            condition: Condition = _read_as(
+                sibling_paths,
+                lambda stored, values=values: stored.is_in(values),
+                sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is type(member),
+            )
             error = FieldError(
                 path._python,
                 f"the document's {sibling.name} chooses another member than {type(member).__name__}: set "
@@ -3498,20 +3762,30 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             member = chosen.member(value)
             assert member is not None
             values = chosen.values_of(member)
-            condition = sibling_path.is_in(values)
-            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member:
-                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
+            condition = _read_as(
+                sibling_paths,
+                lambda stored, values=values: stored.is_in(values),
+                sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member,
+            )
             if union.type.nullable:
-                union_path = Path._make(
-                    path._model,
-                    path._root,
-                    f"{prefix}.{union.name}" if prefix else union.name,
-                    (*parent, union.stored),
-                    union,
-                    union.type,
-                    path._array,
-                )
-                condition = condition | (union_path == None)  # noqa: E711 - a condition, not a comparison
+                union_paths = [
+                    Path._make(
+                        path._model,
+                        path._root,
+                        f"{prefix}.{union.name}" if prefix else union.name,
+                        (*parent, key),
+                        union,
+                        union.type,
+                        path._array,
+                    )
+                    for key in (union.stored, *union.info.read_names)
+                ]
+                missing = union.missing == ("value", None)  # not a default factory's member
+                if len(union_paths) == 1 and missing:
+                    none = union_paths[0] == None  # noqa: E711 - a condition, not a comparison
+                else:
+                    none = _read_as(union_paths, lambda stored: (stored == None) & stored.exists(), missing)  # noqa: E711
+                condition = condition | none
             error = FieldError(
                 path._python,
                 f"the document's {union.name} is a member that {value!r} does not choose ({member.__name__}): set "
@@ -3520,6 +3794,42 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             )
         guards.append((condition, error))
     return guards
+
+
+#: The methods of paths that build the update operators that :func:`_named` names.
+_ACTION_METHODS: Final = {"$set": "set", "$setOnInsert": "set_on_insert", "$unset": "remove"}
+
+
+def _named(action: UpdateAction) -> str:
+    """An action in a message of :func:`compile_update`: ``Page.layout.set()``, ``$inc of Page.views``.
+
+    Never the action's repr, which compiles it alone, and so could raise the same error again.
+    """
+    method = _ACTION_METHODS.get(action.operator)
+    return f"{action.path!r}.{method}()" if method is not None else f"{action.operator} of {action.path!r}"
+
+
+def _read_as(paths: Sequence[Path[Any]], holds: Callable[[Path[Any]], Condition], missing: bool) -> Condition:
+    """Where a document's field reads as a value that ``holds`` matches, read as reads do.
+
+    ``paths`` are the field's key, then its old names (``read_names``): a document without the key
+    reads the field from an old name it has, else as its default, which ``missing`` says ``holds``
+    matches. ``holds`` matches a key that exists. Where a document has several old names, each of
+    them must hold such a value, whichever a read takes.
+    """
+    current, *old = paths
+    condition = holds(current)
+    if not old:
+        return condition | current.not_exists() if missing else condition
+    rest = current.not_exists()
+    for path in old:
+        rest = rest & (holds(path) | path.not_exists())
+    if not missing:
+        found = holds(old[0])
+        for path in old[1:]:
+            found = found | holds(path)
+        rest = rest & found
+    return condition | rest
 
 
 def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:

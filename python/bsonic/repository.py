@@ -76,6 +76,7 @@ from bsonic.expressions import (
     compile_filter,
     compile_sort,
     compile_update,
+    pinned_values,
     raw_filter,
 )
 from bsonic.hooks import HookContext
@@ -314,6 +315,8 @@ class _Prepared:
     conditions: Sequence[dict[str, Any]] = ()
     guards: Sequence[tuple[Condition, FieldError]] = ()
     shard: dict[str, Any] | None = None
+    #: What an upsert's filter gives the fields of ``chosen_by=`` pairs (``pinned_values()``).
+    pinned: Mapping[str, Any] | None = None
     #: References that the actions of an update hold to instances never written, as ``(path, instance)``
     #: (checked again when the write is prepared: a batch or a transaction may write them by then).
     unwritten: list[tuple[str, Any]] = dataclasses.field(default_factory=list)
@@ -2298,7 +2301,8 @@ class Repository[M: _Persistence]:
         if instance is None:
             _refuse_stored(kind, cls, f"{method}() by id")
         unwritten: list[tuple[str, Any]] = []
-        update, array_filters, guards = self._compile_update(actions, cls, kind, unwritten, method)
+        pinned = pinned_values(condition) if upsert and isinstance(condition, Condition) else None
+        update, array_filters, guards = self._compile_update(actions, cls, kind, unwritten, method, pinned)
         write = _Prepared(
             "update",
             self,
@@ -2311,6 +2315,7 @@ class Repository[M: _Persistence]:
             conditions=_compiled(condition, model),
             guards=guards,
             unwritten=unwritten,
+            pinned=pinned,
         )
         if instance is None:
             write.id_value = target
@@ -2360,7 +2365,9 @@ class Repository[M: _Persistence]:
                 given |= whole
                 partial.update(parts)
                 nulls |= empty
-            self._complete(write.update, write.cls, kind, instance, frozenset(given), partial, frozenset(nulls))
+            self._complete(
+                write.update, write.cls, kind, instance, frozenset(given), partial, frozenset(nulls), write.pinned
+            )
         return write
 
     def _check_unwritten(self, write: _Prepared, queued: Container[int] | None) -> None:
@@ -2470,11 +2477,13 @@ class Repository[M: _Persistence]:
         kind: _Kind,
         unwritten: list[tuple[str, Any]] | None = None,
         method: str = "update",
+        pinned: Mapping[str, Any] | None = None,
     ) -> tuple[Any, list[dict[str, Any]], list[tuple[Condition, FieldError]]]:
         """The update document (or pipeline), with ``updated_at`` and a new version, its array filters and guards.
 
         Actions that hold a reference to an instance never written are refused, or (with
         ``unwritten``, a list) handed back in it for the caller to refuse when it sends the write.
+        ``pinned``: what an upsert's filter gives the fields of ``chosen_by=`` pairs (``compile_update()``).
 
         Raises:
             TypeError: An action is neither an update action nor a ``raw_pipeline()`` (``method``
@@ -2505,7 +2514,7 @@ class Repository[M: _Persistence]:
             if not stamps:
                 raise ValueError(f"update() of {cls.__name__} needs an action (it has no updated_at or version to set)")
             return {"$set": stamps}, [], []
-        compiled = compile_update(typing.cast("Sequence[UpdateAction]", actions), cls)
+        compiled = compile_update(typing.cast("Sequence[UpdateAction]", actions), cls, pinned=pinned)
         update = compiled.update
         if isinstance(update, list):  # an action sets an expression: a pipeline
             if stamps:
@@ -2528,12 +2537,14 @@ class Repository[M: _Persistence]:
         given: frozenset[str],
         partial: Mapping[str, str] | None = None,
         nulls: frozenset[str] = frozenset(),
+        pinned: Mapping[str, Any] | None = None,
     ) -> None:
         """Completes an upsert's update: what an insert needs and the actions leave alone, by ``$setOnInsert``.
 
         ``given`` are the fields that the insert takes whole from the filter's equalities, and
         ``partial`` those it would make of part of them (``address.city``, or an element of an
-        array), by their stored paths: an action must set those whole.
+        array), by their stored paths: an action must set those whole. ``pinned`` are the values
+        that the equalities give the fields of ``chosen_by=`` pairs (``pinned_values()``).
 
         Raises:
             ValueError: A required field without a default is left alone, or an action or the
@@ -2553,6 +2564,7 @@ class Repository[M: _Persistence]:
                         "rename in an update without upsert"
                     )
         touched: set[str] = set(given)
+        acted: set[str] = set()  # the fields that the actions change
         set_whole: set[str] = set()
         schema = kind.schema
         _check_inserted(cls, schema, update, given)
@@ -2563,6 +2575,7 @@ class Repository[M: _Persistence]:
             for key in fields:
                 top, dot, rest = key.partition(".")
                 touched.add(top)
+                acted.add(top)
                 if not dot:
                     set_whole.add(top)
                 if operator == "$setOnInsert" or not dot:
@@ -2629,7 +2642,7 @@ class Repository[M: _Persistence]:
             if value is None and spec.omit_none:
                 continue  # left out: reads give None
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}", True)
-        _check_chosen_inserts(cls, schema, touched, known)
+        _check_chosen_inserts(cls, schema, touched, acted, known, pinned or {}, update)
         entity = _options(cls).entity
         if entity is not None:
             inserts[_options(cls).type_attribute or "_type"] = entity
@@ -2678,7 +2691,8 @@ class Repository[M: _Persistence]:
             name = model.__name__
             kind = self._kind(model)
             _refuse_stored(kind, model, "get_or_create()")
-            document = compile_filter(_condition(filter), model)
+            condition = _condition(filter)
+            document = compile_filter(condition, model)
             equal = _equal_values(document)
             index = self._unique_index(frozenset(equal)) if equal else None
             if equal is None or index is None:
@@ -2708,7 +2722,8 @@ class Repository[M: _Persistence]:
                 if value is None and field is not None and field.omit_none:
                     continue  # a None that the model leaves out: the new document has no key
                 actions.append(path.set_on_insert(value))
-            compiled = compile_update(actions, model).update if actions else {}
+            pinned = pinned_values(condition)
+            compiled = compile_update(actions, model, pinned=pinned).update if actions else {}
             assert isinstance(compiled, dict)  # set_on_insert() values only
             update: dict[str, Any] = compiled
             inserts = update.setdefault("$setOnInsert", {})
@@ -2717,7 +2732,7 @@ class Repository[M: _Persistence]:
                 if spec is not None:
                     inserts[spec.stored] = _token() if value is None else _stamp(spec, value)
             given, partial, nulls = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial, nulls)
+            self._complete(update, model, kind, None, given, partial, nulls, pinned)
             query = self._scoped(document)
             await self._check_shard_key(query, "get_or_create")
             try:
@@ -3137,13 +3152,17 @@ class Repository[M: _Persistence]:
             model = self.model_class
             kind = self._kind(model)
             _refuse_stored(kind, model, "find_one_and_update()")
-            update, array_filters, guards = self._compile_update(actions, model, kind, method="find_one_and_update")
-            document = compile_filter(_condition(filter), model)
+            condition = _condition(filter)
+            pinned = pinned_values(condition) if upsert else None
+            update, array_filters, guards = self._compile_update(
+                actions, model, kind, method="find_one_and_update", pinned=pinned
+            )
+            document = compile_filter(condition, model)
             guard_filters = [compile_filter(guard, model) for guard, _ in guards]
             query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
             if upsert:
                 given, partial, nulls = _equalities(document, kind)
-                self._complete(update, model, kind, None, given, partial, nulls)
+                self._complete(update, model, kind, None, given, partial, nulls, pinned)
                 self._refuse_guarded_upsert("find_one_and_update", guards, given)
             await self._check_shard_key(query, "find_one_and_update")
             try:
@@ -3271,15 +3290,17 @@ class Repository[M: _Persistence]:
         model = self.model_class
         kind = self._kind(model)
         _refuse_stored(kind, model, f"{method}()")
-        update, array_filters, guards = self._compile_update(actions, model, kind, unwritten, method)
-        document = compile_filter(_condition(filter), model)
+        condition = _condition(filter)
+        pinned = pinned_values(condition) if upsert else None
+        update, array_filters, guards = self._compile_update(actions, model, kind, unwritten, method, pinned)
+        document = compile_filter(condition, model)
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
         if self._timeseries is not None:
             self._check_timeseries_update(method, query, update, upsert)
         if upsert:
             given, partial, nulls = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial, nulls)
+            self._complete(update, model, kind, None, given, partial, nulls, pinned)
             self._refuse_guarded_upsert(method, guards, given)
         return _Prepared(
             "update",
@@ -4239,38 +4260,85 @@ def _chooses(schema: Schema) -> bool:
     return walk(schema)
 
 
-def _check_chosen_inserts(cls: type, schema: Schema, touched: set[str], known: Mapping[str, Any]) -> None:
+def _check_chosen_inserts(
+    cls: type,
+    schema: Schema,
+    touched: set[str],
+    acted: set[str],
+    known: Mapping[str, Any],
+    pinned: Mapping[str, Any],
+    update: Mapping[str, Any],
+) -> None:
     """Refuses an upsert whose insert would store a union and the field that chooses its member in disagreement.
 
-    The update's actions set both or neither (the instance's values or the defaults then give both,
-    checked here): one alone would be inserted beside the other's value as the instance or the
-    default has it, which nothing checks against it.
+    The update's actions and the filter's equalities (``touched``; ``acted``: the actions') give
+    both or neither (the instance's values or the defaults then give both, checked here): one alone
+    would be inserted beside the other's value as the instance or the default has it, which nothing
+    checks against it. The exception is ``set_on_insert()`` of the field that chooses alone (from
+    ``update``), whose value the union's, as the instance or its default has it, is checked against
+    here. ``set()`` of that field alone is refused: its guard joins the filter, so a document that
+    the filter matches and whose member the value does not choose would be skipped and another
+    inserted. Where the filter gives either, ``pinned`` has its value
+    (:func:`~bsonic.expressions.pinned_values`); ``compile_update()`` checked one that an action sets
+    against the other's there.
 
     Raises:
-        ValueError: One is set alone, or the values inserted disagree.
+        ValueError: One is given alone, the values inserted disagree, or the filter gives one in a
+            form that bsonic cannot check (a raw filter's, or a union's stored form).
     """
+    name = cls.__name__
     for spec in schema.fields.values():
         chosen = spec.chosen
         if chosen is None:
             continue
         sibling = chosen.sibling
         union_set, sibling_set = spec.stored in touched, sibling.stored in touched
+        if sibling_set and not union_set and spec.name in known:
+            value = known[spec.name]
+            chooser = _set_on_insert(update, sibling.stored)
+            if chooser is not MISSING and (value is None or chosen.member(chooser) is type(value)):
+                continue  # None, which any value of the field takes, or the member the value set chooses
         if union_set != sibling_set:
             given, other = (spec.name, sibling.name) if union_set else (sibling.name, spec.name)
             raise ValueError(
-                f"upsert of {cls.__name__}: {sibling.name} chooses the member of {spec.name}, and the new document "
-                f"would hold the {given} that the actions give beside {other} as the instance or its default has "
-                f"it: give {other} an action too (set_on_insert() for the new document alone)"
+                f"upsert of {name}: {sibling.name} chooses the member of {spec.name}, and the new document would "
+                f"hold the {given} that the actions or the filter's equalities give beside {other} as the instance "
+                f"or its default has it: give {other} an action too (set_on_insert() for the new document alone)"
             )
-        if union_set or spec.name not in known or sibling.name not in known:
+        if not union_set:
+            if spec.name not in known or sibling.name not in known:
+                continue
+            value, chooser = known[spec.name], known[sibling.name]
+            member = chosen.member(chooser)
+            if value is not None and member is not type(value):
+                raise ValueError(
+                    f"upsert of {name}: the new document would hold a {type(value).__name__} as "
+                    f"{spec.name}, and {sibling.name} {chooser!r}, which chooses "
+                    f"{member.__name__ if member is not None else 'no member'}"
+                )
             continue
-        value, chooser = known[spec.name], known[sibling.name]
+        if spec.stored not in acted and spec.stored not in pinned:
+            raise ValueError(
+                f"upsert of {name}: {sibling.name} chooses the member of {spec.name}, and bsonic cannot tell which "
+                f"member of {name}.{spec.name} the filter's equality gives its insert (its stored form does not "
+                f"say): give {spec.name} an action too (set_on_insert() for the new document alone)"
+            )
+        if sibling.stored not in acted and sibling.stored not in pinned:  # a raw filter's equality
+            raise ValueError(
+                f"upsert of {name}: {sibling.name} chooses the member of {spec.name}, and bsonic cannot tell the "
+                f"value of {name}.{sibling.name} that the filter gives its insert: put {name}.{sibling.name} == ... "
+                f"in the filter, or give {sibling.name} an action too (set_on_insert() for the new document alone)"
+            )
+        if spec.stored in acted or sibling.stored in acted:
+            continue  # one set by an action: checked against the other by compile_update()
+        value, chooser = pinned[spec.stored], pinned[sibling.stored]
         member = chosen.member(chooser)
         if value is not None and member is not type(value):
             raise ValueError(
-                f"upsert of {cls.__name__}: the new document would hold a {type(value).__name__} as "
-                f"{spec.name}, and {sibling.name} {chooser!r}, which chooses "
-                f"{member.__name__ if member is not None else 'no member'}"
+                f"upsert of {name}: the filter's equality gives {name}.{spec.name} a {type(value).__name__}, and "
+                f"{name}.{sibling.name} {chooser!r}, which chooses "
+                f"{member.__name__ if member is not None else 'no member'}: put {name}.{sibling.name} == "
+                f"{' or '.join(repr(value) for value in chosen.values_of(type(value)))} in the filter"
             )
 
 
@@ -4336,6 +4404,15 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
                     f"it, and it is required: create the document first (get_or_create()), or give {spec.name} in "
                     f"the filter ({cls.__name__}.{spec.name} == ...)"
                 )
+
+
+def _set_on_insert(update: Mapping[str, Any], key: str) -> Any:
+    """The value that a ``$setOnInsert`` of ``update`` gives the top-level field ``key``, or ``MISSING``."""
+    fields = update.get("$setOnInsert")
+    if fields is None or key not in fields:
+        return MISSING
+    value = fields[key]
+    return value.decode() if isinstance(value, _core.EncodedValue) else value
 
 
 def _stored_bytes(instance: Any) -> bytes | None:

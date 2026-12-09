@@ -176,7 +176,7 @@ them here too.
 | `limit(n)`, `skip(n)` | At most `n` documents; skip the first `n` (the server walks them all: use pages). `limit(0)` is no documents, as the slice `[:0]` is |
 | `batch_size(n)` | Documents per batch from the server |
 | `prefetch(n)` | Batches read ahead while iterating (default 1; `0` reads each when it is needed). A session's repository reads no batch ahead: a session runs one operation at a time |
-| `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, its name or its keys), `comment` and `maxTimeMS` |
+| `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, or on a view's model one of its source's, its name or its keys), `comment` and `maxTimeMS` |
 | `collation(mapping)`, `allow_disk_use()`, `read_preference(preference)` | Language-aware string comparison (as `bsonic.Index(..., collation=...)`), temporary files for a large sort, and which members serve the query ([below](#collations-disk-use-read-preferences-and-plans)) |
 | `on_decode_error(policy)` | What to do with a document that does not fit the model ([below](#documents-that-do-not-fit)) |
 | `page_size(n)`, `after(cursor)` | [Pages](#pages) |
