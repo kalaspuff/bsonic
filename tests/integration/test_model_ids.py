@@ -269,7 +269,6 @@ async def test_transactions_write_by_the_id_of_another_name(models: bsonic.Clien
     assert await models.model(Product).find().ids() == ["lamp"]
 
 
-@pytest.mark.server("change streams")
 async def test_change_streams_carry_the_id_of_another_name(models: bsonic.Client, replicated: None) -> None:
     products = models.model(Product)
     await products.collection.database.command({"create": products.collection.name})

@@ -23,20 +23,10 @@ use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor};
 
 use super::{Deployment, DeploymentState, DriverBatch, classify, closes_cursor, collation, document};
 use crate::backend::{
-    Batch, ChangeBatch, ChangeStreamPort, FullDocument, FullDocumentBeforeChange, StartPoint, WatchRequest, WatchTarget,
+    Batch, CURSOR_NOT_FOUND, ChangeBatch, ChangeStreamPort, FullDocument, FullDocumentBeforeChange,
+    RESUMABLE_CHANGE_STREAM_ERROR, RESUMABLE_CODES, StartPoint, WatchRequest, WatchTarget,
 };
 use crate::error::{Error, Result};
-
-/// The label of errors after which a change stream can be opened again where it was.
-const RESUMABLE_CHANGE_STREAM_ERROR: &str = "ResumableChangeStreamError";
-/// The cursor is gone from the server (it was killed, or the server restarted).
-const CURSOR_NOT_FOUND: i32 = 43;
-/// The codes after which the change streams specification resumes a stream whose error has no
-/// label: the server's state changed under the cursor (a failover, a shutdown, a stale shard
-/// version) or the network failed. MongoDB 9.0 answers the `getMore` of a stream on a primary
-/// that stepped down with `InterruptedDueToReplStateChange` (11602) and no label (#209).
-const RESUMABLE_CODES: [i32; 17] =
-    [6, 7, 63, 89, 91, 133, 150, 189, 234, 262, 9001, 10107, 11600, 11602, 13388, 13435, 13436];
 
 /// An open change stream.
 #[derive(Debug)]

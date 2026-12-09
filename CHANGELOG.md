@@ -14,6 +14,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
   model it embeds) is refused when the class is created; write `int | None` (or give the field
   pydantic's `validate_default=True` and a validator that turns `None` into a value).
+- **An upsert by filter whose action a guard checks needs a unique index of its equalities**:
+  `update_many(User.email == e, User.visits.increment(), upsert=True)` with `visits` bounded by
+  `le=` (or an `append()` under `max_length=`, or any action on a key of a dict field,
+  `User.counts["de"].increment()`, which needs the dict) is refused unless a unique index holds
+  `email`;
+  declare `field(unique=True)` (and run `ensure_indexes()`), or create the document first with
+  `get_or_create()` and update it without `upsert=True`. Any upsert that `pull()`s, `discard()`s or
+  pops a required field that nothing else sets, or `append()`s fewer elements than its
+  `min_length=`, is refused too: the document it inserted could not be read, or broke the bound.
 
 ### Features
 
@@ -64,6 +73,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   one as a plain collection with its options and refuses what MongoDB refuses, with its codes
   ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
   [#155](https://github.com/kalaspuff/bsonic/issues/155)).
+- **Change streams on the in-memory MongoDB**: `watch()` on a client of
+  `bsonic.testing.memory_client()` (a collection's, a database's, the client's, and a model's) works
+  as on a replica set of 7.0 or 8.0, so tests of change streams need no server. The store records
+  what its writes change from its first stream on (the most recent 64 MiB; an older resume point
+  fails with `ChangeStreamHistoryLost`, 286), and its events are the server's: their fields and
+  order, update descriptions, the cluster times that a transaction's changes or a batch of inserts
+  or deletes share, pre- and post-images, invalidations, `resume_after`, `start_after` and
+  `start_at_operation_time`, the stages a stream takes and the errors of those it refuses, and
+  events over 16 MiB split. Resume tokens are its own, and `show_expanded_events=True` is refused
+  with `UnsupportedFeatureError`. Differential cases compare its events with those of 7.0 and 8.0
+  replica sets ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
   (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
   Strawberry type written by hand and the function that builds it from the document, read through
@@ -88,6 +108,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   two thirds of the time ([#369](https://github.com/kalaspuff/bsonic/issues/369), [ADR 0054](docs/adr/0054-sums-over-the-elements-of-arrays.md)).
 
 ### Changes in behaviour
+
+- **An upsert no longer inserts a second document beside one that a guard skips, nor one that
+  the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter
+  (`increment()` of a field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`,
+  an action on a key of a dict field, which needs the dict) made `update_many()` and `find_one_and_update()` with `upsert=True` miss a document that the
+  filter found and the check skipped, and insert another beside it, with the amount of the
+  increment as its value even where that broke the bound (`visits=-1`). Such an upsert is now refused with `ValueError` before
+  anything is sent, unless the filter's equalities hold the fields of a unique index, whose index
+  refuses the second document (`UniqueConstraintError`); an update by id already raised
+  `ValidationError`. What any upsert inserts from its actions is checked against the field too:
+  `increment(1)` of a field with `ge=3` is refused, as it would insert 1; so is `append(["z"])` of a
+  field with `min_length=2`, which would insert one element; and `pull()`, `discard()` or a pop of
+  a required field that nothing else sets, which inserted a document without it that every read
+  refused with `DocumentDecodeError`.
 
 - **A pydantic field whose default is `None` while its type does not allow `None` is refused when
   the class is created**, as native models and codec fields (0.5.0) already were: pydantic checks no
@@ -143,6 +177,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
   docstring, the configuration reference and the guide say the same
   ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
+- **An index's partial filter of a set of values is the same in every process**: `partial_filter=
+  Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
+  next, so the index's name and its filter differed between processes, and `ensure_indexes()` in
+  another one failed with an `IndexConflictError` (MongoDB's 85, "Index already exists with a
+  different name"). `is_in()`, `not_in()`, `contains_any()`, `contains_all()` and `==` of a set now
+  sort the set's values, and an index that exists with the values of its `$in` in another order is
+  adopted. A `partial_filter={...}` holding a `bsonic.Int64` that fits in 32 bits (which the
+  server lists back as an int) no longer differs from the index it created.
 - **`unsaved_refs` counts only a write that stores the referenced instance**: in a
   `client.transaction()` or a batch, any write of the referenced instance counted it as saved, so
   a `delete()` of it let the holder's write through though nothing stored its changes (an
@@ -162,8 +204,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **`text_search()` under `|` is refused when the query is built beside a condition that no index
   answers**: MongoDB takes `$text` under `$or` only where an index answers each other condition, and
   refused `bsonic.text_search("cake") | (Cafe.rating * 2 > 9)` when it was sent, whatever the
-  indexes. A comparison of two fields or of a computed value (`bsonic.expr`) and an array's size, which no
-  index answers, now raise `TypeError` when the query is built; the queries guide says which
+  indexes. A comparison of two fields or of a computed value (`bsonic.expr`), `!=` of an expression, an
+  array's size, and `~` of an `|` of several conditions or of such a comparison, which no index
+  answers, now raise `TypeError` when the query is built; the queries guide says which
   conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362)).
 - **A write checks a union told apart by a function against what it stores**: with
   `Discriminator(function)`, bsonic stored a member without asking the function how it would read

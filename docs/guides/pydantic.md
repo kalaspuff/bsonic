@@ -160,7 +160,10 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   all left out is stored as `{}`, which the `shape()` below gives no tag of). An update action
   checks the value it stores the same way when it is built (`Page.content.set(Grid())`,
   `push()`, `add_to_set()`, the branches of an `expr.cond()` that `set()` stores); values of
-  conditions are not checked, so a filter still finds documents stored in a form to repair. The
+  conditions are not checked, so a filter still finds documents stored in a form to repair. An
+  update action of a part of a member (`Page.content.columns.set(2)`) is refused when it is built,
+  since the function could read the changed document as another member: set the member whole, or
+  change the instance and `save()` it; conditions on the parts are fine. The
   function sees the embedded document alone: a member that another field of the holder chooses
   (`layout`) takes `bsonic.ChosenBy(...)`, below. In a list, a dict or a tuple, the function goes in an inner `Annotated`, as a bare
   `Discriminator(shape)` or as `Field(discriminator=Discriminator(shape))`
@@ -209,10 +212,16 @@ asyncio.run(main())
   `Annotated[Grid | Stack, bsonic.ChosenBy("layout", {"grid": Grid, "stack": Stack})]`, the marker
   of `field(chosen_by=...)`, whose rules the [modeling guide](modeling.md#a-member-chosen-by-another-field)
   gives (the field is declared before the union, as a `Literal` or an enum; nothing more is
-  stored; reads, writes and update actions keep the two in agreement). Validation builds the
+  stored; reads, writes and update actions keep the two in agreement). The marker goes at the top
+  of the field's annotation (or of a type alias that the field names), around the whole union: an
+  optional field's `None` goes inside it, `Annotated[Grid | Stack | None, bsonic.ChosenBy(...)]`,
+  since in `Annotated[Grid | Stack, bsonic.ChosenBy(...)] | None` it would mark one arm. Elsewhere,
+  in a list or a dict, it is refused when the class is created. Validation builds the
   member that the field chooses from a dict of input, such as a request's JSON, where pydantic
   alone would take the first member that validates; an instance of a member is kept as it is, and
-  a write refuses one that the field does not choose:
+  a write refuses one that the field does not choose. An update action's `set()` of a dict of
+  input to the union builds it the same way when the update sets the field too, and an update
+  that sets such a dict without the field is refused, asking for an instance of a member:
 
 <!-- check: script -->
 ```python

@@ -176,7 +176,7 @@ them here too.
 | `limit(n)`, `skip(n)` | At most `n` documents; skip the first `n` (the server walks them all: use pages). `limit(0)` is no documents, as the slice `[:0]` is |
 | `batch_size(n)` | Documents per batch from the server |
 | `prefetch(n)` | Batches read ahead while iterating (default 1; `0` reads each when it is needed). A session's repository reads no batch ahead: a session runs one operation at a time |
-| `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, its name or its keys), `comment` and `maxTimeMS` |
+| `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, or on a view's model one of its source's, its name or its keys), `comment` and `maxTimeMS` |
 | `collation(mapping)`, `allow_disk_use()`, `read_preference(preference)` | Language-aware string comparison (as `bsonic.Index(..., collation=...)`), temporary files for a large sort, and which members serve the query ([below](#collations-disk-use-read-preferences-and-plans)) |
 | `on_decode_error(policy)` | What to do with a document that does not fit the model ([below](#documents-that-do-not-fit)) |
 | `page_size(n)`, `after(cursor)` | [Pages](#pages) |
@@ -875,9 +875,16 @@ only ([below](#polymorphic-models)).
 With `upsert=True`, `update_many()` inserts one document when none matches, as `update(id, ...,
 upsert=True)` does: the filter's equalities, the actions and the defaults of the other fields
 (`$setOnInsert`) make it, and a required field that nothing gives is refused, as are a filter or
-an action that would make only part of a field (`ValueError`). `upserted_id` of the result holds
-its id. A transaction registers the same writes by filter
-([Transactions](transactions-and-sessions.md)).
+an action that would make only part of a field (`ValueError`). So is an action that a guard
+checks in the filter (a bound of an increment, the room of an `append()` under `max_length=`,
+the dict that holds a key it sets, `User.labels["de"]`) unless the filter's equalities hold the fields of a unique index, which refuses the second
+document that the upsert would insert beside one the guard skips
+([guards](queries.md#update-actions)). What the actions give a new document is checked as the
+field's value: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the
+elements that `append()` or `add_to_set()` add (`min_length=` counts them), and a required field
+that only `pull()`, `discard()` or a pop names, which the insert would leave out (every read of it
+would fail). `upserted_id` of the result holds its id. A transaction registers the same writes by
+filter ([Transactions](transactions-and-sessions.md)).
 
 They run no instance hooks. `find_one_and_update()` returns the document after the update unless
 `return_document="before"`, while a collection's `find_one_and_update()` returns it before by

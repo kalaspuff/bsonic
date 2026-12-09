@@ -41,7 +41,7 @@ OLDER_SERVER_VERSIONS ?= 8.0 7.0
 
 test-parity:  ## Differential tests of the in-memory query engine against MongoDB 7.0 and 8.0
 	@for version in 7.0 8.0; do \
-		BSONIC_TEST_MQL_REQUIRED=1 uv run python scripts/mongodb.py run --server-version $$version -- cargo test -p bsonic-core --test mql_differential || exit 1; \
+		BSONIC_TEST_MQL_REQUIRED=1 uv run python scripts/mongodb.py run --server-version $$version --topology replset -- cargo test -p bsonic-core --test mql_differential || exit 1; \
 	done
 
 test-memory:  ## Integration tests on the in-memory MongoDB, as MongoDB 8.0 and 7.0, a replica set and a standalone server
