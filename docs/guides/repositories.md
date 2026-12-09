@@ -875,9 +875,12 @@ only ([below](#polymorphic-models)).
 With `upsert=True`, `update_many()` inserts one document when none matches, as `update(id, ...,
 upsert=True)` does: the filter's equalities, the actions and the defaults of the other fields
 (`$setOnInsert`) make it, and a required field that nothing gives is refused, as are a filter or
-an action that would make only part of a field (`ValueError`). `upserted_id` of the result holds
-its id. A transaction registers the same writes by filter
-([Transactions](transactions-and-sessions.md)).
+an action that would make only part of a field (`ValueError`). So is an action that a guard
+checks in the filter (a bound of an increment, the room of an `append()` under `max_length=`)
+unless the filter's equalities hold the fields of a unique index, which refuses the second
+document that the upsert would insert beside one the guard skips
+([guards](queries.md#update-actions)). `upserted_id` of the result holds its id. A transaction
+registers the same writes by filter ([Transactions](transactions-and-sessions.md)).
 
 They run no instance hooks. `find_one_and_update()` returns the document after the update unless
 `return_document="before"`, while a collection's `find_one_and_update()` returns it before by

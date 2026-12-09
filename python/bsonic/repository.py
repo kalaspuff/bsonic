@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Self,
 from bsonic import _core
 from bsonic import _delete_rules as _rules
 from bsonic._normalize import stored_forms
-from bsonic._schema import epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
+from bsonic._schema import Invalid, epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -2554,6 +2554,7 @@ class Repository[M: _Persistence]:
         touched: set[str] = set(given)
         set_whole: set[str] = set()
         schema = kind.schema
+        _check_inserted_amounts(cls, schema, update.get("$inc"), given)
         # MongoDB copies an equality with None into the insert as a null: a field that leaves None
         # out has no key then (and documents that match keep none).
         removed = [key for key in sorted(nulls) if not any(key in fields for fields in update.values())]
@@ -2759,6 +2760,40 @@ class Repository[M: _Persistence]:
             ):
                 return index.name
         return None
+
+    def _refuse_guarded_upsert(
+        self, method: str, guards: Sequence[tuple[Condition, FieldError]], given: frozenset[str]
+    ) -> None:
+        """Refuses an upsert by filter whose actions are checked in its filter, unless a unique index holds them.
+
+        A bound or a ``max_length`` that an action keeps is checked in the update's filter: a
+        document that the filter finds and the check skips does not match, and the upsert would
+        insert another beside it. A unique index of the filter's equalities refuses that insert
+        (``UniqueConstraintError``), as the ``_id`` index refuses that of an update by id.
+
+        Raises:
+            ValueError: The update has such a check, and no unique index of the model holds the
+                fields that the filter's equalities give.
+        """
+        if not guards or "_id" in given:
+            return
+        model = self.model_class
+        for index in model_indexes(model):
+            if (
+                index.unique
+                and frozenset(path for path, _ in index.keys) <= given
+                and (index.model is None or issubclass(model, index.model))
+                and (index.source is None or index.source.partial_filter is None)
+            ):
+                return
+        error = guards[0][1]
+        raise ValueError(
+            f"{method}(upsert=True) of {model.__name__}: {error.path} {error.message}, which the update checks in its "
+            "filter: a document that the filter finds and the check skips would not match, and the upsert would "
+            "insert another beside it; filter with equalities on the fields of a unique index "
+            f"({self._unique_choices()}), whose index refuses that insert, or create the document first "
+            "(get_or_create()) and update it without upsert=True"
+        )
 
     def _unique_choices(self) -> str:
         model = self.model_class
@@ -3084,7 +3119,9 @@ class Repository[M: _Persistence]:
             DocumentDecodeError: The update was applied, and the document returned does not fit
                 the model (it runs no rules across fields); the message says so.
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
-                equality on the whole shard key.
+                equality on the whole shard key; or an upsert's action has a bound or
+                ``max_length=`` checked in the filter and no unique index holds the filter's
+                equalities, or its insert would store an increment's amount that the field refuses.
         """
         if self._read_only is not None:
             self._refuse_write("find_one_and_update")
@@ -3103,6 +3140,7 @@ class Repository[M: _Persistence]:
             if upsert:
                 given, partial, nulls = _equalities(document, kind)
                 self._complete(update, model, kind, None, given, partial, nulls)
+                self._refuse_guarded_upsert("find_one_and_update", guards, given)
             await self._check_shard_key(query, "find_one_and_update")
             try:
                 data = await self.collection._find_and_modify_raw(
@@ -3198,7 +3236,10 @@ class Repository[M: _Persistence]:
             UniqueConstraintError: A unique index refused a document's new value (the documents
                 updated before it keep their change).
             ValueError: An upsert would leave a field without a value, or an action or the filter
-                changes part of a field that an insert would create with that part only.
+                changes part of a field that an insert would create with that part only, or an
+                action's bound or ``max_length=`` is checked in the filter and no unique index
+                holds the filter's equalities (a document that the check skips would get another
+                beside it), or the insert would store an increment's amount that the field refuses.
             TypeError: An upsert takes a ``raw_pipeline()``.
         """
         write = self._plan_update_many(filter, actions, upsert, "update_many")
@@ -3233,6 +3274,7 @@ class Repository[M: _Persistence]:
         if upsert:
             given, partial, nulls = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial, nulls)
+            self._refuse_guarded_upsert(method, guards, given)
         return _Prepared(
             "update",
             self,
@@ -4224,6 +4266,35 @@ def _check_chosen_inserts(cls: type, schema: Schema, touched: set[str], known: M
                 f"{spec.name}, and {sibling.name} {chooser!r}, which chooses "
                 f"{member.__name__ if member is not None else 'no member'}"
             )
+
+
+def _check_inserted_amounts(
+    cls: type, schema: Schema, increments: Mapping[str, Any] | None, given: frozenset[str]
+) -> None:
+    """Refuses an upsert whose insert would store the amount of an increment that the field refuses.
+
+    ``$inc`` of a field that the new document does not have stores the amount: ``increment(1)`` of
+    a field with ``ge=3`` would insert 1. A field that the filter's equalities give is left alone.
+
+    Raises:
+        ValueError: The field's checks refuse an amount.
+    """
+    if not increments:
+        return
+    for key, amount in increments.items():
+        spec = schema.by_stored.get(key)
+        if spec is None or key in given:
+            continue
+        value = amount.decode() if isinstance(amount, _core.EncodedValue) else amount
+        try:
+            spec.check(value)
+        except (ValueError, Invalid) as error:
+            problem = "; ".join(message for _, message in error.problems) if isinstance(error, Invalid) else str(error)
+            raise ValueError(
+                f"upsert of {cls.__name__}: an insert would store {spec.name} as the amount of its increment: "
+                f"{problem}; create the document first (get_or_create()), or give {spec.name} in the filter "
+                f"({cls.__name__}.{spec.name} == ...)"
+            ) from None
 
 
 def _stored_bytes(instance: Any) -> bytes | None:
