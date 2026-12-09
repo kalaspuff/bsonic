@@ -1318,12 +1318,37 @@ def unique_types(cls: type) -> Mapping[str, Any] | None:
 
 
 def declared_index(cls: type, index: Index) -> DeclaredIndex | None:
-    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one."""
-    try:
-        indexes = model_indexes(cls)
-    except TypeError:
-        return None
-    return next((declared for declared in indexes if declared.source is index), None)
+    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one.
+
+    A view's model declares no indexes: its reads use its source's (MongoDB takes their hints on a
+    view), so an index of its source, or of the source's source, is one of the view's.
+    """
+    model: type | None = cls
+    while model is not None:
+        try:
+            indexes = model_indexes(model)
+        except TypeError:
+            return None
+        found = next((declared for declared in indexes if declared.source is index), None)
+        if found is not None:
+            return found
+        model = type.__getattribute__(model, "__bsonic_options__").view_on
+    return None
+
+
+def undeclared_hint(cls: type) -> str:
+    """The refusal of ``hint()`` of an :class:`~bsonic.Index` that :func:`declared_index` does not find on ``cls``."""
+    sources: list[str] = []
+    source = type.__getattribute__(cls, "__bsonic_options__").view_on
+    while source is not None:
+        sources.append(source.__name__)
+        source = type.__getattribute__(source, "__bsonic_options__").view_on
+    if not sources:
+        return f"hint() takes an index declared on {cls.__name__} (or a base), its name, or its keys"
+    return (
+        f"hint() of the view {cls.__name__} takes an index declared on {' or '.join(sources)} (or a base), "
+        "whose indexes its reads use, its name, or its keys"
+    )
 
 
 # ---- comparing with the collections ---------------------------------------------------------
