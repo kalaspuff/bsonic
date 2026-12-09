@@ -682,6 +682,13 @@ async fn memory_run(
 
 // ---- comparing ----------------------------------------------------------------------------------
 
+/// Whether two transcripts are the same byte for byte: events in the same field order (`==` of
+/// documents leaves their order out).
+fn same_transcript(a: &Transcript, b: &Transcript) -> bool {
+    let bytes = |entry: &Bson| doc! {"entry": entry.clone()}.to_vec().expect("an entry encodes");
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| bytes(a) == bytes(b))
+}
+
 /// What each deployment makes up, replaced: tokens, cluster times (numbered by first
 /// appearance), wall clock times, transactions (their session id and number, numbered by
 /// transaction: a server's driver hands a later transaction the session of an earlier one or a
@@ -836,7 +843,7 @@ pub fn check(client: &Client, database: &Database, version: mql::Version, case: 
     }
     let unsupported =
         memory.iter().any(|entry| entry.as_document().is_some_and(|entry| entry.get_i32("error").ok() == Some(-1)));
-    let differs = if case.refused { !unsupported } else { server != memory };
+    let differs = if case.refused { !unsupported } else { !same_transcript(&server, &memory) };
     let failure = differs.then(|| {
         let mut text = String::from("server:\n");
         for entry in &server {
