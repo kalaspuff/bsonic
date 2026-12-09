@@ -20,6 +20,7 @@ class Cafe(bsonic.Model, collection="cafes"):
     about: Attr[str] = field(default="")
     location: Attr[geo.Point]
     rating: Attr[float] = field(default=0.0)
+    tags: Attr[list[str]] = field(default_factory=list)
 
     search = bsonic.Index(bsonic.text("name"), bsonic.text("about"), weights={"name": 5})
     nearby = bsonic.Index(bsonic.geosphere("location"))
@@ -77,6 +78,40 @@ async def test_text_scores_sort_and_project_in_aggregations(models: bsonic.Clien
     )
     assert [hit.name for hit in hits] == ["Coffee lab", "Bean there"]
     assert hits[0].score > hits[1].score > 0
+
+
+class Best(bsonic.Document):
+    name: Attr[str] = field(stored_name="_id")
+    best: Attr[float]
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $text")
+async def test_the_text_score_stays_until_a_group(models: bsonic.Client) -> None:
+    await cafes(models)
+    searched = models.model(Cafe).aggregate().match(bsonic.text_search("coffee"))
+    hits = await (
+        searched.lookup(Cafe, local=Cafe.name, foreign=Cafe.name, into="same")
+        .unwind(Cafe.tags, preserve_empty=True)
+        .project(Hit, score=bsonic.text_score())
+        .sort(bsonic.text_score())
+        .all()
+    )
+    assert [hit.name for hit in hits] == ["Coffee lab", "Bean there", "Tea house"]
+    assert all(hit.score > 0 for hit in hits)
+    # a field the score was projected into before group() goes through it
+    best = await (
+        searched.project(Hit, score=bsonic.text_score()).group(Hit.name, best=bsonic.max(Hit.score)).into(Best).all()
+    )
+    assert {found.name for found in best} == {"Coffee lab", "Bean there", "Tea house"}
+    assert all(found.best > 0 for found in best)
+
+    # after $group, MongoDB sorts by no score and projects none, so bsonic refuses them as they are built
+    score = {"$meta": "textScore"}
+    after = [{"$group": {"_id": "$name"}}, {"$sort": {"s": score, "_id": 1}}, {"$project": {"s": score}}]
+    grouped = searched.stage(bsonic.raw_pipeline(after))
+    assert await grouped.all() == [{"_id": "Bean there"}, {"_id": "Coffee lab"}, {"_id": "Tea house"}]
+    with pytest.raises(TypeError, match=r"which group\(\) leaves out of the documents it makes"):
+        searched.group(Cafe.name).sort(bsonic.text_score())
 
 
 @pytest.mark.server("the in-memory MongoDB refuses $text")

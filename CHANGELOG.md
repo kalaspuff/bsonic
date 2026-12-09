@@ -10,6 +10,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`text_score()` after `group()` is refused when the aggregation is built**: `sort(bsonic.text_score())`
+  and `project(Hit, score=bsonic.text_score())` checked only that the aggregation started with a text
+  search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
+  projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
+  project the score into a field before it and group by or accumulate that field (PR).
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
   `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
   field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of

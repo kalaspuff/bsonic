@@ -276,6 +276,10 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
   `hint()`. `sort(bsonic.text_score())` needs a text search, and an order by it takes `limit()`
   and `skip()` rather than pages. In an aggregation, `match(bsonic.text_search(...))` is the first
   stage, and `project(Hit, score=bsonic.text_score())` puts each match's score in a `float` field.
+  The score stays through `match()`, `sort()`, `skip()`, `limit()`, `project()`, `unwind()` and
+  `lookup()`, but not through `group()`, whose documents have none (MongoDB would sort by nothing
+  and project no score): project it into a field before `group()` and group by or accumulate that
+  field (`bsonic.max(Hit.score)`).
 - **`near()` orders by distance**, in meters, with `min_distance=` and `max_distance=`, and needs a
   2dsphere index. A query has one, at the top of its filter or under `&`: never under `|` or `~`,
   inside `elem_match()`, in `count()`, in a `join()` (the query's or the join's own conditions,

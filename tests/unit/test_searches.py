@@ -7,7 +7,7 @@ import re
 import pytest
 
 import bsonic
-from bsonic import Attr, field, geo
+from bsonic import Attr, F, field, geo
 from bsonic.testing import memory_client
 
 CENTER = geo.Point(10.75, 59.91)
@@ -23,6 +23,7 @@ class Cafe(bsonic.Model, collection="search_cafes"):
     location: Attr[geo.Point]
     rating: Attr[float] = field(default=0.0)
     owner: Attr[bsonic.Ref[Owner] | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
 
     search = bsonic.Index(bsonic.text("name"))
     nearby = bsonic.Index(bsonic.geosphere("location"))
@@ -135,6 +136,45 @@ def test_an_aggregation_refuses_what_mongodb_refuses_with_searches(client: bsoni
         Cafe.aggregate(client).match(bsonic.text_search("x")).hint(Cafe.by_rating)
     with pytest.raises(TypeError, match=re.escape("no hint() in a pipeline with bsonic.text_search()")):
         Cafe.aggregate(client).hint(Cafe.by_rating).match(bsonic.text_search("x"))
+
+
+class Rated(bsonic.Document):
+    rating: Attr[float] = field(stored_name="_id")
+    n: Attr[int]
+
+
+def test_an_aggregation_refuses_the_text_score_after_group(client: bsonic.Client) -> None:
+    # $group makes new documents, without the text score: MongoDB sorts by nothing and projects no score
+    searched = Cafe.aggregate(client).match(bsonic.text_search("coffee"))
+    grouped = searched.group(Cafe.rating, n=bsonic.count())
+    message = "reads the score of a text search, which group() leaves out of the documents it makes"
+    for later in (grouped, grouped.match(F("n") > 1), grouped.sort(F("n")).limit(3), grouped.into(Rated)):
+        with pytest.raises(TypeError, match=re.escape(f"sort(bsonic.text_score()) {message}")):
+            later.sort(bsonic.text_score())
+        with pytest.raises(TypeError, match=re.escape(f"project(Hit, score=bsonic.text_score()) {message}")):
+            later.project(Hit, score=bsonic.text_score())
+    # what group() takes of the score is a field that a stage before it projected
+    best = searched.project(Hit, score=bsonic.text_score()).group(Hit.name, best=bsonic.max(Hit.score))
+    assert best.to_pipeline()[-1] == {"$group": {"_id": "$name", "best": {"$max": "$score"}}}
+
+
+def test_the_other_stages_keep_the_text_score(client: bsonic.Client) -> None:
+    # MongoDB 7.0-9.0 keep it through $match, $sort, $skip, $limit, $project, $unwind, $lookup and $set
+    kept = (
+        Cafe.aggregate(client)
+        .match(bsonic.text_search("coffee"))
+        .match(Cafe.rating > 1)
+        .sort(Cafe.rating)
+        .skip(1)
+        .limit(10)
+        .lookup(Cafe.owner, into="owners")
+        .unwind(Cafe.tags, preserve_empty=True)
+        .into(Cafe)
+        .sort(bsonic.text_score())
+        .project(Hit, score=bsonic.text_score())
+        .sort(bsonic.text_score())
+    )
+    assert kept.to_pipeline()[-1] == {"$sort": {"_textScore": {"$meta": "textScore"}}}
 
 
 def test_updates_and_deletes_take_searches(client: bsonic.Client) -> None:
