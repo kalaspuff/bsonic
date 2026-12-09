@@ -179,6 +179,21 @@ async def test_a_batch_writer_refuses_a_view_model_before_sending() -> None:
         assert await client.model(Product).find().count() == 0
 
 
+async def test_a_transaction_refuses_a_view_model_when_a_step_is_added() -> None:
+    async with bsonic.testing.memory_client() as client:
+        product = ActiveProduct.from_document({"_id": bsonic.ObjectId(), "name": "a", "price": 1.0})
+        steps = [
+            ("create", lambda tx: tx.create(product)),
+            ("check", lambda tx: tx.check(product)),
+            ("delete", lambda tx: tx.delete(product)),
+        ]
+        for method, step in steps:
+            with pytest.raises(TypeError, match=rf"ActiveProduct\.{method}\(\): ActiveProduct is a view"):
+                async with client.transaction() as tx:
+                    step(tx)
+        assert await client.model(Product).find().count() == 0
+
+
 # ---- the ensure step: what the pipeline function returns -----------------------------------------
 
 

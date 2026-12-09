@@ -189,6 +189,23 @@ async def test_the_server_refuses_raw_writes_to_a_view(models: bsonic.Client) ->
     assert (indexes.value.code, indexes.value.code_name) == (166, "CommandNotSupportedOnView")
 
 
+async def test_a_view_cycle_through_a_lookup_is_refused(database: bsonic.Database) -> None:
+    lookup = {"$lookup": {"from": "second", "localField": "a", "foreignField": "b", "as": "x"}}
+    await database.command({"create": "first", "viewOn": "source", "pipeline": [lookup]})
+    await database.collection("source").insert_one({"a": 1})  # a read of a cycle would never end
+    with pytest.raises(bsonic.CommandError) as cycle:
+        await database.command({"create": "second", "viewOn": "first", "pipeline": []})
+    name = database.name
+    assert (cycle.value.code, cycle.value.code_name) == (5, "GraphContainsCycle")
+    assert cycle.value.message == (
+        f"View cycle detected: {name}.second => {name}.second => {name}.first => {name}.second"
+    )
+    itself = {"$lookup": {"from": "first", "localField": "a", "foreignField": "b", "as": "x"}}
+    with pytest.raises(bsonic.CommandError, match=f": {name}.first => {name}.first => {name}.first$"):
+        await database.command({"collMod": "first", "viewOn": "source", "pipeline": [itself]})
+    assert await database.collection("first").count_documents({}) == 1
+
+
 async def test_a_view_with_another_pipeline_is_changed_only_with_modify(models: bsonic.Client) -> None:
     await models.ensure_indexes(ActiveProduct)
     with pytest.raises(bsonic.CollectionMismatchError, match=r"exists with another pipeline .*modify=True") as raised:

@@ -973,12 +973,14 @@ struct StateCatalog<'s> {
     database: &'s str,
     reader: Reader,
     options: &'s mql::Options,
+    /// How many views deep the pipeline that reads through this catalog is (0: not a view's).
+    depth: usize,
 }
 
 impl Catalog for StateCatalog<'_> {
     fn read(&self, collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> mql::Result<()>) -> mql::Result<()> {
-        let documents =
-            views::documents(self.state, &Namespace::new(self.database, collection), self.reader, self.options)?;
+        let namespace = Namespace::new(self.database, collection);
+        let documents = views::read(self.state, &namespace, self.reader, self.options, self.depth)?;
         let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
         read(&docs)
     }
@@ -2266,7 +2268,8 @@ impl Backend for MemoryBackend {
                     }
                 };
                 let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
-                let catalog = StateCatalog { state, database: &namespace.database, reader, options: self.engine() };
+                let catalog =
+                    StateCatalog { state, database: &namespace.database, reader, options: self.engine(), depth: 0 };
                 // The server reports an error of running the pipeline in the batch that would
                 // hold the next document: this command's or a getMore's.
                 let (results, error) = pipeline.run_until_error(&docs, &catalog, &context);

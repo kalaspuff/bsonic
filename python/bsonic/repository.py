@@ -2880,8 +2880,10 @@ class Repository[M: _Persistence]:
 
         Raises:
             TypeError: The model has no version (``bsonic.version()``), or ``target`` is an
-                instance of another model.
+                instance of another model, or the model is a view's.
         """
+        if self._read_only is not None:
+            self._refuse_write(method)
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model

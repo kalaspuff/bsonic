@@ -7,8 +7,9 @@
 //! * a view holds no documents and no indexes: inserts, updates and deletes are refused with
 //!   166 as write errors ("Namespace db.v is a view, not a collection"), and `findAndModify`,
 //!   `createIndexes`, `listIndexes` and `dropIndexes` with 166 (`CommandNotSupportedOnView`);
-//! * `create` refuses a pipeline that writes (`$out`, `$merge`: 167), a view whose sources lead
-//!   back to it (5, `GraphContainsCycle`) or more than 20 deep (165), and a name that exists with
+//! * `create` and `collMod` refuse a pipeline that writes (`$out`, `$merge`: 167), and a view
+//!   whose sources (`viewOn`, and what `$lookup` and the like read) lead back to it (5,
+//!   `GraphContainsCycle`) or more than 20 deep (165); `create` refuses a name that exists with
 //!   other options (48); `collMod` changes a view's `viewOn` and `pipeline`, and refuses them on
 //!   a collection (72).
 
@@ -201,27 +202,82 @@ pub(super) fn modify(
 }
 
 /// Refuses a view `namespace` whose sources lead back to it, or that reads through more than
-/// [`MAX_DEPTH`] views.
+/// [`MAX_DEPTH`] views. Its sources are its `viewOn` and the collections its pipeline reads
+/// (`$lookup`, `$graphLookup`, `$unionWith`, in `$facet` and sub-pipelines too), as MongoDB's
+/// view graph has them: "View cycle detected: db.v2 => db.v2 => db.v1 => db.v2".
 fn check_chain(state: &State, namespace: &Namespace, view: &View) -> Result<()> {
-    let mut chain = vec![namespace.to_string()];
-    let mut on = view.on.clone();
-    loop {
+    let mut path = vec![namespace.to_string()];
+    visit(state, namespace, view, &mut path)
+}
+
+/// Walks the sources of `view` (the last of `path`), depth first.
+fn visit(state: &State, namespace: &Namespace, view: &View, path: &mut Vec<String>) -> Result<()> {
+    let mut sources = vec![view.on.clone()];
+    read_collections(&view.pipeline, &mut sources);
+    for on in sources {
         let source = Namespace::new(&namespace.database, &on);
-        chain.push(source.to_string());
-        if source == *namespace {
+        let name = source.to_string();
+        if name == path[0] {
+            path.push(name);
             return Err(Error::server(
                 5,
                 Some("GraphContainsCycle".to_owned()),
-                format!("View cycle detected: {namespace} => {}", chain.join(" => ")),
+                format!("View cycle detected: {} => {}", path[0], path.join(" => ")),
             ));
         }
-        let Some(next) = state.view(&source) else { break };
-        if chain.len() > MAX_DEPTH {
+        let Some(next) = state.view(&source) else { continue };
+        if path.contains(&name) {
+            continue; // a cycle that does not pass through the new view: refused when it was made
+        }
+        if path.len() + 1 > MAX_DEPTH {
             return Err(depth_exceeded());
         }
-        on = next.on.clone();
+        path.push(name);
+        visit(state, namespace, next, path)?;
+        path.pop();
     }
     Ok(())
+}
+
+/// Adds the collections that the stages of `pipeline` read to `into`: `$lookup` and
+/// `$graphLookup`'s `from`, `$unionWith`'s collection, and those of their sub-pipelines and
+/// of `$facet`'s.
+fn read_collections(pipeline: &RawArrayBuf, into: &mut Vec<String>) {
+    fn stages(pipeline: &bson::RawArray, into: &mut Vec<String>) {
+        for stage in pipeline.into_iter().flatten() {
+            let RawBsonRef::Document(stage) = stage else { continue };
+            for (name, value) in stage.into_iter().flatten() {
+                match (name.as_str(), value) {
+                    ("$lookup" | "$graphLookup", RawBsonRef::Document(spec)) => {
+                        if let Ok(Some(RawBsonRef::String(from))) = spec.get("from") {
+                            into.push(from.to_owned());
+                        }
+                        if let Ok(Some(RawBsonRef::Array(inner))) = spec.get("pipeline") {
+                            stages(inner, into);
+                        }
+                    }
+                    ("$unionWith", RawBsonRef::String(from)) => into.push(from.to_owned()),
+                    ("$unionWith", RawBsonRef::Document(spec)) => {
+                        if let Ok(Some(RawBsonRef::String(from))) = spec.get("coll") {
+                            into.push(from.to_owned());
+                        }
+                        if let Ok(Some(RawBsonRef::Array(inner))) = spec.get("pipeline") {
+                            stages(inner, into);
+                        }
+                    }
+                    ("$facet", RawBsonRef::Document(facets)) => {
+                        for (_, inner) in facets.into_iter().flatten() {
+                            if let RawBsonRef::Array(inner) = inner {
+                                stages(inner, into);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    stages(pipeline, into);
 }
 
 /// The documents of `namespace` as `reader` sees them: a view's are what its pipeline returns
@@ -235,7 +291,8 @@ pub(super) fn documents(
     read(state, namespace, reader, options, 0)
 }
 
-fn read(
+/// The documents of `namespace`, read `depth` views deep: past [`MAX_DEPTH`], refused (165).
+pub(super) fn read(
     state: &State,
     namespace: &Namespace,
     reader: Reader,
@@ -254,7 +311,8 @@ fn read(
     let pipeline =
         Pipeline::parse_with_variables(Arr::Raw(&view.pipeline), None, &namespace.database, options, &context)?;
     let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
-    let catalog = StateCatalog { state, database: &namespace.database, reader, options };
+    // What the pipeline reads (`$lookup`, `$unionWith`) is a level deeper, as its source is.
+    let catalog = StateCatalog { state, database: &namespace.database, reader, options, depth: depth + 1 };
     let results = pipeline.run(&docs, &catalog, &context)?;
     results
         .iter()
