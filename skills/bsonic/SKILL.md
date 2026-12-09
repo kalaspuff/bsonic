@@ -16,7 +16,9 @@ It is authoritative for the installed version; this skill only summarizes it. It
 recipes of a web application (FastAPI, soft delete, versions from a client, filters and pages from
 query parameters, a job claim, GridFS, GraphQL, tests). The guides, the reference and this skill
 ship in the package too: `bsonic guide patterns`, `bsonic guide errors`, and
-`bsonic guide patterns#soft-deletes` for one section.
+`bsonic guide patterns#soft-deletes` for one section. The usage guide is long: read its section 1,
+then the sections a task needs (`bsonic guide usage#4-queries-and-paths`; its contents table lists
+each command).
 
 ## Non-negotiables
 
@@ -51,7 +53,9 @@ ship in the package too: `bsonic guide patterns`, `bsonic guide errors`, and
    `set()`/`remove()` actions only, not increments and other actions or writes by id or filter).
 5. On a `PydanticModel` a class attribute is a plain value to type checkers: write
    `bsonic.attr(Task.status) == "done"` and `bsonic.Ref(Project, project_id)` (a bare id runs and
-   pyright refuses it). Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
+   pyright refuses it), and `bsonic.attr()` wherever a path goes (`fetch()`, `through=`,
+   `lookup()`, `group()`, `bsonic.sum(...)`, `sort()`). `bsonic.strawberry` takes `PydanticModel`s,
+   and `refs=` targets that are: a reference to a native model gets a resolver over `ref_loader()`. Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
    Values from requests go into typed conditions and actions, which check them by the field and
    compare with `$eq`; with collections of dicts, `{"$eq": value}` and `{"$literal": value}`.
    Sort or filter keys chosen by API clients go through `bsonic.path(Model, name, allow=(...))`.

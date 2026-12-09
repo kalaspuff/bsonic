@@ -285,6 +285,35 @@ badges = await User.aggregate(client).project(Badge, label=expr.upper(User.name)
 #   "next_age": {"$add": ["$age", {"$literal": 1}]}}}
 ```
 
+A value computed from what `group()` gave (an average of sums, a share) is a `project()` after it:
+`into()` declares the groups, whose paths the expressions then take (`bsonic.F("years")` would
+be refused, as a value of any type that bsonic cannot check against the field):
+
+<!-- check -->
+```python
+class AgeSums(bsonic.Document):
+    city: Attr[str | None] = field(stored_name="_id")
+    years: Attr[int]
+    users: Attr[int]
+
+
+class CityAge(bsonic.Document):
+    city: Attr[str | None]
+    average: Attr[float]
+
+
+ages = await (
+    User.aggregate(client)
+    .match(User.age != None)
+    .group(User.address.city, years=bsonic.sum(User.age), users=bsonic.count())
+    .into(AgeSums)
+    .project(CityAge, city=AgeSums.city, average=AgeSums.years / AgeSums.users)  # never 0 users in a group
+    .sort(CityAge.average.desc())
+    .all()
+)
+assert [(row.city, row.average) for row in ages] == [(None, 85.0), ("London", 36.0)]
+```
+
 The field of a projection holds the expression's values, as a field set to one does
 ([Computed updates](queries.md#computed-updates)): an `int` field refuses a `float` expression, and
 a field that takes no `None` an expression that may be `None`, which `if_null()` gives a default:
