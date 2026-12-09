@@ -60,6 +60,22 @@ class Longer(bsonic.Model, collection="spans", timeseries=bsonic.TimeSeries("at"
     at: Attr[datetime]
 
 
+class HourSpan(bsonic.Model, collection="spans", timeseries=bsonic.TimeSeries("at", bucket_max_span=3_600)):
+    at: Attr[datetime]
+
+
+class Seconds(bsonic.Model, collection="spans", timeseries=bsonic.TimeSeries("at")):
+    """A collection of the default granularity, seconds: a bucket span of 3600 s, rounded to 60 s."""
+
+    at: Attr[datetime]
+
+
+class Minutes(bsonic.Model, collection="spans", timeseries=bsonic.TimeSeries("at", granularity="minutes")):
+    """A collection of granularity minutes: a bucket span of 86400 s, rounded to 3600 s."""
+
+    at: Attr[datetime]
+
+
 class OtherTime(bsonic.Model, collection="readings", timeseries=bsonic.TimeSeries("at", meta_field="sensor")):
     at: Attr[datetime]
     sensor: Attr[Sensor]
@@ -159,6 +175,36 @@ async def test_a_longer_bucket_span_is_changed_in_place(models: bsonic.Client) -
     report = await models.ensure_indexes(Longer, modify=True)
     assert report.modified_collections[0].options == ("bucketMaxSpanSeconds",)
     assert (await listed(models, "spans"))["options"]["timeseries"]["bucketMaxSpanSeconds"] == 10_800
+
+
+async def test_a_bucket_span_becomes_a_granularity_only_if_its_rounding_is_as_long(models: bsonic.Client) -> None:
+    # MongoDB takes a granularity in place of a bucket span of its own only if the granularity's
+    # span and rounding are at least the collection's: minutes (86400 s, rounded to 3600 s) is
+    # refused for a span of two hours, rounded to two hours.
+    await models.ensure_indexes(Spanned)
+    with pytest.raises(bsonic.CollectionMismatchError, match="which MongoDB cannot change") as raised:
+        await models.plan_indexes(Minutes)
+    assert raised.value.options == ("granularity",)
+    assert "bucketRoundingSeconds 7200" in str(raised.value)
+    with pytest.raises(bsonic.CollectionMismatchError, match="which MongoDB cannot change"):
+        await models.ensure_indexes(Minutes, modify=True)
+    database = models.model(Spanned).collection.database
+    with pytest.raises(bsonic.CommandError, match="'bucketRoundingSeconds' needs to be equal or greater") as refused:
+        await database.command({"collMod": "spans", "timeseries": {"granularity": "minutes"}})
+    assert refused.value.code == 72
+    assert (await listed(models, "spans"))["options"]["timeseries"]["bucketRoundingSeconds"] == 7_200
+
+
+async def test_a_bucket_span_becomes_a_granularity_whose_span_and_rounding_are_as_long(models: bsonic.Client) -> None:
+    await models.ensure_indexes(HourSpan)
+    # seconds: a span of 3600 s as long as the collection's, and a rounding of 60 s shorter.
+    with pytest.raises(bsonic.CollectionMismatchError, match="which MongoDB cannot change") as raised:
+        await models.ensure_indexes(Seconds, modify=True)
+    assert raised.value.options == ("granularity",)
+    report = await models.ensure_indexes(Minutes, modify=True)
+    assert report.modified_collections[0].options == ("granularity",)
+    assert (await listed(models, "spans"))["options"]["timeseries"]["granularity"] == "minutes"
+    await models.verify_indexes(Minutes)
 
 
 async def test_a_plain_collection_under_the_name_is_refused(models: bsonic.Client) -> None:
