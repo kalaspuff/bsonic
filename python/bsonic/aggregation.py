@@ -1281,9 +1281,12 @@ class Aggregation[R]:
                 f"lookup(): {model.__name__} is stored in the database {other.collection.database.name!r}, and "
                 f"$lookup reads collections of {repository.collection.database.name!r} only"
             )
+        from bsonic.refs import refuse_union
+
         for name, path in (("local", local), ("foreign", foreign)):
             if not isinstance(path, Path):
                 raise TypeError(f"lookup(): {name}= takes a path, got {type(path).__name__}")
+            refuse_union(path, "lookup()", name)
         name = _name(into, "lookup(into=...)")
         stage = {
             "from": other.collection.name,

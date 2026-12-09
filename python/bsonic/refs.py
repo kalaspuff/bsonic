@@ -749,10 +749,37 @@ def _target(path: Path[Any], call: str) -> type[_Persistence]:
         shown = " or ".join(target.__name__ for target in targets)
         raise TypeError(
             f"{call}: {path!r} holds references to one of several models ({shown}), and {call} reads one collection: "
-            f"filter by model first ({path!r}.refers_to(...)), or load them with fetch() or bsonic.fetch_refs(), which "
-            "read each model's"
+            f"{_LOAD_UNION.format(path=path)}"
         )
     return targets[0]
+
+
+#: What to do with references to one of several models in place of a $lookup, which reads one collection.
+_LOAD_UNION: Final = (
+    "filter by model and ids ({path!r}.refers_to(...), {path!r}.is_in(...)) and load them with fetch() or "
+    "bsonic.fetch_refs(), which read each model's collection"
+)
+
+
+def refuse_union(path: Path[Any], call: str, name: str) -> None:
+    """Refuses ``path`` as ``name=`` of ``call`` (a ``$lookup``'s) when it holds references to several models.
+
+    They are stored as ``{"model": ..., "id": ...}``, which no field of another collection equals.
+
+    Raises:
+        TypeError: ``path`` holds ``Ref[Post] | Ref[Photo]`` (alone, optional, or in a list, tuple or set).
+    """
+    from bsonic.expressions import _unwrap
+
+    spec = _unwrap(path._type())
+    if spec is not None and spec.form in ("list", "tuple", "set", "frozenset"):
+        spec = _unwrap(spec.element)
+    if spec is not None and spec.form == "refs":
+        shown = " or ".join(typing.cast("type", model).__name__ for _, _, model in spec.kind[2])
+        raise TypeError(
+            f"{call}: {name}={path!r} holds references to one of several models ({shown}), stored as {{model, id}} "
+            f"documents that no field of another collection equals: {_LOAD_UNION.format(path=path)}"
+        )
 
 
 def _targets(path: Path[Any], call: str) -> tuple[type[_Persistence], ...]:
