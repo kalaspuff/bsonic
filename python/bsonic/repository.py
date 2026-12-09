@@ -2610,7 +2610,7 @@ class Repository[M: _Persistence]:
             if value is None and spec.omit_none:
                 continue  # left out: reads give None
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}", True)
-        _check_chosen_inserts(cls, schema, touched, known)
+        _check_chosen_inserts(cls, schema, touched, known, update)
         entity = _options(cls).entity
         if entity is not None:
             inserts[_options(cls).type_attribute or "_type"] = entity
@@ -4171,12 +4171,16 @@ def _chooses(schema: Schema) -> bool:
     return walk(schema)
 
 
-def _check_chosen_inserts(cls: type, schema: Schema, touched: set[str], known: Mapping[str, Any]) -> None:
+def _check_chosen_inserts(
+    cls: type, schema: Schema, touched: set[str], known: Mapping[str, Any], update: Mapping[str, Any]
+) -> None:
     """Refuses an upsert whose insert would store a union and the field that chooses its member in disagreement.
 
     The update's actions set both or neither (the instance's values or the defaults then give both,
-    checked here): one alone would be inserted beside the other's value as the instance or the
-    default has it, which nothing checks against it.
+    checked here), or set the field that chooses alone (from ``update``), whose value the union's,
+    as the instance or its default has it, is checked against here; the union alone would be
+    inserted beside the field's value as the instance or the default has it, which nothing checks
+    against the stored form of the union.
 
     Raises:
         ValueError: One is set alone, or the values inserted disagree.
@@ -4187,6 +4191,11 @@ def _check_chosen_inserts(cls: type, schema: Schema, touched: set[str], known: M
             continue
         sibling = chosen.sibling
         union_set, sibling_set = spec.stored in touched, sibling.stored in touched
+        if sibling_set and not union_set and spec.name in known:
+            value = known[spec.name]
+            chooser = _set_value(update, sibling.stored)
+            if value is None or (chooser is not MISSING and chosen.member(chooser) is type(value)):
+                continue  # None, which any value of the field takes, or the member the value set chooses
         if union_set != sibling_set:
             given, other = (spec.name, sibling.name) if union_set else (sibling.name, spec.name)
             raise ValueError(
@@ -4204,6 +4213,16 @@ def _check_chosen_inserts(cls: type, schema: Schema, touched: set[str], known: M
                 f"{spec.name}, and {sibling.name} {chooser!r}, which chooses "
                 f"{member.__name__ if member is not None else 'no member'}"
             )
+
+
+def _set_value(update: Mapping[str, Any], key: str) -> Any:
+    """The value that a ``$set`` or ``$setOnInsert`` of ``update`` gives the top-level field ``key``, or ``MISSING``."""
+    for operator in ("$set", "$setOnInsert"):
+        fields = update.get(operator)
+        if fields is not None and key in fields:
+            value = fields[key]
+            return value.decode() if isinstance(value, _core.EncodedValue) else value
+    return MISSING
 
 
 def _stored_bytes(instance: Any) -> bytes | None:

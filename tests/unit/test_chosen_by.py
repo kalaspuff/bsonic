@@ -10,6 +10,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, field
+from bsonic.expressions import compile_update
 from bsonic.testing import memory_client
 
 # ---- native models ---------------------------------------------------------------------------------
@@ -315,6 +316,42 @@ async def test_a_pydantic_union_chosen_by_a_field() -> None:
         repository = client.model(Sheet)
         with pytest.raises(bsonic.ValidationError, match=r"body: the document's layout chooses another member"):
             await repository.update(read, bsonic.attr(Sheet.body).set(Columns()))
+
+
+def test_refusals_of_actions_name_them_without_compiling_them_again() -> None:
+    # An action's repr compiles it alone: it shows the update, and a refusal names the action's path.
+    assert repr(bsonic.attr(Sheet.layout).set_on_insert("rows")) == "UpdateAction({'$setOnInsert': {'layout': 'rows'}})"
+    with pytest.raises(ValueError, match=r"^Page.content.set_on_insert\(\): layout chooses the member of content"):
+        compile_update([Page.content.set_on_insert(Stack())], Page)
+    with pytest.raises(ValueError, match=r"^Badge.shape.remove\(\): shape chooses the member of mark"):
+        compile_update([Badge.shape.remove()], Badge)
+
+
+async def test_get_or_create_leaves_a_union_that_the_field_also_chooses_as_its_default() -> None:
+    # layout chooses body and extra: extra, left out, is inserted as its default, None, which any layout takes.
+    async with memory_client() as client:
+        repository = client.model(Sheet)
+        sheet, created = await repository.get_or_create(
+            Sheet.id == bsonic.ObjectId(), layout="rows", body=Rows(count=7)
+        )
+        assert created
+        assert (sheet.body, sheet.extra) == (Rows(count=7), None)
+        sheet = await repository.update(
+            Sheet(layout="columns", body=Columns()),
+            bsonic.attr(Sheet.layout).set("rows"),
+            bsonic.attr(Sheet.body).set(Rows()),
+            upsert=True,
+        )
+        assert sheet is not None
+        assert (sheet.body, sheet.extra) == (Rows(), None)
+        # A member as the default or the instance has it is checked against the field's value.
+        with pytest.raises(ValueError, match=r"would hold the layout that the actions.* give beside extra"):
+            await repository.update(
+                Sheet(layout="columns", body=Columns(), extra=Columns()),
+                bsonic.attr(Sheet.layout).set("rows"),
+                bsonic.attr(Sheet.body).set(Rows()),
+                upsert=True,
+            )
 
 
 def test_a_pydantic_declaration_is_checked_when_the_class_is_created() -> None:
