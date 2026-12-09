@@ -160,33 +160,62 @@ async def models(connect: Connect, app_name: str, database: bsonic.Database) -> 
         yield client
 
 
-async def cancel_once_answered(read: Awaitable[Any]) -> None:
+async def cancel_once_answered(read: Awaitable[Any], client: bsonic.Client | None = None) -> None:
     """Cancels ``read`` after its answer came, before the event loop handed it over.
 
     The loop is blocked while the server answers, so the cancellation, not the answer, reaches the
-    read first: what a timeout around a read does when the answer is on its way. A write the server
-    has not answered by then (a loaded machine) finishes on its own, and is waited for.
+    read first: what a timeout around a read does when the answer is on its way. Given the
+    ``client`` that makes the call, the loop stays blocked until the call ended on the core (see
+    :func:`_answered`); without one, for 0.3 s, and a write the server has not answered by then (a
+    loaded machine) finishes on its own, and is waited for.
     """
     task = asyncio.ensure_future(read)
-    await asyncio.sleep(0)  # the read sends its request
-    time.sleep(0.3)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
+    await _answered(task, client)
     task.cancel()
     await _cancelled(task)
 
 
-async def cancel_once_handed_over(call: Awaitable[Any]) -> None:
+async def cancel_once_handed_over(call: Awaitable[Any], client: bsonic.Client | None = None) -> None:
     """Cancels ``call`` after the event loop handed its answer over, before its task resumed.
 
-    The loop is blocked while the server answers; then, in one iteration of asyncio's loop, the
+    The loop is blocked while the server answers (until the call ended on the core, given the
+    ``client`` that makes it: see :func:`_answered`); then, in one iteration of asyncio's loop, the
     native call's future is resolved first and the cancellation comes next (a timer that expires
     as the answer comes does that). uvloop runs its timers first, which cancels the call before its
     answer is handed over, as :func:`cancel_once_answered` does.
     """
     task = asyncio.ensure_future(call)
-    await asyncio.sleep(0)  # the call sends its request
-    time.sleep(0.3)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
+    await _answered(task, client)
     asyncio.get_running_loop().call_later(0, task.cancel)
     await _cancelled(task)
+
+
+async def _answered(task: asyncio.Future[Any], client: bsonic.Client | None, timeout: float = 10) -> None:
+    """Lets ``task`` make its native call, then blocks the event loop while the call runs on the core.
+
+    Given ``client``, it blocks until the client's core counts one more call ended (``metrics()``,
+    read without the loop), for up to ``timeout``: a write cancelled before it checked out a
+    connection is dropped unsent, and reports nothing, which a fixed sleep allowed on a loaded
+    machine (#332). Without one, it blocks for 0.3 s.
+    """
+    ended = _calls_ended(client)
+    await asyncio.sleep(0)  # the task makes its native call
+    if client is None:
+        time.sleep(0.3)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
+        return
+    deadline = time.monotonic() + timeout
+    while _calls_ended(client) == ended:
+        if task.done() or time.monotonic() > deadline:
+            raise AssertionError(f"the call did not end on the core within {timeout:g} s (task: {task!r})")
+        time.sleep(0.005)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
+    time.sleep(0.05)  # noqa: ASYNC251 - and while the core hands the outcome to the bridge
+
+
+def _calls_ended(client: bsonic.Client | None) -> int:
+    """How many calls the client's core has ended (successful or not)."""
+    if client is None:
+        return 0
+    return sum(operation.calls for operation in client.metrics().operations.values())
 
 
 async def cancel_once_held(call: Awaitable[Any], fail_points: FailPoints, *, commands: int = 1) -> None:
