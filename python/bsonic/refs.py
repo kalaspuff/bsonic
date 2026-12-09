@@ -307,7 +307,8 @@ def check_written(instance: Any, schema: Any, queued: Any = None, unsaved_refs: 
     """Refuses the instance of a model that holds a reference to an instance that was never written.
 
     With ``unsaved_refs`` (the client's option), a reference that holds an instance read or
-    written whose fields changed since, and that ``queued`` does not name, is refused
+    written whose fields changed since, and that ``queued`` does not name (the instances the
+    batch or transaction creates, puts or saves), is refused
     (``"raise"``) or warned of (``"warn"``, :class:`UnsavedRefWarning`) too. A reference to
     ``instance`` itself is neither: this write stores it.
 

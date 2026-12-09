@@ -231,6 +231,44 @@ async def test_unsaved_refs_in_a_session_transaction_needs_the_referenced_instan
         assert (await stored(strict, Order, order.id) or {})["status"] == "paid"
 
 
+async def test_unsaved_refs_counts_only_a_write_that_stores_the_referenced_instance(
+    connect: Any, app_name: str, database: bsonic.Database, topology: str
+) -> None:
+    async with connect(app_name=app_name, default_database=database.name, unsaved_refs="raise") as strict:
+        for model in (Customer, Order):
+            collection = strict.model(model).collection
+            await collection.database.command({"create": collection.name})
+        ada = await Customer.create(strict, name="Ada")
+        order = await Order.create(strict, customer=Ref(ada))
+        await order.customer.fetch()
+        assert order.customer.value is not None
+        order.customer.value.name = "Ada L."
+        await order.update(Order.status.set("sent"))  # update() writes its actions only: not checked
+        assert (await stored(strict, Order, order.id) or {})["status"] == "sent"
+        await order.customer.fetch()  # the update read the order again: its reference is not fetched
+        customer = order.customer.value
+        assert customer is not None
+        customer.name = "Ada L."
+        order.status = "paid"
+        batch = strict.batch_writer()
+        batch.save(order)
+        batch.delete(customer)  # deletes it, but does not store its changes
+        with pytest.raises(bsonic.ValidationError, match=r"customer: .*unsaved changes \(name\)"):
+            await batch.flush()
+        assert await stored(strict, Customer, ada.id) is not None  # nothing was sent
+        if topology != "standalone":
+            with pytest.raises(bsonic.ValidationError, match=r"customer: .*unsaved changes \(name\)"):
+                async with strict.transaction() as tx:
+                    tx.save(order)
+                    tx.delete(customer)
+            assert await stored(strict, Customer, ada.id) is not None
+        batch = strict.batch_writer()
+        batch.save(order)
+        batch.save(customer)  # stores it: counted, whatever the order
+        await batch.flush()
+        assert (await stored(strict, Customer, ada.id) or {})["name"] == "Ada L."
+
+
 async def test_a_dangling_reference_is_none_never_an_error(models: bsonic.Client) -> None:
     order = await Order.create(models, customer=Ref(Customer, ObjectId()), tags=[Ref(Tag, 5)])
     assert await order.customer.fetch(models) is None
