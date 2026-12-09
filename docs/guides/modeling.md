@@ -672,9 +672,10 @@ asyncio.run(main())
   (`Board.main.set(Panel(...))`) refuse a member that the field's value does not choose, with a
   `ValidationError` that says what to set.
 - **Update actions** set the two with `set()` (or both with `set_on_insert()`): together, their
-  values must agree; alone, the update's filter guards it with the stored field, so a document
-  whose stored member would no longer be the one it chooses is not changed (`ValidationError` from
-  an update of one document). Other actions on either, a computed value, `set_on_insert()` of one
+  values must agree; alone, the update's filter guards it with the stored field (read as reads
+  read it: under an old name of `read_names` too, or as its default), so a document whose stored
+  member would no longer be the one it chooses is not changed (`ValidationError` from an update of
+  one document). Other actions on either, a computed value, `set_on_insert()` of one
   alone and one alone through `each()` are refused, and so is an upsert that would insert one
   beside the other as the instance or its default has it.
 - **Partial reads** read both or neither: `only(Page.content)` reads `layout` with it and

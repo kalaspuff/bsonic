@@ -41,7 +41,8 @@ until now such a union was declared as one member, or rewritten with a tag field
 * **Update actions** are checked when the update is compiled, which sees all its actions:
   `set()` of both checks that they agree; `set()` of one alone adds a guard to the filter (the
   stored field is a value that chooses the member set, or that chooses the stored member when the
-  field changes), so a document that disagrees is not changed and an update of one document raises
+  field changes; each field read as reads take it, under an old name of `read_names` too, or as
+  its default where the document lacks it), so a document that disagrees is not changed and an update of one document raises
   `ValidationError`, as other guards do. Everything bsonic cannot check is refused before any I/O:
   other operators on either field, a computed value, `set_on_insert()` of one alone, one alone
   through `each()` or `where()` (a filter cannot name those elements), and an upsert that would
