@@ -623,7 +623,7 @@ async def test_a_cancelled_insert_many_of_several_commands_finishes_the_command_
 
 @pytest.mark.parametrize("cancel", [cancel_once_answered, cancel_once_handed_over])
 async def test_a_batch_cancelled_once_it_finished_is_reported_and_remembered(
-    models: bsonic.Client, cancel: Callable[[Awaitable[object]], Awaitable[None]]
+    models: bsonic.Client, cancel: Callable[[Awaitable[object], bsonic.Client], Awaitable[None]]
 ) -> None:
     reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
     models.on("operation.cancelled", reported.put_nowait)
@@ -634,7 +634,7 @@ async def test_a_batch_cancelled_once_it_finished_is_reported_and_remembered(
     batch = models.batch_writer()
     batch.create(new)
     batch.update(paid, Account.balance.increment(5))
-    await cancel(batch.flush())
+    await cancel(batch.flush(), models)
     event = await asyncio.wait_for(reported.get(), 10)
     assert (event.fields["operation"], event.fields["outcome"]) == ("bulk_write", "applied")
     assert event.fields["database"] == accounts.collection.database.name
