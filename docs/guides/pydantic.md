@@ -133,6 +133,12 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
 - **Plain pydantic models** (`BaseModel` subclasses without a collection) are embedded documents,
   at any depth, in lists and dicts too. Native models can embed them as well
   (`address: Attr[Address]`).
+- **Native documents and `Attr[...]`** belong to native models: a `bsonic.Document` (or a native
+  `bsonic.Model`) as a field's type, or a field annotated `Attr[int]`, is refused when the class is
+  created, with what to write instead: embed a plain pydantic model with fields of plain types
+  (`qty: int`), refer to a native model with `bsonic.Ref[...]`, or declare the model that holds it
+  a native model throughout. (A model with `arbitrary_types_allowed=True` holds native documents
+  as they are, unvalidated.)
 - **Unions of models** need a discriminator, a field that each member declares as a `Literal` of
   one value: a stored document is read as the member its value names. When the members have one
   such field, under the same name, it is the discriminator (`payment: Card | Invoice`, each with its
