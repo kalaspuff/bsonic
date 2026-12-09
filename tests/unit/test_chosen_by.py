@@ -367,6 +367,11 @@ async def test_an_update_builds_a_dict_as_the_member_the_field_it_sets_chooses()
         assert type((await repository.get_or_raise(written.id)).body) is Rows
 
 
+class Pane(bsonic.PydanticModel, collection="chosen_panes"):
+    layout: Literal["columns", "rows"] = "rows"
+    body: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})] = Rows()
+
+
 def test_a_dict_set_without_the_field_that_chooses_is_refused() -> None:
     action = A(Sheet.body).set(_input(count=5))
     with pytest.raises(
@@ -386,6 +391,9 @@ def test_a_dict_set_without_the_field_that_chooses_is_refused() -> None:
         r"them with set\(\) of values, which bsonic checks agree$",
     ):
         compile_update([action, A(Sheet.layout).set(A(Sheet.layout))], Sheet)
+    # Any other change of it too (a remove() of a layout with a default).
+    with pytest.raises(ValueError, match=r"^Pane\.layout\.remove\(\): layout chooses the member of body"):
+        compile_update([A(Pane.body).set(_input(count=5)), A(Pane.layout).remove()], Pane)
 
 
 def test_a_pydantic_declaration_is_checked_when_the_class_is_created() -> None:

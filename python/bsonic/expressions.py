@@ -3455,7 +3455,7 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
     dict as validation of an instance builds it.
 
     Raises:
-        ValueError: The update does not set the field, or sets it to a computed value.
+        ValueError: The update does not set the field, or changes it otherwise than by set() of a value.
         ValidationError: The member refuses the dict.
     """
     built = list(actions)
@@ -3480,10 +3480,16 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
             ):
                 if hasattr(other, "_given"):
                     given = other._given
-                elif not lenient:  # a computed value, whose member bsonic cannot know
+                elif not lenient:  # a computed value or another operator: no value that chooses a member
+                    method = {"$set": ".set()", "$setOnInsert": ".set_on_insert()", "$unset": ".remove()"}
+                    named = (
+                        f"{other_path!r}{method[other.operator]}"
+                        if other.operator in method
+                        else f"{other.operator} of {other_path!r}"
+                    )
                     raise ValueError(
-                        f"{other_path!r}.set(): {sibling.name} chooses the member of {field.name} ({field.type.name}), "
-                        "and an update changes them with set() of values, which bsonic checks agree"
+                        f"{named}: {sibling.name} chooses the member of {field.name} ({field.type.name}), and an "
+                        "update changes them with set() of values, which bsonic checks agree"
                     )
         if given is _UNRESOLVED:
             if lenient:  # repr() of the action alone
