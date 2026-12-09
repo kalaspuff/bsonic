@@ -2600,9 +2600,6 @@ impl Backend for MemoryBackend {
             return Err(Error::standalone_change_streams());
         }
         check_collation(request.collation.as_ref())?;
-        if request.show_expanded_events == Some(true) {
-            return Err(not_implemented("showExpandedEvents (the change events of creations, indexes and collMod)"));
-        }
         Ok(Box::new(change_stream::MemoryChangeStream::open(self.clone(), target, request).await?))
     }
 
@@ -2704,6 +2701,73 @@ mod tests {
         assert_eq!(read(bson::doc! {"$or": [{"key": 7}, {"key": 8}]}).0, None);
         let (all, ids) = read(bson::doc! {"plain": {"$in": [7, 8]}});
         assert_eq!((all, ids.len()), (None, 40));
+    }
+
+    /// Dropping every index (`"*"`) of a collection without indexes (a time series collection
+    /// without a meta field) drops none.
+    #[test]
+    fn dropping_every_index_of_a_collection_without_indexes_drops_none() {
+        let mut state = State::default();
+        let namespace = Namespace::new("test", "series");
+        let series = timeseries::TimeSeries {
+            time_field: "t".to_owned(),
+            meta_field: None,
+            granularity: Some("seconds"),
+            span: 3600,
+            expire_after: None,
+        };
+        state.insert_collection(&namespace, state::Collection::of_timeseries(series));
+        state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
+        assert_eq!(commands::drop_indexes(&mut state, &namespace, "*").expect("dropped"), 0);
+        assert_eq!(state.oplog.next(), 0);
+    }
+
+    /// An abort undoes the collections the transaction's writes created, as on a server: the next
+    /// write creates the collection again, with a new UUID, and records its creation. The database
+    /// goes with its last collection.
+    #[test]
+    fn an_aborted_transaction_undoes_the_collections_it_created() {
+        let mut state = State::default();
+        let namespace = Namespace::new("test", "n");
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 1})), writer).expect("an insert");
+        let created = state.collection(&namespace).expect("created in the transaction").uuid;
+        state.abort(transaction, state::Aborted::Replaced);
+        assert!(state.collection(&namespace).is_none());
+        assert!(!state.databases.contains_key("test"));
+
+        state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
+        state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 2})), Writer::Direct).expect("an insert");
+        let uuid = state.collection(&namespace).expect("created again").uuid;
+        assert_ne!(uuid, created);
+        let changes: Vec<(String, Option<oplog::Uuid>)> = (state.oplog.first()..state.oplog.next())
+            .filter_map(|seq| state.oplog.get(seq))
+            .map(|entry| {
+                let kind = match &entry.change {
+                    oplog::Change::Create { .. } => "create",
+                    oplog::Change::Insert { .. } => "insert",
+                    _ => "other",
+                };
+                (kind.to_owned(), entry.uuid)
+            })
+            .collect();
+        assert_eq!(changes, vec![("create".to_owned(), Some(uuid)), ("insert".to_owned(), Some(uuid))]);
+    }
+
+    /// A collection an aborted transaction created stays when another writer stored a document
+    /// in it meanwhile.
+    #[test]
+    fn a_collection_an_aborted_transaction_created_stays_with_other_writes() {
+        let mut state = State::default();
+        let namespace = Namespace::new("test", "n");
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 1})), writer).expect("an insert");
+        state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 2})), Writer::Direct).expect("an insert");
+        state.abort(transaction, state::Aborted::Replaced);
+        assert!(state.collection(&namespace).is_some());
+        assert_eq!(state.scan(&namespace, Reader::Latest).len(), 1);
     }
 
     /// A transaction that began before the oplog recorded writes reports each document it changed

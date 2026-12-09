@@ -8,7 +8,8 @@
 //! database, or the deployment), each built in the server's field order and passed through the
 //! stream's stages; a `getMore` that finds none waits for writes up to the stream's
 //! `max_await_time`. Dropping the watched collection (or database) reports the drop and an
-//! invalidation, which ends the stream.
+//! invalidation, which ends the stream. A stream that shows expanded events also reports the
+//! creations, indexes and `collMod`s of collections, with each event's `collectionUUID`.
 //!
 //! After a resumable error (a fault labelled `ResumableChangeStreamError`, or of a code the
 //! change streams specification resumes after) the stream opens again from its last resume token,
@@ -20,9 +21,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bson::{Bson, RawArrayBuf, RawBsonRef, RawDocument, RawDocumentBuf, cstr, doc};
+use bson::{Bson, RawArrayBuf, RawBsonRef, RawDocument, RawDocumentBuf, cstr, doc, rawdoc};
 
-use super::oplog::{Change, Entry, Mark, Token, key_of, order, server};
+use super::oplog::{self, Change, Entry, Mark, Token, key_of, order, server};
 use super::state::{State, Stored};
 use super::{Command, MemoryBackend, Retry, Step, engine_error};
 use crate::backend::{
@@ -61,6 +62,12 @@ struct Config {
     wait: Duration,
     /// Where the stream was asked to start.
     start: Option<StartPoint>,
+    /// Whether it shows expanded events (`showExpandedEvents`): the creations, indexes and
+    /// `collMod`s of collections, the drops of views and time series collections, and each
+    /// event's `collectionUUID`.
+    expanded: bool,
+    /// Whether creations name what they created (`nsType`: MongoDB 8.0 and later).
+    ns_type: bool,
 }
 
 /// Where a stream is in the oplog.
@@ -156,6 +163,8 @@ impl MemoryChangeStream {
             batch_size: request.batch_size,
             wait: request.max_await_time.unwrap_or(DEFAULT_WAIT),
             start: request.start,
+            expanded: request.show_expanded_events == Some(true),
+            ns_type: backend.engine().version >= mql::Version::V8_0,
         });
         let start = config.start.clone();
         let (position, scanned) = aggregate(&backend, &config, start.as_ref()).await?;
@@ -394,21 +403,31 @@ fn start_position(state: &State, config: &Config, start: Option<&StartPoint>) ->
             if token.mark == Mark::Invalidate {
                 return Ok(at(token.seq + 1));
             }
-            let unseen = !watches(&config.target, entry);
+            let unseen = !watches(config, entry);
             Ok(Position { done: Some(token.fragment), unseen, ..at(token.seq) })
         }
     }
 }
 
-/// Whether a stream of `target` reports the change of `entry`.
-fn watches(target: &WatchTarget, entry: &Entry) -> bool {
-    match target {
-        WatchTarget::Collection(namespace) => {
-            entry.namespace == *namespace && !matches!(entry.change, Change::DropDatabase)
+/// Whether a stream of `config` reports the change of `entry`.
+fn watches(config: &Config, entry: &Entry) -> bool {
+    let shown = config.expanded
+        || match entry.change {
+            Change::Create { .. } | Change::CreateIndex { .. } | Change::DropIndex { .. } | Change::Modify { .. } => {
+                false
+            }
+            // That of a view or a time series collection.
+            Change::Drop => entry.uuid.is_some(),
+            _ => true,
+        };
+    shown
+        && match &config.target {
+            WatchTarget::Collection(namespace) => {
+                entry.namespace == *namespace && !matches!(entry.change, Change::DropDatabase)
+            }
+            WatchTarget::Database(database) => entry.seen_in(Some(database)),
+            WatchTarget::Deployment => entry.seen_in(None),
         }
-        WatchTarget::Database(database) => entry.seen_in(Some(database)),
-        WatchTarget::Deployment => entry.seen_in(None),
-    }
 }
 
 /// Whether the change of `entry` ends a stream of `target` (`isInvalidatingCommand`).
@@ -462,7 +481,7 @@ fn scan(
         if position.not_before.is_some_and(|time| order(entry.time) < order(time)) {
             continue;
         }
-        if !watches(&config.target, entry) {
+        if !watches(config, entry) {
             continue;
         }
         let token = Token { time: entry.time, seq: entry.seq, mark: Mark::Event, fragment: 0 };
@@ -713,10 +732,19 @@ fn event(state: &State, config: &Config, entry: &Entry, token: &RawDocument) -> 
         Change::Delete { .. } => "delete",
         Change::Drop => "drop",
         Change::DropDatabase => "dropDatabase",
+        Change::Create { .. } => "create",
+        Change::CreateIndex { .. } => "createIndexes",
+        Change::DropIndex { .. } => "dropIndexes",
+        Change::Modify { .. } => "modify",
     };
     event.append(cstr!("_id"), token.to_owned());
     event.append(cstr!("operationType"), operation);
     event.append(cstr!("clusterTime"), entry.time);
+    if config.expanded
+        && let Some(uuid) = &entry.uuid
+    {
+        event.append(cstr!("collectionUUID"), oplog::uuid_value(uuid));
+    }
     event.append(cstr!("wallTime"), entry.wall);
     // The images an update's, a replacement's and a deletion's events carry: the pre-image is
     // looked up first (its absence fails a stream that requires it first).
@@ -755,7 +783,7 @@ fn event(state: &State, config: &Config, entry: &Entry, token: &RawDocument) -> 
             append_image(&mut event, cstr!("fullDocument"), after);
             event.append(cstr!("ns"), ns(&entry.namespace));
             event.append(cstr!("documentKey"), key.clone());
-            event.append(cstr!("updateDescription"), mql::update::diff::describe(delta, false));
+            event.append(cstr!("updateDescription"), mql::update::diff::describe(delta, config.expanded));
             append_image(&mut event, cstr!("fullDocumentBeforeChange"), pre);
         }
         Change::Replace { key, document, before: previous } => {
@@ -772,6 +800,26 @@ fn event(state: &State, config: &Config, entry: &Entry, token: &RawDocument) -> 
             append_image(&mut event, cstr!("fullDocumentBeforeChange"), pre);
         }
         Change::Drop | Change::DropDatabase => event.append(cstr!("ns"), ns(&entry.namespace)),
+        Change::Create { description, kind } => {
+            event.append(cstr!("ns"), ns(&entry.namespace));
+            event.append(cstr!("operationDescription"), description.clone());
+            if config.ns_type {
+                event.append(cstr!("nsType"), kind.name());
+            }
+        }
+        Change::CreateIndex { spec } | Change::DropIndex { spec } => {
+            event.append(cstr!("ns"), ns(&entry.namespace));
+            let mut indexes = RawArrayBuf::new();
+            indexes.push(spec.clone());
+            event.append(cstr!("operationDescription"), rawdoc! { "indexes": indexes });
+        }
+        Change::Modify { description, before } => {
+            event.append(cstr!("ns"), ns(&entry.namespace));
+            event.append(cstr!("operationDescription"), description.clone());
+            if let Some(before) = before {
+                event.append(cstr!("stateBeforeChange"), before.clone());
+            }
+        }
     }
     Ok(event)
 }

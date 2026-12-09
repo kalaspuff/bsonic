@@ -11,8 +11,9 @@ use bson::{Bson, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, 
 
 use super::faults::Fault;
 use super::index::Index;
+use super::oplog::{self, Change};
 use super::session::MemorySession;
-use super::state::{Reader, State};
+use super::state::{Collection, Reader, State};
 use super::{Command, MemoryBackend, Retry, Step, Topology, engine_error, not_implemented};
 use super::{timeseries, views};
 use crate::backend::{DistinctRequest, Namespace, QueryOptions};
@@ -237,9 +238,13 @@ pub(super) async fn run(
                     {
                         return Step::Done(Err(error));
                     }
-                    let collection = state.collection_mut(namespace);
-                    if let Some(images) = images {
-                        collection.images = images;
+                    match state.existing_mut(namespace) {
+                        Some(collection) => {
+                            if let Some(images) = images {
+                                collection.images = images;
+                            }
+                        }
+                        None => state.insert_collection(namespace, Collection::plain(images.unwrap_or(false))),
                     }
                     Step::Done(Ok(ok()))
                 })
@@ -641,20 +646,39 @@ fn hint_of(command: &RawDocument) -> Option<crate::backend::Hint> {
     }
 }
 
-/// `collMod` of an index: hides it (or shows it), or sets its TTL.
+/// `collMod` of a collection: whether it keeps change stream images, and of an index: hides it (or
+/// shows it), or sets its TTL. Expanded change streams report it (a `modify` event).
 fn coll_mod(
     state: &mut State,
     namespace: &Namespace,
     change: Option<&RawDocument>,
     images: Option<bool>,
 ) -> Result<RawDocumentBuf> {
+    let recording = state.oplog.recording();
     let Some(collection) = state.existing_mut(namespace) else {
         return Err(Error::server(26, Some("NamespaceNotFound".to_owned()), "ns does not exist"));
     };
+    let uuid = collection.logged_uuid();
+    // The collection's options before, which the event reports (`stateBeforeChange`).
+    let mut options = rawdoc! { "uuid": oplog::uuid_value(&collection.uuid) };
+    if collection.images {
+        options.append(cstr!("changeStreamPreAndPostImages"), rawdoc! { "enabled": true });
+    }
     if let Some(images) = images {
         collection.images = images;
     }
-    let Some(change) = change else { return Ok(ok()) };
+    let images_changed = images.map(|enabled| rawdoc! { "enabled": enabled });
+    let Some(change) = change else {
+        if recording && let Some(uuid) = uuid {
+            let mut description = RawDocumentBuf::new();
+            if let Some(images) = images_changed {
+                description.append(cstr!("changeStreamPreAndPostImages"), images);
+            }
+            let before = rawdoc! { "collectionOptions": options };
+            state.log_catalog(namespace, Some(uuid), Change::Modify { description, before: Some(before) });
+        }
+        return Ok(ok());
+    };
     let mut name = None;
     let mut keys = None;
     let mut hidden = None;
@@ -693,9 +717,17 @@ fn coll_mod(
     };
     let index = &mut collection.indexes[position];
     let mut reply = RawDocumentBuf::new();
+    // What the event says of the index: the TTL whenever the command sets one, whether it is
+    // hidden when that changes, and what they were before.
+    let mut described = rawdoc! { "name": index.name.as_str() };
+    let mut index_before = RawDocumentBuf::new();
     if let Some(seconds) = expire_after {
         let old = index.spec.get("expireAfterSeconds").ok().flatten().map(RawBson::from);
         let new = RawBson::try_from(seconds.clone()).unwrap_or(RawBson::Null);
+        if let Some(old) = &old {
+            index_before.append(cstr!("expireAfterSeconds"), logged_seconds(old));
+        }
+        described.append(cstr!("expireAfterSeconds"), logged_seconds(&new));
         if old.as_ref() != Some(&new) {
             if let Some(old) = old {
                 reply.append(cstr!("expireAfterSeconds_old"), old);
@@ -711,11 +743,37 @@ fn coll_mod(
         if index.hidden() != hidden {
             reply.append(cstr!("hidden_old"), index.hidden());
             reply.append(cstr!("hidden_new"), hidden);
+            described.append(cstr!("hidden"), hidden);
+            index_before.append(cstr!("hidden"), index.hidden());
             index.set_hidden(hidden);
         }
     }
     reply.append(cstr!("ok"), 1.0);
+    if recording && let Some(uuid) = uuid {
+        let mut description = RawDocumentBuf::new();
+        let mut before = rawdoc! { "collectionOptions": options };
+        if described.iter().count() > 1 {
+            description.append(cstr!("index"), described);
+            before.append(cstr!("indexOptions"), index_before);
+        }
+        if let Some(images) = images_changed {
+            description.append(cstr!("changeStreamPreAndPostImages"), images);
+        }
+        state.log_catalog(namespace, Some(uuid), Change::Modify { description, before: Some(before) });
+    }
     Ok(reply)
+}
+
+/// A time to live as a `collMod`'s change event reports it: a 64-bit integer of whole seconds, at
+/// most the largest of 32 bits.
+fn logged_seconds(seconds: &RawBson) -> i64 {
+    let seconds = match seconds {
+        RawBson::Int32(seconds) => i64::from(*seconds),
+        RawBson::Int64(seconds) => *seconds,
+        RawBson::Double(seconds) => *seconds as i64,
+        _ => 0,
+    };
+    seconds.min(i64::from(i32::MAX))
 }
 
 /// Creates indexes on a collection (created if it does not exist), all or none: an index that
@@ -723,6 +781,7 @@ fn coll_mod(
 /// same name, or of the same keys under another name, is refused as MongoDB refuses it, and so is
 /// a unique index of keys that repeat. Returns the names of the indexes.
 pub(super) fn add_indexes(state: &mut State, namespace: &Namespace, indexes: Vec<Index>) -> Result<Vec<String>> {
+    let recording = state.oplog.recording();
     let collection = state.collection_mut(namespace);
     let mut names = Vec::with_capacity(indexes.len());
     let mut added: Vec<String> = Vec::new();
@@ -797,13 +856,23 @@ pub(super) fn add_indexes(state: &mut State, namespace: &Namespace, indexes: Vec
         }
         added.push(name);
     }
-    match outcome {
-        Ok(()) => Ok(names),
-        Err(error) => {
-            collection.indexes.retain(|index| !added.contains(&index.name));
-            Err(error)
+    if let Err(error) = outcome {
+        collection.indexes.retain(|index| !added.contains(&index.name));
+        return Err(error);
+    }
+    // Each index created is an event of expanded change streams (`createIndexes`).
+    if recording && let Some(uuid) = collection.logged_uuid() {
+        let specs: Vec<RawDocumentBuf> = collection
+            .indexes
+            .iter()
+            .filter(|index| added.contains(&index.name))
+            .map(|index| index.logged.clone())
+            .collect();
+        for spec in specs {
+            state.log_catalog(namespace, Some(uuid), Change::CreateIndex { spec });
         }
     }
+    Ok(names)
 }
 
 /// An index specification as MongoDB prints it.
@@ -825,24 +894,37 @@ fn without_name(spec: &RawDocument) -> RawDocumentBuf {
 /// Drops an index by name (`"*"`: every index but that of `_id`); returns how many indexes the
 /// collection had.
 pub(super) fn drop_indexes(state: &mut State, namespace: &Namespace, name: &str) -> Result<usize> {
+    let recording = state.oplog.recording();
     let Some(collection) = state.existing_mut(namespace) else {
         return Err(Error::server(26, Some("NamespaceNotFound".to_owned()), format!("ns not found {namespace}")));
     };
     let count = collection.indexes.len();
-    if name == "*" {
-        collection.indexes.truncate(1);
-        return Ok(count);
-    }
-    if name == "_id_" {
-        return Err(Error::server(72, Some("InvalidOptions".to_owned()), "cannot drop _id index"));
-    }
-    match collection.indexes.iter().position(|index| index.name == name) {
-        Some(position) => {
-            collection.indexes.remove(position);
-            Ok(count)
+    let uuid = collection.logged_uuid().filter(|_| recording);
+    let dropped: Vec<Index> = if name == "*" {
+        // Every index but the first (that of `_id`; a time series collection may have none).
+        collection.indexes.drain(1.min(collection.indexes.len())..).collect()
+    } else {
+        if name == "_id_" {
+            return Err(Error::server(72, Some("InvalidOptions".to_owned()), "cannot drop _id index"));
         }
-        None => Err(Error::server(27, Some("IndexNotFound".to_owned()), format!("index not found with name [{name}]"))),
+        match collection.indexes.iter().position(|index| index.name == name) {
+            Some(position) => vec![collection.indexes.remove(position)],
+            None => {
+                return Err(Error::server(
+                    27,
+                    Some("IndexNotFound".to_owned()),
+                    format!("index not found with name [{name}]"),
+                ));
+            }
+        }
+    };
+    // Each index dropped is an event of expanded change streams (`dropIndexes`).
+    if let Some(uuid) = uuid {
+        for index in dropped {
+            state.log_catalog(namespace, Some(uuid), Change::DropIndex { spec: index.logged });
+        }
     }
+    Ok(count)
 }
 
 /// Drops a collection, aborting the open transactions that changed it; returns how many indexes

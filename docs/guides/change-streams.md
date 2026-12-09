@@ -215,7 +215,20 @@ await orders.insert_one({"region": region})
 await database.command({"collMod": "orders", "changeStreamPreAndPostImages": {"enabled": True}})
 ```
 
-`show_expanded_events=True` also reports DDL events (`create`, `createIndexes`, `modify`, ...).
+`show_expanded_events=True` also reports the changes of collections themselves: `create` (of a
+collection, a view or a time series collection, also by a first write), `createIndexes` and
+`dropIndexes` (one event for each index, with its specification), `modify` (`collMod`, with
+`stateBeforeChange`), and the drops of views and time series collections. Each event then carries
+the collection's `collectionUUID`, and update descriptions carry `disambiguatedPaths`:
+
+<!-- check -->
+```python
+async with database.watch(show_expanded_events=True, max_await_time=0.1) as stream:
+    await database["audit"].create_indexes([bsonic.Index("at")])
+    created, indexed = await anext(stream), await anext(stream)
+    assert created["operationType"] == "create"
+    assert indexed["operationDescription"]["indexes"][0]["name"] == "at_1"
+```
 
 ## Resuming
 
@@ -326,8 +339,7 @@ errors are the server's, checked against 7.0 and 8.0 replica sets
   64 MiB of it: an older resume point, or a cluster time from before the first stream, fails with
   `ChangeStreamHistoryLost` (286), as on a server whose oplog rolled over. `reset()` of the store
   forgets it too.
-- `show_expanded_events=True` raises `UnsupportedFeatureError`, and so does `renameCollection`,
-  which it does not run.
+- `renameCollection` raises `UnsupportedFeatureError`: it does not run it.
 - A store created with `topology="standalone"` refuses change streams as a standalone server does.
 
 The failover tests of bsonic, and a sharded cluster's delays, need servers. In a checkout of

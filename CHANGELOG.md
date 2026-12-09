@@ -81,9 +81,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   order, update descriptions, the cluster times that a transaction's changes or a batch of inserts
   or deletes share, pre- and post-images, invalidations, `resume_after`, `start_after` and
   `start_at_operation_time`, the stages a stream takes and the errors of those it refuses, and
-  events over 16 MiB split. Resume tokens are its own, and `show_expanded_events=True` is refused
-  with `UnsupportedFeatureError`. Differential cases compare its events with those of 7.0 and 8.0
-  replica sets ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
+  events over 16 MiB split, and with `show_expanded_events=True` the creations, indexes and
+  `collMod`s of collections, views and time series collections, with `collectionUUID`. Resume
+  tokens are its own. Differential cases compare its events with those of 7.0 and 8.0 replica sets
+  ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
   (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
   Strawberry type written by hand and the function that builds it from the document, read through
@@ -140,6 +141,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **The in-memory MongoDB undoes the collections an aborted transaction created**: a write in a
+  transaction that created its collection left the collection behind when the transaction
+  aborted, listed by `list_collection_names()`. It is now gone with the transaction, as on a
+  server, and the next write creates it again (with a new UUID, and a `create` event for streams
+  that show expanded events). A collection that another write stored a document in meanwhile stays.
 - **A native `bsonic.Document` or `Attr[...]` in a pydantic model is refused with what to write**:
   `lines: list[Line]` of a native document in a `PydanticModel` (or a plain pydantic model), and
   `qty: Attr[int]` in a pydantic model, failed with pydantic's `PydanticSchemaGenerationError`, which
