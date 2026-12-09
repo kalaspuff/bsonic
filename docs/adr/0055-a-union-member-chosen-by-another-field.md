@@ -41,7 +41,13 @@ until now such a union was declared as one member, or rewritten with a tag field
   `ValidationError`, as other guards do. Everything bsonic cannot check is refused before any I/O:
   other operators on either field, a computed value, `set_on_insert()` of one alone, one alone
   through `each()` or `where()` (a filter cannot name those elements), and an upsert that would
-  insert one beside the other as the instance or its default has it.
+  insert one beside the other as the instance or its default has it. MongoDB copies an upsert
+  filter's equalities into the document it inserts, so either may come from there: the filter
+  keeps the value given to an equality on the union (`Page.content == Stack(...)`, whose stored
+  form cannot tell the member), each value the insert gets is checked against the other's when the
+  call is made, and an equality on the field that chooses stands for the guard (whose second
+  equality on that field MongoDB would refuse, 54). An equality bsonic cannot read (a
+  `raw_filter()`'s) on either is refused in an upsert.
 * **pydantic.** `ChosenBy` wraps the field's validation with a before-validator that builds the
   chosen member from a dict of input (`info.data` holds the field declared before), where
   pydantic's own union would take the first member that validates. An instance of a member is kept

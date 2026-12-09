@@ -672,7 +672,11 @@ asyncio.run(main())
   whose stored member would no longer be the one it chooses is not changed (`ValidationError` from
   an update of one document). Other actions on either, a computed value, `set_on_insert()` of one
   alone and one alone through `each()` are refused, and so is an upsert that would insert one
-  beside the other as the instance or its default has it.
+  beside the other as the instance or its default has it. An upsert's filter may give either by
+  an equality, which MongoDB copies into the document it inserts
+  (`update_many(Page.layout == "stack", Page.content.set(Stack()), upsert=True)`, where
+  `set_on_insert()` of the other alone is fine too): the values must agree, or the call is refused
+  before anything is sent.
 - **Partial reads** read both or neither: `only(Page.content)` reads `layout` with it and
   `only(Page.layout)` reads `content`, and the unions that `layout` also chooses (so that a `save()`
   checks them together), and `exclude()` of
