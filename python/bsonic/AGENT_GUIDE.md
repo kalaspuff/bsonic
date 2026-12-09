@@ -721,7 +721,9 @@ bsonic.set_default_client(None)  # clears it
 - Writes by filter: `find_one_and_update(condition, *actions, sort=...)`,
   `find_one_and_delete(condition, sort=...)`, `update_many(condition, *actions)`,
   `delete_many(condition)` (`bsonic.raw_filter({})` for every document), `update_many(..., upsert=True)`
-  (inserts one document with the `set_on_insert()` defaults of `update(id, upsert=True)`), and the
+  (inserts one document with the `set_on_insert()` defaults of `update(id, upsert=True)`; an action
+  whose guard joins the filter, such as `increment()` of a field with `le=`, needs equalities on a
+  unique index's fields, or the upsert would insert beside a document the guard skips), and the
   query's `Model.find(client, cond).update(*actions)` / `.delete()` (refused with a `sort()`, `skip()`,
   `limit()`, a projection or no condition). They run no hooks; `tx.update_many(cond, *actions)` and
   `tx.delete_many(cond)` register them in a transaction (`model=` when the filter has no path).
