@@ -37,6 +37,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`text_score()` after `group()` is refused when the aggregation is built**: `sort(bsonic.text_score())`
+  and `project(Hit, score=bsonic.text_score())` checked only that the aggregation started with a text
+  search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
+  projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
+  project the score into a field before it and group by or accumulate that field ([#365](https://github.com/kalaspuff/bsonic/pull/365)).
 - **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
   fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
   transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each
