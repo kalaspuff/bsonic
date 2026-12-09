@@ -187,12 +187,6 @@ are listed first.
 
 ### Bug fixes
 
-- **A reference field of `bsonic.strawberry.type(refs=...)` keeps its GraphQL name**: the field
-  that `refs=` made the target's type took its Python name and no description, so a field declared
-  `buyer: bsonic.Ref[Customer] = Field(alias="customer")` became `buyer: CustomerType` where it was
-  `customer: ID!` without `refs=`, renaming a public schema's field. It now takes the name and
-  description Strawberry gives every other field of the model: its pydantic alias (unless
-  `use_pydantic_alias=False`) and the field's description.
 - **`ensure_indexes()`, `plan_indexes()` and `verify_indexes()` take every model of a collection**:
   given two unrelated models stored in one collection, they skipped the second, whose indexes were
   neither created nor reported. The indexes of all of them are now ensured together: an index both
