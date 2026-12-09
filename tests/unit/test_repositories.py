@@ -748,6 +748,34 @@ async def test_upserts_by_a_unique_key_take_guards_whose_insert_the_index_refuse
         assert [(quota.key, quota.used) for quota in await Quota.find(client).all()] == [("a", 2)]
 
 
+class Bag(bsonic.Model, collection="bags"):
+    key: Attr[str] = field(default="")
+    pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
+    items: Attr[list[str]]
+    roles: Attr[set[str]]
+    label: Attr[str | None] = field(default="x")
+
+
+async def test_upserts_refuse_inserts_that_the_model_cannot_read_or_refuses(client: bsonic.Client) -> None:
+    bags = client.model(Bag)
+    # $pull, $pop and a set's discard() store nothing in a new document: a required field would be missing.
+    for actions, what in (
+        ((Bag.items.pop_first(), Bag.roles.set(set())), r"pop_first\(\) or pop_last\(\) of items"),
+        ((Bag.items.pull("a"), Bag.roles.set(set())), r"pull\(\) or discard\(\) of items"),
+        ((Bag.roles.discard(["a"]), Bag.items.set([])), r"pull\(\) or discard\(\) of roles"),
+    ):
+        refused = rf"upsert of Bag: {what} leaves a new document without it, and it is required"
+        with pytest.raises(ValueError, match=refused):
+            await bags.update_many(Bag.key == "a", *actions, upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await bags.update(ObjectId(), *actions, upsert=True)
+    # $push and $addToSet store the elements they add, which min_length= counts.
+    required = (Bag.items.set([]), Bag.roles.set(set()))
+    for action in (Bag.pair.append(["z"]), Bag.pair.add_to_set(["z"]), Bag.pair.push("z", sort=1)):
+        with pytest.raises(ValueError, match=r"upsert of Bag: an insert would store 1 element of pair, .*min_length=2"):
+            await bags.find_one_and_update(Bag.key == "a", action, *required, upsert=True)
+
+
 async def test_upserts_of_unguarded_amounts_insert_once() -> None:
     async with bsonic.testing.memory_client() as client:
         stocks = client.model(Stock)

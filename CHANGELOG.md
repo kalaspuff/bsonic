@@ -94,16 +94,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changes in behaviour
 
-- **An upsert by filter no longer inserts a second document beside one that a guard skips.** An
-  action whose bound or `max_length=` bsonic checks in the update's filter (`increment()` of a
-  field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`) made `update_many()`
-  and `find_one_and_update()` with `upsert=True` miss a document that the filter found and the
-  check skipped, and insert another beside it, with the amount of the increment as its value even
-  where that broke the bound (`visits=-1`). Such an upsert is now refused with `ValueError` before
+- **An upsert no longer inserts a second document beside one that a guard skips, nor one that
+  the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter
+  (`increment()` of a field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`)
+  made `update_many()` and `find_one_and_update()` with `upsert=True` miss a document that the
+  filter found and the check skipped, and insert another beside it, with the amount of the
+  increment as its value even where that broke the bound (`visits=-1`). Such an upsert is now refused with `ValueError` before
   anything is sent, unless the filter's equalities hold the fields of a unique index, whose index
   refuses the second document (`UniqueConstraintError`); an update by id already raised
-  `ValidationError`. What any upsert inserts from an increment is checked against the field too:
-  `increment(1)` of a field with `ge=3` is refused, as it would insert 1.
+  `ValidationError`. What any upsert inserts from its actions is checked against the field too:
+  `increment(1)` of a field with `ge=3` is refused, as it would insert 1; so is `append(["z"])` of a
+  field with `min_length=2`, which would insert one element; and `pull()`, `discard()` or a pop of
+  a required field that nothing else sets, which inserted a document without it that every read
+  refused with `DocumentDecodeError`.
 
 - **A pydantic field whose default is `None` while its type does not allow `None` is refused when
   the class is created**, as native models and codec fields (0.5.0) already were: pydantic checks no
