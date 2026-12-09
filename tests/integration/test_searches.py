@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 import bsonic
-from bsonic import Attr, field, geo
+from bsonic import Attr, expr, field, geo
 
 CENTER = geo.Point(10.75, 59.91)
 # About 557 m, 2.8 km and 45 km east of the center.
@@ -110,6 +112,39 @@ async def test_text_search_under_or_needs_an_index_for_each_other_condition(mode
     assert refused.value.code == 291
     with pytest.raises(TypeError, match=r"under \| only where an index answers each other condition"):
         Rated.find(models, bsonic.text_search("crème") | (Rated.rating * 2 > 9))
+
+
+class Opened(bsonic.Model, collection="opened"):
+    name: Attr[str]
+    rating: Attr[float] = field(default=0.0)
+    opened: Attr[datetime] = field(default=datetime(2026, 1, 1, tzinfo=UTC))
+
+    search = bsonic.Index(bsonic.text("name"))
+    by_rating = bsonic.Index("rating")
+    by_opened = bsonic.Index("opened")
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $text")
+async def test_text_search_under_or_is_refused_beside_negations_that_no_index_answers(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Opened)
+    await Opened.create(models, name="cake", rating=5)
+    search = bsonic.text_search("cake")
+    for other in (
+        Opened.opened != expr.now(),
+        ~(Opened.opened > expr.now()),
+        ~((Opened.rating == 5) | (Opened.rating == 6)),
+    ):
+        # MongoDB finds no plan for them whatever the indexes: bsonic refuses them as they are built
+        raw = {"$or": [{"$text": {"$search": "cake"}}, other.to_filter()]}
+        with pytest.raises(bsonic.CommandError) as refused:
+            await Opened.find(models, bsonic.raw_filter(raw)).all()
+        assert refused.value.code == 291
+        with pytest.raises(TypeError, match=r"under \| only where an index answers each other condition"):
+            Opened.find(models, search | other)
+    # The index of rating answers the & of a condition on it and of the negation of several.
+    either = search | ((Opened.rating > 1) & ~((Opened.rating == 5) | (Opened.rating == 6)))
+    assert await Opened.find(models, either).count() == 1
+    assert await Opened.find(models, search | ~(Opened.rating == 6)).count() == 1
 
 
 @pytest.mark.server("the in-memory MongoDB refuses $text")

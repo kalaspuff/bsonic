@@ -36,6 +36,17 @@ class Reading(
     celsius: Attr[float] = field(default=0.0)
 
 
+class Sample(bsonic.Model, collection="samples", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+    at: Attr[datetime]
+    source: Attr[str]
+
+
+class Flag(bsonic.Model, collection="flags"):
+    """A reference to a time series model with a delete rule."""
+
+    sample: Attr[bsonic.Ref[Sample] | None] = field(default=None, on_delete="nullify")
+
+
 @pytest.fixture
 def client() -> bsonic.Client:
     return bsonic.Client(URI)
@@ -388,6 +399,33 @@ async def test_a_transaction_takes_only_deletes_of_one_document_of_a_time_series
             with pytest.raises(TypeError, match=r"Reading\.delete_many\(\): .* in a transaction"):
                 await session.model(Reading).delete_many(Reading.sensor.name == "a")
             await session.abort_transaction()
+
+
+async def test_a_delete_of_many_time_series_documents_with_rules_is_refused_in_their_transaction(
+    client: bsonic.Client,
+) -> None:
+    samples = client.model(Sample)
+    calls = [
+        ("delete_many", lambda: samples.delete_many(Sample.source == "a")),
+        (r"find\(\.\.\.\)\.delete", lambda: samples.find(Sample.source == "a").delete()),
+    ]
+    for method, call in calls:
+        with pytest.raises(
+            TypeError,
+            match=rf"Sample\.{method}\(\): Sample's collection is a time series collection, and Flag\.sample "
+            r"\(on_delete='nullify'\) refers to it, .* \(263\): say atomic=False .* or rules=False",
+        ):
+            await call()
+    async with bsonic.testing.memory_client() as memory, memory.start_session() as session:
+        await session.start_transaction()
+        # In the application's transaction, refused before the ids are read, whatever atomic= says.
+        for method, call in [
+            ("delete_many", lambda: session.model(Sample).delete_many(Sample.source == "a", atomic=False)),
+            (r"find\(\.\.\.\)\.delete", lambda: session.model(Sample).find(Sample.source == "a").delete()),
+        ]:
+            with pytest.raises(TypeError, match=rf"Sample\.{method}\(\): .* in a transaction"):
+                await call()
+        await session.abort_transaction()
 
 
 async def test_a_batch_writer_refuses_a_replacement_of_a_time_series_document() -> None:

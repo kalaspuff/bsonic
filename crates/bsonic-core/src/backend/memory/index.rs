@@ -115,6 +115,10 @@ pub(super) struct Index {
     pub collation: Option<RawDocumentBuf>,
     /// The specification `listIndexes` reports.
     pub spec: RawDocumentBuf,
+    /// The specification as the server's catalog keeps it, which the change events of its
+    /// creation and its drop carry: `unique` and `hidden` before `key`
+    /// (`IndexCatalogImpl::_fixIndexSpec`).
+    pub logged: RawDocumentBuf,
     /// What a text or `2dsphere` index checks.
     plugin: Option<Plugin>,
     /// The records whose latest version or pending change has each key.
@@ -135,6 +139,7 @@ impl Index {
             expire_after: None,
             collation: None,
             spec: rawdoc! { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
+            logged: rawdoc! { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
             plugin: None,
             entries: BTreeMap::new(),
         }
@@ -363,7 +368,14 @@ impl Index {
         let expire_after = spec.expire_after.map(|after| after.as_secs_f64());
         let mut listed = rawdoc! { "v": 2, "key": keys.clone(), "name": name.as_str() };
         if let Some(after) = spec.expire_after {
-            listed.append(cstr!("expireAfterSeconds"), i64::try_from(after.as_secs()).unwrap_or(i64::MAX));
+            // MongoDB 8.0 keeps a time to live of 32 bits as one; 7.0 keeps the 64 bits it is
+            // given.
+            match i32::try_from(after.as_secs()) {
+                Ok(seconds) if options.version >= mql::Version::V8_0 => {
+                    listed.append(cstr!("expireAfterSeconds"), seconds);
+                }
+                _ => listed.append(cstr!("expireAfterSeconds"), i64::try_from(after.as_secs()).unwrap_or(i64::MAX)),
+            }
         }
         if let Some(sparse) = spec.sparse {
             listed.append(cstr!("sparse"), sparse);
@@ -408,6 +420,7 @@ impl Index {
             partial,
             expire_after,
             collation,
+            logged: catalog_order(&listed),
             spec: listed,
             plugin,
             entries: BTreeMap::new(),
@@ -447,6 +460,7 @@ impl Index {
     /// Sets whether the index is hidden.
     pub(super) fn set_hidden(&mut self, hidden: bool) {
         self.spec = rebuilt(&self.spec, "hidden", hidden.then_some(Bson::Boolean(true)));
+        self.logged = rebuilt(&self.logged, "hidden", hidden.then_some(Bson::Boolean(true)));
     }
 
     /// Sets the time to live of a TTL index.
@@ -457,6 +471,7 @@ impl Index {
             Bson::Double(number) => Some(*number),
             _ => self.expire_after,
         };
+        self.logged = rebuilt(&self.logged, "expireAfterSeconds", Some(seconds.clone()));
         self.spec = rebuilt(&self.spec, "expireAfterSeconds", Some(seconds));
     }
 
@@ -668,6 +683,24 @@ fn array_at(document: &RawDocument, path: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// An index specification in the order of the server's catalog: `v`, then `unique` and `hidden`
+/// when they are true, `key`, `name`, and the rest as they are.
+fn catalog_order(spec: &RawDocument) -> RawDocumentBuf {
+    let first = [cstr!("v"), cstr!("unique"), cstr!("hidden"), cstr!("key"), cstr!("name")];
+    let mut ordered = RawDocumentBuf::new();
+    for field in first {
+        if let Ok(Some(value)) = spec.get(field.as_str()) {
+            ordered.append(field, RawBson::from(value));
+        }
+    }
+    for (key, value) in spec.iter().flatten() {
+        if !first.iter().any(|field| field.as_str() == key.as_str()) {
+            ordered.append(key, RawBson::from(value));
+        }
+    }
+    ordered
 }
 
 /// `spec` with `field` set to `value` (or removed), the others kept in order.

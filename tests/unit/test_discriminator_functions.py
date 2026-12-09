@@ -548,3 +548,79 @@ async def test_a_stored_propertys_value_is_checked_when_an_update_computes_it() 
         stored = await client.collection("fn_summarized").find_one({"_id": written.id})
         assert stored is not None
         assert stored["summary"] == {"rows": 3}
+
+
+# ---- update actions of a part of a member: the function reads the whole document (#367) ----------------
+
+_PART = r"told apart by a discriminator function of the whole stored document"
+
+
+@pytest.mark.parametrize(
+    ("build", "holder"),
+    [
+        (lambda: Desk.side.columns.set(None), r"Desk\.side"),  # a $unset: the side would be stored as {}
+        (lambda: Desk.side.columns.set(2), r"Desk\.side"),
+        (lambda: Desk.side.columns.remove(), r"Desk\.side"),
+        (lambda: Desk.side.rows.increment(), r"Desk\.side"),
+        (lambda: Desk.main.rows.set(5), r"Desk\.main"),  # on a stored Panel: read back as a Strip
+        (lambda: Desk.main.rows.set_on_insert(5), r"Desk\.main"),
+        (lambda: Desk.main.columns.rename_to("cols"), r"Desk\.main"),
+        (lambda: Desk.more[0].columns.set(1), r"Desk\.more\[0\]"),
+        (lambda: Desk.more.each().rows.max(3), r"Desk\.more\.each\(\)"),
+        (lambda: Desk.side.rows.set(Desk.side.rows + 1), r"Desk\.side"),  # a pipeline update
+        (lambda: A(Sheet.body).columns.set(2), r"Sheet\.body"),
+        (lambda: A(Shelf.holder).a.rows.set(2), r"Shelf\.holder\.a"),
+        (lambda: A(Shelf.holder).named["x"].rows.set(2), r"Shelf\.holder\.named\['x'\]"),
+    ],
+)
+def test_update_actions_of_a_part_of_a_member_are_refused(build: Any, holder: str) -> None:
+    with pytest.raises(TypeError, match=rf"{holder} is .*{_PART}.*: set {holder} to a whole member"):
+        build()
+
+
+class Frame(bsonic.Document):
+    inner: bsonic.Attr[Panel | Strip] = bsonic.field(discriminator=panel_or_strip)
+
+
+class Plain(bsonic.Document):
+    size: bsonic.Attr[int] = bsonic.field(default=1)
+
+
+def frame_or_plain(document: dict[str, Any]) -> type:
+    return Frame if "inner" in document else Plain
+
+
+class Wall(bsonic.Model, collection="fn_walls"):
+    hung: bsonic.Attr[Frame | Plain] = bsonic.field(discriminator=frame_or_plain)
+
+
+def test_a_union_in_a_member_of_a_union_is_set_whole_through_the_outermost() -> None:
+    # Wall.hung.inner is a part of Wall.hung, so only Wall.hung may be set whole.
+    for build in (lambda: Wall.hung.inner.rows.set(2), lambda: Wall.hung.inner.set(Strip(rows=2))):
+        with pytest.raises(TypeError, match=rf"{_PART}.*: set Wall\.hung to a whole member"):
+            build()
+    Wall.hung.set(Frame(inner=Strip(rows=2)))
+
+
+def test_conditions_on_a_part_of_a_member_and_updates_of_whole_members_are_fine() -> None:
+    assert (Desk.side.columns == 2) is not None
+    assert (Desk.more[0].rows > 1) is not None
+    assert (A(Sheet.body).columns == 2) is not None
+    Desk.side.set(Panel(columns=2))
+    Desk.more[0].set(Strip(rows=2))
+    A(Shelf.holder).b.set(2)  # a field of the holder beside the union
+
+
+async def test_a_part_of_a_member_changes_through_the_whole_member_or_a_save() -> None:
+    async with memory_client() as client:
+        desk = await Desk.create(client, main=Panel(columns=2), side=Panel(columns=2))
+        with pytest.raises(TypeError, match=_PART):
+            await client.model(Desk).update(desk, Desk.main.rows.set(5))
+        updated = await client.model(Desk).update(desk, Desk.main.set(Panel(columns=3)))
+        assert updated.main == Panel(columns=3)
+        desk.side = Panel(columns=None)  # stored as {}, which known_only() gives no class of
+        with pytest.raises(bsonic.ValidationError, match=r"side: the discriminator function"):
+            await desk.save()
+        desk.side = Panel(columns=5)
+        await desk.save()
+        assert (await client.model(Desk).get_or_raise(desk.id)).side == Panel(columns=5)

@@ -175,10 +175,9 @@ def test_values_are_stored_as_the_field_stores_them() -> None:
 
 
 def test_sets_compare_in_any_order() -> None:
-    assert where(User.roles == {"b", "a"}) in (
-        {"roles": {"$size": 2, "$all": ["a", "b"]}},
-        {"roles": {"$size": 2, "$all": ["b", "a"]}},
-    )
+    assert where(User.roles == {"b", "a"}) == where(User.roles == {"a", "b"})
+    assert where(User.roles == {"b", "a"})["roles"]["$size"] == 2
+    assert sorted(where(User.roles == {"b", "a"})["roles"]["$all"]) == ["a", "b"]
     assert where(User.roles == set()) == {"roles": {"$size": 0}}
     assert where(User.roles != {"a"}) == {"roles": {"$not": {"$size": 1, "$all": ["a"]}}}
     with pytest.raises(TypeError, match="a set's stored order is not its own"):
@@ -195,6 +194,45 @@ def test_membership() -> None:
         User.email.is_in("abc")
     assert where(User.age.exists()) == {"age": {"$exists": True}}
     assert where(User.age.not_exists()) == {"age": {"$exists": False}}
+
+
+def unordered(first: int, second: int) -> tuple[set[int], set[int]]:
+    """Two sets of the same ints that iterate in different orders (the one added first takes the slot)."""
+    one, two = {first}, {second}
+    one.add(second)
+    two.add(first)
+    assert one == two
+    assert list(one) != list(two)
+    return one, two
+
+
+def test_conditions_of_a_set_of_values_are_the_same_in_every_process() -> None:
+    # A set's order is its hashes' (of strings, different in each process): a view's pipeline and an
+    # index's partial filter must be the same wherever they are declared, so a set's values are sorted.
+    one, two = unordered(1, 9)
+    conditions = (
+        lambda values: User.age.is_in(values),
+        lambda values: User.age.not_in(values),
+        lambda values: User.scores.contains_any(values),
+        lambda values: User.scores.contains_all(values),
+    )
+    for condition in conditions:
+        assert where(condition(one)) == where(condition(two))
+        assert where(condition(frozenset(one))) == where(condition(two))
+    assert where(User.age.is_in(one | {None})) == where(User.age.is_in(two | {None}))  # by their BSON
+    # Values that Python orders sort as they compare, without encoding them again.
+    assert where(User.age.is_in(two)) == {"age": {"$in": [1, 9]}}
+    # A list keeps its order, as given.
+    assert where(User.age.is_in([9, 1])) == {"age": {"$in": [9, 1]}}
+    # Values that compare unordered (NaN) or that refuse to compare (a Decimal NaN raises
+    # InvalidOperation) sort by their BSON.
+    nan = float("nan")
+    floats = [repr(where(User.score.is_in(values))) for values in ({nan, 1.0, 0.5}, {0.5, 1.0, nan}, {1.0, nan, 0.5})]
+    assert floats[0] == floats[1] == floats[2]
+    nans = ({Decimal("NaN"), Decimal(1)}, {Decimal(1), Decimal("NaN")})
+    decimals = [repr(where(User.meta.is_in(values))) for values in nans]
+    assert decimals[0] == decimals[1]
+    assert where(User.scores.contains_any((9, 1))) == {"scores": {"$in": [9, 1]}}
 
 
 # ---- arrays ----------------------------------------------------------------------------------
@@ -1108,6 +1146,9 @@ def test_text_search_in_or_is_left_to_mongodb() -> None:
         ~(Venue.rating > 1),
         Venue.limit < Venue.rating,  # the limit may be None: a guard compares it with null, which an index answers
         Venue.opened < expr.now(),
+        ~(Venue.opened == expr.now()),  # 9.0 answers the negation of an equality from an index, 7.0 does not
+        ~((Venue.rating > 1) & (Venue.rating < 5)),  # as one range (9.0)
+        (Venue.rating > 1) & ~((Venue.rating > 2) | (Venue.rating < 0)),
     ):
         compile_filter(bsonic.text_search("a") | other, Venue)
     compile_filter((bsonic.text_search("a") & (Venue.rating * 2 > 5)) | (Venue.rating > 1), Venue)
@@ -1131,6 +1172,15 @@ def test_text_search_in_or_is_left_to_mongodb() -> None:
         lambda: ~(Venue.rating * 2 > 5),
         lambda: (Venue.rating * 2 > 5) & (Venue.stops.size() == 0),
         lambda: (Venue.rating > 1) | (Venue.rating * 2 > 5),
+        # != of an expression, and ~ of an expression's comparison other than ==, of an | of several conditions
+        # (MongoDB answers the negation of one condition at most), or of one that holds what none answers
+        lambda: Venue.opened != expr.now(),
+        lambda: Venue.limit != Venue.rating * 2,
+        lambda: ~(Venue.opened > expr.now()),
+        lambda: ~(Venue.limit < Venue.rating),
+        lambda: ~((Venue.rating == 5) | (Venue.rating == 6)),
+        lambda: ~((Venue.rating == 5) & (Venue.opened > expr.now())),
+        lambda: ~((Venue.rating == 5) & (Venue.stops.size() == 0)),
     ],
 )
 def test_text_search_in_or_is_refused_beside_what_no_index_answers(other: Any) -> None:

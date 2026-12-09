@@ -41,7 +41,7 @@ from bsonic._utils import seconds, slot_copier
 from bsonic.concerns import read_concern_argument, read_preference_argument
 from bsonic.errors import DocumentDecodeError, DocumentNotFoundError, InvalidResponseError
 from bsonic.events import EventKind
-from bsonic.expr import Expression, _check_holds, _info, _info_of_spec, _refuse_forms, _Test
+from bsonic.expr import _NEVER_NULL, Expression, _check_holds, _info, _info_of_spec, _refuse_forms, _Test
 from bsonic.expressions import (
     _ABSOLUTE,
     _ANY,
@@ -63,7 +63,15 @@ from bsonic.expressions import (
     and_,
     searches,
 )
-from bsonic.indexes import Index, declared_index
+from bsonic.indexes import (
+    SIMPLE_COLLATION,
+    VIEW_COLLATION,
+    VIEW_TEXT_SEARCH,
+    Index,
+    declared_index,
+    undeclared_hint,
+    view_refusal,
+)
 from bsonic.query import DecodeErrorPolicy, _check_policy, _ReadAhead
 
 if TYPE_CHECKING:
@@ -529,11 +537,6 @@ def _refuse_failing(value: object, context: _Shape, what: str) -> None:
         _refuse_failing(part, context, what)
 
 
-#: Operators whose value is never null, whatever their operands: "" for a null or missing string, 0 for an
-#: array's sum (``expr.sum_of()``).
-_NEVER_NULL: Final = frozenset({"$toUpper", "$toLower", "$substrCP", "$sum"})
-
-
 def _null_where(value: object, context: _Shape, preserved: frozenset[str]) -> str | None:
     """Where an expression is null although its type says it is not: a path missing because of an earlier stage.
 
@@ -951,6 +954,10 @@ class Aggregation[R]:
             )
         if text and self._hint is not None:
             raise TypeError(_TEXT_HINTED)
+        if text:
+            refused = view_refusal(self._repository.model_class, VIEW_TEXT_SEARCH)
+            if refused is not None:
+                raise TypeError(refused)
         context = self._context()
         compiled = _compile(condition, context)
         if self._preserved:
@@ -1255,7 +1262,9 @@ class Aggregation[R]:
         Raises:
             TypeError: ``model`` is not a model or a path of references, ``local=`` and
                 ``foreign=`` are missing with a model or given with a path, the model's collection
-                is in another database, or a path does not name a field of its documents.
+                is in another database, a path does not name a field of its documents, or
+                ``local=`` or ``foreign=`` is a path of references to one of several models
+                (whose stored ``{"model", "id"}`` never equals an id).
             ValueError: ``into`` is a name MongoDB would read as an operator or a path.
         """
         repository = self._repository
@@ -1281,9 +1290,12 @@ class Aggregation[R]:
                 f"lookup(): {model.__name__} is stored in the database {other.collection.database.name!r}, and "
                 f"$lookup reads collections of {repository.collection.database.name!r} only"
             )
+        from bsonic.refs import refuse_union
+
         for name, path in (("local", local), ("foreign", foreign)):
             if not isinstance(path, Path):
                 raise TypeError(f"lookup(): {name}= takes a path, got {type(path).__name__}")
+            refuse_union(path, "lookup()", name)
         name = _name(into, "lookup(into=...)")
         stage = {
             "from": other.collection.name,
@@ -1384,6 +1396,8 @@ class Aggregation[R]:
     def hint(self, index: Index | str | dict[str, Any]) -> Self:
         """The index of the model's collection to use: one declared on the model, its name or its keys.
 
+        A view's model takes the indexes of its source.
+
         Raises:
             TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
         """
@@ -1393,9 +1407,7 @@ class Aggregation[R]:
         if isinstance(index, Index):
             declared = declared_index(model, index)
             if declared is None:
-                raise TypeError(
-                    f"hint() takes an index declared on {model.__name__} (or a base), its name, or its keys"
-                )
+                raise TypeError(undeclared_hint(model))
             return cast("Self", self._replace(_hint=declared.name))
         if not isinstance(index, (str, dict)):
             raise TypeError(f"hint() takes an index declared on the model, its name or its keys, got {index!r}")
@@ -1405,6 +1417,10 @@ class Aggregation[R]:
         """Language-aware string comparison for the pipeline's matches, sorts and groups (``{"locale": "sv"}``)."""
         if not isinstance(collation, Mapping):
             raise TypeError(f"collation() takes a mapping, got {type(collation).__name__}")
+        if dict(collation) != SIMPLE_COLLATION:
+            refused = view_refusal(self._repository.model_class, VIEW_COLLATION)
+            if refused is not None:
+                raise TypeError(refused)
         return cast("Self", self._replace(_collation=dict(collation)))
 
     def timeout(self, timeout: float | timedelta) -> Self:

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import enum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import pydantic
 import pytest
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, expr, field
+from bsonic.expressions import compile_update
 from bsonic.testing import memory_client
 
 # ---- native models ---------------------------------------------------------------------------------
@@ -178,6 +179,60 @@ async def test_an_upserts_insert_sets_both() -> None:
         assert type((await repository.get_or_raise(page.id)).content) is Stack
 
 
+async def test_an_upsert_checks_what_its_filter_gives_against_its_actions() -> None:
+    async with memory_client() as client:
+        repository = client.model(Page)
+        collection = client.collection("chosen_pages")
+        # The filter's equality gives layout: it chooses the member that content is set to, or the
+        # upsert is refused; no guard repeats the equality, which MongoDB would refuse (54).
+        with pytest.raises(
+            ValueError, match=r"Page.content is set to a Stack, and the filter's equality gives layout 'grid'"
+        ):
+            await repository.update_many(Page.layout == "grid", Page.content.set(Stack()), upsert=True)
+        for action in (Page.content.set(Stack(size=2)), Page.content.set_on_insert(Stack(size=2))):
+            await collection.delete_many({})
+            result = await repository.update_many(Page.layout == "stack", action, upsert=True)
+            assert result.upserted_id is not None
+            assert (await Page.find(client).one()).content == Stack(size=2)
+        page = await repository.find_one_and_update(
+            Page.layout == "stack", Page.content.set(Stack(size=3)), upsert=True
+        )
+        assert page is not None
+        assert page.content == Stack(size=3)
+        # The filter's equality gives content: layout must choose its member.
+        await collection.delete_many({})
+        with pytest.raises(
+            ValueError, match=r"the filter's equality gives Page.content a Stack, and Page.layout is set to 'grid'"
+        ):
+            await repository.update_many(Page.content == Stack(size=2), Page.layout.set("grid"), upsert=True)
+        with pytest.raises(ValueError, match=r"gives Page.content a Stack, and Page.layout is set to 'grid'"):
+            await repository.find_one_and_update(Page.content == Stack(), Page.layout.set("grid"), upsert=True)
+        await repository.update_many(Page.content == Stack(size=2), Page.layout.set_on_insert("stack"), upsert=True)
+        assert (await Page.find(client).one()).content == Stack(size=2)
+        # Both from the filter.
+        await collection.delete_many({})
+        with pytest.raises(ValueError, match=r"gives Page.content a Stack, and Page.layout 'grid'"):
+            await repository.update_many(
+                (Page.layout == "grid") & (Page.content == Stack()), Page.title.set("x"), upsert=True
+            )
+        await repository.update_many(
+            (Page.layout == "stack") & (Page.content == Stack()), Page.title.set("x"), upsert=True
+        )
+        assert (await Page.find(client).one()).content == Stack()
+        # An update of one by id, with the field in its condition.
+        key = bsonic.ObjectId()
+        page = await repository.update(
+            key, Page.content.set(Stack(size=4)), condition=Page.layout == "stack", upsert=True
+        )
+        assert page is not None
+        assert page.content == Stack(size=4)
+        # What bsonic cannot tell the member of (a raw filter) is refused.
+        with pytest.raises(ValueError, match=r"cannot tell which member of Page.content the filter's equality gives"):
+            await repository.update_many(
+                bsonic.raw_filter({"content": {"$eq": {"size": 2}}}), Page.layout.set("grid"), upsert=True
+            )
+
+
 class Panel(bsonic.Document):
     layout: Attr[Literal["grid", "stack"]] = field(default="grid")
     content: Attr[Grid | Stack] = field(default_factory=Grid, chosen_by=("layout", {"grid": Grid, "stack": Stack}))
@@ -271,6 +326,16 @@ def test_the_declaration_is_checked_when_the_class_is_created() -> None:
     with pytest.raises(TypeError, match=r"chosen_by= takes the name of a field and the member of each of its values"):
         field(chosen_by="layout")  # type: ignore[arg-type]
 
+    with pytest.raises(
+        TypeError,
+        match=r"Marked\.content: bsonic\.ChosenBy\(\.\.\.\) is for the fields of a pydantic model; a native model's "
+        r'field takes field\(chosen_by=\("layout", \{\.\.\.\}\)\), on the field that holds the union',
+    ):
+
+        class Marked(bsonic.Model, collection="x"):
+            layout: Attr[Literal["grid", "stack"]]
+            content: Attr[Annotated[Grid | Stack, bsonic.ChosenBy("layout", members)]]
+
 
 def test_schema_of_names_the_field_that_chooses() -> None:
     schema = bsonic.schema_of(Page).fields["content"]
@@ -317,6 +382,128 @@ async def test_a_pydantic_union_chosen_by_a_field() -> None:
             await repository.update(read, bsonic.attr(Sheet.body).set(Columns()))
 
 
+def test_refusals_of_actions_name_them_without_compiling_them_again() -> None:
+    # An action's repr compiles it alone: it shows the update, and a refusal names the action's path.
+    assert repr(bsonic.attr(Sheet.layout).set_on_insert("rows")) == "UpdateAction({'$setOnInsert': {'layout': 'rows'}})"
+    with pytest.raises(ValueError, match=r"^Page.content.set_on_insert\(\): layout chooses the member of content"):
+        compile_update([Page.content.set_on_insert(Stack())], Page)
+    with pytest.raises(ValueError, match=r"^Badge.shape.remove\(\): shape chooses the member of mark"):
+        compile_update([Badge.shape.remove()], Badge)
+
+
+async def test_get_or_create_leaves_a_union_that_the_field_also_chooses_as_its_default() -> None:
+    # layout chooses body and extra: extra, left out, is inserted as its default, None, which any layout takes.
+    async with memory_client() as client:
+        repository = client.model(Sheet)
+        sheet, created = await repository.get_or_create(
+            Sheet.id == bsonic.ObjectId(), layout="rows", body=Rows(count=7)
+        )
+        assert created
+        assert (sheet.body, sheet.extra) == (Rows(count=7), None)
+        sheet = await repository.update(
+            Sheet(layout="columns", body=Columns()),
+            bsonic.attr(Sheet.layout).set_on_insert("rows"),
+            bsonic.attr(Sheet.body).set_on_insert(Rows()),
+            upsert=True,
+        )
+        assert sheet is not None
+        assert (sheet.body, sheet.extra) == (Rows(), None)
+        # A member as the default or the instance has it is checked against the field's value.
+        with pytest.raises(ValueError, match=r"would hold the layout that the actions.* give beside extra"):
+            await repository.update(
+                Sheet(layout="columns", body=Columns(), extra=Columns()),
+                bsonic.attr(Sheet.layout).set_on_insert("rows"),
+                bsonic.attr(Sheet.body).set_on_insert(Rows()),
+                upsert=True,
+            )
+        # set() of layout guards extra with the stored pair, which an upsert cannot take (a document
+        # whose extra disagrees would be skipped, and another inserted): extra needs an action too.
+        with pytest.raises(ValueError, match=r"give extra an action too"):
+            await repository.update(
+                Sheet(layout="columns", body=Columns()),
+                bsonic.attr(Sheet.layout).set("rows"),
+                bsonic.attr(Sheet.body).set(Rows()),
+                upsert=True,
+            )
+        sheet = await repository.update(
+            Sheet(layout="columns", body=Columns()),
+            bsonic.attr(Sheet.layout).set("rows"),
+            bsonic.attr(Sheet.body).set(Rows()),
+            bsonic.attr(Sheet.extra).set(None),
+            upsert=True,
+        )
+        assert sheet is not None
+        assert (sheet.body, sheet.extra) == (Rows(), None)
+
+
+class Slide(bsonic.PydanticModel, collection="chosen_slides"):
+    layout: Literal["columns", "rows"]
+    body: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+
+
+A = bsonic.attr
+
+
+def _input(**values: Any) -> Any:
+    """A dict of input (a request's JSON), which the union's type leaves out."""
+    return values
+
+
+async def test_an_update_builds_a_dict_as_the_member_the_field_it_sets_chooses() -> None:
+    async with memory_client() as client:
+        repository = client.model(Slide)
+        slide = await Slide.create(client, layout="rows", body=Rows(count=2))
+        # As validation of an instance does: the dict is built as the member that layout chooses
+        # (pydantic alone takes the first member that validates it: Columns).
+        updated = await repository.update(slide, A(Slide.layout).set("columns"), A(Slide.body).set(_input(count=5)))
+        assert type(updated.body) is Columns
+        assert updated.body == Columns(count=5)
+        updated = await repository.update(slide, A(Slide.body).set(_input(count=6)), A(Slide.layout).set("rows"))
+        assert type(updated.body) is Rows
+        assert updated.body == Rows(count=6)
+        read = await repository.get_or_raise(slide.id)
+        assert type(read.body) is Rows
+        # A dict that the chosen member refuses, naming the path.
+        with pytest.raises(bsonic.ValidationError, match=r"Slide\.body.*valid integer"):
+            await repository.update(slide, A(Slide.layout).set("rows"), A(Slide.body).set(_input(count="many")))
+        # An upsert's insert builds it the same way.
+        written, created = await repository.get_or_create(
+            Slide.id == bsonic.ObjectId(), layout="rows", body={"count": 7}
+        )
+        assert created
+        assert type(written.body) is Rows
+        assert type((await repository.get_or_raise(written.id)).body) is Rows
+
+
+class Pane(bsonic.PydanticModel, collection="chosen_panes"):
+    layout: Literal["columns", "rows"] = "rows"
+    body: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})] = Rows()
+
+
+def test_a_dict_set_without_the_field_that_chooses_is_refused() -> None:
+    action = A(Sheet.body).set(_input(count=5))
+    with pytest.raises(
+        ValueError,
+        match=r"Sheet\.body\.set\(\) of a dict: layout chooses which member of Columns \| Rows it builds, and the "
+        r"update does not set layout: set Sheet\.body to an instance of Columns or Rows, or set layout with it$",
+    ):
+        compile_update([action], Sheet)
+    with pytest.raises(ValueError, match=r"does not set_on_insert\(\) layout: .*or set_on_insert\(\) layout with it$"):
+        compile_update([A(Sheet.extra).set_on_insert(_input(count=5))], Sheet)
+    assert repr(action) == "UpdateAction({'$set': {'body': {'count': 5}}})"  # alone too
+    compile_update([action, A(Sheet.layout).set("rows")], Sheet)
+    # layout set to an expression: the update sets it, to a value bsonic does not know.
+    with pytest.raises(
+        ValueError,
+        match=r"^Sheet\.layout\.set\(\): layout chooses the member of body \(Columns \| Rows\), and an update changes "
+        r"them with set\(\) of values, which bsonic checks agree$",
+    ):
+        compile_update([action, A(Sheet.layout).set(A(Sheet.layout))], Sheet)
+    # Any other change of it too (a remove() of a layout with a default).
+    with pytest.raises(ValueError, match=r"^Pane\.layout\.remove\(\): layout chooses the member of body"):
+        compile_update([A(Pane.body).set(_input(count=5)), A(Pane.layout).remove()], Pane)
+
+
 def test_a_pydantic_declaration_is_checked_when_the_class_is_created() -> None:
     with pytest.raises(TypeError, match=r"bsonic.ChosenBy\(...\) names 'layout', which is not a field declared"):
 
@@ -326,6 +513,68 @@ def test_a_pydantic_declaration_is_checked_when_the_class_is_created() -> None:
 
     with pytest.raises(TypeError, match=r"bsonic.ChosenBy\(\) gives the member of each value of layout, and gives"):
         bsonic.ChosenBy("layout", {})
+
+
+_CHOSEN = bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})
+type _Body = Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+
+
+def test_the_marker_goes_at_the_top_of_the_annotation() -> None:
+    # In | None, it marks one arm: None goes inside, in the union that it marks.
+    with pytest.raises(
+        TypeError,
+        match=r'Optional\.body: bsonic\.ChosenBy\("layout", \{\.\.\.\}\) marks a union inside `\| None`: put None in '
+        r'that union, Annotated\[Columns \| Rows \| None, bsonic\.ChosenBy\("layout", \{\.\.\.\}\)\]$',
+    ):
+
+        class Optional(bsonic.PydanticModel, collection="x"):
+            layout: Literal["columns", "rows"]
+            body: Annotated[Columns | Rows, _CHOSEN] | None = None
+
+    with pytest.raises(TypeError, match=r"marks a union inside `\| None`"):
+
+        class AliasedOptional(bsonic.PydanticModel, collection="x"):
+            layout: Literal["columns", "rows"]
+            body: _Body | None = None
+
+    # In a list or a dict, there is no field to choose each element's member. (A list of them
+    # failed with "unhashable type: 'dict'" before ChosenBy was hashable.)
+    elsewhere = (
+        r"goes at the top of the field's annotation, around the whole union \(Annotated\[Columns \| Rows, "
+        r'bsonic\.ChosenBy\("layout", \{\.\.\.\}\)\], or a type alias of it\): a union in a list'
+    )
+    with pytest.raises(TypeError, match=rf"Listed\.body: .*{elsewhere}"):
+
+        class Listed(bsonic.PydanticModel, collection="x"):
+            layout: Literal["columns", "rows"]
+            body: list[Annotated[Columns | Rows, _CHOSEN]] = pydantic.Field(default_factory=list)
+
+    with pytest.raises(TypeError, match=elsewhere):
+
+        class Named(bsonic.PydanticModel, collection="x"):
+            layout: Literal["columns", "rows"]
+            body: dict[str, _Body] = pydantic.Field(default_factory=dict)
+
+    assert hash(_CHOSEN) == hash(bsonic.ChosenBy("layout", {"rows": Rows, "columns": Columns}))
+
+
+async def test_the_marker_in_a_type_alias_that_the_field_names() -> None:
+    class Aliased(bsonic.PydanticModel, collection="chosen_aliased"):
+        layout: Literal["columns", "rows"]
+        body: _Body
+        extra: Annotated[_Body, pydantic.Field(description="more")] = pydantic.Field(default_factory=Columns)
+
+    assert bsonic.schema_of(Aliased).fields["body"].chosen_by == ("layout", {"columns": Columns, "rows": Rows})
+    assert bsonic.schema_of(Aliased).fields["extra"].chosen_by == ("layout", {"columns": Columns, "rows": Rows})
+    aliased = Aliased.model_validate({"layout": "rows", "body": {"count": 2}, "extra": {}})
+    assert type(aliased.body) is Rows
+    async with memory_client() as client:
+        await client.model(Aliased).create(aliased)
+        read = await client.model(Aliased).get_or_raise(aliased.id)
+        assert type(read.body) is Rows
+        assert type(read.extra) is Rows
+        with pytest.raises(bsonic.ValidationError, match=r"body: a Columns, but layout is 'rows', which chooses Rows"):
+            await Aliased.create(client, layout="rows", body=Columns(), extra=Rows())
 
 
 def test_schema_of_a_pydantic_union_chosen_by_a_field() -> None:
@@ -383,3 +632,86 @@ async def test_partial_reads_of_one_union_read_every_union_the_field_chooses() -
         assert stored["layout"] == "grid"
         with pytest.raises(ValueError, match=r"cannot leave out Spread.layout, which chooses the member of Spread.r"):
             Spread.find(client).exclude(Spread.layout, Spread.left)
+
+
+async def test_an_upsert_that_sets_the_field_alone_checks_the_union_it_inserts() -> None:
+    async with memory_client() as client:
+        pages = client.model(Page)
+        # The instance's member is the one the value set chooses: inserted as it is.
+        page = await pages.update(
+            Page(layout="stack", content=Stack(size=3)), Page.layout.set_on_insert("stack"), upsert=True
+        )
+        assert page is not None
+        assert (await pages.get_or_raise(page.id)).content == Stack(size=3)
+        page = await pages.update(
+            Page(layout="grid", content=Grid(size=4)), Page.layout.set_on_insert("grid"), upsert=True
+        )
+        assert page is not None
+        assert (await pages.get_or_raise(page.id)).content == Grid(size=4)
+        # A value that chooses another member than the instance's is refused before anything is sent.
+        with pytest.raises(
+            ValueError,
+            match=r"would hold the layout that the actions or the filter's equalities give beside content",
+        ):
+            await pages.update(Page(layout="grid", content=Grid()), Page.layout.set_on_insert("stack"), upsert=True)
+        # An enum field, which stores its value.
+        badges = client.model(Badge)
+        badge = await badges.update(Badge(mark=Square()), Badge.shape.set_on_insert(Shape.SQUARE), upsert=True)
+        assert badge is not None
+        assert (await badges.get_or_raise(badge.id)).mark == Square()
+        with pytest.raises(
+            ValueError, match=r"would hold the shape that the actions or the filter's equalities give beside mark"
+        ):
+            await badges.update(Badge(mark=Circle()), Badge.shape.set_on_insert(Shape.SQUARE), upsert=True)
+
+
+async def test_an_upsert_that_sets_the_field_alone_with_set_is_refused() -> None:
+    # set() of the field alone guards the filter with the stored pair: a document that the filter
+    # matches and whose member the value does not choose would be skipped, and another inserted.
+    async with memory_client() as client:
+        badges = client.model(Badge)
+        await badges.create(Badge(mark=Circle()))
+        for upsert in (
+            lambda: badges.update_many(Badge.mark.exists(), Badge.shape.set(Shape.SQUARE), upsert=True),
+            lambda: badges.find_one_and_update(Badge.mark.exists(), Badge.shape.set(Shape.SQUARE), upsert=True),
+            lambda: badges.update(Badge(), Badge.shape.set(Shape.SQUARE), upsert=True),
+        ):
+            with pytest.raises(ValueError, match=r"give mark an action too \(set_on_insert\(\) for the new"):
+                await upsert()
+        assert await Badge.find(client).count() == 1
+        # set_on_insert() adds no guard: the document that matches is left as it is.
+        await badges.update_many(Badge.mark.exists(), Badge.shape.set_on_insert(Shape.SQUARE), upsert=True)
+        assert [(badge.shape, badge.mark) for badge in await Badge.find(client).all()] == [(Shape.ROUND, Circle())]
+
+
+class Wide(pydantic.BaseModel):
+    width: int = 1
+
+
+class Tall(pydantic.BaseModel):
+    height: int
+
+
+class Poster(bsonic.PydanticModel, collection="chosen_posters"):
+    shape: Literal["wide", "tall"]
+    body: Annotated[Wide | Tall, bsonic.ChosenBy("shape", {"wide": Wide, "tall": Tall})]
+
+
+def test_a_dict_that_the_chosen_member_refuses_names_the_path_and_leaves_the_input_out() -> None:
+    # {"width": ...} is a Wide, which the union takes, and no Tall, which shape chooses.
+    with pytest.raises(bsonic.ValidationError, match=r"Poster\.body\S*: Field required") as refused:
+        compile_update([A(Poster.shape).set("tall"), A(Poster.body).set(_input(width=31337))])
+    assert "31337" not in str(refused.value)  # the input is left out (values may be personal data)
+    assert "\n" not in str(refused.value)
+
+
+def test_an_equality_of_a_chosen_union_has_an_expression_form() -> None:
+    # An upsert keeps the value of such an equality (pinned_values()); it compiles as any equality does.
+    condition = Page.content == Stack(size=2)
+    assert expr.cond(condition, then=1, otherwise=0).to_expression() == {
+        "$cond": {
+            "if": {"$eq": ["$content", {"$literal": {"size": 2}}]},
+            "then": {"$literal": 1},
+            "else": {"$literal": 0},
+        }
+    }
