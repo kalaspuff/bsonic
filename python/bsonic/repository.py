@@ -1711,7 +1711,7 @@ class Repository[M: _Persistence]:
             _refuse_immutable(cls, kind, *_core.diff_documents(current, as_read))
         if kind.chooses:
             # The unions told apart by a function where the save sets or unsets a path read back as written.
-            paths = [path for part in (changes, removals) if part is not None for path in part.decode()]
+            paths = [path for part in (changes, removals) if part is not None for path in part]  # (keys only)
             _core.encode_model(schema.plan, instance, computed, False, paths)
         stamps = _stamps(kind, _now(), created=None)
         if stamps:
