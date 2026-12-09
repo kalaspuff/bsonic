@@ -2501,7 +2501,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
         if role == "id":
             if spec.nullable or spec.kind[0] in ("list", "tuple", "set", "frozenset") or spec.kind == "any":
                 raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
-            if spec.form == "ref":
+            if spec.form in ("ref", "refs"):
                 raise TypeError(
                     f"{where}: the id cannot be a reference: declare it the referenced model's id type, and the "
                     "reference as a field of its own"

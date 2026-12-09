@@ -223,13 +223,17 @@ class Rule:
     targets: tuple[weakref.ref[type], ...]
     many: bool
 
-    def target(self, model: type) -> type | None:
-        """The model the field refers to whose documents may be of ``model`` (a base or a subclass of it)."""
+    def related(self, model: type) -> list[type]:
+        """The models the field refers to whose documents may be of ``model`` (bases or subclasses of it).
+
+        Several for a union of subclasses of ``model`` (``Ref[Dog] | Ref[Cat]`` and a delete of ``Animal``).
+        """
+        found: list[type] = []
         for held in self.targets:
             target = held()
             if target is not None and (issubclass(model, target) or issubclass(target, model)):
-                return target
-        return None
+                found.append(target)
+        return found
 
     @property
     def union(self) -> bool:
@@ -359,7 +363,7 @@ def _holder(cls: type, spec: FieldSpec) -> type:
 
 def related(rule: Rule, model: type) -> bool:
     """Whether documents of ``model`` may be what the rule's field refers to (its target, a base or a subclass)."""
-    return rule.target(model) is not None
+    return bool(rule.related(model))
 
 
 def rules_for(model: type) -> tuple[Rule, ...]:
@@ -676,11 +680,12 @@ class Applying:
         path = _path(holder, rule.field)
         if rule.action == "cascade":
             self._check_cascade(holder, rule)
-        target = rule.target(deleted) if rule.union else None
+        # A union stores the model's name with the id: the conditions compare references to each
+        # member the deleted documents may be (a delete of a base: each of its subclasses in the union).
+        targets = rule.related(deleted) if rule.union else []
 
         def values(part: Sequence[Any]) -> Sequence[Any]:
-            # A union stores the model's name with the id: the conditions compare references to it.
-            return part if target is None else [Ref(target, value) for value in part]
+            return [Ref(target, value) for target in targets for value in part] if targets else part
 
         def referring(part: Sequence[Any]) -> Condition:
             return path.contains_any(values(part)) if rule.many else path.is_in(values(part))

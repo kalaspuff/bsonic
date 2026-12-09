@@ -158,6 +158,18 @@ def test_unions_refused_when_the_class_is_created(annotation: object, message: s
             on: Attr[annotation]  # type: ignore[valid-type]
 
 
+def test_the_id_cannot_be_a_union_of_references() -> None:
+    with pytest.raises(TypeError, match=r"the id cannot be a reference"):
+
+        class Broken(bsonic.Model, collection="union_broken"):
+            id: Attr[Ref[Post] | Ref[Photo]] = bsonic.id_field()
+
+    with pytest.raises(TypeError, match=r"the id cannot be a reference"):
+
+        class BrokenPydantic(bsonic.PydanticModel, collection="union_broken"):
+            id: Annotated[Ref[Article] | Ref[Video], bsonic.Id()]
+
+
 def test_two_models_of_one_name_are_refused() -> None:
     def make() -> type[bsonic.Model]:
         class Post(bsonic.Model, collection="union_other_posts"):

@@ -497,7 +497,6 @@ impl<'py> Decoder<'py> {
         if problems.is_empty() { Ok(items) } else { Err(Problem::Fields(problems)) }
     }
 
-    /// A value of a field of kind `kind`, checked against it.
     /// A `bsonic.Ref` of the stored id `value` (of BSON type `tag`) of a document of `reference.model`.
     fn reference(
         &mut self,
@@ -520,6 +519,7 @@ impl<'py> Decoder<'py> {
         Ok(Bound::new(py, PyReference::read(reference.model.clone_ref(py), id, source))?.into_any())
     }
 
+    /// A value of a field of kind `kind`, checked against it.
     pub fn value(&mut self, kind: &Kind, tag: u8, value: &[u8], depth: usize) -> Decoded<Bound<'py, PyAny>> {
         let py = self.py;
         match kind {

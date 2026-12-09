@@ -103,3 +103,36 @@ async def test_a_pydantic_union_of_references(models: bsonic.Client) -> None:
     assert read.model_dump(mode="json")["on"] == {"model": "Video", "id": str(video.id)}
     with pytest.raises(pydantic.ValidationError):
         Reaction.model_validate({"on": video.id})
+
+
+class Animal(bsonic.Model, collection="ref_union_animals"):
+    name: Attr[str] = field(default="")
+
+
+class Dog(Animal, entity="dog"):
+    pass
+
+
+class Cat(Animal, entity="cat"):
+    pass
+
+
+class Sighting(bsonic.Model, collection="ref_union_sightings"):
+    of: Attr[Ref[Dog] | Ref[Cat]] = field(on_delete="deny")
+    seen: Attr[list[Ref[Dog] | Ref[Cat]]] = field(default_factory=list, on_delete="pull")
+
+
+async def test_a_delete_through_the_base_applies_the_rules_of_every_member(
+    models: bsonic.Client, topology: str
+) -> None:
+    if topology == "standalone":
+        pytest.skip("delete rules run in a transaction")
+    dog = await Dog.create(models, name="Rex")
+    cat = await Cat.create(models, name="Tom")
+    await Sighting.create(models, of=Ref(dog), seen=[Ref(dog), Ref(cat)])
+    animals = models.model(Animal)
+    with pytest.raises(bsonic.ReferencedError, match=r"Sighting.of refers to it"):
+        await animals.delete(dog.id)
+    await animals.delete(cat.id)  # the base's delete of a Cat pulls it from the lists
+    read = await models.model(Sighting).find().one()
+    assert read.seen == [Ref(dog)]
