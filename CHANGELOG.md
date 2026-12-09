@@ -198,9 +198,7 @@ are listed first.
   `None` stores it as null, which `$push` and `$addToSet` add, so `into()` accepted a result model
   whose `list[str]` field then failed the read with `DocumentDecodeError`. `into()` now raises the
   `TypeError` that a `push()` of an expression that may be `None` gets: declare the elements as
-  `str | None`, or give the value a default with `if_null()`. A field that leaves `None` out of the
-  document (`store_none=False`) adds nothing and stays accepted, and `project()` of one into a field
-  with a default is accepted too.
+  `str | None`, or give the value a default with `if_null()`.
 
 ## [0.4.0] - 2026-12-08
 

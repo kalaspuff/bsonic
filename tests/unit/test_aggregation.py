@@ -811,23 +811,12 @@ def test_pushes_of_nullable_fields_need_elements_that_hold_none(client: bsonic.C
         users.group(Nicked.city, nicks=bsonic.add_to_set(Nicked.nick)).into(Nicks)
     users.group(Nicked.city, maybe=bsonic.push(Nicked.nick)).into(Nicks)
     users.group(Nicked.city, nicks=bsonic.push(Nicked.nick.if_null(""))).into(Nicks)
-    # A field that leaves None out of the document (store_none=False) is missing, which adds nothing.
-    users.group(Nicked.city, nicks=bsonic.add_to_set(Nicked.alias)).into(Nicks)
+    # store_none=False leaves out the None values bsonic writes, but nulls written before or by others stay.
+    with pytest.raises(TypeError, match="whose elements cannot be None"):
+        users.group(Nicked.city, nicks=bsonic.add_to_set(Nicked.alias)).into(Nicks)
     # A path through a None value is missing too: only the field it ends at counts.
     users.group(Nicked.city, nicks=bsonic.push(Nicked.address.city)).into(Nicks)
     users.group(Nicked.city, nicks=bsonic.push(Nicked.city)).into(Nicks)
-
-
-class Alias(bsonic.Document):
-    alias: Attr[str] = field(default="")
-
-
-def test_projections_of_fields_that_leave_none_out_take_the_default(client: bsonic.Client) -> None:
-    users = client.model(Nicked).aggregate()
-    # store_none=False leaves the key out, so the result model's default applies.
-    users.project(Alias, alias=Nicked.alias)
-    with pytest.raises(TypeError, match=r"Alias.alias is str, which cannot hold None, and Nicked.nick is None"):
-        users.project(Alias, alias=Nicked.nick)
 
 
 class Unpushed(bsonic.Document):

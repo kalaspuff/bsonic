@@ -313,9 +313,9 @@ def push[D](document: type[D], /) -> Accumulator[list[D]]: ...
 def push(value: Any, /) -> Accumulator[Any]:
     """The path's values in the group, in the documents' order (``$push``), or the whole documents: ``push(Order)``.
 
-    Documents without the path add nothing, and a ``None`` it holds adds ``None`` (a field that may be ``None`` stores
-    it as null, unless ``store_none=False`` leaves it out); an expression adds its value, ``None`` too. MongoDB keeps
-    the list within 100 MB of memory.
+    Documents without the path add nothing, and a ``None`` it holds adds ``None`` (a field that may be ``None`` may
+    hold null, even with ``store_none=False``, which leaves out only the ``None`` values it writes); an expression adds
+    its value, ``None`` too. MongoDB keeps the list within 100 MB of memory.
     """
     return Accumulator("$push", _value_or_document(value, "push"), _ARRAY_FORMS)
 
@@ -725,9 +725,8 @@ def _optional_on(path: Path[Any], context: _Shape, preserved: frozenset[str]) ->
 
     Returns:
         The documents it is null for (``"User.address is None or missing"``), and whether the
-        value itself can be ``None`` (``False``: only fields it goes through, or a field that
-        leaves ``None`` out of the document, so that a ``$project`` of it leaves the field out
-        rather than set it to ``None``, and a ``$push`` adds nothing).
+        value itself can be ``None`` (``False``: only fields it goes through, so that a
+        ``$project`` of it leaves the field out rather than set it to ``None``).
     """
     stored = path._stored
     parts = context.key(path).split(".")
@@ -750,9 +749,6 @@ def _optional_on(path: Path[Any], context: _Shape, preserved: frozenset[str]) ->
     # The arrays unwind() made one element without keeping documents that had none: the
     # documents left have them, and so every field they are in.
     present = context.unwound - preserved
-    # A field that leaves None out of the document (store_none=False) is missing, never null.
-    field = path._field_spec()
-    omitted = field is not None and field.omit_none
     found: list[tuple[str, bool]] = []
     for depth in range(1, len(stored) + 1):
         last = depth == len(stored)
@@ -763,7 +759,7 @@ def _optional_on(path: Path[Any], context: _Shape, preserved: frozenset[str]) ->
             element = base.element if base is not None else None
             if key in preserved:
                 # $unwind keeps a None array as None, and leaves an empty or missing one out.
-                none = spec is not None and spec.nullable and not (last and omitted)
+                none = spec is not None and spec.nullable
                 found.append(
                     (f"{name(depth)} is empty, None or missing (unwind() with preserve_empty=True)", last and none)
                 )
@@ -777,7 +773,7 @@ def _optional_on(path: Path[Any], context: _Shape, preserved: frozenset[str]) ->
             if parent is not None and parent.form == "dict":
                 found.append((f"{name(depth - 1)} has no key {stored[depth - 1]!r}", False))
         if spec is not None and spec.nullable:
-            found.append((f"{name(depth)} is None or missing", last and not omitted))
+            found.append((f"{name(depth)} is None or missing", last))
     # The value itself can be None (not only missing) where any reason says so.
     return next((reason for reason in found if reason[1]), found[0] if found else None)
 

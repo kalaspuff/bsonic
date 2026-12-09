@@ -300,7 +300,7 @@ needs `unwind()` first, and a field that `unwind(preserve_empty=True)` left out 
 as missing there, which comparisons and projections take into account (a comparison holds only
 where both sides have a value, as in a filter). A `push()` or `add_to_set()` adds nothing for a
 missing field, but adds `None` where an expression is `None`, and where a field that may be `None`
-holds it (stored as null, unless the field leaves `None` out with `store_none=False`): the list
+holds it (stored as null; with `store_none=False` too, whose documents written before may hold one): the list
 field of `into()` then needs elements that hold `None`, or the value a default (`if_null()`).
 `upper()`, `lower()` and `substr()` of a missing string give `""`, never `None`.
 
