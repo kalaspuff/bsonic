@@ -172,6 +172,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   them. Models without a function discriminator do no more work
   ([#353](https://github.com/kalaspuff/bsonic/issues/353), [#364](https://github.com/kalaspuff/bsonic/issues/364)).
 
+### Performance
+
+- **Batches of documents that refer to stored instances no longer look each one up among their
+  writes**: since 0.5.0's `unsaved_refs`, each write of a document with a fetched reference asked
+  whether the batch or transaction also writes the referenced instance before looking whether it is
+  stored, which built a set of the ids of everything the batch writes and looked each document up in
+  it. It now asks only where the answer counts (an instance never written, or one with unsaved
+  changes under `unsaved_refs`): preparing a `batch_create()` of 1,000 documents that refer to a
+  stored instance takes 2.64 µs of client CPU per document rather than 2.76 µs (native models;
+  pydantic models 3.81 rather than 3.97, 0.4.0: 2.54 and 3.73). Every refusal stays as it was.
+
 ### Documentation
 
 - **What a third agent-usability trial stumbled on with 0.5.0's features**

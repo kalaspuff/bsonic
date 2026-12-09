@@ -244,10 +244,14 @@ def find_unwritten(
     if kind is Ref:
         if value.fetched:
             held = value.value
-            if held is not writing and isinstance(held, _Persistence) and (queued is None or id(held) not in queued):
+            # `queued` is asked last, and only when the answer counts: a batch builds its set of ids
+            # on the first question, which a batch of documents that refer to stored instances
+            # (without `unsaved_refs`) never needs.
+            if held is not writing and isinstance(held, _Persistence):
                 if not is_bound(held):
-                    found.append((path, held))
-                elif unsaved is not None:
+                    if queued is None or id(held) not in queued:
+                        found.append((path, held))
+                elif unsaved is not None and (queued is None or id(held) not in queued):
                     fields = _changed(held)
                     if fields:
                         unsaved.append((path, held, fields))
