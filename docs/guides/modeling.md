@@ -244,7 +244,8 @@ A geometry is an immutable value, checked as it is made: positions are a longitu
 and a latitude from -90 to 90, in that order (GeoJSON's, and MongoDB's), as finite numbers, which
 are stored as doubles; a line has two different positions or more, and a polygon's rings four or
 more, three of them different and the last the same as the first (its holes follow its exterior
-ring: `geo.Polygon(exterior, *holes)`).
+ring: `geo.Polygon(exterior, *holes)`). A position is a `Point`, a tuple or a list of two numbers,
+so the positions of a JSON body (`list[list[float]]`) go in as they are.
 Fields take a geometry or its GeoJSON object as a mapping, and a field of `geo.Point` refuses other
 geometries; a read checks the stored value the same way. Positions have two coordinates: an
 altitude is refused, since MongoDB's queries ignore it. A `bbox` member, which other tools write

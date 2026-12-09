@@ -48,6 +48,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   its validators. An id that defaults to `None` (`id: str = None`) is refused too: an id cannot be
   `None` ([#348](https://github.com/kalaspuff/bsonic/issues/348)).
 
+- **The GeoJSON constructors take positions as lists for type checkers**: `geo.Polygon([[10.7, 59.9], ...])`,
+  `LineString`, `MultiPoint` and `MultiLineString` checked lists of two numbers at runtime, but their
+  types took only `tuple[float, float]` positions, so pyright, mypy and pyrefly refused the positions
+  of a JSON body (`list[list[float]]`). They take any sequence of numbers now (`Sequence[float]`),
+  as the runtime does ([#368](https://github.com/kalaspuff/bsonic/issues/368)).
+
 ### Bug fixes
 
 - **`bsonic.strawberry` says what to do with a native model**: `refs={"customer": CustomerType}`
