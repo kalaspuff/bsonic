@@ -212,7 +212,11 @@ asyncio.run(main())
   `Annotated[Grid | Stack, bsonic.ChosenBy("layout", {"grid": Grid, "stack": Stack})]`, the marker
   of `field(chosen_by=...)`, whose rules the [modeling guide](modeling.md#a-member-chosen-by-another-field)
   gives (the field is declared before the union, as a `Literal` or an enum; nothing more is
-  stored; reads, writes and update actions keep the two in agreement). Validation builds the
+  stored; reads, writes and update actions keep the two in agreement). The marker goes at the top
+  of the field's annotation (or of a type alias that the field names), around the whole union: an
+  optional field's `None` goes inside it, `Annotated[Grid | Stack | None, bsonic.ChosenBy(...)]`,
+  since in `Annotated[Grid | Stack, bsonic.ChosenBy(...)] | None` it would mark one arm. Elsewhere,
+  in a list or a dict, it is refused when the class is created. Validation builds the
   member that the field chooses from a dict of input, such as a request's JSON, where pydantic
   alone would take the first member that validates; an instance of a member is kept as it is, and
   a write refuses one that the field does not choose:

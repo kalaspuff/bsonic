@@ -200,7 +200,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `immutable=True` | Cannot change once stored |
 | `secret=True`, `repr=False` | Kept out of `repr()` (secret values also out of the reprs of conditions, updates and queries; a secret field, or a document that holds one, cannot sort pages or be a `bsonic.path()` target) |
 | `codec=`, `discriminator=`, `description=` | A codec; which `Literal` field tells a union of documents apart (or a function that returns the class of a stored document, given it as a dict); documentation |
-| `chosen_by=("layout", {"grid": Grid, "stack": Stack})` | A union of documents whose member another field of the same document chooses (declared before it, a `Literal` or an enum; pydantic: `Annotated[Grid \| Stack, bsonic.ChosenBy(...)]`): nothing more is stored, writes refuse a member the field does not choose, and an update sets both, or one alone guarded by the stored field |
+| `chosen_by=("layout", {"grid": Grid, "stack": Stack})` | A union of documents whose member another field of the same document chooses (declared before it, a `Literal` or an enum; pydantic: `Annotated[Grid \| Stack, bsonic.ChosenBy(...)]` at the top of the annotation, with any `\| None` inside it): nothing more is stored, writes refuse a member the field does not choose, and an update sets both, or one alone guarded by the stored field |
 
 - Defaults go in `field(default=...)` (type checkers refuse a bare `= 0`). A field without a
   default is required; `X | None` makes `None` a value, not a default. A default of `None` needs
