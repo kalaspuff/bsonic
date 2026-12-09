@@ -415,6 +415,41 @@ for house in houses:
 first = await House.find(client).sort(House.city).fetch(House.owner, House.address.landlord).first()
 ```
 
+A path of `through=` goes on through the documents a path loads, one more read per model and
+level, and the values stay typed by their fields:
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Region(bsonic.Model, collection="regions"):
+    name: Attr[str]
+
+
+class Customer(bsonic.Model, collection="customers"):
+    name: Attr[str]
+    region: Attr[bsonic.Ref[Region] | None] = field(default=None)
+
+
+class Order(bsonic.Model, collection="orders"):
+    number: Attr[int]
+    customer: Attr[bsonic.Ref[Customer]]
+
+
+north = await Region.create(client, name="North")
+ada = await Customer.create(client, name="Ada", region=bsonic.Ref(north))
+await Order.create(client, number=1, customer=bsonic.Ref(ada))
+
+with bsonic.collect() as calls:
+    orders = await Order.find(client).fetch(Order.customer, through=(Customer.region,)).all()
+assert [record.command for record in calls.records] == ["find", "find", "find"]  # orders, customers, regions
+customer = orders[0].customer.value  # Customer | None
+region = customer.region.value if customer is not None and customer.region is not None else None  # Region | None
+assert region is not None and region.name == "North"
+```
+
 A path is a field of references (one, optional, or a list, tuple or set of them), or one inside
 embedded documents and lists of them (`House.address.landlord`, `Post.comments.author`). Type
 checkers see the instances as the query's model, and `house.owner.value` as `Owner | None`, so no
@@ -439,6 +474,15 @@ checkers see the instances as the query's model, and `house.owner.value` as `Own
   `repository=` class leaves documents out of its `find()` (soft deletes) is read through it, so
   such a document loads as `None`; these paths are read with `find`s after the read, also in
   `first()`, `one()` and a query with `join()`, which look up the others with their `aggregate`.
+- **References of references.** `through=` goes on through what the paths load, level by level:
+  `Order.find(client).fetch(Order.customer, through=(Customer.region,))` reads the orders, then
+  their customers, then the customers' regions, one `find` per model and level (the first level
+  of `first()` and `one()` in their `aggregate`, the next ones after it; never a `$lookup`). A
+  path of `through=` is read in every document of its model that a level loads, so
+  `through=(Customer.region, Region.country)` is a third level; a path of a model that no level
+  loads, and paths that lead back to a model before them (`Region.parent`, which would read level
+  after level without end), are refused when `fetch()` is called. `bsonic.fetch_refs(orders,
+  Order.customer, through=(Customer.region,))` does the same for instances read before.
 - **Filtering by the referenced document** is `join()`: `House.find(client).join(House.owner,
   Owner.name == "Ann")` finds the houses whose owner is named Ann, and loads their owners, in one
   `aggregate` ([Queries](queries.md#through-a-reference)). `join(House.owner)` without conditions

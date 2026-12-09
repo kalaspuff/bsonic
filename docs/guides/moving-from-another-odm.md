@@ -540,7 +540,11 @@ What the old ODM did implicitly becomes one explicit call:
   per batch, or none for `first()` and `one()`, which read with one `aggregate` outside a
   transaction while the document and its references fit in 16 MiB), and each dotted
   read `invoice.customer.name` becomes `invoice.customer.value.name`
-  ([Reading and writing](repositories.md#references-loaded-with-the-read)). For instances read
+  ([Reading and writing](repositories.md#references-loaded-with-the-read)). Reads through
+  references of references (`invoice.customer.region.name`) name the further levels with
+  `through=`: `.fetch(Invoice.customer, through=(Customer.region,))` reads the regions of the
+  customers it loads with one more query per level, and `invoice.customer.value.region.value` is
+  the `Region`, typed. For instances read
   before, `await ref.fetch()` reads one, and `bsonic.fetch_refs()` a list. Resolvers that read
   references one at a time become a DataLoader over `fetch_refs()`
   ([Web applications](web-applications.md#with-references)).

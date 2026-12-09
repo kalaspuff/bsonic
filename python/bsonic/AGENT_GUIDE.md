@@ -325,7 +325,9 @@ adas = await (
 
 - A reference loads only when asked, and the query that reads asks best: `.fetch(Order.customer,
   Order.lines.product)` loads the paths (one `$in` per target model per batch; `first()`/`one()`
-  one aggregate), then `order.customer.value` is the `Customer` (no cast). `Order.customer.name`
+  one aggregate), then `order.customer.value` is the `Customer` (no cast). References of references:
+  `.fetch(Order.customer, through=(Customer.region,))` (one more `find` per model and level, never a
+  `$lookup`; `fetch_refs(orders, Order.customer, through=...)` too). `Order.customer.name`
   is no path: filter with `.join(Order.customer, Customer.name == "Ada")` (one aggregate, typed
   results, the joined reference loaded: `fetch()` the others in the same query, or reading their
   `.value` raises `RefNotFetchedError`; sort and pages by `Order`'s fields only). For instances read

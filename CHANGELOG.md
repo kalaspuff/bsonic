@@ -79,6 +79,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `project(Model, field=expression)`, `group(expression)` and the accumulators
   (`bsonic.sum(Order.price * Order.qty)`) take typed expressions; a projected field's type must hold
   the expression's values. See [Computed values](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/aggregation.md#computed-values).
+- **References of references** ([#315](https://github.com/kalaspuff/bsonic/issues/315)):
+  `Query.fetch(Order.customer, through=(Customer.region,))` and `bsonic.fetch_refs(orders,
+  Order.customer, through=(Customer.region,))` go on through the documents they load, level by
+  level, with one `find` per model and level (never a `$lookup`); `order.customer.value.region.value`
+  is then the `Region`, typed. A path of a model that no level loads, and paths that lead back to
+  their own model, are refused when the query is built. See [References loaded with the read](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md#references-loaded-with-the-read).
 
 ### Changes in behaviour
 
