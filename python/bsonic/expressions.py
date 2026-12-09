@@ -3254,8 +3254,11 @@ def compile_update(
     if not isinstance(actions, (tuple, list)):
         actions = tuple(actions)
     if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
-        _chosen_guards(actions)  # refuses a computed value of a union whose member a field chooses, or of the field
-        return _compile_pipeline(actions, model, lenient)
+        # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
+        chosen = _chosen_guards(actions)
+        compiled = _compile_pipeline(actions, model, lenient)
+        compiled.guards.extend(chosen)
+        return compiled
     filters: dict[_Matching, tuple[str, dict[str, Any]]] = {}
     context = _Context(model, update=True, lenient=lenient, filters=filters)
     update: dict[str, dict[str, Any]] = {}
@@ -3406,6 +3409,8 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
                 continue  # None: any value of the field takes it
             values = chosen.values_of(type(member))
             condition: Condition = sibling_path.is_in(values)
+            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is type(member):
+                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
             error = FieldError(
                 path._python,
                 f"the document's {sibling.name} chooses another member than {type(member).__name__}: set "

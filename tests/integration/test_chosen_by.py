@@ -72,3 +72,39 @@ async def test_a_pydantic_union_chosen_by_a_field(models: bsonic.Client) -> None
     read = await models.model(Sheet).get_or_raise(sheet.id)
     assert type(read.body) is Rows
     assert read == sheet
+
+
+class Board(bsonic.Model, collection="chosen_boards"):
+    layout: Attr[Literal["grid", "stack"]] = field(default="grid")
+    content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+    views: Attr[int] = field(default=0)
+
+
+async def test_a_pipeline_update_keeps_the_guard_of_one_set_alone(models: bsonic.Client) -> None:
+    repository = models.model(Board)
+    board = await Board.create(models, layout="grid", content=Grid(size=2))
+    # The sibling set alone, beside a computed value: the stored Grid does not read as a Stack.
+    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's content is a member that 'stack'"):
+        await repository.update(board, Board.layout.set("stack"), Board.views.set(Board.views + 1))
+    stored = await models.collection("chosen_boards").find_one({"_id": board.id})
+    assert stored is not None
+    assert (stored["layout"], stored["views"]) == ("grid", 0)
+    result = await repository.update_many(Board.id == board.id, Board.layout.set("stack"), Board.views.set(1))
+    assert result.modified_count == 0
+    read = await repository.update(board, Board.content.set(Grid(size=3)), Board.views.set(Board.views + 1))
+    assert (read.content, read.views) == (Grid(size=3), 1)
+
+
+async def test_the_union_set_alone_where_the_field_that_chooses_is_missing(models: bsonic.Client) -> None:
+    # A document without layout reads as its default, "grid": a Grid may be set alone, a Stack may not.
+    oid = bsonic.ObjectId()
+    await models.collection("chosen_boards").insert_one({"_id": oid, "content": {"size": 1}, "views": 0})
+    repository = models.model(Board)
+    board = await repository.get_or_raise(oid)
+    assert (board.layout, board.content) == ("grid", Grid(size=1))
+    board = await repository.update(board, Board.content.set(Grid(size=5)))
+    assert board.content == Grid(size=5)
+    with pytest.raises(bsonic.ValidationError, match=r"content: the document's layout chooses another member"):
+        await repository.update(board, Board.content.set(Stack()))
+    result = await repository.update_many(Board.id == oid, Board.content.set(Grid(size=6)))
+    assert result.modified_count == 1
