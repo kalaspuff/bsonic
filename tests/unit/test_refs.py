@@ -835,3 +835,57 @@ def test_ref_id_and_key_are_the_id_of_every_other_target() -> None:
     product = Product(sku="abc")
     assert Ref(product).id == Ref(product).key == "abc"  # an id of another name, and no field named id
     assert Ref(Tag, 3).id == Ref(Tag, 3).key == 3
+
+
+# ---- unsaved_refs: changes of fetched references left unsaved ------------------------------------
+
+
+async def test_unsaved_refs_refuses_a_write_that_leaves_a_fetched_reference_changed() -> None:
+    async with memory_client(unsaved_refs="raise") as strict:
+        ada = await Customer.create(strict, name="Ada")
+        pen = await Product.create(strict, sku="pen", name="Pen")
+        order = await Order.create(strict, customer=Ref(ada), lines=[Line(product=Ref(pen))])
+        found = await Order.find(strict).fetch(Order.customer, Order.lines.product).one()
+        customer = found.customer.value
+        assert customer is not None
+        customer.name = "Ada L."
+        found.tags = [Ref(Tag, 1)]
+        with pytest.raises(ValidationError, match=r"customer: .*Customer.*unsaved changes \(name\): save it too"):
+            await found.save()
+        product = found.lines[0].product.value
+        assert product is not None
+        await customer.save()
+        product.name = "Ink pen"
+        with pytest.raises(ValidationError, match=r"lines\[0\]\.product: "):
+            await strict.model(Order).put(found)
+        async with strict.transaction() as tx:  # saved in the same transaction: no refusal
+            tx.save(product)
+            tx.save(found)
+        assert (await strict.model(Product).get_or_raise("pen")).name == "Ink pen"
+        await found.save()  # nothing changed: nothing refused
+        assert order.id == found.id
+    async with memory_client(unsaved_refs="warn") as lenient:
+        ada = await Customer.create(lenient, name="Ada")
+        found_order = await Order.create(lenient, customer=Ref(ada))
+        await found_order.customer.fetch()
+        assert found_order.customer.value is not None
+        found_order.customer.value.name = "Ada L."
+        found_order.tags = [Ref(Tag, 2)]
+        with pytest.warns(bsonic.UnsavedRefWarning, match=r"Order\.customer .*unsaved changes \(name\)"):
+            await found_order.save()
+        assert (await lenient.model(Order).get_or_raise(found_order.id)).tags == [Ref(Tag, 2)]
+    async with memory_client() as default:  # off: as before
+        ada = await Customer.create(default, name="Ada")
+        plain = await Order.create(default, customer=Ref(ada))
+        await plain.customer.fetch()
+        assert plain.customer.value is not None
+        plain.customer.value.name = "changed"
+        plain.tags = [Ref(Tag, 3)]
+        await plain.save()
+
+
+def test_unsaved_refs_takes_raise_warn_or_none() -> None:
+    with pytest.raises(ValueError, match=r"unsaved_refs must be 'raise', 'warn' or None, got 'yes'"):
+        bsonic.Client(unsaved_refs="yes")  # type: ignore[arg-type]
+    assert bsonic.Client().unsaved_refs is None
+    assert bsonic.Client(unsaved_refs="warn").unsaved_refs == "warn"

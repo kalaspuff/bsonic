@@ -85,6 +85,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   level, with one `find` per model and level (never a `$lookup`); `order.customer.value.region.value`
   is then the `Region`, typed. A path of a model that no level loads, and paths that lead back to
   their own model, are refused when the query is built. See [References loaded with the read](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md#references-loaded-with-the-read).
+- **A check for changes of fetched references left unsaved** ([#316](https://github.com/kalaspuff/bsonic/issues/316)):
+  `bsonic.Client(..., unsaved_refs="raise")` refuses a write of an instance that holds a fetched
+  reference whose instance has unsaved changes (`bsonic.changed(ref.value)`), with a
+  `ValidationError` that names the field; `"warn"` gives a `bsonic.UnsavedRefWarning` and writes.
+  It finds the saves that an ODM which saved references in cascade made; off by default, at no
+  cost. See [Moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md#cascading-saves-become-explicit-saves-and-saving-the-holder-loses-the-changes-of-what-it-refers-to).
 
 ### Changes in behaviour
 

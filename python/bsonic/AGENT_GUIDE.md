@@ -333,7 +333,9 @@ adas = await (
   `.value` raises `RefNotFetchedError`; sort and pages by `Order`'s fields only). For instances read
   before: `fetch()` one, `fetch_refs()` many (list endpoints, GraphQL DataLoaders: never `fetch()`
   in a loop). `lookup(Order.customer, into=...)` in aggregations (groups, sorts by the target's
-  fields). Saves never cascade: save each instance.
+  fields). Saves never cascade: save each instance; `Client(..., unsaved_refs="raise")` (or
+  `"warn"`) refuses a write that leaves a fetched reference's instance with unsaved changes, which
+  finds the saves a cascading ODM made (tests and staging; off by default, no cost).
 - Deletes follow a reference only by a delete rule on the field that refers:
   `field(on_delete="cascade")` (`"nullify"` for `Ref[M] | None`, `"pull"` for lists, `"deny"`;
   `bsonic.OnDelete(...)` in pydantic `Annotated`), with `index=True`. Every delete of the referenced
