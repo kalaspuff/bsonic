@@ -1688,8 +1688,31 @@ def test_a_plain_field_whose_default_is_none_must_allow_none() -> None:
         class Late4(bsonic.PydanticModel, collection="pydantic_none_default"):
             n: int = Field(None, validate_default=False)  # type: ignore[assignment]
 
+    with pytest.raises(TypeError, match=r"Late5\.due: the default is None, .*declare it AwareDatetime \| None"):
+
+        class Late5(bsonic.PydanticModel, collection="pydantic_none_default"):
+            due: Annotated[AwareDatetime, Field(description="when")] = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Base\.due: the default is None, .*declare it datetime \| None"):
+
+        class Base(bsonic.PydanticModel, abstract=True):
+            due: datetime = None  # type: ignore[assignment]
+
+    # The id keeps its own check, whose advice holds: an id cannot be None.
+    with pytest.raises(TypeError, match=r"Keyed\.id: .*cannot be None") as caught:
+
+        class Keyed(bsonic.PydanticModel, collection="pydantic_none_default"):
+            id: str | None = None
+
+    assert "declare it" not in str(caught.value)
+    with pytest.raises(TypeError, match=r"Keyed2\.id: the id cannot be None, so it cannot default to None: leave it"):
+
+        class Keyed2(bsonic.PydanticModel, collection="pydantic_none_default"):
+            id: str = None  # type: ignore[assignment]
+
     class Embedded(BaseModel):
         street: str = None  # type: ignore[assignment]
+        at: AwareDatetime = None  # type: ignore[assignment]
 
     with pytest.raises(TypeError, match=r"Embedded\.street: the default is None, .*declare it str \| None"):
 

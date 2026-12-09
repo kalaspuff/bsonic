@@ -23,7 +23,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`InvalidDocumentError: Order.n: expected int, got NoneType`). A type that allows `None`
   (`int | None`, `Optional[int]`, a union or a type alias with `None`, `Any`) takes it, and a field
   whose default pydantic validates (`validate_default=True`, of the field or the model) is left to
-  its validators ([#348](https://github.com/kalaspuff/bsonic/issues/348)).
+  its validators. An id that defaults to `None` (`id: str = None`) is refused too: an id cannot be
+  `None` ([#348](https://github.com/kalaspuff/bsonic/issues/348)).
 
 ## [0.5.0] - 2026-12-09
 

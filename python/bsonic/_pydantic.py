@@ -1234,18 +1234,15 @@ def _document_holds_times(cls: type, seen: set[type]) -> bool:
     return any(_holds_times(spec.type.kind, seen) for spec in schema_of(cls).fields.values())
 
 
-def _aware(annotation: Any, plain: Any = _dt.datetime, aware: Any = AwareDatetime) -> Any:
-    """``annotation`` with its plain ``datetime`` made ``AwareDatetime``, in unions, lists, sets, tuples and dicts.
-
-    ``_aware(annotation, AwareDatetime, datetime)`` undoes it: the annotation as the class declares it.
-    """
-    if annotation is plain:
-        return aware
+def _aware(annotation: Any) -> Any:
+    """``annotation`` with its plain ``datetime`` made ``AwareDatetime``, in unions, lists, sets, tuples and dicts."""
+    if annotation is _dt.datetime:
+        return AwareDatetime
     origin = typing.get_origin(annotation)
     arguments = typing.get_args(annotation)
     if not arguments:
         return annotation
-    changed = tuple(_aware(argument, plain, aware) for argument in arguments)
+    changed = tuple(_aware(argument) for argument in arguments)
     if all(new is old for new, old in zip(changed, arguments, strict=True)):
         return annotation
     if origin is typing.Union or origin is types.UnionType:
@@ -1271,13 +1268,18 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
     for decorator in cls.__pydantic_decorators__.field_validators.values():  # pyrefly: ignore[missing-attribute]
         validated.update(decorator.info.fields)
     changed = False
+    declared: dict[str, Any] = dict(getattr(cls, "__bsonic_declared__", {}))  # (a base class's too)
     for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
         if field.metadata or field.validate_default or name in validated or "*" in validated:
             continue
         annotation = _aware(field.annotation)
         if annotation is not field.annotation:
+            declared[name] = field.annotation
             field.annotation = annotation
             changed = True
+    if changed:
+        # The annotations as the class declares them, for messages (``build_schema``).
+        type.__setattr__(cls, "__bsonic_declared__", declared)
     if changed and rebuild:
         cls.model_rebuild(force=True)
 
@@ -1355,8 +1357,9 @@ def build_schema(cls: type) -> Schema:
             raise TypeError(f"{where}: only the id is stored as _id")
         _check_role(where, role, spec, info, field)
         # pydantic checks a default only with validate_default, whose validators may turn None into a value.
-        unchecked = role not in ("created_at", "updated_at", "version") and not _validates_default(cls, field)
-        declared = _aware(field.annotation, AwareDatetime, _dt.datetime)  # as the class declares it
+        # The id and the automatic fields have checks of their own (_check_role), as in native models.
+        unchecked = role not in ("id", "created_at", "updated_at", "version") and not _validates_default(cls, field)
+        declared = getattr(cls, "__bsonic_declared__", {}).get(attr, field.annotation)  # not bsonic's AwareDatetime
         refuse_none_default(where, spec, field.default, declared, "{}", unchecked=unchecked)
         missing = _missing(role, field)
         made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
@@ -1489,6 +1492,11 @@ def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, 
             )
         if info.read_names:
             raise TypeError(f"{where}: the id cannot have read_names")
+        if field.default is None:  # (pydantic checks no default: the write failed)
+            raise TypeError(
+                f"{where}: the id cannot be None, so it cannot default to None: leave it without a default "
+                "(required), or give it a default_factory"
+            )
     elif role in ("created_at", "updated_at", "version"):
         expected = "str | None" if role == "version" else "datetime | None"
         if role != "version":

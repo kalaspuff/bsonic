@@ -459,6 +459,7 @@ async def test_a_default_of_none_that_pydantic_validates_is_stored_as_its_valida
     created = await Counted.create(models)
     assert created.n == 0
     read = await Counted.get(models, created.id)
+    assert read is not None
     assert read.n == 0
     raw = await models.model(Counted).collection.find_one({"_id": created.id})
     assert raw is not None
