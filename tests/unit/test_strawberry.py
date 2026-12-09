@@ -420,6 +420,29 @@ async def test_reference_objects_load_through_one_loader_per_request(client: bso
     assert result.errors is not None
     assert "needs a context" in str(result.errors[0])
 
+    class Slotted:
+        __slots__ = ()
+
+    result = await objects_schema.execute("{ notes { writer { name } } }", context_value=Slotted())
+    assert result.errors is not None
+    assert "and Slotted takes no attributes" in str(result.errors[0])
+
+    @strawberry.type
+    class ByHandQuery:
+        @strawberry.field
+        def note(self) -> NoteObjectsType:
+            return NoteObjectsType(text="by hand")  # not from_pydantic(): no references kept
+
+    result = await strawberry.Schema(ByHandQuery).execute("{ note { writer { name } } }", context_value={})
+    assert result.errors is not None
+    assert "NoteObjectsType.writer resolves the references from_pydantic() kept" in str(result.errors[0])
+    assert "NoteObjectsType.from_pydantic(instance)" in str(result.errors[0])
+    # to_pydantic() gives the kept references back to the model (the resolver fields hold none).
+    note = await Note.find().sort(bsonic.attr(Note.text)).first()
+    assert note is not None
+    back = NoteObjectsType.from_pydantic(note).to_pydantic()
+    assert (back.writer, back.editors, back.reviewer) == (note.writer, note.editors, note.reviewer)
+
 
 def test_refs_refuses_what_is_not_a_reference_or_not_the_targets_type() -> None:
     with pytest.raises(TypeError, match=r"refs=\{'text': \.\.\.\}: Note\.text is str, not a reference"):

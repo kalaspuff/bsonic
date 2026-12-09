@@ -354,7 +354,7 @@ def _loader(context: Any, target_type: builtins.type[Any]) -> DataLoader[Ref[Any
             except AttributeError:
                 raise TypeError(
                     f"bsonic.strawberry: a field of refs= keeps the request's loaders in its context, and "
-                    f"{type(context).__name__} takes no attributes: use a dict or an object that does"
+                    f"{builtins.type(context).__name__} takes no attributes: use a dict or an object that does"
                 ) from None
         client = getattr(context, "client", None)
     loader = loaders.get(target_type)
@@ -371,8 +371,9 @@ def _ref_resolver(name: str, target_type: builtins.type[Any], *, many: bool, opt
         held = getattr(self, "_bsonic_refs", {}).get(name, _MISSING)
         if held is _MISSING:
             raise TypeError(
-                f"bsonic.strawberry: {type(self).__name__}.{name} resolves the references from_pydantic() kept, and "
-                f"this instance was made otherwise: make it with {type(self).__name__}.from_pydantic(instance)"
+                f"bsonic.strawberry: {builtins.type(self).__name__}.{name} resolves the references from_pydantic() "
+                f"kept, and this instance was made otherwise: make it with "
+                f"{builtins.type(self).__name__}.from_pydantic(instance)"
             )
         if held is None:
             return None
