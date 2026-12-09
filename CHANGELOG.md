@@ -18,7 +18,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `update_many(User.email == e, User.visits.increment(), upsert=True)` with `visits` bounded by
   `le=` (or an `append()` under `max_length=`) is refused unless a unique index holds `email`;
   declare `field(unique=True)` (and run `ensure_indexes()`), or create the document first with
-  `get_or_create()` and update it without `upsert=True`.
+  `get_or_create()` and update it without `upsert=True`. Any upsert that `pull()`s, `discard()`s or
+  pops a required field that nothing else sets, or `append()`s fewer elements than its
+  `min_length=`, is refused too: the document it inserted could not be read, or broke the bound.
 
 ### Features
 
