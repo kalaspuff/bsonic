@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, override
 
 from bsonic._core import DocumentPlan, EncodedValue, ObjectId, Ref, ValueKind
 from bsonic._delete_rules import check_fields
-from bsonic.attributes import MISSING, FieldInfo, Role
+from bsonic.attributes import MISSING, ChosenBy, FieldInfo, Role
 from bsonic.codecs import EpochMillisCodec, type_codec
 from bsonic.errors import FieldError, problem_text, validation_error
 from bsonic.types import Binary
@@ -1427,6 +1427,46 @@ def _without_foreign_discriminator(
         ) from None
 
 
+def _chosen_by_in(annotation: Any) -> ChosenBy | None:
+    """The ``bsonic.ChosenBy`` at the top of ``annotation`` (through type aliases and ``Annotated``), if any."""
+    while True:
+        if isinstance(annotation, typing.TypeAliasType):
+            annotation = annotation.__value__
+        elif typing.get_origin(annotation) is typing.Annotated:
+            found = next((item for item in typing.get_args(annotation)[1:] if isinstance(item, ChosenBy)), None)
+            if found is not None:
+                return found
+            annotation = typing.get_args(annotation)[0]
+        else:
+            return None
+
+
+def _misplaced_chosen_by(annotation: Any, where: str, *, native: bool, optional: bool) -> TypeError:
+    """The refusal of a ``bsonic.ChosenBy`` that is not at the top of a pydantic field's annotation."""
+    marker = _chosen_by_in(annotation)
+    assert marker is not None
+    while isinstance(annotation, typing.TypeAliasType) or typing.get_origin(annotation) is typing.Annotated:
+        annotation = annotation.__value__ if isinstance(annotation, typing.TypeAliasType) else annotation.__origin__
+    members = typing.get_args(annotation) if typing.get_origin(annotation) in (types.UnionType, typing.Union) else ()
+    union = " | ".join(getattr(member, "__name__", repr(member)) for member in members) or "Grid | Stack"
+    spelled = f'bsonic.ChosenBy("{marker.field}", {{...}})'
+    if native:
+        return TypeError(
+            f"{where}: bsonic.ChosenBy(...) is for the fields of a pydantic model; a native model's field takes "
+            f'field(chosen_by=("{marker.field}", {{...}})), on the field that holds the union'
+        )
+    if optional:
+        return TypeError(
+            f"{where}: {spelled} marks a union inside `| None`: put None in that union, "
+            f"Annotated[{union} | None, {spelled}]"
+        )
+    return TypeError(
+        f"{where}: {spelled} goes at the top of the field's annotation, around the whole union "
+        f"(Annotated[{union}, {spelled}], or a type alias of it): a union in a list, a dict, a tuple or another "
+        "union is not chosen by a field; tell its members apart with a tag field or a Discriminator(function)"
+    )
+
+
 def resolve_type(
     annotation: Any,
     where: str,
@@ -1455,6 +1495,8 @@ def resolve_type(
                 return ANY
             annotation = annotation.__value__
         elif typing.get_origin(annotation) is typing.Annotated:
+            if any(isinstance(item, ChosenBy) for item in typing.get_args(annotation)[1:]):
+                raise _misplaced_chosen_by(annotation, where, native=fallback is None, optional=False)
             if fallback is None and discriminator is None and (foreign := _foreign_discriminator(annotation)):
                 return _without_foreign_discriminator(annotation, where, info, foreign)
             if fallback is not None and discriminator is None:
@@ -1471,6 +1513,8 @@ def resolve_type(
         members = list(typing.get_args(annotation))
         nullable = type(None) in members
         members = [member for member in members if member is not type(None)]
+        if nullable and len(members) == 1 and _chosen_by_in(members[0]) is not None:
+            raise _misplaced_chosen_by(members[0], where, native=fallback is None, optional=True)
         if codec is not None:
             if len(members) != 1:
                 spelled = "bsonic.UseCodec(...)" if fallback is not None else "codec="
