@@ -9,8 +9,9 @@
 //! What it covers: `$set`, `$setOnInsert`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$rename`,
 //! `$currentDate`, `$push` (with `$each`, `$slice`, `$sort` and `$position`), `$addToSet` (with
 //! `$each`), `$pull`, `$pullAll` and `$pop`; `$[]` and `$[<identifier>]` with array filters;
-//! replacements, with the immutable `_id`. The positional `$`, `$bit` and pipeline-style updates
-//! are refused with [`Error::NotImplemented`].
+//! replacements, with the immutable `_id`; pipeline-style updates (`[{$set: ...}, {$unset: ...}]`)
+//! of the stages an update takes, whose result replaces the document. The positional `$` and
+//! `$bit` are refused with [`Error::NotImplemented`].
 //!
 //! The server's own order is kept where it is visible: fields an update creates come in the
 //! order of its paths (numeric names by value, then by bytes), equal elements of a `$push` with
@@ -36,7 +37,9 @@ use super::compare::compare;
 use super::depth;
 use super::display::{self, Length};
 use super::error::{Error, Result, codes};
+use super::expression::Context;
 use super::filter::{Filter, Node};
+use super::pipeline::UpdatePipeline;
 use super::value::{Doc, Value, type_name};
 use super::{Collator, Options};
 
@@ -85,13 +88,15 @@ pub struct Update {
 enum Kind {
     Operators(Internal),
     Replacement(Document),
+    /// The stages, and the `$$NOW` of the command (the same for every document it changes).
+    Pipeline(Box<UpdatePipeline>, DateTime),
 }
 
 impl Update {
     /// Parses the `u` of an update statement as the `update` command does: a document whose
     /// first field starts with `$` holds update operators, any other document replaces the
-    /// stored one, and an array is a pipeline (not implemented). `multi` refuses replacements,
-    /// as `updateMany` does.
+    /// stored one, and an array is a pipeline, whose `$$NOW` is the time it is parsed at.
+    /// `multi` refuses replacements, as `updateMany` does.
     ///
     /// One that nests deeper than the server takes is refused first, as the `u` and the
     /// `arrayFilters` of an update statement that drivers send in a document sequence
@@ -100,11 +105,16 @@ impl Update {
         check_depth(update, array_filters)?;
         let filters = parse_array_filters(array_filters, options)?;
         match update {
-            Value::Array(_) => {
+            Value::Array(stages) => {
                 if !array_filters.is_empty() {
                     return Err(Error::failed_to_parse("arrayFilters may not be specified for pipeline-style updates"));
                 }
-                Err(Error::not_implemented("pipeline-style updates"))
+                let pipeline = UpdatePipeline::parse(stages, options)?;
+                Ok(Update {
+                    kind: Kind::Pipeline(Box::new(pipeline), DateTime::now()),
+                    filters,
+                    collator: options.collator.clone(),
+                })
             }
             Value::Document(document) if document.first().is_some_and(|(key, _)| key.starts_with('$')) => {
                 Self::operators_with(document, filters, options)
@@ -123,6 +133,16 @@ impl Update {
                 "Update argument must be either an object or an array, not {}",
                 type_name(other.element_type())
             ))),
+        }
+    }
+
+    /// What the server checks of an update's `u` as it parses the command, whose failure fails
+    /// the command rather than the statement (a write error): the lite parse of a pipeline's
+    /// stages. [`Update::parse`] checks it too.
+    pub fn check_command(update: Value<'_>, options: &Options) -> Result<()> {
+        match update {
+            Value::Array(stages) => UpdatePipeline::check_command(stages, options),
+            _ => Ok(()),
         }
     }
 
@@ -184,6 +204,11 @@ impl Update {
         matches!(self.kind, Kind::Replacement(_))
     }
 
+    /// The context the stages of a pipeline-style update run in.
+    fn context(now: DateTime) -> Context {
+        Context { now, ..Context::default() }
+    }
+
     /// Applies the update to a stored document: the updated document, or `None` when the update
     /// changes nothing. On an error the document is not changed.
     pub fn apply(&self, document: &Document, clock: &mut dyn Clock) -> Result<Option<Document>> {
@@ -207,6 +232,15 @@ impl Update {
                 }
                 let updated = replace(document, &replacement, true)?;
                 id_first(updated)
+            }
+            Kind::Pipeline(pipeline, now) => {
+                // `PipelineExecutor`: the stages' result replaces the document, and the same bytes
+                // change nothing.
+                let replacement = pipeline.apply(Doc::Owned(document), &Self::context(*now))?;
+                if bytes(document) == bytes(&replacement) {
+                    return Ok(None);
+                }
+                id_first(replace(document, &replacement, true)?)
             }
         };
         if storage::size(&updated) > storage::MAX_SIZE {
@@ -235,6 +269,12 @@ impl Update {
             Kind::Replacement(replacement) => {
                 let replacement = with_cluster_times(replacement, clock);
                 let base = into_document(root);
+                root = Bson::Document(replace(&base, &replacement, false)?);
+            }
+            Kind::Pipeline(pipeline, now) => {
+                // The stages run on the document of the filter's equalities.
+                let base = into_document(root);
+                let replacement = pipeline.apply(Doc::Owned(&base), &Self::context(*now))?;
                 root = Bson::Document(replace(&base, &replacement, false)?);
             }
         }

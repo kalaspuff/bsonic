@@ -842,6 +842,7 @@ class ModelMeta(type):
                     type.__setattr__(cls, attr, path)
         if is_model and "id" not in infos and infos:
             _hide_default_id(cls, next(iter(infos)))
+        refuse_ref_id(cls, infos)
         check_declarations(cls, namespace, is_model=is_model, declares_collection=collection is not None)
         for value in namespace.values():
             if isinstance(value, ShardKey):
@@ -891,6 +892,26 @@ class _NoField:
         raise AttributeError(
             f"{cls.__name__} has no field id: its id is the field {self.id_name} ({cls.__name__}.{self.id_name})"
         )
+
+
+def refuse_ref_id(cls: type, infos: Mapping[str, Any]) -> None:
+    """Sets what ``ref.id`` of a reference to ``cls`` raises (``__bsonic_ref_id__``, read by the native ``Ref``).
+
+    A model that keeps its ``_id`` in a field of another name and declares a field named ``id``
+    makes ``ref.id`` ambiguous: the reference holds the ``_id``, not that field, so it raises
+    ``AttributeError`` naming ``ref.key`` and ``ref.value.id``. ``None`` for every other model.
+    """
+    names = iter(infos)
+    id_name = next(names, None)
+    message = None
+    if id_name is not None and id_name != "id" and "id" in infos:
+        name = cls.__name__
+        message = (
+            f"Ref[{name}].id: {name} keeps its _id in the field {id_name} and has a field named id, which a "
+            f"reference does not hold: read ref.key for the stored _id ({name}.{id_name}), or ref.value.id for the "
+            "field id once the reference is fetched (await ref.fetch())"
+        )
+    type.__setattr__(cls, "__bsonic_ref_id__", message)
 
 
 def _hide_default_id(cls: type, id_name: str) -> None:

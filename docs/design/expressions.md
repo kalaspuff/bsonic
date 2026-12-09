@@ -250,9 +250,9 @@ An update whose actions hold an expression is sent as a pipeline (`update`'s `u`
   on a value the client never sees, and refuse an expression.
 * **Rules across fields** (`@bsonic.validator`) run before an update whose actions all set values,
   on the instance as the update would leave it. With an expression bsonic cannot know the result,
-  so they do not run, as for increments; models whose rules read the field refuse it, as stored
-  properties do (bsonic computes those from the document, and cannot compute an expression's
-  value).
+  so they do not run, as for increments. Models with stored properties refuse a pipeline update of
+  an instance, as they refuse a `raw_pipeline()` today (bsonic computes those from the document,
+  and cannot compute an expression's value).
 * **Through every write**: `update()` and `find_one_and_update()` of a repository, a model and an
   instance, `update_many()`, `BatchWriter.update()` (a pipeline is an update statement of
   `bulkWrite` like another) and transactions' `update()`, which share the compiler. `save()`
@@ -280,13 +280,12 @@ use. What it lacks:
   tests of those functions run on a server (`@pytest.mark.server`), and the guide says which
   functions the in-memory MongoDB refuses.
 
-* **Pipeline updates**: `Update::parse` refuses an array with `NotImplemented`. The work is a
-  `Kind::Pipeline` of the stages an update takes (`$addFields`/`$set`, `$project`, `$unset`,
-  `$replaceRoot`/`$replaceWith`), which reuses the pipeline module's parsing and application of
-  those stages, with the server's checks (`_id` unchanged, no other stage, the resulting document
-  valid) and upserts, which apply the stages to the document made of the filter's equalities.
-  Differential cases (an `update/pipeline` group of `tests/mql_differential`) check it against
-  MongoDB 7.0 and 8.0, and the parity logs are written again.
+* **Pipeline updates** (built with the third pull request below): a `Kind::Pipeline` of the stages
+  an update takes (`$addFields`/`$set`, `$project`, `$unset`, `$replaceRoot`/`$replaceWith`), which
+  reuses the pipeline module's parsing and application of those stages, with the server's checks
+  (`_id` unchanged, no other stage, the lite parse of the stages a command error) and upserts, which
+  apply the stages to the document made of the filter's equalities. The `update/pipeline` group of
+  `tests/mql_differential` checks it against MongoDB 7.0 and 8.0.
 
 ## Cost on the hot paths
 

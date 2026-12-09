@@ -229,7 +229,7 @@ def test_writes_by_filter_refuse_what_they_cannot_place_or_send(client: bsonic.C
         tx.update_many(Log.text == "x")
     with pytest.raises(ValueError, match="without owner, which has no default"):
         tx.update_many(Account.balance == 1, Account.balance.set(2), upsert=True)
-    with pytest.raises(TypeError, match="not a raw_pipeline"):
+    with pytest.raises(TypeError, match="not a pipeline"):
         tx.update_many(Account.owner == "a", bsonic.raw_pipeline([{"$set": {"a": 1}}]), upsert=True)
     assert len(tx) == 0
 

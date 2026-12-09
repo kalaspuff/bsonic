@@ -637,7 +637,7 @@ async def test_updates_refuse_what_they_cannot_send(client: bsonic.Client) -> No
         await notes.update(ObjectId())
     with pytest.raises(TypeError, match="the only action"):
         await users.update(ObjectId(), bsonic.raw_pipeline([{"$set": {"a": 1}}]), User.name.set("A"))
-    with pytest.raises(TypeError, match="not a raw_pipeline"):
+    with pytest.raises(TypeError, match="not a pipeline"):
         await users.update(ObjectId(), bsonic.raw_pipeline([{"$set": {"a": 1}}]), upsert=True)
     with pytest.raises(ValueError, match="without email, which has no default"):
         await users.update(ObjectId(), User.name.set("A"), upsert=True)
@@ -662,6 +662,31 @@ async def test_upserts_refuse_filters_that_make_part_of_a_field(client: bsonic.C
             await users.find_one_and_update(condition, *required, upsert=True)
         with pytest.raises(ValueError, match="as part of its value"):
             await users.update(ObjectId(), *required, condition=condition, upsert=True)
+
+
+async def test_upserts_refuse_comparisons_of_fields(client: bsonic.Client) -> None:
+    users = client.model(User)
+    required = (User.email.set_on_insert("a@example.com"), User.name.set_on_insert("A"))
+    # MongoDB refuses $expr in the query of an upsert: bsonic refuses it before sending
+    for condition in (User.age > User.score, (User.age == 1) | (User.name == User.email)):
+        with pytest.raises(TypeError, match="upsert's filter cannot compare fields"):
+            await users.find_one_and_update(condition, *required, upsert=True)
+        with pytest.raises(TypeError, match="upsert's filter cannot compare fields"):
+            await users.update(ObjectId(), *required, condition=condition, upsert=True)
+        with pytest.raises(TypeError, match="upsert's filter cannot compare fields"):
+            await users.update_many(condition, *required, upsert=True)
+
+
+async def test_upserts_refuse_pipeline_updates(client: bsonic.Client) -> None:
+    users = client.model(User)
+    computed = User.email.set(User.name)
+    # a pipeline has no $setOnInsert to complete an inserted document with
+    with pytest.raises(TypeError, match="not a pipeline"):
+        await users.update(ObjectId(), computed, upsert=True)
+    with pytest.raises(TypeError, match="not a pipeline"):
+        await users.update_many(User.age == 1, computed, upsert=True)
+    with pytest.raises(TypeError, match="not a pipeline"):
+        await users.find_one_and_update(User.age == 1, computed, upsert=True)
 
 
 # ---- writes whose outcome is unknown (design section 6.7) ----------------------------------------
@@ -838,7 +863,7 @@ async def test_update_many_upserts_refuse_what_update_refuses(client: bsonic.Cli
     users = client.model(User)
     with pytest.raises(ValueError, match="without email, which has no default"):
         await users.update_many(User.age == 1, User.name.set("A"), upsert=True)
-    with pytest.raises(TypeError, match="not a raw_pipeline"):
+    with pytest.raises(TypeError, match="not a pipeline"):
         await users.update_many(User.age == 1, bsonic.raw_pipeline([{"$set": {"a": 1}}]), upsert=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="as part of its value"):
         await users.update_many(
