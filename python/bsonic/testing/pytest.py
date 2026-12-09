@@ -174,7 +174,11 @@ def bsonic_client_options() -> Mapping[str, Any]:
 
         @pytest.fixture
         def bsonic_client_options():
-            return {"default_database": "app", "retry_writes": False}
+            return {"timeout": 5, "unsaved_refs": "raise"}
+
+    Leave ``default_database`` out: the client's default database is unique to each test, and one
+    named here is shared by every test on a server, which then meet each other's data, and is never
+    dropped.
     """
     return {}
 
