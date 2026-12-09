@@ -1473,7 +1473,10 @@ def build_schema(cls: type) -> Schema:
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
         _check_role(cls, where, role, spec, info, field)
-        if not issubclass(cls, PydanticModel) and _kind_holds(spec.kind, "refs"):
+        if not issubclass(cls, PydanticModel) and (
+            # (Sequence[...] and Mapping[...] are pydantic's to store: the annotation shows the union there)
+            _kind_holds(spec.kind, "refs") or ref_union(field.annotation) is not field.annotation
+        ):
             raise TypeError(
                 f"{where}: a union of references ({spec.name}) in a plain pydantic model, which pydantic validates "
                 "member by member (an id would be taken as the first model's) and dumps as ids: declare the field on "

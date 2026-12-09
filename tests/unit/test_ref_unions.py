@@ -329,3 +329,22 @@ def test_a_plain_pydantic_model_refuses_a_union_of_references() -> None:
 
     with pytest.raises(TypeError, match=r"Embedded.on: a union of references .* in a plain pydantic model"):
         holder()
+
+
+class EmbeddedSequence(pydantic.BaseModel):
+    on: Sequence[Ref[Article] | Ref[Video]] = ()
+
+
+class EmbeddedMapping(pydantic.BaseModel):
+    by_name: Mapping[str, Annotated[Ref[Article] | Ref[Video], pydantic.AfterValidator(_keep)]] = {}
+
+
+@pytest.mark.parametrize("embedded", [EmbeddedSequence, EmbeddedMapping])
+def test_a_plain_pydantic_model_refuses_a_union_of_references_in_an_abstract_container(embedded: type) -> None:
+    # Types bsonic leaves to pydantic, which would validate the union member by member there too.
+    with pytest.raises(
+        TypeError, match=rf"{embedded.__name__}\.\w+: a union of references .* in a plain pydantic model"
+    ):
+
+        class Holder(bsonic.PydanticModel, collection="union_abstract_holders"):
+            inner: embedded  # type: ignore[valid-type]
