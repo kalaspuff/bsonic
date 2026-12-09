@@ -230,14 +230,14 @@ async def test_a_view_created_meanwhile_is_changed_only_with_modify(models: bson
     for modify in (False, True):
         await models.model(ActiveProduct).collection.drop()
         (plan,) = await _plans(models, [Repiped], modify=modify)
-        assert plan.create_view
+        assert plan.create_collection
         await models.ensure_indexes(ActiveProduct)  # another instance, with another pipeline, first
         if not modify:
             with pytest.raises(bsonic.CollectionMismatchError, match="exists with another pipeline"):
                 await _ensure_view(plan, modify=modify)
             continue
         await _ensure_view(plan, modify=modify)
-        assert plan.modify_view == ("pipeline",)
+        assert plan.modify_collection == ("pipeline",)
         await models.verify_indexes(Repiped)
 
 

@@ -517,17 +517,21 @@ class MissingIndexError(ConfigurationError):
 
 
 class CollectionMismatchError(ConfigurationError):
-    """A model's collection is not what the model declares: a view that is missing or reads otherwise.
+    """A model's collection is not what it declares: a view or a time series collection missing or different.
 
-    ``client.ensure_indexes()`` raises it before it changes anything, for what it cannot change
-    (a collection where a view is declared), and for what only ``modify=True`` changes (a view's
-    source or pipeline); ``client.verify_indexes()`` raises it at start-up when a declared view is
-    missing or differs.
+    ``client.ensure_indexes()`` raises it before it changes anything, for what MongoDB cannot
+    change (a collection of another kind under the name; a time series collection's time or meta
+    field, a finer granularity, a shorter bucket span), and for what only ``modify=True`` changes
+    (a view's source or pipeline; a time series collection's expiry, a coarser granularity, a
+    longer bucket span); ``client.verify_indexes()`` raises it at start-up when a declared view or
+    time series collection is missing or differs.
 
     Attributes:
         collection: The collection's full name (``"app.active_products"``).
-        options: What differs: ``"missing"``, ``"type"`` (a collection where a view is declared),
-            ``"viewOn"``, ``"pipeline"``.
+        options: What differs: ``"missing"``, ``"type"`` (a collection of another kind), a view's
+            ``"viewOn"`` and ``"pipeline"``, a time series collection's ``"timeField"``,
+            ``"metaField"``, ``"granularity"``, ``"bucketMaxSpanSeconds"`` and
+            ``"expireAfterSeconds"``.
     """
 
     def __init__(self, message: str, *, collection: str | None = None, options: Sequence[str] = ()) -> None:

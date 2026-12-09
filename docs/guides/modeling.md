@@ -1363,6 +1363,83 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
   `collation()`) are refused. A view may read another view, of the same database.
 - The in-memory MongoDB of `bsonic.testing` answers views as a server does.
 
+## Time series collections
+
+A model declared with `timeseries=bsonic.TimeSeries(...)` is stored in a
+[time series collection](https://www.mongodb.com/docs/manual/core/timeseries-collections/), which
+MongoDB keeps in buckets by a time field and a meta field (the series a document belongs to: a
+sensor, a source). The collection must be created as one: `ensure_indexes()` does it before
+creating its indexes, since a first insert would create a plain collection that can never become
+one ([ADR 0053](../adr/0053-time-series-collections-and-views-declared-on-models.md)).
+
+<!-- check-setup
+from datetime import UTC, datetime, timedelta
+
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
+```python
+class Sensor(bsonic.Document):
+    name: Attr[str]
+    site: Attr[str] = field(default="lab")
+
+
+class Reading(
+    bsonic.Model,
+    collection="readings",
+    timeseries=bsonic.TimeSeries(
+        "taken_at", meta_field="sensor", granularity="minutes", expire_after=timedelta(days=30)
+    ),
+):
+    taken_at: Attr[datetime]
+    sensor: Attr[Sensor]
+    celsius: Attr[float]
+
+    by_sensor = bsonic.Index("sensor.name", "taken_at")
+
+
+await client.ensure_indexes(Reading)  # a deployment step: the collection, then its indexes
+readings = client.model(Reading)
+now = datetime.now(UTC)
+await readings.batch_create(
+    [Reading(taken_at=now - timedelta(minutes=m), sensor=Sensor(name="t1"), celsius=20.5 + m) for m in range(3)]
+)
+latest = await readings.find(Reading.sensor.name == "t1").sort(Reading.taken_at.desc()).first()
+await readings.update_many(Reading.sensor.name == "t1", Reading.sensor.site.set("roof"))  # the meta field
+await readings.delete(latest, returning=False)  # deleteOne
+```
+
+| `TimeSeries(...)` | What it sets |
+| --- | --- |
+| `time_field` | The field of each document's time: a required `datetime` field (MongoDB refuses a document without one) |
+| `meta_field=` | The field that tells the series apart; any field but the id and the time field, an embedded document as often as not |
+| `granularity=` | `"seconds"` (MongoDB's default), `"minutes"` or `"hours"`: how far apart a series' documents usually are |
+| `bucket_max_span=` | The longest time a bucket holds (whole seconds or a `timedelta`, at most a year), in place of a granularity |
+| `expire_after=` | Delete documents this long after their time (whole seconds or a `timedelta`) |
+
+- **MongoDB keeps the documents mostly as written**, and bsonic refuses before any request what it
+  would refuse (`TypeError`, saying what to do instead): `put()`, a `save()` or `update()` of a
+  stored document, `find_one_and_update()`, `find_one_and_delete()`, `get_or_create()`, and
+  `delete()` that returns the document (`delete(returning=False)` sends `deleteOne`).
+  `update_many()` takes a filter on the meta field alone and actions that change it alone, without
+  an upsert or a pipeline; `delete_many()` takes any filter. In a transaction, MongoDB takes no
+  write of a time series collection but the delete of one document. Change streams are refused
+  too.
+- **What the class may declare**: unique and text indexes are refused, and TTL indexes unless their
+  partial filter reads the meta field (`expire_after=` expires documents); so are `version()` and
+  `updated_at()`, which change on each update of one document, a shard key (sharded time series
+  collections are left to the dict-level API), and delete rules other than `"deny"`, whose writes
+  run in the delete's transaction.
+- **Changes**: `ensure_indexes(modify=True)` changes the expiry, a coarser granularity or a longer
+  bucket span in place (`collMod`), which raise `CollectionMismatchError` without it. MongoDB
+  changes nothing else: other time or meta fields, a finer granularity, a shorter span or a plain
+  collection under the name raise `CollectionMismatchError` even with `modify=True` (copy the
+  documents into a new collection). MongoDB creates an index of the meta and time fields itself,
+  which reports list as undeclared.
+- The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
+  that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
+  expire documents.
+
 ## Codecs
 
 A field of a type bsonic does not store itself takes a codec: an object with `validate()`

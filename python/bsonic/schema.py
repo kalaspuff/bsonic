@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     from bsonic.attributes import OnDeleteRule, Role
     from bsonic.codecs import Codec
-    from bsonic.indexes import DeclaredIndex
+    from bsonic.indexes import DeclaredIndex, TimeSeries
 
 __all__ = ["FieldSchema", "IndexSchema", "ModelSchema", "ShardKeySchema", "TypeSchema", "schema_of"]
 
@@ -277,6 +277,7 @@ class ModelSchema:
         repository: The :class:`~bsonic.Repository` subclass the model declares (``None``: ``Repository``).
         view_on: The model whose collection the model's collection is a view of (``view_on=``), or
             ``None``. Its pipeline is built for a client (``ensure_indexes()``), not shown here.
+        timeseries: The time series collection the model's collection is (``timeseries=``), or ``None``.
     """
 
     model: type
@@ -300,6 +301,7 @@ class ModelSchema:
     change_stream_images: bool = False
     repository: type | None = None
     view_on: type | None = None
+    timeseries: TimeSeries | None = None
 
     def by_stored_name(self, key: str) -> FieldSchema | None:
         """The field or stored property that is stored under ``key``, or ``None``."""
@@ -393,6 +395,7 @@ def _describe(cls: type) -> ModelSchema:
         change_stream_images=bool(options.change_stream_images),
         repository=repository,
         view_on=options.view_on if is_model else None,
+        timeseries=options.timeseries if is_model else None,
     )
 
 
@@ -596,6 +599,9 @@ def _model_text(schema: ModelSchema) -> str:
         head += f", collection {where!r}"
     if schema.view_on is not None:
         head += f", a view of {schema.view_on.__name__}"
+    if schema.timeseries is not None:
+        meta = schema.timeseries.meta_field
+        head += f", time series of {schema.timeseries.time_field!r}" + (f" by {meta!r}" if meta is not None else "")
     lines = [head + ")"]
     lines.extend(f"  {_field_line(spec)}" for spec in schema.fields.values())
     lines.extend(f"  {_field_line(spec)}" for spec in schema.properties.values())

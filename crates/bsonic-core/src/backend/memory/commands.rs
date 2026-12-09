@@ -13,8 +13,8 @@ use super::faults::Fault;
 use super::index::Index;
 use super::session::MemorySession;
 use super::state::{Reader, State};
-use super::views;
 use super::{Command, MemoryBackend, Retry, Step, Topology, engine_error, not_implemented};
+use super::{timeseries, views};
 use crate::backend::{DistinctRequest, Namespace, QueryOptions};
 use crate::error::{Error, Result};
 use crate::mql;
@@ -162,13 +162,27 @@ pub(super) async fn run(
         }
         "collMod" => {
             let namespace = collection_namespace(namespace.as_ref(), name)?;
-            check_fields(command, &["collMod", "index", IMAGES, "viewOn", "pipeline"])?;
+            check_fields(
+                command,
+                &["collMod", "index", IMAGES, "viewOn", "pipeline", "expireAfterSeconds", "timeseries"],
+            )?;
             if let Some((on, pipeline)) = views::modification(command)? {
                 let engine = backend.engine();
                 let write = Command::write(name, Some(namespace), Retry::Never);
                 return backend
                     .run(write, session, |state, _| {
                         Step::Done(views::modify(state, namespace, on.clone(), pipeline.clone(), engine).map(|()| ok()))
+                    })
+                    .await;
+            }
+            if timeseries::modifies(command) {
+                let images = images_option(command)?.is_some();
+                let owned = command.to_owned();
+                let version = backend.engine().version;
+                let write = Command::write(name, Some(namespace), Retry::Never);
+                return backend
+                    .run(write, session, |state, _| {
+                        Step::Done(timeseries::modify(state, namespace, &owned, images, version).map(|()| ok()))
                     })
                     .await;
             }
@@ -185,8 +199,16 @@ pub(super) async fn run(
         }
         "create" => {
             let namespace = collection_namespace(namespace.as_ref(), name)?;
-            check_fields(command, &["create", IMAGES, "viewOn", "pipeline"])?;
+            check_fields(command, &["create", IMAGES, "viewOn", "pipeline", "timeseries", "expireAfterSeconds"])?;
             let images = images_option(command)?;
+            let version = backend.engine().version;
+            let series = timeseries::declared(
+                command,
+                namespace,
+                version,
+                images.is_some(),
+                matches!(command.get("viewOn"), Ok(Some(_))),
+            )?;
             let view = views::declared(command, namespace, backend.engine())?;
             if view.is_some() && images.is_some() {
                 return Err(Error::server(
@@ -196,13 +218,18 @@ pub(super) async fn run(
                 ));
             }
             let write = Command::write(name, Some(namespace), Retry::Never);
-            let version = backend.engine().version;
+            let engine = backend.engine();
             backend
                 .run(write, session, |state, _| {
                     if let Some(view) = &view {
                         return Step::Done(views::create(state, namespace, view.clone()).map(|()| ok()));
                     }
-                    if let Err(error) = views::refuse_collection(state, namespace, version) {
+                    if let Some(series) = &series {
+                        return Step::Done(timeseries::create(state, namespace, series.clone(), engine).map(|()| ok()));
+                    }
+                    if let Err(error) = views::refuse_collection(state, namespace, version)
+                        .and_then(|()| timeseries::refuse_collection(state, namespace, version))
+                    {
                         return Step::Done(Err(error));
                     }
                     if state.collection(namespace).is_none()
@@ -260,6 +287,8 @@ pub(super) async fn run(
                         for (name, collection) in &collections.collections {
                             let entry = if let Some(view) = &collection.view {
                                 super::views::entry(name, view, name_only)
+                            } else if let Some(series) = &collection.timeseries {
+                                timeseries::entry(name, series, name_only)
                             } else if name_only {
                                 rawdoc! { "name": name.as_str(), "type": "collection" }
                             } else {

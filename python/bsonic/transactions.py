@@ -303,6 +303,13 @@ class Transaction:
         return self.client.model(model)
 
     def _add(self, step: _Step) -> Self:
+        if step.repository._timeseries is not None and step.kind != "delete":
+            name = step.repository.model_class.__name__
+            raise TypeError(
+                f"tx.{step.kind}() of {name}: {name}'s collection is a time series collection, and MongoDB takes "
+                "no write of one in a transaction but the delete of one document (263): write it outside the "
+                "transaction"
+            )
         self._steps.append(step)
         if isinstance(step.target, _Persistence):
             self._instances.add(id(step.target))

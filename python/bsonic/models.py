@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from bsonic._core import DocumentPlan
     from bsonic.aggregation import Aggregation
     from bsonic.expressions import _Sequence, _Set, _Value
+    from bsonic.indexes import TimeSeries
     from bsonic.query import DecodeErrorPolicy, Query
     from bsonic.repository import Repository
 
@@ -136,6 +137,7 @@ class ModelOptions:
         view_on: The model whose collection the collection is a view of (``None``: no view).
         pipeline: The view's pipeline: a :func:`~bsonic.raw_pipeline`, or a function of the
             source model's aggregation that returns the view's (``None``: every document as stored).
+        timeseries: The collection is a time series collection (a :class:`~bsonic.TimeSeries`).
     """
 
     is_model: bool
@@ -152,6 +154,7 @@ class ModelOptions:
     store_none: bool = True
     view_on: Any = None
     pipeline: Any = None
+    timeseries: Any = None
 
 
 def check_repository_model(cls: type, repository: type) -> None:
@@ -185,6 +188,7 @@ def resolve_options(
     store_none: bool | None = None,
     view_on: Any = None,
     pipeline: Any = None,
+    timeseries: Any = None,
 ) -> ModelOptions:
     """A class's options: its class keywords, checked, with what its bases declare (``inherited``).
 
@@ -271,6 +275,19 @@ def resolve_options(
                 f"{where}: a view reads a collection of its own database, and {view_on.__name__} is stored in "
                 f"{where_stored}: {hint}"
             )
+    base_timeseries = next((options.timeseries for options in inherited if options.timeseries is not None), None)
+    if timeseries is not None:
+        _check_timeseries(
+            where,
+            timeseries,
+            is_model=is_model,
+            declares=collection is not None and base_collection is None,
+            abstract=abstract,
+            view=view_on is not None or base_view is not None,
+            images=bool(change_stream_images) or base_images,
+        )
+    elif base_timeseries is not None and change_stream_images:
+        raise TypeError(_NO_TIMESERIES_STREAMS.format(where=where))
     options = ModelOptions(
         is_model=is_model,
         abstract=abstract,
@@ -292,10 +309,43 @@ def resolve_options(
         store_none=store_none if store_none is not None else all(options.store_none for options in inherited),
         view_on=view_on if view_on is not None else base_view.view_on if base_view is not None else None,
         pipeline=pipeline if view_on is not None else base_view.pipeline if base_view is not None else None,
+        timeseries=timeseries if timeseries is not None else base_timeseries,
     )
     if is_model and not abstract and not library and options.collection is None:
         raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
     return options
+
+
+_NO_TIMESERIES_STREAMS: Final = (
+    "{where}: MongoDB has no change streams of time series collections (166 on 7.0 and 8.0, 115 on 9.0), so no "
+    "change_stream_images="
+)
+
+
+def _check_timeseries(
+    where: str, timeseries: Any, *, is_model: bool, declares: bool, abstract: bool, view: bool, images: bool
+) -> None:
+    """Refuses ``timeseries=`` out of place, or what it does not take."""
+    from bsonic.indexes import TimeSeries
+
+    if not is_model:
+        raise TypeError(f"{where}: timeseries= is for models")
+    if not isinstance(timeseries, TimeSeries):
+        raise TypeError(
+            f'{where}: timeseries takes a bsonic.TimeSeries (timeseries=bsonic.TimeSeries("taken_at", '
+            f'meta_field="sensor")), got {timeseries!r}'
+        )
+    if not declares and not abstract:
+        raise TypeError(
+            f"{where}: timeseries= is declared where the collection is "
+            f'(class {where}(bsonic.Model, collection="...", timeseries=...))'
+        )
+    if view:
+        raise TypeError(
+            f"{where}: a collection is a view (view_on=) or a time series collection (timeseries=), not both"
+        )
+    if images:
+        raise TypeError(_NO_TIMESERIES_STREAMS.format(where=where))
 
 
 def _check_view(where: str, view_on: Any, pipeline: Any, *, is_model: bool, declares: bool, abstract: bool) -> None:
@@ -750,6 +800,7 @@ class ModelMeta(type):
         store_none: bool | None = None,
         view_on: type | None = None,
         pipeline: Any = None,
+        timeseries: TimeSeries | None = None,
         **kwargs: Any,
     ) -> ModelMeta:
         library = bool(namespace.pop("__bsonic_library__", False))
@@ -776,6 +827,7 @@ class ModelMeta(type):
             store_none=store_none,
             view_on=view_on,
             pipeline=pipeline,
+            timeseries=timeseries,
         )
         check_concrete_bases(where, model_bases)
         # The fields: the bases', then the class body's.
@@ -2505,6 +2557,12 @@ class Model(Document, _Persistence, abstract=True):
             :class:`~bsonic.Aggregation`'s stages (``pipeline=lambda products:
             products.match(Product.active == True)``), or a :func:`~bsonic.raw_pipeline`. Without
             it, the view shows the source's documents as stored.
+        timeseries: A :class:`~bsonic.TimeSeries`: the collection is a time series collection,
+            which ``client.ensure_indexes()`` creates with its time and meta fields, granularity
+            and expiry. MongoDB keeps its documents mostly as written: the repository refuses
+            before any request what MongoDB refuses on one (``put()``, a ``save()`` or ``update()``
+            of a stored document, ``find_one_and_*()``, an ``update_many()`` of other fields than
+            the meta field, most writes in a transaction). Declared where the collection is.
 
     Instances that a repository read or wrote are bound to it and write themselves through it:
     ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
@@ -2552,6 +2610,7 @@ class Model(Document, _Persistence, abstract=True):
             store_none: bool = ...,
             view_on: type[_Persistence] | None = None,
             pipeline: RawPipeline | Callable[[Aggregation[dict[str, Any]]], Aggregation[Any]] | None = None,
+            timeseries: TimeSeries | None = None,
         ) -> None:
             """The class keywords (see the class's documentation)."""
 

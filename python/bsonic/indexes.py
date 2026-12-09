@@ -19,10 +19,12 @@ from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
+from bsonic._utils import seconds
 from bsonic.collection import TEXT_LANGUAGES, Index, LintCode, _index_keys
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from datetime import timedelta
 
     from bsonic._core import IndexDict
     from bsonic.client import Client
@@ -37,6 +39,7 @@ __all__ = [
     "IndexReport",
     "IndexWarning",
     "ShardKey",
+    "TimeSeries",
     "declared_models",
     "desc",
     "geosphere",
@@ -50,6 +53,10 @@ MAX_INDEXES: Final = 64
 MAX_KEYS: Final = 32
 #: The longest TTL MongoDB takes, in seconds.
 MAX_EXPIRE_AFTER: Final = 2_147_483_647
+#: The longest bucket span of a time series collection MongoDB takes, in seconds (a year).
+MAX_BUCKET_SPAN: Final = 31_536_000
+#: The granularities of time series collections, and the bucket span of each (MongoDB's).
+GRANULARITY_SPANS: Final[Mapping[str, int]] = {"seconds": 3_600, "minutes": 86_400, "hours": 2_592_000}
 #: What a partial filter may use (MongoDB's partial indexes).
 _PARTIAL_OPERATORS: Final = frozenset({"$eq", "$exists", "$gt", "$gte", "$lt", "$lte", "$type", "$in"})
 #: The kinds of keys that model indexes take.
@@ -232,6 +239,109 @@ class ShardKey:
         object.__setattr__(self, "keys", pairs)
 
 
+@dataclass(frozen=True, slots=True, init=False)
+class TimeSeries:
+    """The time series collection of a model: ``timeseries=`` of the class that declares the collection.
+
+    MongoDB stores the documents of a time series collection in buckets by their time and meta
+    fields, which a collection must be created with: ``client.ensure_indexes()`` creates it (a
+    collection that a first insert created is a plain one, and cannot become one). Its documents
+    are mostly written once: MongoDB updates only the meta field, of many documents at once
+    (``update_many()``), and bsonic refuses the writes it would refuse before anything is sent
+    (docs/adr/0053-time-series-collections-and-views-declared-on-models.md).
+
+    Example::
+
+        class Reading(
+            bsonic.Model,
+            collection="readings",
+            timeseries=bsonic.TimeSeries(
+                "taken_at", meta_field="sensor", granularity="minutes", expire_after=timedelta(days=30)
+            ),
+        ):
+            taken_at: Attr[datetime]
+            sensor: Attr[SensorInfo]
+            celsius: Attr[float]
+
+    Attributes:
+        time_field: The field of each document's time: a required ``datetime`` field (its Python
+            name), stored at the top level.
+        meta_field: The field that tells the series apart (a sensor, a source), which buckets
+            group documents by: any field other than the id and the time field (``None``: none).
+        granularity: How far apart a series' documents usually are: ``"seconds"``,
+            ``"minutes"`` or ``"hours"`` (``None``: MongoDB's default, ``"seconds"``, unless
+            ``bucket_max_span`` is given).
+        bucket_max_span: The longest time a bucket holds, in whole seconds (at most a year),
+            in place of a granularity.
+        expire_after: Delete documents this long (whole seconds) after their time; ``None``
+            keeps them.
+    """
+
+    time_field: str
+    meta_field: str | None
+    granularity: Literal["seconds", "minutes", "hours"] | None
+    bucket_max_span: int | None
+    expire_after: int | None
+
+    def __init__(
+        self,
+        time_field: str,
+        *,
+        meta_field: str | None = None,
+        granularity: Literal["seconds", "minutes", "hours"] | None = None,
+        bucket_max_span: float | timedelta | None = None,
+        expire_after: float | timedelta | None = None,
+    ) -> None:
+        for option, name in (("time_field", time_field), ("meta_field", meta_field)):
+            if name is None and option == "meta_field":
+                continue
+            if not isinstance(name, str) or not name:
+                raise TypeError(f"TimeSeries: {option} must be a field name, got {name!r}")
+            if "." in name:
+                raise ValueError(
+                    f"TimeSeries: {option} {name!r} is a path: MongoDB takes a top-level field (a field of the model)"
+                )
+        if meta_field == time_field:
+            raise ValueError(f"TimeSeries: meta_field and time_field are both {time_field!r}: name two fields")
+        if granularity is not None and granularity not in GRANULARITY_SPANS:
+            raise ValueError(f'TimeSeries: granularity must be "seconds", "minutes" or "hours", got {granularity!r}')
+        span = _whole_seconds(bucket_max_span, "bucket_max_span", allow_zero=False)
+        if span is not None and span > MAX_BUCKET_SPAN:
+            raise ValueError(f"TimeSeries: bucket_max_span is at most {MAX_BUCKET_SPAN} seconds (a year), got {span}")
+        if span is not None and granularity is not None:
+            raise ValueError(
+                "TimeSeries: give granularity= or bucket_max_span=, not both: a granularity sets the bucket span "
+                f"({', '.join(f'{name}: {value} s' for name, value in GRANULARITY_SPANS.items())})"
+            )
+        expire = _whole_seconds(expire_after, "expire_after", allow_zero=True)
+        if expire is not None and expire > MAX_EXPIRE_AFTER:
+            raise ValueError(f"TimeSeries: expire_after is at most {MAX_EXPIRE_AFTER} seconds, got {expire}")
+        object.__setattr__(self, "time_field", time_field)
+        object.__setattr__(self, "meta_field", meta_field)
+        object.__setattr__(self, "granularity", granularity)
+        object.__setattr__(self, "bucket_max_span", span)
+        object.__setattr__(self, "expire_after", expire)
+
+    @property
+    def span(self) -> int:
+        """The longest time a bucket holds, in seconds: ``bucket_max_span``, or the granularity's."""
+        if self.bucket_max_span is not None:
+            return self.bucket_max_span
+        return GRANULARITY_SPANS[self.granularity or "seconds"]
+
+
+def _whole_seconds(value: float | timedelta | None, name: str, *, allow_zero: bool) -> int | None:
+    try:
+        found = seconds(value, name, allow_zero=allow_zero)
+    except (TypeError, ValueError) as error:
+        raise type(error)(f"TimeSeries: {error}") from None
+    if found is None:
+        return None
+    if not found.is_integer():
+        raise ValueError(f"TimeSeries: {name} must be whole seconds, got {value!r}")
+    return int(found)
+
+
 @dataclass(frozen=True, slots=True)
 class IndexEntry:
     """One index in an :class:`IndexReport`.
@@ -249,17 +359,18 @@ class IndexEntry:
 
 @dataclass(frozen=True, slots=True)
 class CollectionEntry:
-    """A collection that a model declares the kind of (a view), in an :class:`IndexReport`.
+    """A collection that a model declares the kind of (a view, a time series collection), in an :class:`IndexReport`.
 
     Attributes:
         collection: The collection's full name (``"app.active_products"``).
-        kind: ``"view"``.
-        options: What changed (or would change) in place: ``"viewOn"``, ``"pipeline"``; empty for
-            a collection created.
+        kind: ``"view"`` or ``"timeseries"``.
+        options: What changed (or would change) in place: a view's ``"viewOn"`` and ``"pipeline"``,
+            a time series collection's ``"expireAfterSeconds"``, ``"granularity"`` and
+            ``"bucketMaxSpanSeconds"``; empty for a collection created.
     """
 
     collection: str
-    kind: Literal["view"]
+    kind: Literal["view", "timeseries"]
     options: tuple[str, ...] = ()
 
 
@@ -591,6 +702,8 @@ def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
     key = shard_key_of(root)
     if type.__getattribute__(root, "__bsonic_options__").view_on is not None:
         _check_view(root, classes, declared, key)
+    if type.__getattribute__(root, "__bsonic_options__").timeseries is not None:
+        _check_timeseries(root, classes, declared, key)
     if key is not None:
         declared.extend(_shard_key_index(root, key, declared))
     _check_collection(root, declared)
@@ -624,6 +737,102 @@ def _check_view(root: type, classes: Sequence[type], declared: Sequence[Declared
                 f"keeps read-only, so no delete rule (on_delete=) can change its documents: declare the rule on "
                 f"{source}'s field"
             )
+
+
+def timeseries_fields(root: type) -> tuple[str, str | None]:
+    """The stored names of the time and meta fields of a time series model's collection."""
+    from bsonic.models import schema_of
+
+    timeseries: TimeSeries = type.__getattribute__(root, "__bsonic_options__").timeseries
+    declared = schema_of(root).declared
+    meta = timeseries.meta_field
+    return declared[timeseries.time_field].stored, declared[meta].stored if meta is not None else None
+
+
+def _check_timeseries(
+    root: type, classes: Sequence[type], declared: Sequence[DeclaredIndex], key: ShardKey | None
+) -> None:
+    """Refuses what a time series model declares that MongoDB refuses on a time series collection.
+
+    The time field must hold a datetime in every document (MongoDB refuses a document without one,
+    2), the meta field cannot be the id; unique and text indexes are refused (72), and TTL indexes
+    unless filtered on the meta field; ``version()`` and ``updated_at()`` need updates of one
+    document, which MongoDB refuses, and so do the delete rules other than ``"deny"`` in the
+    delete's transaction (263). Sharded time series collections are left out.
+    """
+    from bsonic.models import schema_of
+
+    timeseries: TimeSeries = type.__getattribute__(root, "__bsonic_options__").timeseries
+    name = root.__name__
+    fields = schema_of(root).declared
+    for option, field_name in (("time_field", timeseries.time_field), ("meta_field", timeseries.meta_field)):
+        if field_name is None:
+            continue
+        if field_name not in fields:
+            close = difflib.get_close_matches(field_name, list(fields), n=1)
+            hint = f" (did you mean {close[0]!r}?)" if close else ""
+            raise TypeError(f"{name}: TimeSeries {option} {field_name!r} names no field of {name}{hint}")
+        if fields[field_name].role == "id":
+            raise TypeError(
+                f"{name}: TimeSeries {option} {field_name!r} is the id; MongoDB takes another field "
+                "(the id of a time series document is its own)"
+            )
+    time = fields[timeseries.time_field]
+    if time.type.bson != frozenset({"date"}):
+        raise TypeError(
+            f"{name}.{time.name}: the time field of a time series collection holds a datetime in every document "
+            f"(MongoDB refuses a document without one), and {time.name} is {time.type.name}: declare it "
+            f"{time.name}: Attr[datetime]"
+        )
+    for index in declared:
+        problem = (
+            "unique indexes"
+            if index.unique
+            else "text indexes"
+            if index.text
+            else "TTL indexes that are not filtered on the meta field"
+            if index.expire_after is not None and not _on_meta(index, root, timeseries)
+            else None
+        )
+        if problem is not None:
+            how = (
+                "expire documents with TimeSeries(expire_after=...)" if index.expire_after is not None else "remove it"
+            )
+            raise TypeError(
+                f"{index.declared_by}: {name}'s collection is a time series collection, and MongoDB refuses "
+                f"{problem} on one (72): {how}"
+            )
+    if key is not None:
+        raise TypeError(
+            f"{name}.shard_key: bsonic leaves sharded time series collections out: shard the collection with "
+            "the dict-level API (shardCollection with timeseries options), or leave out timeseries="
+        )
+    for klass in classes:
+        schema = schema_of(klass)
+        for spec in schema.declared.values():
+            if spec.role in ("version", "updated_at"):
+                what = "bsonic.version()" if spec.role == "version" else "bsonic.updated_at()"
+                raise TypeError(
+                    f"{klass.__name__}.{spec.name}: {what} changes on each update of a document, and MongoDB "
+                    f"updates no single document of a time series collection: remove it"
+                )
+        for spec in schema.delete_rules:
+            rule = spec.info.on_delete
+            if rule != "deny":
+                raise TypeError(
+                    f"{klass.__name__}.{spec.name}: on_delete={rule!r} writes {name}'s documents in the delete's "
+                    "transaction, and MongoDB refuses the writes of many documents of a time series collection "
+                    f'in one (263): declare on_delete="deny", or delete them yourself '
+                    f"({name}.delete_many(client, ...)) before what they refer to"
+                )
+
+
+def _on_meta(index: DeclaredIndex, root: type, timeseries: TimeSeries) -> bool:
+    """Whether a TTL index's partial filter reads the meta field, as MongoDB requires on a time series collection."""
+    if timeseries.meta_field is None or not index.partial_filter:
+        return False
+    _, meta = timeseries_fields(root)
+    return any(key == meta or key.startswith(f"{meta}.") for key in index.partial_filter)
 
 
 def _abstract(cls: type) -> bool:
@@ -1333,9 +1542,24 @@ class _CollectionPlan:
     exists: bool = True
     #: The view the collection is declared to be (``create``'s ``viewOn`` and ``pipeline``), if any.
     view: Mapping[str, Any] | None = None
-    #: Whether the view is to be created, and the options of it to change in place (``collMod``).
-    create_view: bool = False
-    modify_view: tuple[str, ...] = ()
+    #: The time series collection it is declared to be (``create``'s ``timeseries`` and
+    #: ``expireAfterSeconds``), if any.
+    timeseries: Mapping[str, Any] | None = None
+    #: Whether the view or the time series collection is to be created, and the options of it to
+    #: change in place (``collMod``, with ``change``).
+    create_collection: bool = False
+    modify_collection: tuple[str, ...] = ()
+    change: Mapping[str, Any] | None = None
+
+    @property
+    def kind(self) -> Literal["view", "timeseries"]:
+        return "view" if self.view is not None else "timeseries"
+
+    @property
+    def described(self) -> str:
+        """The declared kind of the collection, for messages: ``"the view app.x"``."""
+        kind = "view" if self.view is not None else "time series collection"
+        return f"the {kind} {self.collection.full_name}"
 
 
 #: The collection option that keeps pre- and post-images for change streams.
@@ -1376,6 +1600,7 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
     # Every declaration is read and checked before anything is listed or created.
     declarations = [(collection, group, _merged(collection.full_name, group)) for collection, group in groups.values()]
     views = {collection.full_name: _declared_view(client, collection, group) for collection, group, _ in declarations}
+    series = {collection.full_name: _declared_timeseries(collection, group) for collection, group, _ in declarations}
     plans: list[_CollectionPlan] = []
     for collection, group, declared in declarations:
         view = views[collection.full_name]
@@ -1390,7 +1615,10 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
         lint = lint_indexes(collection.full_name, declared, shard_keys)
         for model in group:
             lint.extend(lint_rules(collection.full_name, model, declared))
-        plan = _CollectionPlan(collection, [], [], [], [], [], lint)
+        plan = _CollectionPlan(collection, [], [], [], [], [], lint, timeseries=series[collection.full_name])
+        if plan.timeseries is not None:
+            # Before its indexes: createIndexes would create a plain collection.
+            await _plan_timeseries(plan, modify=modify)
         if any(type.__getattribute__(model, "__bsonic_options__").change_stream_images for model in group):
             info = await _collection_info(collection)
             plan.exists = info is not None
@@ -1509,6 +1737,126 @@ def _declared_view(client: Client, collection: Collection, group: Sequence[type]
     return {"viewOn": source.collection.name, "pipeline": aggregation._pipeline()}
 
 
+def _declared_timeseries(collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:
+    """The time series collection that the models of one collection declare (``create``'s options), if any.
+
+    Raises:
+        TypeError: Models of the collection that do not all declare it the same.
+    """
+    roots = [collection_root(model) for model in group]
+    declared = [(root, _timeseries_options(root)) for root in roots]
+    found = next(((root, create) for root, create in declared if create is not None), None)
+    if found is None:
+        return None
+    root, create = found
+    for other, other_create in declared:
+        if other is not root and other_create != create:
+            raise TypeError(
+                f"{root.__name__} declares {collection.full_name} a time series collection, and {other.__name__} "
+                "declares the same collection otherwise: declare the same timeseries= (the same time and meta "
+                "fields, granularity or bucket span, and expiry) on both, or give one of them another collection="
+            )
+    return create
+
+
+def _timeseries_options(root: type) -> dict[str, Any] | None:
+    """``create``'s options of the time series collection ``root`` declares (``None``: none)."""
+    series: TimeSeries | None = type.__getattribute__(root, "__bsonic_options__").timeseries
+    if series is None:
+        return None
+    time, meta = timeseries_fields(root)
+    options: dict[str, Any] = {"timeField": time}
+    if meta is not None:
+        options["metaField"] = meta
+    if series.bucket_max_span is not None:
+        options["bucketMaxSpanSeconds"] = series.bucket_max_span
+        options["bucketRoundingSeconds"] = series.bucket_max_span
+    else:
+        options["granularity"] = series.granularity or "seconds"
+    create: dict[str, Any] = {"timeseries": options}
+    if series.expire_after is not None:
+        create["expireAfterSeconds"] = series.expire_after
+    return create
+
+
+async def _plan_timeseries(plan: _CollectionPlan, *, modify: bool) -> None:
+    """Compares the time series collection that ``plan`` declares with what exists of its collection.
+
+    Raises:
+        CollectionMismatchError: The name holds a collection of another kind, or a time series
+            collection with other time or meta fields, a finer granularity or a shorter bucket
+            span (which MongoDB cannot change), or another expiry, granularity or span (without
+            ``modify``).
+    """
+    from bsonic.errors import CollectionMismatchError
+
+    collection, declared = plan.collection, plan.timeseries
+    assert declared is not None
+    info = await _collection_info(collection)
+    if info is None:
+        plan.exists = False
+        plan.create_collection = True
+        return
+    name = collection.full_name
+    if info.get("type") != "timeseries":
+        raise CollectionMismatchError(
+            f"{name} is declared a time series collection, and a {info.get('type', 'collection')} of that name "
+            "exists: MongoDB cannot turn it into one; copy its documents into a new time series collection and "
+            "drop or rename this one, or give the model another collection=",
+            collection=name,
+            options=("type",),
+        )
+    options = info.get("options") or {}
+    existing = options.get("timeseries") or {}
+    wanted = declared["timeseries"]
+    fixed = [key for key in ("timeField", "metaField") if existing.get(key) != wanted.get(key)]
+    changed: list[str] = []
+    change: dict[str, Any] = {}
+    if "granularity" in wanted:
+        granularity = wanted["granularity"]
+        if existing.get("granularity") != granularity:
+            current = existing.get("granularity")
+            coarser = (
+                _GRANULARITIES.index(granularity) > _GRANULARITIES.index(current)
+                if current in _GRANULARITIES
+                else GRANULARITY_SPANS[granularity] >= (existing.get("bucketMaxSpanSeconds") or 0)
+            )
+            (changed if coarser else fixed).append("granularity")
+            change["timeseries"] = {"granularity": granularity}
+    else:
+        span = wanted["bucketMaxSpanSeconds"]
+        if existing.get("granularity") is not None or existing.get("bucketMaxSpanSeconds") != span:
+            longer = span >= (existing.get("bucketMaxSpanSeconds") or 0)
+            (changed if longer else fixed).append("bucketMaxSpanSeconds")
+            change["timeseries"] = {"bucketMaxSpanSeconds": span, "bucketRoundingSeconds": span}
+    expire = declared.get("expireAfterSeconds")
+    if options.get("expireAfterSeconds") != expire:
+        changed.append("expireAfterSeconds")
+        change["expireAfterSeconds"] = expire if expire is not None else "off"
+    if fixed:
+        found = ", ".join(f"{key} {existing.get(key)!r}" for key in fixed if key in existing or key in wanted)
+        raise CollectionMismatchError(
+            f"{name}: the time series collection exists with another {' and '.join(fixed)} than its model declares "
+            f"({found}), which MongoDB cannot change (it makes a granularity coarser and a bucket span longer "
+            "only): copy its documents into a new time series collection, or declare what exists",
+            collection=name,
+            options=fixed,
+        )
+    if changed and not modify:
+        raise CollectionMismatchError(
+            f"{name}: the time series collection exists with another {' and '.join(changed)} than its model "
+            "declares; ensure_indexes(modify=True) changes it in place (collMod)",
+            collection=name,
+            options=changed,
+        )
+    plan.modify_collection = tuple(changed)
+    plan.change = change or None
+
+
+#: The granularities of time series collections, finest first (MongoDB makes them coarser only).
+_GRANULARITIES: Final = ("seconds", "minutes", "hours")
+
+
 async def _plan_view(plan: _CollectionPlan, *, modify: bool) -> None:
     """Compares the view that ``plan`` declares with what exists of its collection.
 
@@ -1523,7 +1871,7 @@ async def _plan_view(plan: _CollectionPlan, *, modify: bool) -> None:
     info = await _collection_info(collection)
     if info is None:
         plan.exists = False
-        plan.create_view = True
+        plan.create_collection = True
         return
     if info.get("type") != "view":
         raise CollectionMismatchError(
@@ -1548,7 +1896,7 @@ async def _plan_view(plan: _CollectionPlan, *, modify: bool) -> None:
             collection=collection.full_name,
             options=differ,
         )
-    plan.modify_view = tuple(differ)
+    plan.modify_collection = tuple(differ)
 
 
 def _is_text(existing: Mapping[str, Any]) -> bool:
@@ -1664,10 +2012,12 @@ def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
         change_stream_images=tuple(plan.collection.full_name for plan in plans if plan.images),
         warnings=tuple(lint for plan in plans for lint in plan.lint),
         created_collections=tuple(
-            CollectionEntry(plan.collection.full_name, "view") for plan in plans if plan.create_view
+            CollectionEntry(plan.collection.full_name, plan.kind) for plan in plans if plan.create_collection
         ),
         modified_collections=tuple(
-            CollectionEntry(plan.collection.full_name, "view", plan.modify_view) for plan in plans if plan.modify_view
+            CollectionEntry(plan.collection.full_name, plan.kind, plan.modify_collection)
+            for plan in plans
+            if plan.modify_collection
         ),
     )
 
@@ -1771,7 +2121,7 @@ async def verify_indexes(
 
 
 def _verify_collections(plans: Sequence[_CollectionPlan]) -> None:
-    """Refuses a declared view that is missing, or that reads another source or through another pipeline.
+    """Refuses a declared view or time series collection that is missing, or whose options differ.
 
     Raises:
         CollectionMismatchError: For the first of them, naming every one.
@@ -1781,15 +2131,15 @@ def _verify_collections(plans: Sequence[_CollectionPlan]) -> None:
     problems: list[tuple[str, tuple[str, ...], str]] = []
     for plan in plans:
         name = plan.collection.full_name
-        if plan.create_view:
-            problems.append((name, ("missing",), f"the view {name} does not exist"))
-        elif plan.modify_view:
-            what = " and ".join(plan.modify_view)
-            problems.append((name, plan.modify_view, f"the view {name} exists with another {what}"))
+        if plan.create_collection:
+            problems.append((name, ("missing",), f"{plan.described} does not exist"))
+        elif plan.modify_collection:
+            what = " and ".join(plan.modify_collection)
+            problems.append((name, plan.modify_collection, f"{plan.described} exists with another {what}"))
     if problems:
         raise CollectionMismatchError(
             "; ".join(text for _, _, text in problems) + ". Run `await client.ensure_indexes()` (a deployment step; "
-            "`modify=True` changes a view's pipeline in place) to create them as their models declare",
+            "`modify=True` changes them in place) to create them as their models declare",
             collection=problems[0][0],
             options=problems[0][1],
         )
@@ -1819,6 +2169,8 @@ async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> In
         if plan.view is not None:
             await _ensure_view(plan, modify=modify)
             continue
+        if plan.timeseries is not None:
+            await _ensure_timeseries(plan, modify=modify)
         if plan.images:
             await _keep_images(collection, exists=plan.exists)
         if plan.create:
@@ -1853,20 +2205,42 @@ async def _ensure_view(plan: _CollectionPlan, *, modify: bool) -> None:
 
     collection, view = plan.collection, plan.view
     assert view is not None
-    if plan.create_view:
+    if plan.create_collection:
         try:
             await collection.database.command({"create": collection.name, **view})
         except CommandError as error:
             if error.code != 48:  # NamespaceExists: created meanwhile, compared again
                 raise
-            plan.create_view = False
+            plan.create_collection = False
             await _plan_view(plan, modify=modify)
-            if not plan.modify_view:
+            if not plan.modify_collection:
                 return
         else:
             return
-    if plan.modify_view:
+    if plan.modify_collection:
         await collection.database.command({"collMod": collection.name, **view})
+
+
+async def _ensure_timeseries(plan: _CollectionPlan, *, modify: bool) -> None:
+    """Creates the time series collection of ``plan``, or changes its options in place (``collMod``)."""
+    from bsonic.errors import CommandError
+
+    collection, declared = plan.collection, plan.timeseries
+    assert declared is not None
+    if plan.create_collection:
+        try:
+            await collection.database.command({"create": collection.name, **declared})
+        except CommandError as error:
+            if error.code != 48:  # NamespaceExists: created meanwhile, compared again
+                raise
+            plan.create_collection = False
+            await _plan_timeseries(plan, modify=modify)
+        else:
+            return
+    if plan.change:
+        # One command each: MongoDB 8.0 and later refuse them together (72).
+        for option, value in plan.change.items():
+            await collection.database.command({"collMod": collection.name, option: value})
 
 
 async def _keep_images(collection: Collection, *, exists: bool) -> None:
