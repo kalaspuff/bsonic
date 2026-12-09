@@ -16,7 +16,11 @@ until now such a union was declared as one member, or rewritten with a tag field
 
 * **Declaration.** `field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))` on the union's
   field, `Annotated[Grid | Stack, bsonic.ChosenBy("layout", {...})]` in a pydantic model. The union
-  is of embedded document classes, alone or `| None`, not in a list or a dict. `layout` is a field
+  is of embedded document classes, alone or `| None`, not in a list or a dict. The pydantic marker
+  is at the top of the field's annotation, or of a type alias that the field names, so that it
+  marks the field's whole union: `| None` goes inside it (`Annotated[Grid | Stack | None,
+  bsonic.ChosenBy(...)]`), and a marker anywhere else (`Annotated[...] | None`, in a list) is
+  refused when the class is created, saying where it goes. `layout` is a field
   of the same document, declared before the union (so that pydantic's validation has its value when
   it reaches the union), whose type is a `Literal` or an enum, not optional. Each of its values
   names a member, and each member is named by one value at least. Anything else is refused when
@@ -37,16 +41,24 @@ until now such a union was declared as one member, or rewritten with a tag field
 * **Update actions** are checked when the update is compiled, which sees all its actions:
   `set()` of both checks that they agree; `set()` of one alone adds a guard to the filter (the
   stored field is a value that chooses the member set, or that chooses the stored member when the
-  field changes), so a document that disagrees is not changed and an update of one document raises
+  field changes; each field read as reads take it, under an old name of `read_names` too, or as
+  its default where the document lacks it), so a document that disagrees is not changed and an update of one document raises
   `ValidationError`, as other guards do. Everything bsonic cannot check is refused before any I/O:
-  other operators on either field, a computed value, `set_on_insert()` of one alone, one alone
-  through `each()` or `where()` (a filter cannot name those elements), and an upsert that would
-  insert one beside the other as the instance or its default has it.
+  other operators on either field, a computed value, `set_on_insert()` of the union alone, one
+  alone through `each()` or `where()` (a filter cannot name those elements), and an upsert that
+  would insert the union beside the field as the instance or its default has it. An upsert that
+  sets the field alone with `set_on_insert()` inserts the union as the instance or its default has
+  it, checked against the field's value: `None` takes any, so a field that chooses several unions
+  can be set with one of them alone (`get_or_create()` of the field and one union). An upsert that
+  sets it alone with `set()` is refused: its guard joins the filter, so a document that the filter
+  matches and whose stored member disagrees would be skipped and another inserted.
 * **pydantic.** `ChosenBy` wraps the field's validation with a before-validator that builds the
   chosen member from a dict of input (`info.data` holds the field declared before), where
   pydantic's own union would take the first member that validates. An instance of a member is kept
   as it is, and a write checks it: checking it at construction, with `validate_assignment`, would
-  refuse changing the two one at a time.
+  refuse changing the two one at a time. An update action `set()` of a dict to the union builds it
+  the same way, when the update is compiled, as the member that the update's `set()` of the field
+  chooses; without one, the update is refused and asks for an instance of a member.
 * **Partial reads** read both or neither: `only()` of either reads the other with it (and every
   union the field chooses), and
   `exclude()` of one alone is refused, so that a `save()` of a partial instance never writes one

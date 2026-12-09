@@ -49,7 +49,7 @@ from bsonic.expressions import (
     compile_sort,
     searches,
 )
-from bsonic.indexes import Index, declared_index
+from bsonic.indexes import Index, declared_index, undeclared_hint
 from bsonic.models import _PARTIAL, _READ_ONLY, Document, _Persistence
 
 if TYPE_CHECKING:
@@ -317,6 +317,8 @@ class Query[M: _Persistence]:
     def hint(self, index: Index | str | dict[str, Any]) -> Self:
         """The index to use: one declared on the model (``hint(Place.by_kind_rating)``), its name or its keys.
 
+        A view's model takes the indexes of its source (``ActiveProduct.find().hint(Product.by_name)``).
+
         Raises:
             TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
         """
@@ -325,10 +327,7 @@ class Query[M: _Persistence]:
         if isinstance(index, Index):
             declared = declared_index(self._repository.model_class, index)
             if declared is None:
-                raise TypeError(
-                    f"hint() takes an index declared on {self._repository.model_class.__name__} (or a base), its "
-                    "name, or its keys"
-                )
+                raise TypeError(undeclared_hint(self._repository.model_class))
             return self._replace(_hint=declared.name)
         if not isinstance(index, (str, dict)):
             got = type(index).__name__
