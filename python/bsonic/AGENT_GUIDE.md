@@ -514,7 +514,7 @@ beside a comparison of two fields or of a computed value or an array's size (an 
 each other condition of the `|`: `_id`, or a field with an index; MongoDB refuses the rest when sent);
 `sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
 `match(bsonic.text_search(...))` comes first and `project(Hit, score=bsonic.text_score())` reads the
-score. One `near()` per query, never under `|`/`~`, in `count()`, `join()`, an aggregation or pages
+score, which no stage after `group()` can (project it into a field before `group()`). One `near()` per query, never under `|`/`~`, in `count()`, `join()`, an aggregation or pages
 without a `sort()`: on a field of points use `within_distance(center, meters)` there (the same
 documents); on lines and polygons it finds only shapes entirely inside the circle, so use a
 `$geoNear` stage (`aggregate().stage(bsonic.raw_pipeline([{"$geoNear": ...}]))`).
