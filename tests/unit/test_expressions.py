@@ -224,6 +224,14 @@ def test_conditions_of_a_set_of_values_are_the_same_in_every_process() -> None:
     assert where(User.age.is_in(two)) == {"age": {"$in": [1, 9]}}
     # A list keeps its order, as given.
     assert where(User.age.is_in([9, 1])) == {"age": {"$in": [9, 1]}}
+    # Values that compare unordered (NaN) or that refuse to compare (a Decimal NaN raises
+    # InvalidOperation) sort by their BSON.
+    nan = float("nan")
+    floats = [repr(where(User.score.is_in(values))) for values in ({nan, 1.0, 0.5}, {0.5, 1.0, nan}, {1.0, nan, 0.5})]
+    assert floats[0] == floats[1] == floats[2]
+    nans = ({Decimal("NaN"), Decimal(1)}, {Decimal(1), Decimal("NaN")})
+    decimals = [repr(where(User.meta.is_in(values))) for values in nans]
+    assert decimals[0] == decimals[1]
     assert where(User.scores.contains_any((9, 1))) == {"scores": {"$in": [9, 1]}}
 
 

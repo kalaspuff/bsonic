@@ -638,7 +638,7 @@ def _listed(path: Path[Any], values: Iterable[Any], what: str) -> tuple[list[Any
         return listed, False
     try:
         ordered = sorted(listed)
-    except TypeError:  # documents, or values of several types
+    except (TypeError, ArithmeticError):  # documents, values of several types, or a Decimal NaN
         return listed, True
     if all(before < after for before, after in itertools.pairwise(ordered)):  # (NaN compares unordered)
         return ordered, False
