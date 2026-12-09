@@ -1,4 +1,4 @@
-"""Model change streams on replica sets and sharded clusters, and their refusal on a standalone server."""
+"""Model change streams on replica sets, sharded clusters and in memory; refused on a standalone server."""
 
 from __future__ import annotations
 
@@ -11,8 +11,6 @@ from pydantic import BaseModel, Field
 
 import bsonic
 from bsonic import Attr, field
-
-pytestmark = pytest.mark.server("change streams")
 
 #: Short server waits, so that a batch without changes comes back at once.
 WAIT = 0.1

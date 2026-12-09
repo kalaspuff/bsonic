@@ -1146,6 +1146,9 @@ def test_text_search_in_or_is_left_to_mongodb() -> None:
         ~(Venue.rating > 1),
         Venue.limit < Venue.rating,  # the limit may be None: a guard compares it with null, which an index answers
         Venue.opened < expr.now(),
+        ~(Venue.opened == expr.now()),  # 9.0 answers the negation of an equality from an index, 7.0 does not
+        ~((Venue.rating > 1) & (Venue.rating < 5)),  # as one range (9.0)
+        (Venue.rating > 1) & ~((Venue.rating > 2) | (Venue.rating < 0)),
     ):
         compile_filter(bsonic.text_search("a") | other, Venue)
     compile_filter((bsonic.text_search("a") & (Venue.rating * 2 > 5)) | (Venue.rating > 1), Venue)
@@ -1169,6 +1172,15 @@ def test_text_search_in_or_is_left_to_mongodb() -> None:
         lambda: ~(Venue.rating * 2 > 5),
         lambda: (Venue.rating * 2 > 5) & (Venue.stops.size() == 0),
         lambda: (Venue.rating > 1) | (Venue.rating * 2 > 5),
+        # != of an expression, and ~ of an expression's comparison other than ==, of an | of several conditions
+        # (MongoDB answers the negation of one condition at most), or of one that holds what none answers
+        lambda: Venue.opened != expr.now(),
+        lambda: Venue.limit != Venue.rating * 2,
+        lambda: ~(Venue.opened > expr.now()),
+        lambda: ~(Venue.limit < Venue.rating),
+        lambda: ~((Venue.rating == 5) | (Venue.rating == 6)),
+        lambda: ~((Venue.rating == 5) & (Venue.opened > expr.now())),
+        lambda: ~((Venue.rating == 5) & (Venue.stops.size() == 0)),
     ],
 )
 def test_text_search_in_or_is_refused_beside_what_no_index_answers(other: Any) -> None:

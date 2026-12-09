@@ -161,6 +161,6 @@ async def test_emails_are_unique() -> None:  # a fresh in-memory MongoDB for eac
 `--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in its own database.
 `client.ensure_indexes()` with no models takes every model defined so far.
 
-The in-memory MongoDB refuses what it does not implement (change streams, collations,
-`$lookup` with a pipeline, text search, `near()`, ...) with `UnsupportedFeatureError`:
-test those against a server.
+The in-memory MongoDB answers change streams as a replica set does (with resume tokens of its
+own), and refuses what it does not implement (collations, `$lookup` with a pipeline, text search,
+`near()`, ...) with `UnsupportedFeatureError`: test those against a server.

@@ -190,6 +190,40 @@ async def test_view_models_read_what_their_pipeline_returns(models: bsonic.Clien
     assert [item.name for item in await ActiveProduct.find(models).all()] == ["desk", "apple"]
 
 
+class Book(bsonic.Model, collection="books"):
+    title: Attr[str]
+    pages: Attr[int]
+
+    by_title = bsonic.Index("title")
+
+
+class LongBook(
+    bsonic.Model, collection="long_books", view_on=Book, pipeline=lambda books: books.match(Book.pages > 100)
+):
+    title: Attr[str]
+
+
+class LongBookTitle(bsonic.Model, collection="long_book_titles", view_on=LongBook):
+    """A view of a view."""
+
+    title: Attr[str]
+
+
+async def test_a_view_reads_with_the_hint_of_an_index_of_its_source(models: bsonic.Client, backend: str) -> None:
+    await models.ensure_indexes(Book, LongBook, LongBookTitle)
+    for title, pages in (("b", 300), ("a", 50), ("c", 120)):
+        await Book.create(models, title=title, pages=pages)
+    for view in (LongBook, LongBookTitle):
+        assert [item.title for item in await view.find(models).hint(Book.by_title).all()] == ["b", "c"]
+        assert await view.find(models).hint(Book.by_title).count() == 2
+        assert [item["title"] for item in await view.aggregate(models).hint(Book.by_title).all()] == ["b", "c"]
+    if backend == "mongodb":
+        # MongoDB refuses a hint of no index of the source (2 BadValue), as any query's; the in-memory
+        # MongoDB reads a view without its hint.
+        with pytest.raises(bsonic.ServerError):
+            await LongBook.find(models).hint("pages_1").all()
+
+
 async def test_writes_through_a_view_model_are_refused_before_any_request(models: bsonic.Client) -> None:
     await models.ensure_indexes(ActiveProduct)
     await stock(models)
@@ -286,6 +320,17 @@ async def test_a_collection_where_a_view_is_declared_is_refused(models: bsonic.C
         await models.ensure_indexes(ActiveProduct)
     assert raised.value.options == ("type",)
     assert [item.name for item in await SameName.find(models).all()] == ["kept"]
+
+
+async def test_a_plain_model_of_a_view_is_refused(models: bsonic.Client) -> None:
+    await models.ensure_indexes(ActiveProduct)
+    for check in (models.ensure_indexes, models.verify_indexes, models.plan_indexes):
+        with pytest.raises(
+            bsonic.CollectionMismatchError,
+            match=r"active_products is a view of .*\.products, and SameName declares a collection: .*view_on=",
+        ) as raised:
+            await check(SameName)
+        assert raised.value.options == ("type",)
 
 
 async def test_the_command_line_creates_and_verifies_views(

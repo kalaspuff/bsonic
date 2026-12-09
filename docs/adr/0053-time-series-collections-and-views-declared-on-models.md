@@ -92,7 +92,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   `get_or_create()`, a `delete()` that returns the document (a `findAndModify`:
   `delete(returning=False)` sends `deleteOne`), upserts and pipeline updates, an `update_many()`
   whose filter or actions touch other fields than the meta field, and in a transaction every write
-  but a delete of one document. The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
+  but a delete of one document: also the transaction of `delete_many()` and `find(...).delete()`
+  that applies the delete rules of references to the model (`atomic=False` applies them after the
+  delete, `rules=False` deletes without them). The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
   is refused everywhere rather than taken only on 8.0 and later without retryable writes.
 * **The in-memory MongoDB answers views**: a view is its pipeline over its source's documents (a
   view of a view too), for finds, counts, distincts, aggregations and `$lookup`, with the server's

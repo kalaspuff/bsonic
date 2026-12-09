@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bson::{Bson, Document};
 
-use super::modifier::{Env, Modifier, Op, Target, rename_error};
+use super::diff::{Part, UpdateLog};
+use super::modifier::{Env, Modified, Modifier, Op, Target, rename_error};
 use super::storage::{self, Name, Place, element_string};
 use crate::mql::Options;
 use crate::mql::display::{self, Length};
@@ -319,6 +320,8 @@ pub(crate) struct Apply<'a, 'e> {
     /// Whether `_id` was created by a modifier that builds arrays (see
     /// [`Modifier::builds_array`]).
     pub(crate) id_built: bool,
+    /// What the oplog records of the changes, when it is kept.
+    pub(crate) log: Option<UpdateLog>,
 }
 
 impl<'a, 'e> Apply<'a, 'e> {
@@ -339,7 +342,33 @@ impl<'a, 'e> Apply<'a, 'e> {
             to_create: Vec::new(),
             mutated: false,
             id_built: false,
+            log: None,
         }
+    }
+
+    /// Keeps what the oplog records of the changes ([`Apply::log`]).
+    pub(crate) fn logged(mut self) -> Self {
+        self.log = Some(UpdateLog::default());
+        self
+    }
+
+    /// The parts of `path` (which exists), each an array index where its parent is an array.
+    fn parts(&self, path: &[String]) -> Vec<Part> {
+        let mut parts = Vec::with_capacity(path.len());
+        let mut element = Some(&*self.root);
+        for name in path {
+            let index = matches!(element, Some(Bson::Array(_)));
+            element = element.and_then(|element| child(element, name));
+            parts.push((name.clone(), index));
+        }
+        parts
+    }
+
+    /// The value at `path` as the oplog records it.
+    fn logged_value(&self, path: &[String]) -> bson::RawBson {
+        resolve(self.root, path)
+            .and_then(|value| bson::RawBson::try_from(value.clone()).ok())
+            .unwrap_or(bson::RawBson::Null)
     }
 
     /// Applies a tree; whether the document changed.
@@ -416,7 +445,12 @@ impl<'a, 'e> Apply<'a, 'e> {
                 }
             }
         }
+        // The children log their own changes when at most one element matches; else the array
+        // logs the elements they changed (`UpdateArrayNode::apply`).
+        let matched = matching.iter().filter(|children| !children.is_empty()).count();
+        let log = if matched > 1 { self.log.take() } else { None };
         let mut changed = false;
+        let mut modified: Vec<usize> = Vec::new();
         for (index, children) in matching.into_iter().enumerate() {
             let Some((&first, rest)) = children.split_first() else { continue };
             self.taken.push(index.to_string());
@@ -425,9 +459,25 @@ impl<'a, 'e> Apply<'a, 'e> {
                 let mut path = self.taken.clone();
                 merged = std::borrow::Cow::Owned(merge(&merged, &node.children[next].1, &mut path)?);
             }
+            // A failure fails the whole update, and its log with it.
             let result = self.node(&merged);
             self.taken.pop();
-            changed |= result?;
+            if result? {
+                changed = true;
+                modified.push(index);
+            }
+        }
+        if let Some(mut log) = log {
+            match modified.as_slice() {
+                [] => {}
+                [index] => {
+                    let mut path = self.taken.clone();
+                    path.push(index.to_string());
+                    log.updated(&self.parts(&path), self.logged_value(&path));
+                }
+                _ => log.updated(&self.parts(&self.taken), self.logged_value(&self.taken)),
+            }
+            self.log = Some(log);
         }
         Ok(changed)
     }
@@ -449,21 +499,36 @@ impl<'a, 'e> Apply<'a, 'e> {
     fn change(&mut self, modifier: &Modifier, moved: Option<Bson>) -> Result<bool> {
         let path = self.taken.join(".");
         let name = element_name(self.root, &self.taken);
+        let mut how = Modified::Value;
         if let Some(value) = moved {
             // `$rename` sets the destination even to an identical value.
             *resolve_mut(self.root, &self.taken).ok_or_else(lost)? = value;
             self.mutated = true;
         } else if matches!(modifier, Modifier::Unset) {
-            remove(self.root, &self.taken)?;
+            if self.log.is_some() {
+                // `$unset` of an array element sets it to null; of a field, removes it.
+                let parts = self.parts(&self.taken);
+                remove(self.root, &self.taken)?;
+                if let Some(log) = self.log.as_mut() {
+                    if parts.last().is_some_and(|(_, index)| *index) {
+                        log.updated(&parts, bson::RawBson::Null);
+                    } else {
+                        log.deleted(&parts);
+                    }
+                }
+            } else {
+                remove(self.root, &self.taken)?;
+            }
             self.mutated = true;
+            how = Modified::Nothing;
         } else {
             let element = resolve_mut(self.root, &self.taken).ok_or_else(lost)?;
             // `$push` with `$sort` reports a change even when the array stays empty.
             let was_empty = matches!(element, Bson::Array(array) if array.is_empty());
             let target = Target { path: &path, name: &name };
             match modifier.update_existing(element, &target, &mut self.env) {
-                Ok(true) => {}
-                Ok(false) => return Ok(false),
+                Ok(Modified::Nothing) => return Ok(false),
+                Ok(modified) => how = modified,
                 Err(fault) => return Err(fault.resolve(self.root)),
             }
             let still_empty = matches!(element, Bson::Array(array) if array.is_empty());
@@ -478,7 +543,44 @@ impl<'a, 'e> Apply<'a, 'e> {
         if self.validate && modifier.validates() {
             self.validate_at(&self.taken.clone())?;
         }
+        if self.log.is_some() {
+            self.log_change(how);
+        }
         Ok(true)
+    }
+
+    /// Logs the change of the element at the path taken (`ModifierNode::logUpdate`, and
+    /// `PushNode`'s and `AddToSetNode`'s for appended elements).
+    fn log_change(&mut self, how: Modified) {
+        let parts = self.parts(&self.taken);
+        let entries: Vec<(Vec<Part>, bson::RawBson, Option<usize>)> = match how {
+            Modified::Nothing => Vec::new(),
+            Modified::Value => vec![(parts, self.logged_value(&self.taken), None)],
+            Modified::Appended(count) => {
+                let length = match resolve(self.root, &self.taken) {
+                    Some(Bson::Array(array)) => array.len(),
+                    _ => 0,
+                };
+                (length.saturating_sub(count)..length)
+                    .map(|index| {
+                        let mut path = self.taken.clone();
+                        path.push(index.to_string());
+                        let mut element = parts.clone();
+                        element.push((index.to_string(), true));
+                        let first_new = element.len() - 1;
+                        (element, self.logged_value(&path), Some(first_new))
+                    })
+                    .collect()
+            }
+        };
+        if let Some(log) = self.log.as_mut() {
+            for (path, value, first_new) in entries {
+                match first_new {
+                    Some(first_new) => log.created(&path, first_new, value),
+                    None => log.updated(&path, value),
+                }
+            }
+        }
     }
 
     /// `applyToNonexistentElement`.
@@ -496,8 +598,21 @@ impl<'a, 'e> Apply<'a, 'e> {
         };
         let name = element_name(self.root, &self.taken);
         let element = resolve_mut(self.root, &self.taken).ok_or_else(lost)?;
+        let in_array = matches!(element, Bson::Array(_));
+        let logged = self.log.is_some().then(|| bson::RawBson::try_from(value.clone()).unwrap_or(bson::RawBson::Null));
         create_path_at(element, &name, &self.to_create, value)?;
         self.mutated = true;
+        if let Some(value) = logged {
+            // The new parts are field names, but the first of them in an array, which is an index.
+            let mut parts = self.parts(&self.taken);
+            let first_new = parts.len();
+            for (position, part) in self.to_create.iter().enumerate() {
+                parts.push((part.clone(), position == 0 && in_array));
+            }
+            if let Some(log) = self.log.as_mut() {
+                log.created(&parts, first_new, value);
+            }
+        }
         if self.taken.is_empty() && self.to_create.len() == 1 && self.to_create[0] == "_id" {
             self.id_built = builds_array;
         }
@@ -604,6 +719,10 @@ impl<'a, 'e> Apply<'a, 'e> {
             self.create(&set, Some(value))?;
         }
         remove(self.root, from)?;
+        if let Some(log) = self.log.as_mut() {
+            let parts: Vec<Part> = from.iter().map(|part| (part.clone(), false)).collect();
+            log.deleted(&parts);
+        }
         if from.first().is_some_and(|first| first == "_id") {
             return Err(Error::server(
                 codes::IMMUTABLE_FIELD,
