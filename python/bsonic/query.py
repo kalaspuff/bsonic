@@ -619,13 +619,11 @@ class Query[M: _Persistence]:
             found = _joins.reference(model, path, "fetch")
             if not any(known.key == found.key for known in fetched):
                 fetched.append(found)
-        further = list(self._through)
-        for found in _joins.through_paths(fetched, through, "fetch"):
-            if not any(known.key == found.key and known.model is found.model for known in further):
-                further.append(found)
-        if self._through and through:  # the paths of earlier calls and these together
-            _joins.through_paths(fetched, [known.path for known in further], "fetch")
-        query = self._replace(_fetch=tuple(fetched), _through=tuple(further))
+        if not isinstance(through, (tuple, list)):
+            _joins.through_paths(fetched, through, "fetch")  # raises: says what through= takes
+        # The paths of earlier calls and these together: each may go on from what another loads.
+        further = _joins.through_paths(fetched, [*(known.path for known in self._through), *through], "fetch")
+        query = self._replace(_fetch=tuple(fetched), _through=further)
         query._check_fields(query._fields)
         return query
 

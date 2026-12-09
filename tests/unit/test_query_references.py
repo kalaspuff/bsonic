@@ -16,6 +16,7 @@ from bsonic.testing import memory_client
 class Owner(bsonic.Model, collection="owners"):
     name: Attr[str] = field(default="")
     nickname: Attr[str] = field(default="", stored_name="nick")
+    region: Attr[Ref[Region] | None] = field(default=None)
 
 
 class Archive(bsonic.Model, collection="archive", database="elsewhere"):
@@ -260,8 +261,13 @@ def test_split_takes_the_results_of_a_join_apart() -> None:
             _core.RawBatch.from_documents([_core.encode(shape)]).split("d", ["j0"])
 
 
+class Country(bsonic.Model, collection="countries"):
+    name: Attr[str] = field(default="")
+
+
 class Region(bsonic.Model, collection="regions"):
     name: Attr[str] = field(default="")
+    country: Attr[Ref[Country] | None] = field(default=None)
     parent: Attr[Ref[Region] | None] = field(default=None)
     owner: Attr[Ref[Owner] | None] = field(default=None)
 
@@ -287,6 +293,11 @@ async def test_fetch_through_refuses_paths_no_level_reaches_and_cycles(client: b
         holders.fetch(Holder.region, through=(Region.parent,))
     holders.fetch(Holder.region, through=(Region.owner,))
     holders.fetch(Holder.region).fetch(Holder.owner, through=(Region.owner,))  # what earlier calls fetch counts
+    # A later call's through= goes on from what an earlier call's through= loads.
+    chained = holders.fetch(Holder.owner, through=(Owner.region,)).fetch(Holder.owner, through=(Region.country,))
+    assert [reference.key for reference in chained._through] == ["region", "country"]
+    with pytest.raises(TypeError, match=r"Region\.parent refers to Region again"):
+        holders.fetch(Holder.region, through=(Region.owner,)).fetch(Holder.region, through=(Region.parent,))
     with pytest.raises(TypeError, match=r"Region is not what"):
         await bsonic.fetch_refs([], Holder.owner, through=(Region.owner,))
     with pytest.raises(TypeError, match=r"Region\.parent refers to Region again"):
