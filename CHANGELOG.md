@@ -22,7 +22,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refused `bsonic.text_search("cake") | (Cafe.rating * 2 > 9)` when it was sent, whatever the
   indexes. A comparison of two fields or of a computed value (`bsonic.expr`) and an array's size, which no
   index answers, now raise `TypeError` when the query is built; the queries guide says which
-  conditions an index must answer, which depends on the collection's indexes (PR).
+  conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362)).
 
 ## [0.5.0] - 2026-12-09
 
