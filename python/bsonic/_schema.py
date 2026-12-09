@@ -1302,14 +1302,14 @@ def _refs_spec(members: list[TypeSpec], where: str) -> TypeSpec:
         if isinstance(value, _Persistence):
             member = member_of(type(value))
             if member is None:
-                raise ValueError(f"expected {name} (a {shown}), got {_got(value)}")
+                raise ValueError(f"expected {name} (an instance of {shown}), got {_got(value)}")
             return member.check(value)
         if isinstance(value, Mapping):
             keys = set(value)
             if keys != {"model", "id"}:
                 raise ValueError(
-                    f'expected {name}: a reference, a {shown}, or {{"model": name, "id": id}}, got a document of the '
-                    f"keys {', '.join(sorted(map(repr, keys))) or 'none'}"
+                    f'expected {name}: a reference, an instance of {shown}, or {{"model": name, "id": id}}, got a '
+                    f"document of the keys {', '.join(sorted(map(repr, keys))) or 'none'}"
                 )
             model = value["model"]
             found = by_name.get(model) if isinstance(model, str) else None
@@ -1318,7 +1318,7 @@ def _refs_spec(members: list[TypeSpec], where: str) -> TypeSpec:
                 raise ValueError(f"expected {name}: the model is one of {names}, got {_got(model)}")
             return found[1].check(value["id"])
         raise ValueError(
-            f"expected {name}: a reference (bsonic.Ref({targets[0].__name__}, id)), a {shown}, or "
+            f"expected {name}: a reference (bsonic.Ref({targets[0].__name__}, id)), an instance of {shown}, or "
             f'{{"model": name, "id": id}}, got {_got(value)}: an id alone does not say which model it is of'
         )
 

@@ -145,6 +145,15 @@ def check_fields(
                 f"{where}: {option} is for a field of references (Ref[Author], Ref[Author] | None, Ref[Post] | "
                 f"Ref[Photo], or a list, tuple or set of them), and {spec.name} is {spec.type.name}"
             )
+        sources = [_view_source(target) for target in found[0]]
+        if all(source is not None for source in sources):
+            view, source = found[0][0], typing.cast("type", sources[0])
+            raise TypeError(
+                f"{where}: {said} applies when a document it refers to is deleted, and {view.__name__} is a view of "
+                f"{source.__name__}'s collection, whose documents are deleted as {source.__name__}'s, never as "
+                f"{view.__name__}'s, so the rule would never apply: refer to {source.__name__} "
+                f"(Ref[{source.__name__}]) for it to apply, or leave out {option}"
+            )
         many = found[1]
         if rule == "nullify" and many:
             raise TypeError(
@@ -180,6 +189,15 @@ def check_fields(
         ruled.append(spec)
     _check_bases(cls, specs, pydantic)
     return tuple(ruled)
+
+
+def _view_source(model: type) -> type | None:
+    """The model whose collection ``model``'s is a view of (``view_on=``), ``None`` when it is no view's."""
+    try:
+        options = type.__getattribute__(model, "__bsonic_options__")
+    except AttributeError:
+        return None
+    return getattr(options, "view_on", None)
 
 
 def _spelled(rule: str, pydantic: bool) -> str:
