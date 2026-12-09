@@ -553,3 +553,49 @@ async def test_to_pydantic_validates_the_changes_together(client: bsonic.Client)
     with pytest.raises(pydantic.ValidationError, match="low must not exceed high"):
         SpanType.from_pydantic(span).to_pydantic(low=30)
     assert span.low == 10
+
+
+class Payment(bsonic.PydanticModel, collection="gql_payments"):
+    amount: int = 0
+
+
+class CardPayment(Payment, entity="card"):
+    last4: str
+
+
+@bsonic_strawberry.type(model=Payment)
+class PaymentType:
+    amount: strawberry.auto
+
+
+@in_memory_client
+async def test_to_pydantic_keeps_a_subclass_and_leaves_untouched_stored_values_alone(client: bsonic.Client) -> None:
+    card = await CardPayment.create(amount=5, last4="4242")
+    shown = PaymentType.from_pydantic(card)  # a base's type of a subclass's instance
+    shown.amount = 7
+    assert shown.to_pydantic() is card
+    assert (card.amount, card.last4) == (7, "4242")
+    await card.save()
+    # A stored code longer than the bound allows (reads of a model without validators do not check
+    # bounds): an edit of another field still goes through, as a plain assignment would.
+    await client.collection("gql_signs").insert_one({"code": "far too long", "text": "a"})
+    sign = await Sign.find().one()
+    edit = SignType.from_pydantic(sign)
+    edit.text = "b"
+    assert edit.to_pydantic() is sign
+    assert (sign.text, sign.code) == ("b", "far too long")
+    assert bsonic.changed(sign) == {"text"}
+    edit.code = "also too long"
+    with pytest.raises(pydantic.ValidationError, match="code"):
+        edit.to_pydantic()
+
+
+class Sign(bsonic.PydanticModel, collection="gql_signs"):
+    code: str = pydantic.Field(max_length=5)
+    text: str = ""
+
+
+@bsonic_strawberry.type(model=Sign)
+class SignType:
+    code: strawberry.auto
+    text: strawberry.auto
