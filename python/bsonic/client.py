@@ -162,7 +162,8 @@ class Client:
             alone): ``"raise"`` refuses the write with a :class:`~bsonic.ValidationError` that names
             the field, ``"warn"`` gives a :class:`~bsonic.UnsavedRefWarning` and writes; ``None``
             (the default) checks nothing, at no cost. An instance written in the same batch or
-            transaction counts as saved. For moving from an ODM that saved references in cascade.
+            transaction counts as saved, and so does the instance being written (a reference to
+            itself). For moving from an ODM that saved references in cascade.
         store: Use this in-memory MongoDB instead of a deployment (see :mod:`bsonic.testing`,
             whose :func:`~bsonic.testing.memory_client` makes one): the connection string and the
             options of connections are not used.
@@ -1060,8 +1061,10 @@ class Client:
         options raises :class:`~bsonic.errors.IndexConflictError` before anything changes, except
         a TTL and ``hidden``, which ``modify=True`` changes in place (``collMod``). An index with
         the declared keys and options under another name is kept (``report.adopted``), and
-        indexes that no model declares are left alone (``report.undeclared``). The classes of a
-        polymorphic model share a collection: any of them stands for all.
+        indexes that no model declares are left alone (``report.undeclared``). A collection has
+        one text index: a declared one that differs from the collection's, under its name or
+        another, raises ``IndexConflictError`` too, and the old one is dropped first. The classes
+        of a polymorphic model share a collection: any of them stands for all.
 
         The collections of models declared with ``change_stream_images=True`` are made to keep
         pre- and post-images for change streams (``changeStreamPreAndPostImages``), first

@@ -1221,8 +1221,8 @@ class Path[T](_Operand[T]):
 
         Raises:
             TypeError: The field holds no :mod:`bsonic.geo` values, or ``point`` is no ``geo.Point``.
-            ValueError: A distance that is negative or not finite, or a ``min_distance`` above the
-                ``max_distance``.
+            ValueError: A distance that is negative, not finite or an int too large for a float, or
+                a ``min_distance`` above the ``max_distance``.
         """
         path = _path(self)
         path._geo_field("near")
@@ -1266,7 +1266,7 @@ class Path[T](_Operand[T]):
 
         Raises:
             TypeError: The field holds no :mod:`bsonic.geo` values, or ``center`` is no ``geo.Point``.
-            ValueError: A distance that is negative or not finite.
+            ValueError: A distance that is negative, not finite or an int too large for a float.
         """
         path = _path(self)
         path._geo_field("within_distance")
@@ -1881,9 +1881,16 @@ def _distance(path: Path[Any], method: str, name: str, value: object) -> float |
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{path!r}.{method}(): {name}= takes a number of meters, got {type(value).__name__}")
-    meters = float(value)
+    refused = f"{path!r}.{method}(): {name}= is a distance in meters, 0 or more, got"
+    try:
+        meters = float(value)
+    except OverflowError:
+        # An int beyond any double (a JSON body may hold one of 400 digits) is no distance MongoDB
+        # takes, like an infinite one; its digits stay out of the message (repr() refuses ints of
+        # more than 4,300 digits).
+        raise ValueError(f"{refused} an int too large for a float") from None
     if not math.isfinite(meters) or meters < 0:
-        raise ValueError(f"{path!r}.{method}(): {name}= is a distance in meters, 0 or more, got {value!r}")
+        raise ValueError(f"{refused} {value!r}")
     return meters
 
 

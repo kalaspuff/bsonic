@@ -226,14 +226,17 @@ def find_unwritten(
     queued: Any,
     found: list[tuple[str, Any]],
     unsaved: list[tuple[str, Any, frozenset[str]]] | None = None,
+    writing: Any = None,
 ) -> None:
     """Adds to ``found`` the references in ``value`` that hold an instance never written, as ``(path, instance)``.
 
     References, in lists, sets, tuples, dicts and the embedded documents that have some, are
     looked at; a reference built from an id holds no instance and is never checked. An instance
-    in ``queued`` (ids of the instances a batch or transaction writes) counts as written. With
-    ``unsaved`` (a client's ``unsaved_refs``), the references that hold an instance read or
-    written whose fields changed since (not a ``queued`` one) are added to it, with the fields.
+    in ``queued`` (ids of the instances a batch or transaction writes) counts as written, and so
+    does ``writing``, the instance whose write is checked (a reference to itself: that write
+    stores it). With ``unsaved`` (a client's ``unsaved_refs``), the references that hold an
+    instance read or written whose fields changed since (not a ``queued`` one) are added to it,
+    with the fields.
     """
     from bsonic.models import _Persistence
 
@@ -241,7 +244,7 @@ def find_unwritten(
     if kind is Ref:
         if value.fetched:
             held = value.value
-            if isinstance(held, _Persistence) and (queued is None or id(held) not in queued):
+            if held is not writing and isinstance(held, _Persistence) and (queued is None or id(held) not in queued):
                 if not is_bound(held):
                     found.append((path, held))
                 elif unsaved is not None:
@@ -250,15 +253,15 @@ def find_unwritten(
                         unsaved.append((path, held, fields))
     elif kind in (list, tuple, set, frozenset):
         for position, item in enumerate(value):
-            find_unwritten(item, f"{path}[{position}]", queued, found, unsaved)
+            find_unwritten(item, f"{path}[{position}]", queued, found, unsaved, writing)
     elif kind is dict:
         for key, item in value.items():
-            find_unwritten(item, f"{path}[{key!r}]", queued, found, unsaved)
+            find_unwritten(item, f"{path}[{key!r}]", queued, found, unsaved, writing)
     elif not isinstance(value, _Persistence):
         schema = type.__getattribute__(kind, "__dict__").get("__bsonic_schema__")
         if schema is not None:
             for name in schema.refs:
-                find_unwritten(getattr(value, name, None), f"{path}.{name}", queued, found, unsaved)
+                find_unwritten(getattr(value, name, None), f"{path}.{name}", queued, found, unsaved, writing)
 
 
 def _changed(instance: Any) -> frozenset[str]:
@@ -305,7 +308,8 @@ def check_written(instance: Any, schema: Any, queued: Any = None, unsaved_refs: 
 
     With ``unsaved_refs`` (the client's option), a reference that holds an instance read or
     written whose fields changed since, and that ``queued`` does not name, is refused
-    (``"raise"``) or warned of (``"warn"``, :class:`UnsavedRefWarning`) too.
+    (``"raise"``) or warned of (``"warn"``, :class:`UnsavedRefWarning`) too. A reference to
+    ``instance`` itself is neither: this write stores it.
 
     Raises:
         ValidationError: A reference holds an instance that no repository read or wrote, and
@@ -317,7 +321,7 @@ def check_written(instance: Any, schema: Any, queued: Any = None, unsaved_refs: 
     found: list[tuple[str, Any]] = []
     unsaved: list[tuple[str, Any, frozenset[str]]] | None = [] if unsaved_refs is not None else None
     for name in refs:
-        find_unwritten(getattr(instance, name, None), name, queued, found, unsaved)
+        find_unwritten(getattr(instance, name, None), name, queued, found, unsaved, instance)
     refuse_unwritten(type(instance), found)
     if unsaved:
         _refuse_unsaved(type(instance), unsaved, unsaved_refs)

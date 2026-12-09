@@ -626,8 +626,8 @@ of a model that holds one (`create()`, `put()`, `save()`, `update()` with a `set
 it, `batch_writer()`, `transaction()`) raises `ValidationError` before any I/O, naming the field
 (`customer: refers to an instance of Customer that was never written: create() it first`), so that
 no document stores an id nobody wrote. An instance counts as written when a repository read or
-wrote it, or when the same batch or transaction writes it (queued before or after the write that
-refers to it). References built from an id are never checked: they cost no I/O, and a document
+wrote it, when the same batch or transaction writes it (queued before or after the write that
+refers to it), or when it is the instance being written (a reference to itself). References built from an id are never checked: they cost no I/O, and a document
 stored by someone else may be what they point to.
 
 The value is a snapshot: nothing refreshes it. `fetch()` always reads again, and a reference read
@@ -1075,6 +1075,7 @@ collection takes a while. It compares by name, keys and options:
 | The index, as declared | Nothing (`report.unchanged`) |
 | No index of that name | Creates it (`report.created`), unless another name has the same keys and options: that one is kept (`report.adopted`) |
 | An index of that name with other keys or options | Raises `IndexConflictError` before it changes anything; `modify=True` changes a TTL or `hidden` in place (`report.modified`) |
+| A text index, of that name or another, with other keys or options | Raises `IndexConflictError` before it changes anything: a collection has one text index, so the old one is dropped first |
 | An index no model declares | Leaves it alone (`report.undeclared`) |
 
 `client.plan_indexes(*models)` reports what `ensure_indexes()` would do, without changing
@@ -1168,8 +1169,12 @@ assert [entry.name for entry in report.created] == ["title_text_body_text_tags_t
   flat plane) are left to `Collection.create_indexes()`.
 - **Compared as MongoDB lists them.** MongoDB lists a text index's keys as `{"_fts": "text",
   "_ftsx": 1}` with every weight, and `ensure_indexes()` compares those, the weights and the
-  languages with what the model declares: changing them takes a new index (`name=`) or dropping the
-  old one, as with other options. The index lint leaves text and 2dsphere indexes alone.
+  languages with what the model declares. A collection has one text index, so a change to it (a
+  field, a key before or after its text keys, which changes its default name, a weight or a
+  language) cannot be built beside the old one, under another name either: `plan_indexes()`,
+  `verify_indexes()` and `ensure_indexes()` raise `IndexConflictError` before anything is created,
+  and the deployment drops the old one first (`Collection.drop_index()`; text searches fail until
+  `ensure_indexes()` has built the new one). The index lint leaves text and 2dsphere indexes alone.
 
 ### The index lint
 

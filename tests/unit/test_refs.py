@@ -7,6 +7,7 @@ import gc
 import json
 import pickle
 import re
+import warnings
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
@@ -55,6 +56,17 @@ class Author(bsonic.Model, collection="authors"):
 
 class Book(bsonic.Model, collection="books"):
     author: Attr[Ref[Author]]
+
+
+class Edge(bsonic.Document):
+    to: Attr[Ref[Node]]
+
+
+class Node(bsonic.Model, collection="nodes"):
+    name: Attr[str] = field(default="")
+    parent: Attr[Ref[Node] | None] = field(default=None)
+    links: Attr[list[Ref[Node]]] = field(default_factory=list)
+    edges: Attr[list[Edge]] = field(default_factory=list)
 
 
 class Payment(bsonic.Model, collection="payments"):
@@ -894,6 +906,60 @@ async def test_unsaved_refs_refuses_a_write_that_leaves_a_fetched_reference_chan
         plain.customer.value.name = "changed"
         plain.tags = [Ref(Tag, 3)]
         await plain.save()
+
+
+@pytest.mark.parametrize("how", ["raise", "warn"])
+async def test_unsaved_refs_does_not_refuse_a_write_of_an_instance_that_refers_to_itself(how: str) -> None:
+    async with memory_client(unsaved_refs=how) as checked:  # type: ignore[arg-type]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", bsonic.UnsavedRefWarning)
+            # Never written: the create that stores it writes what it refers to.
+            node = Node(name="a")
+            node.parent = Ref(node)
+            node.links = [Ref(node)]
+            node.edges = [Edge(to=Ref(node))]
+            await checked.model(Node).create(node)
+            stored = await checked.model(Node).get_or_raise(node.id)
+            assert stored.parent == Ref(node)
+            assert stored.links == [Ref(node)]
+            assert stored.edges[0].to == Ref(node)
+            fresh = Node(name="b")
+            fresh.parent = Ref(fresh)
+            await checked.model(Node).put(fresh)
+            # Changed since it was written: its own save() stores those changes.
+            node.name = "a2"
+            await node.save()
+            node.name = "a3"
+            await checked.model(Node).put(node)
+            found = await Node.find(checked, Node.id == node.id).fetch(Node.parent, Node.links, Node.edges.to).one()
+            assert found.parent is not None
+            fetched = found.parent.value
+            assert fetched is not None
+            assert fetched is not found
+            found.name = "a4"
+            fetched.name = "a5"
+            async with checked.transaction() as tx:
+                tx.save(fetched)
+                tx.save(found)
+            node.name = "a6"
+            async with checked.transaction() as tx:
+                tx.save(node)
+            node.name = "a7"
+            async with checked.batch_writer() as batch:
+                batch.save(node)
+            assert (await checked.model(Node).get_or_raise(node.id)).name == "a7"
+        # A reference to another instance of the same document with unsaved changes is still reported.
+        found = await Node.find(checked, Node.id == node.id).fetch(Node.parent).one()
+        assert found.parent is not None
+        assert found.parent.value is not None
+        found.parent.value.name = "other"
+        found.name = "a8"
+        if how == "raise":
+            with pytest.raises(ValidationError, match=r"parent: .*Node.*unsaved changes \(name\)"):
+                await found.save()
+        else:
+            with pytest.warns(bsonic.UnsavedRefWarning, match=r"Node\.parent .*unsaved changes \(name\)"):
+                await found.save()
 
 
 def test_unsaved_refs_takes_raise_warn_or_none() -> None:
