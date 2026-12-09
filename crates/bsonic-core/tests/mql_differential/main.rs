@@ -4,15 +4,16 @@
 //!
 //! The server comes from `BSONIC_TEST_URI`, as `scripts/mongodb.py run` sets it; the tests are
 //! skipped without it, or when the server is not a release the engine follows (7.0 or 8.0),
-//! unless `BSONIC_TEST_MQL_REQUIRED` is set (CI sets it). CI runs them against MongoDB 7.0 and
-//! 8.0, and docs/parity records what those answered.
+//! unless `BSONIC_TEST_MQL_REQUIRED` is set (CI sets it). The cases of change streams (`streams`)
+//! need a replica set, and are skipped on a standalone server (unless the variable is set). CI runs
+//! them against replica sets of MongoDB 7.0 and 8.0, and docs/parity records what those answered.
 //!
 //! ```bash
-//! python scripts/mongodb.py run --server-version 8.0 -- cargo test -p bsonic-core --test mql_differential
+//! python scripts/mongodb.py run --server-version 8.0 --topology replset -- cargo test -p bsonic-core --test mql_differential
 //! # only the cases whose names contain a text:
 //! python scripts/mongodb.py run --server-version 7.0 -- cargo test -p bsonic-core --test mql_differential -- filter/null
 //! # also write what the server answered (docs/parity):
-//! BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-8.0.log python scripts/mongodb.py run --server-version 8.0 -- cargo test ...
+//! BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-8.0.log python scripts/mongodb.py run --server-version 8.0 --topology replset -- cargo test ...
 //! ```
 //!
 //! `BSONIC_PROPTEST_CASES` sets how many cases each generated group runs (default 300) and
@@ -31,6 +32,7 @@ mod harness;
 mod indexes;
 mod pipelines;
 mod projections;
+mod streams;
 mod updates;
 mod variables;
 
@@ -53,5 +55,6 @@ fn main() {
             ("geo", geo::cases),
         ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
+        &[("stream", streams::cases)],
     );
 }

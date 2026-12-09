@@ -18,13 +18,10 @@ from examples import quickstart
 asyncio.run(quickstart.main(bsonic.Client("mongodb://localhost:27017")))
 ```
 
-`change_streams.py` is the exception: the in-memory MongoDB has no change streams, so the example
-needs `BSONIC_TEST_URI` (or a client) and stops at once with a message that says so without one.
 `testing.py` makes an in-memory MongoDB of its own, whatever it is given.
 
 The test suite runs each one against every topology, and on the in-memory MongoDB
-(`tests/integration/test_examples.py`; it skips `change_streams.py` there), and runs each as a
-script on a machine without a server.
+(`tests/integration/test_examples.py`), and runs each as a script on a machine without a server.
 
 | Example | Shows |
 | --- | --- |

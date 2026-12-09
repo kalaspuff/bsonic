@@ -19,6 +19,7 @@
 //! The server returns the groups of `$group` in the order of its hash table, which differs
 //! between releases; the engine returns them in the order their first documents arrived.
 
+mod change_stream;
 mod group;
 mod lookup;
 mod optimize;
@@ -29,6 +30,7 @@ use std::sync::Arc;
 
 use bson::{Bson, Document};
 
+pub use self::change_stream::{Applied, ChangeStreamPipeline, SPLIT_STAGE};
 use self::stage::Stage;
 use super::dependencies::{Dependencies, Modified, is_path_prefix_of};
 use super::depth;

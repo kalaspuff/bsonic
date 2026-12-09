@@ -1110,6 +1110,8 @@ async def delete_many(
 
     client = repository.client
     model = repository.model_class
+    if repository._timeseries is not None:
+        repository._refuse_timeseries_delete_many(method, rules, atomic=atomic)
 
     def query(of: Repository[Any], condition: Condition | bool) -> Any:
         found = stored(of, condition)

@@ -19,6 +19,8 @@ class Product(bsonic.Model, collection="products"):
     active: Attr[bool] = field(default=True)
     price: Attr[float] = field(default=0.0)
 
+    by_name = bsonic.Index("name")
+
 
 class Supplier(bsonic.Model, collection="suppliers", database="catalog"):
     name: Attr[str]
@@ -294,6 +296,39 @@ def test_reads_of_a_view_that_mongodb_refuses_are_refused_when_the_query_is_buil
     Shop.find(client, Shop.at.near(bsonic.geo.Point(0, 0), max_distance=100))
 
 
+# ---- queries -------------------------------------------------------------------------------------
+
+
+def test_a_view_takes_the_hint_of_an_index_of_its_source(client: bsonic.Client) -> None:
+    class CheapActive(
+        bsonic.Model,
+        collection="cheap_active_products",
+        view_on=ActiveProduct,
+        pipeline=lambda active: active.match(ActiveProduct.price < 10),
+    ):
+        name: Attr[str]
+
+    class Other(bsonic.Model, collection="others"):
+        name: Attr[str]
+
+        by_name = bsonic.Index("name")
+
+    # MongoDB hints a view's reads with its source's indexes (the view has none).
+    assert ActiveProduct.find(client).hint(Product.by_name)._hint == "name_1"
+    assert CheapActive.find(client).hint(Product.by_name)._hint == "name_1"  # through a view of a view
+    assert ActiveProduct.aggregate(client).hint(Product.by_name)._hint == "name_1"
+    message = (
+        "hint() of the view CheapActive takes an index declared on ActiveProduct or Product (or a base), whose "
+        "indexes its reads use, its name, or its keys"
+    )
+    with pytest.raises(TypeError, match=re.escape(message)):
+        CheapActive.find(client).hint(Other.by_name)
+    with pytest.raises(TypeError, match=re.escape(message)):
+        CheapActive.aggregate(client).hint(Other.by_name)
+    with pytest.raises(TypeError, match=re.escape("hint() takes an index declared on Other (or a base)")):
+        Other.find(client).hint(Product.by_name)
+
+
 # ---- the ensure step: what the pipeline function returns -----------------------------------------
 
 
@@ -355,3 +390,18 @@ async def test_plan_indexes_compiles_the_typed_pipeline_with_the_client_names() 
         report = await client.plan_indexes(ActiveProduct)
         assert report.created_collections == (bsonic.CollectionEntry("shop.active_products", "view"),)
         assert report.created == ()
+
+
+async def test_a_view_has_no_delete_rules_and_refuses_deletes_before_looking_for_them(client: bsonic.Client) -> None:
+    # A union's rule applies to its other models: a delete through the view is refused as any write,
+    # never sent in a transaction that applies the rule.
+    class Pinned(bsonic.Model, collection="pinned_products"):
+        either: Attr[bsonic.Ref[ActiveProduct] | bsonic.Ref[Supplier] | None] = field(default=None, on_delete="nullify")
+
+    views = client.model(ActiveProduct)
+    assert views._delete_rules(ActiveProduct) == ()
+    with pytest.raises(TypeError, match=r"ActiveProduct\.delete_many\(\): ActiveProduct is a view"):
+        await views.delete_many(ActiveProduct.price > 0)
+    with pytest.raises(TypeError, match=r"ActiveProduct\.delete_many\(\): ActiveProduct is a view"):
+        await views.find(ActiveProduct.price > 0).delete()
+    assert client.model(Supplier)._delete_rules(Supplier) != ()

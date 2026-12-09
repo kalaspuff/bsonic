@@ -810,13 +810,15 @@ class ModelMeta(type):
         entity: str | None = None,
         type_attribute: str | None = None,
         undeclared: Literal["keep", "forbid"] | None = None,
-        on_decode_error: Any = None,
+        on_decode_error: DecodeErrorPolicy | None = None,
         validate_reads: bool | None = None,
         change_stream_images: bool | None = None,
         repository: type[Repository[Any]] | None = None,
         store_none: bool | None = None,
-        view_on: type | None = None,
-        pipeline: Any = None,
+        # Typed as Model.__init_subclass__ declares them: pyright checks the class keywords of a
+        # class whose metaclass has a __new__ against it, and types a pipeline function's parameter.
+        view_on: type[_Persistence] | None = None,
+        pipeline: RawPipeline | Callable[[Aggregation[dict[str, Any]]], Aggregation[Any]] | None = None,
         timeseries: TimeSeries | None = None,
         **kwargs: Any,
     ) -> ModelMeta:

@@ -15,6 +15,7 @@
 
 use bson::{RawArrayBuf, RawBsonRef, RawDocument, RawDocumentBuf};
 
+use super::oplog::Change;
 use super::state::{Collection, Reader, State, Stored, View, as_write_error};
 use super::{Arc, StateCatalog, engine_error, raw};
 use crate::backend::Namespace;
@@ -132,13 +133,16 @@ pub(super) fn create(state: &mut State, namespace: &Namespace, view: View) -> Re
         };
     }
     check_chain(state, namespace, &view)?;
-    state
-        .databases
-        .entry(namespace.database.clone())
-        .or_default()
-        .collections
-        .insert(namespace.collection.clone(), Collection::of_view(view));
+    state.insert_collection(namespace, Collection::of_view(view));
     Ok(())
+}
+
+/// A view's definition, as the change events of its creation and of its `collMod` describe it.
+pub(super) fn definition(view: &View) -> RawDocumentBuf {
+    let mut definition = RawDocumentBuf::new();
+    definition.append(bson::cstr!("viewOn"), view.on.as_str());
+    definition.append(bson::cstr!("pipeline"), view.pipeline.clone());
+    definition
 }
 
 /// The refusal of a `create` of a collection where a view exists (MongoDB 7.0 ends its message
@@ -195,6 +199,10 @@ pub(super) fn modify(
     };
     check_pipeline(&view.pipeline, namespace, options)?;
     check_chain(state, namespace, &view)?;
+    if state.oplog.recording() {
+        let description = definition(&view);
+        state.log_catalog(namespace, None, Change::Modify { description, before: None });
+    }
     if let Some(collection) = state.existing_mut(namespace) {
         collection.view = Some(view);
     }

@@ -229,27 +229,55 @@ class RefUnion:
                 "id": core_schema.typed_dict_field(core_schema.union_schema(ids)),
             }
         )
+        # What `dump` returns has the id as JSON has it already: a union of the ids would dump it
+        # with the first member's serializer (an int id as an ObjectId's text).
+        dumped = core_schema.typed_dict_schema(
+            {
+                "model": core_schema.typed_dict_field(core_schema.literal_schema(names)),
+                "id": core_schema.typed_dict_field(
+                    core_schema.union_schema(ids, serialization=core_schema.plain_serializer_function_ser_schema(_same))
+                ),
+            }
+        )
+        adapters: dict[type, Any] = {}
+
+        def dump(ref: Any, info: Any) -> Any:
+            if not isinstance(ref, Ref):
+                return ref
+            key = ref.key
+            if info.mode_is_json():
+                adapter = adapters.get(ref.model)
+                if adapter is None:
+                    from pydantic import TypeAdapter
+
+                    adapter = adapters[ref.model] = TypeAdapter(_id_annotation(ref.model))
+                key = adapter.dump_python(key, mode="json")
+            return {"model": ref_name(ref.model), "id": key}
+
         validator = core_schema.no_info_plain_validator_function(check)
         return core_schema.json_or_python_schema(
             json_schema=core_schema.chain_schema([stored, validator]),
             python_schema=validator,
-            serialization=core_schema.plain_serializer_function_ser_schema(_stored_of, return_schema=stored),
+            serialization=core_schema.plain_serializer_function_ser_schema(dump, info_arg=True, return_schema=dumped),
         )
 
 
-def _stored_of(ref: Any) -> Any:
-    """``{"model": name, "id": id}`` of a reference of a union (what it stores)."""
-    if not isinstance(ref, Ref):
-        return ref
-    from bsonic._schema import ref_name
+def _same(value: Any) -> Any:
+    return value
 
-    return {"model": ref_name(ref.model), "id": ref.key}
+
+#: The modules whose generic classes :func:`ref_union` marks the elements of (``origin[elements]``
+#: gives the container again): lists, sets, tuples, dicts, ``OrderedDict``, ``deque``, ``Sequence``,
+#: ``Mapping``, ``Iterable``, ...
+_CONTAINER_MODULES: Final = ("builtins", "collections", "collections.abc")
 
 
 def ref_union(annotation: Any) -> Any:
     """``annotation`` with each union of references in it marked :class:`RefUnion`.
 
-    In ``| None``, lists, sets, tuples and dicts too; other annotations are returned as they are.
+    In ``| None``, ``Annotated`` (its metadata kept, after the mark), and the generic classes of
+    ``builtins``, ``collections`` and ``collections.abc`` (lists, sets, tuples, dicts, ``OrderedDict``,
+    ``Sequence``, ``Mapping``, ``Iterable``, ...) too; other annotations are returned as they are.
     """
     origin = typing.get_origin(annotation)
     arguments = typing.get_args(annotation)
@@ -260,16 +288,41 @@ def ref_union(annotation: Any) -> Any:
         if len(members) > 1 and all(typing.get_origin(member) is Ref for member in members):
             marked = typing.Annotated[functools.reduce(operator.or_, members), RefUnion()]  # pyrefly: ignore[invalid-annotation]
             return marked | None if len(members) != len(arguments) else marked
+        if len(members) > 1 and all(typing.get_origin(_bare(member)) is Ref for member in members):
+            shown = " | ".join(_shown(member) for member in members)
+            raise TypeError(
+                f"{shown}: a union of references is validated as one value, so a member takes no Annotated metadata "
+                f"of its own: put it on the whole union (Annotated[{shown}, ...])"
+            )
     if origin is typing.Annotated:
-        return annotation
+        metadata = annotation.__metadata__
+        if any(isinstance(item, RefUnion) for item in metadata):
+            return annotation  # marked already
+        inner = ref_union(arguments[0])
+        if inner is arguments[0]:
+            return annotation
+        return typing.Annotated[(inner, *metadata)]  # pyrefly: ignore[invalid-annotation]
     changed = tuple(ref_union(argument) for argument in arguments)
     if all(new is old for new, old in zip(changed, arguments, strict=True)):
         return annotation
     if origin is typing.Union or origin is types.UnionType:
         return functools.reduce(operator.or_, changed)
-    if origin in (list, set, frozenset, dict, tuple):
+    if isinstance(origin, type) and origin.__module__ in _CONTAINER_MODULES:
         return typing.cast("Any", origin)[changed]
     return annotation
+
+
+def _bare(annotation: Any) -> Any:
+    """``annotation`` without its ``Annotated`` metadata."""
+    while typing.get_origin(annotation) is typing.Annotated:
+        annotation = typing.get_args(annotation)[0]
+    return annotation
+
+
+def _shown(member: Any) -> str:
+    """``Ref[Post]`` of a member of a union of references, as its model's name shows it."""
+    target = typing.get_args(_bare(member))[0]
+    return f"Ref[{getattr(target, '__name__', target)}]"
 
 
 def _id_of(ref: Any) -> Any:
@@ -749,10 +802,37 @@ def _target(path: Path[Any], call: str) -> type[_Persistence]:
         shown = " or ".join(target.__name__ for target in targets)
         raise TypeError(
             f"{call}: {path!r} holds references to one of several models ({shown}), and {call} reads one collection: "
-            f"filter by model first ({path!r}.refers_to(...)), or load them with fetch() or bsonic.fetch_refs(), which "
-            "read each model's"
+            f"{_LOAD_UNION.format(path=path)}"
         )
     return targets[0]
+
+
+#: What to do with references to one of several models in place of a $lookup, which reads one collection.
+_LOAD_UNION: Final = (
+    "filter by model and ids ({path!r}.refers_to(...), {path!r}.is_in(...)) and load them with fetch() or "
+    "bsonic.fetch_refs(), which read each model's collection"
+)
+
+
+def refuse_union(path: Path[Any], call: str, name: str) -> None:
+    """Refuses ``path`` as ``name=`` of ``call`` (a ``$lookup``'s) when it holds references to several models.
+
+    They are stored as ``{"model": ..., "id": ...}``, which no field of another collection equals.
+
+    Raises:
+        TypeError: ``path`` holds ``Ref[Post] | Ref[Photo]`` (alone, optional, or in a list, tuple or set).
+    """
+    from bsonic.expressions import _unwrap
+
+    spec = _unwrap(path._type())
+    if spec is not None and spec.form in ("list", "tuple", "set", "frozenset"):
+        spec = _unwrap(spec.element)
+    if spec is not None and spec.form == "refs":
+        shown = " or ".join(typing.cast("type", model).__name__ for _, _, model in spec.kind[2])
+        raise TypeError(
+            f"{call}: {name}={path!r} holds references to one of several models ({shown}), stored as {{model, id}} "
+            f"documents that no field of another collection equals: {_LOAD_UNION.format(path=path)}"
+        )
 
 
 def _targets(path: Path[Any], call: str) -> tuple[type[_Persistence], ...]:

@@ -132,6 +132,35 @@ async def test_an_index_with_the_declared_keys_and_options_under_another_name_is
     assert raised.value.fields == ("email",)
 
 
+class Stock(bsonic.Model, collection="stock"):
+    sku: Attr[str]
+    kind: Attr[str]
+    count: Attr[int]
+
+    of_kinds = bsonic.Index("sku", partial_filter=F("kind").is_in({"a", "b", "c", "d"}))
+    over_five = bsonic.Index("count", partial_filter={"count": {"$gt": bsonic.Int64(5)}})
+
+
+async def test_a_partial_filter_compares_with_its_declaration_as_the_server_stores_it(models: bsonic.Client) -> None:
+    created = await models.ensure_indexes(Stock)
+    assert len(created.created) == 2
+    found = await indexes(models, Stock)
+    over_five = next(name for name in found if name.startswith("count_1_"))
+    assert found[over_five]["partialFilterExpression"] == {"count": {"$gt": 5}}  # read back as an int
+    again = await models.ensure_indexes(Stock)
+    assert (again.created, again.modified, names(again.unchanged)) == ((), (), set(found) - {"_id_"})
+    await models.verify_indexes(Stock)
+    # A process before bsonic sorted a set's values created the index with them in another order,
+    # under another name: MongoDB takes the filters for the same (85), and so does bsonic.
+    await models.model(Stock).collection.drop()
+    old = {"kind": {"$in": ["d", "c", "b", "a"]}}
+    await models.model(Stock).collection.create_indexes([bsonic.Index("sku", name="old", partial_filter=old)])
+    report = await models.ensure_indexes(Stock)
+    assert names(report.adopted) == {"old"}
+    assert [entry.name for entry in report.created] == [over_five]
+    await models.verify_indexes(Stock)
+
+
 async def test_an_index_with_other_options_is_a_conflict_raised_before_any_change(models: bsonic.Client) -> None:
     collection = models.model(Member).collection
     await collection.create_indexes([bsonic.Index("email")])  # email_1, not unique
