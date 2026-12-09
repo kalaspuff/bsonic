@@ -1,0 +1,108 @@
+# 0053: Time series collections and views declared on models, created by `ensure_indexes()`
+
+Status: Accepted
+
+## Context
+
+[Section 16](../design/api.md#16-left-out-on-purpose) of the design left time series collections
+and views out: "other access patterns, the dict-level API reaches them". It does: a model reads a
+view, and writes and reads a time series collection, once a `create` command made it. But an
+application moving to bsonic then repeats those commands in its start-up code and in every test
+setup, nothing compares them with what the models expect, and a time series collection that the
+first insert created implicitly is a plain collection that can never become one
+([issue #155](https://github.com/kalaspuff/bsonic/issues/155)). MongoEngine has no time series
+collections; Beanie declares both on a model's `Settings` and creates them in `init_beanie()`.
+
+What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and replica set:
+
+* **Views** hold no documents and no indexes. `create` with `viewOn` and `pipeline` makes one (its
+  source may be missing; a pipeline that writes, `$out` or `$merge`, is refused with 167, a cycle
+  with 5, more than 20 views deep with 165), `listCollections` lists it as `type: "view"` with the
+  pipeline exactly as given, and `collMod` changes `viewOn` and `pipeline` in place. Finds, counts,
+  distincts and aggregations run the pipeline over the source; `$lookup` reads a view. Inserts,
+  updates and deletes are refused as write errors 166, `findAndModify`, `createIndexes`,
+  `listIndexes` and change streams as command errors 166 (`CommandNotSupportedOnView`). This is the
+  same on every topology, sharded clusters included.
+* **Time series collections** store documents in buckets by a time field (a required UTC
+  datetime, 2 otherwise) and an optional meta field. Options: `granularity` (`seconds`, the
+  default, `minutes`, `hours`) or `bucketMaxSpanSeconds` with an equal `bucketRoundingSeconds` (up
+  to 31,536,000; with a granularity only at its default, else 72), and `expireAfterSeconds`. After
+  creation, `collMod` changes `expireAfterSeconds` (or `"off"`), coarsens the granularity
+  (seconds to minutes to hours, never back: 72) and lengthens the bucket span (never shortens it);
+  the time and meta fields never change. There is no unique index on `_id` (a second document with
+  an `_id` is stored), and unique and text indexes are refused (72), TTL indexes too unless
+  filtered on the meta field. Change streams are refused (166 on 7.0 and 8.0, 115 on 9.0).
+* **Writes to time series collections** are the same on all three releases: inserts and deletes of
+  any filter work; an update works only as a multi-update (`updateMany`) whose filter reads only
+  the meta field (no `$expr`) and whose operators change only the meta field, without upsert or a
+  pipeline (72 otherwise); `replaceOne` is refused. Inside a transaction, inserts, multi-updates
+  and multi-deletes are refused (263); a delete of one document is taken. `findAndModify` is
+  refused on 7.0 (166) and as a retryable write on 8.0 and later (7314600, 7308305): its delete
+  works on 8.0 and 9.0 only without retryable writes, which a replica set has by default.
+
+## Decision
+
+* **Class keywords where the collection is declared**, as `collection=` and
+  `change_stream_images=` are: `view_on=Source` and `pipeline=` for a view, and
+  `timeseries=bsonic.TimeSeries(time_field=..., meta_field=..., granularity=..., bucket_max_span=...,
+  expire_after=...)` for a time series collection. Indexes and shard keys are class attributes
+  because they name fields and there can be several; a collection has one kind, which the class
+  statement says next to its name. Subclasses inherit them, and declaring them anywhere but on the
+  class of the collection is refused.
+* **A view's pipeline is a function of its source's aggregation**, `pipeline=lambda products:
+  products.match(Product.active == True)`, or a `bsonic.raw_pipeline([...])`. The function is
+  called by the ensure step with `client.model(Source).aggregate()`, so the stages are bsonic's
+  typed aggregation (`match()`, `lookup()`, `project()`, `bsonic.expr`), checked as an
+  aggregation's are, with the collection names the client maps (a `lookup()` names the physical
+  collection) and the scope of a polymorphic source (a view of `Food`, a subclass, sees its
+  entities only). A pipeline that sets what a view cannot keep (`let()`, `hint()`, `collation()`)
+  is refused. A view is in its source's database, checked when the class is created (logical
+  names) and by the ensure step (physical ones).
+* **Created by `ensure_indexes()`**, not by a sibling `ensure_collections()`: it is the deployment
+  step that already creates missing collections with their options (pre- and post-images), its
+  `plan_indexes()`, `verify_indexes()` and `bsonic ensure-indexes` already report and refuse what
+  differs, and a time series collection must exist before `createIndexes` runs on it, which would
+  otherwise create a plain one. Two steps would make the order the application's problem. The
+  report gains `created_collections` and `modified_collections` (`bsonic.CollectionEntry`: the
+  collection, its kind, the options changed in place), and the command prints them.
+* **Differences are reported like those of indexes.** What MongoDB changes in place is changed by
+  `ensure_indexes(modify=True)` through `collMod`, and refused without it: a view's source and
+  pipeline (compared as BSON, as `listCollections` lists them), a time series collection's
+  `expire_after`, a coarser granularity or a longer bucket span. What MongoDB cannot change raises
+  `bsonic.CollectionMismatchError` (a `ConfigurationError`, naming the collection and the options)
+  before anything changes: a collection of another kind under the name, other time or meta fields,
+  a finer granularity or a shorter span. `verify_indexes()` raises it at start-up for a declared
+  view or time series collection that is missing or differs, whatever `strict=` says: writes to a
+  missing time series collection would create a plain one.
+* **What MongoDB refuses, refused before any I/O.** When the class is created: indexes, a shard
+  key and delete rules on a view's model (it has none, and nothing can write its documents),
+  `change_stream_images=` on either; on a time series model, unique, text and TTL indexes
+  (`expire_after=` of the collection expires documents), `version()` and `updated_at()` (they need
+  updates of one document), a time field that is not a required `datetime` field, a meta field
+  that is the id or the time field, and a shard key (sharding time series collections is left out
+  for now). When a write is made: every write through a view's model (`TypeError`, naming the
+  source to write through), and change streams of both. On a time series model: `put()`, a
+  `save()` or `update()` of a stored document, `find_one_and_update()`, `find_one_and_delete()`,
+  `get_or_create()`, upserts and pipeline updates, an `update_many()` whose filter or actions
+  touch other fields than the meta field, and in a transaction every write but a delete of one
+  document. The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
+  is refused everywhere rather than taken only on 8.0 and later without retryable writes.
+* **The in-memory MongoDB answers views**: a view is its pipeline over its source's documents (a
+  view of a view too), for finds, counts, distincts, aggregations and `$lookup`, with the server's
+  refusals of writes, of index commands, and of `create` and `collMod` (codes and messages of 7.0
+  and 8.0). A time series collection is stored as a plain collection that keeps its options, lists
+  them as a server does, and checks `create` and `collMod` as a server checks them; it refuses the
+  writes a server refuses on one (with the server's codes), so that a test on the in-memory MongoDB
+  fails where the server would. It does not bucket documents: field order and the absence of a
+  unique `_id` are not modelled.
+
+## Consequences
+
+* A model declares everything about its collection, and the deployment step and test setups
+  (`ensure_indexes()`, or the pytest plugin's `bsonic_index_modules`) create it.
+* A view's model is read-only by construction: its instances' `save()` and `delete()` raise, which
+  is what MongoDB would answer, earlier and with the model to write through.
+* A time series model is mostly append-only, as MongoDB makes it: changing a reading means deleting
+  it and inserting another, and only the meta field changes in place (`update_many()`).
+* Section 16 of the design no longer leaves views and time series collections out; capped
+  collections stay out (the dict-level API creates them).

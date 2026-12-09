@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bson::{Bson, RawDocument, RawDocumentBuf};
+use bson::{Bson, RawArrayBuf, RawDocument, RawDocumentBuf};
 
 use super::index::Index;
 use crate::backend::Namespace;
@@ -205,6 +205,19 @@ pub(super) struct Collection {
     /// Whether it keeps pre- and post-images for change streams (`changeStreamPreAndPostImages`):
     /// kept and reported, since the in-memory deployment has no change streams.
     pub images: bool,
+    /// What it is a view of, when it is a view (`create` with `viewOn`): a view has no records
+    /// and no indexes, and reads run its pipeline over its source ([`super::views`]).
+    pub view: Option<View>,
+}
+
+/// A view: the collection (or view) of the same database that it reads, and the pipeline it
+/// runs over that collection's documents, as `create` declared them.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct View {
+    /// The name of the collection or view it reads (`viewOn`).
+    pub on: String,
+    /// Its stages.
+    pub pipeline: RawArrayBuf,
 }
 
 impl Collection {
@@ -215,7 +228,13 @@ impl Collection {
             versioned: BTreeSet::new(),
             indexes: vec![Index::id()],
             images: false,
+            view: None,
         }
+    }
+
+    /// A view, which holds no documents.
+    pub(super) fn of_view(view: View) -> Self {
+        Collection { indexes: Vec::new(), view: Some(view), ..Collection::new() }
     }
 
     /// The documents `reader` sees, in the collection's order, with their records.
@@ -409,6 +428,11 @@ impl State {
     /// The collection, if it exists.
     pub(super) fn collection(&self, namespace: &Namespace) -> Option<&Collection> {
         self.databases.get(&namespace.database)?.collections.get(&namespace.collection)
+    }
+
+    /// The view of the namespace, if it is one.
+    pub(super) fn view(&self, namespace: &Namespace) -> Option<&View> {
+        self.collection(namespace)?.view.as_ref()
     }
 
     /// The collection, created (with the index of `_id`) when it does not exist.

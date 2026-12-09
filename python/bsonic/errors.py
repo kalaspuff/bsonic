@@ -107,6 +107,7 @@ __all__ = [
     "CancellationReason",
     "ChangeDecodeError",
     "ChangeStreamInvalidatedError",
+    "CollectionMismatchError",
     "CommandError",
     "ConditionalCheckFailedError",
     "ConfigurationError",
@@ -513,6 +514,27 @@ class MissingIndexError(ConfigurationError):
         self.missing = tuple(missing)
         self.collection = self.missing[0].collection if self.missing else None
         self.index = self.missing[0].name if self.missing else None
+
+
+class CollectionMismatchError(ConfigurationError):
+    """A model's collection is not what the model declares: a view that is missing or reads otherwise.
+
+    ``client.ensure_indexes()`` raises it before it changes anything, for what it cannot change
+    (a collection where a view is declared), and for what only ``modify=True`` changes (a view's
+    source or pipeline); ``client.verify_indexes()`` raises it at start-up when a declared view is
+    missing or differs.
+
+    Attributes:
+        collection: The collection's full name (``"app.active_products"``).
+        options: What differs: ``"missing"``, ``"type"`` (a collection where a view is declared),
+            ``"viewOn"``, ``"pipeline"``.
+    """
+
+    def __init__(self, message: str, *, collection: str | None = None, options: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.message = message
+        self.collection = collection
+        self.options = tuple(options)
 
 
 @dataclass(frozen=True, slots=True)

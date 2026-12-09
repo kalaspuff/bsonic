@@ -275,6 +275,8 @@ class ModelSchema:
         on_decode_error: What queries do with a stored document that does not fit.
         change_stream_images: Whether the collection keeps pre- and post-images.
         repository: The :class:`~bsonic.Repository` subclass the model declares (``None``: ``Repository``).
+        view_on: The model whose collection the model's collection is a view of (``view_on=``), or
+            ``None``. Its pipeline is built for a client (``ensure_indexes()``), not shown here.
     """
 
     model: type
@@ -297,6 +299,7 @@ class ModelSchema:
     on_decode_error: Any = None
     change_stream_images: bool = False
     repository: type | None = None
+    view_on: type | None = None
 
     def by_stored_name(self, key: str) -> FieldSchema | None:
         """The field or stored property that is stored under ``key``, or ``None``."""
@@ -389,6 +392,7 @@ def _describe(cls: type) -> ModelSchema:
         on_decode_error=options.on_decode_error,
         change_stream_images=bool(options.change_stream_images),
         repository=repository,
+        view_on=options.view_on if is_model else None,
     )
 
 
@@ -590,6 +594,8 @@ def _model_text(schema: ModelSchema) -> str:
     if schema.collection is not None:
         where = schema.collection if schema.database is None else f"{schema.database}.{schema.collection}"
         head += f", collection {where!r}"
+    if schema.view_on is not None:
+        head += f", a view of {schema.view_on.__name__}"
     lines = [head + ")"]
     lines.extend(f"  {_field_line(spec)}" for spec in schema.fields.values())
     lines.extend(f"  {_field_line(spec)}" for spec in schema.properties.values())

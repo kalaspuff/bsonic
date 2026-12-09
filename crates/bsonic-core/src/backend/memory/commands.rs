@@ -1,9 +1,9 @@
 //! The database commands an in-memory deployment answers (`Database.command`), and the changes
 //! of indexes and collections that commands and the backend's operations share.
 //!
-//! It answers the commands bsonic itself sends (`count`, `collMod` of an index), `distinct`, those of
+//! It answers the commands bsonic itself sends (`count`, `collMod` of an index or a view), `distinct`, those of
 //! deployments' metadata (`ping`, `buildInfo`, `hello`, `listCollections`, `listDatabases`,
-//! `listIndexes`, `dbStats`), `create`, `drop` and `dropDatabase`, and `configureFailPoint` with
+//! `listIndexes`, `dbStats`), `create` (of a collection or a view, `views.rs`), `drop` and `dropDatabase`, and `configureFailPoint` with
 //! the `failCommand` fail point. Other commands MongoDB has are refused as not implemented, and
 //! unknown ones as a server refuses them (59, `CommandNotFound`).
 
@@ -13,6 +13,7 @@ use super::faults::Fault;
 use super::index::Index;
 use super::session::MemorySession;
 use super::state::{Reader, State};
+use super::views;
 use super::{Command, MemoryBackend, Retry, Step, Topology, engine_error, not_implemented};
 use crate::backend::{DistinctRequest, Namespace, QueryOptions};
 use crate::error::{Error, Result};
@@ -161,7 +162,16 @@ pub(super) async fn run(
         }
         "collMod" => {
             let namespace = collection_namespace(namespace.as_ref(), name)?;
-            check_fields(command, &["collMod", "index", IMAGES])?;
+            check_fields(command, &["collMod", "index", IMAGES, "viewOn", "pipeline"])?;
+            if let Some((on, pipeline)) = views::modification(command)? {
+                let engine = backend.engine();
+                let write = Command::write(name, Some(namespace), Retry::Never);
+                return backend
+                    .run(write, session, |state, _| {
+                        Step::Done(views::modify(state, namespace, on.clone(), pipeline.clone(), engine).map(|()| ok()))
+                    })
+                    .await;
+            }
             let change = match command.get("index") {
                 Ok(Some(RawBsonRef::Document(change))) => Some(change.to_owned()),
                 Ok(None) => None,
@@ -175,12 +185,26 @@ pub(super) async fn run(
         }
         "create" => {
             let namespace = collection_namespace(namespace.as_ref(), name)?;
-            check_fields(command, &["create", IMAGES])?;
+            check_fields(command, &["create", IMAGES, "viewOn", "pipeline"])?;
             let images = images_option(command)?;
+            let view = views::declared(command, namespace, backend.engine())?;
+            if view.is_some() && images.is_some() {
+                return Err(Error::server(
+                    72,
+                    Some("InvalidOptions".to_owned()),
+                    format!("option not supported on a view: {IMAGES}"),
+                ));
+            }
             let write = Command::write(name, Some(namespace), Retry::Never);
             let version = backend.engine().version;
             backend
                 .run(write, session, |state, _| {
+                    if let Some(view) = &view {
+                        return Step::Done(views::create(state, namespace, view.clone()).map(|()| ok()));
+                    }
+                    if let Err(error) = views::refuse_collection(state, namespace, version) {
+                        return Step::Done(Err(error));
+                    }
                     if state.collection(namespace).is_none()
                         && let Err(error) = super::namespaces::creates_buckets(namespace, version)
                     {
@@ -234,7 +258,9 @@ pub(super) async fn run(
                     let mut batch = RawArrayBuf::new();
                     if let Some(collections) = state.databases.get(database) {
                         for (name, collection) in &collections.collections {
-                            let entry = if name_only {
+                            let entry = if let Some(view) = &collection.view {
+                                super::views::entry(name, view, name_only)
+                            } else if name_only {
                                 rawdoc! { "name": name.as_str(), "type": "collection" }
                             } else {
                                 let options = if collection.images {
@@ -408,9 +434,13 @@ fn hello(topology: Topology, version: crate::backend::ServerVersion, legacy: boo
 
 /// `dbStats` of a database: its collections, documents, their sizes, and its indexes.
 fn db_stats(state: &State, database: &str) -> RawDocumentBuf {
-    let (mut collections, mut objects, mut size, mut indexes) = (0_i64, 0_i64, 0_i64, 0_i64);
+    let (mut collections, mut views, mut objects, mut size, mut indexes) = (0_i64, 0_i64, 0_i64, 0_i64, 0_i64);
     if let Some(found) = state.databases.get(database) {
         for collection in found.collections.values() {
+            if collection.view.is_some() {
+                views += 1;
+                continue;
+            }
             collections += 1;
             indexes += collection.indexes.len() as i64;
             for (_, document) in collection.scan(Reader::Latest) {
@@ -423,7 +453,7 @@ fn db_stats(state: &State, database: &str) -> RawDocumentBuf {
     rawdoc! {
         "db": database,
         "collections": collections,
-        "views": 0_i64,
+        "views": views,
         "objects": objects,
         "avgObjSize": average,
         "dataSize": size as f64,
