@@ -198,19 +198,25 @@ The shard key of a model, a class attribute of the class that declares its colle
 | --- | --- | --- |
 | `models` | every declared model | Positional: model classes; the classes of one collection stand for each other. Given none, it takes every concrete model defined so far (`bsonic.declared_models()`; not those defined inside functions) |
 | `module` | `None` | A module's name, or several: with no `models`, only the models these modules (and their submodules) define; refused together with `models` |
-| `modify` | `False` | Change a TTL and `hidden` of an existing index in place (`collMod`) rather than raise `IndexConflictError` |
+| `modify` | `False` | Change a TTL and `hidden` of an existing index, and a view's source and pipeline, in place (`collMod`) rather than raise `IndexConflictError` or `CollectionMismatchError` |
 
 It returns an `IndexReport`: `created`, `adopted` (the declared keys and options under another
 name), `modified`, `unchanged` and `undeclared` (left alone), each a tuple of `IndexEntry`
 (`.collection`, `.name`, `.keys`), and `change_stream_images`, the collections (full names) it
 made keep pre- and post-images for change streams, as models declared with
-`change_stream_images=True` ask (creating them first if they did not exist), and `warnings`, a
+`change_stream_images=True` ask (creating them first if they did not exist),
+`created_collections` and `modified_collections`, the views it created or changed in place, as
+models declared with `view_on=` and `pipeline=` ask (`CollectionEntry`: `.collection`, `.kind`,
+`.options`, the options changed), and `warnings`, a
 tuple of `IndexLint` (`.collection`, `.index`, `.code`, `.message`, `.other`): what the
 [index lint](../guides/modeling.md#the-index-lint) found, also given as `bsonic.IndexWarning`
 warnings. `client.plan_indexes(*models, module=None)` returns the report of what it would do, and changes
 nothing. `client.verify_indexes(*models, module=None, strict=False)` returns the same report, after raising
 `MissingIndexError` for each declared unique or TTL index that is missing (any declared index with
-`strict=True`); it is meant for a start-up or readiness check.
+`strict=True`), and `CollectionMismatchError` for a declared view that is missing or reads another
+source or pipeline; it is meant for a start-up or readiness check. A collection under a view's name
+that is not a view raises `CollectionMismatchError` in all three, before anything changes
+([views](../guides/modeling.md#views)).
 
 ## `bsonic.declared_models(...)`
 
@@ -259,20 +265,21 @@ Installed with the package as `bsonic`, and also run as `python -m bsonic`.
 | `bsonic guide [PAGE[#SECTION]]` | Prints the usage guide, or a page or one section of the documentation that ships with this version; `--list` lists the pages |
 | `bsonic version` | Prints the versions of bsonic, Python and the platform |
 | `bsonic events` | Lists the event kinds, with their loggers' default levels |
-| `bsonic ensure-indexes MODULE... [--plan \| --verify] [--modify] [--strict] [--uri URI]` | Imports the modules (`bsonic.import_models()`), then creates the indexes their models declare that are missing (`client.ensure_indexes()`), plans them, or verifies them; a deployment step ([Deployment](../guides/deployment.md#indexes-as-a-deployment-step)) |
+| `bsonic ensure-indexes MODULE... [--plan \| --verify] [--modify] [--strict] [--uri URI]` | Imports the modules (`bsonic.import_models()`), then creates the views and indexes their models declare that are missing (`client.ensure_indexes()`), plans them, or verifies them; a deployment step ([Deployment](../guides/deployment.md#indexes-as-a-deployment-step)) |
 
 | Option | Of | Description |
 | --- | --- | --- |
 | `--list` | `guide` | List the pages, one line each |
 | `--uri` | `ensure-indexes` | The connection string (default: the `MONGODB_URI` environment variable, which keeps credentials out of the process list); its database holds the collections of models that name none. Printed with its password replaced by `***`, and never in messages |
 | `--plan` | `ensure-indexes` | Print what would change (`client.plan_indexes()`), and change nothing |
-| `--verify` | `ensure-indexes` | Check that the unique and TTL indexes exist (`client.verify_indexes()`), and change nothing; with `--strict`, every declared index |
-| `--modify` | `ensure-indexes` | Change a TTL or `hidden` that differs in place (`collMod`), which otherwise raises `IndexConflictError` |
+| `--verify` | `ensure-indexes` | Check that the declared views and the unique and TTL indexes exist (`client.verify_indexes()`), and change nothing; with `--strict`, every declared index |
+| `--modify` | `ensure-indexes` | Change a TTL, `hidden` or a view's pipeline that differs in place (`collMod`), which otherwise raises `IndexConflictError` or `CollectionMismatchError` |
 | `--strict` | `ensure-indexes` | With `--verify`: every declared index must exist, not only the unique and TTL ones |
 
 `bsonic ensure-indexes` imports the modules from the directory it runs in, as `python -m` does. It
 prints one line per index to standard output (`create`, `created`, `modify`, `modified`, `missing`,
-`adopted`, `undeclared`, with the collection, the name and the keys), and the summary, the lint's
+`adopted`, `undeclared`, with the collection, the name and the keys) and per view (`create`,
+`created`, `modify`, `modified`, with the collection, `(view)` and what changes), and the summary, the lint's
 warnings and errors to standard error. It drops nothing, and its exit status is:
 
 | Status | When |

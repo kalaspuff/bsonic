@@ -1460,8 +1460,9 @@ class Repository[M: _Persistence]:
         view_on = _options(self.model_class).view_on
         if view_on is not None:
             raise TypeError(
-                f"watch() of {self.model_class.__name__}: it is a view of {view_on.__name__}'s collection, and MongoDB "
-                f"has no change streams of views (166): watch {view_on.__name__} (client.model({view_on.__name__}).watch())"
+                f"watch() of {self.model_class.__name__}: it is a view of {view_on.__name__}'s collection, and "
+                f"MongoDB has no change streams of views (166): watch {view_on.__name__} "
+                f"(client.model({view_on.__name__}).watch())"
             )
         if self.session is not None:
             raise ValueError(
@@ -2578,6 +2579,8 @@ class Repository[M: _Persistence]:
                 filter, or the filter compares a field with ``None``.
             UniqueConstraintError: Another unique index refused the new document.
         """
+        if self._read_only is not None:
+            self._refuse_write("get_or_create")
         with self.client._model_span(self.model_class, "get_or_create"):
             model = self.model_class
             name = model.__name__

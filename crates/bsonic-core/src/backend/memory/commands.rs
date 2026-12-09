@@ -1,9 +1,9 @@
 //! The database commands an in-memory deployment answers (`Database.command`), and the changes
 //! of indexes and collections that commands and the backend's operations share.
 //!
-//! It answers the commands bsonic itself sends (`count`, `collMod` of an index), `distinct`, those of
+//! It answers the commands bsonic itself sends (`count`, `collMod` of an index or a view), `distinct`, those of
 //! deployments' metadata (`ping`, `buildInfo`, `hello`, `listCollections`, `listDatabases`,
-//! `listIndexes`, `dbStats`), `create`, `drop` and `dropDatabase`, and `configureFailPoint` with
+//! `listIndexes`, `dbStats`), `create` (of a collection or a view, `views.rs`), `drop` and `dropDatabase`, and `configureFailPoint` with
 //! the `failCommand` fail point. Other commands MongoDB has are refused as not implemented, and
 //! unknown ones as a server refuses them (59, `CommandNotFound`).
 

@@ -42,6 +42,26 @@ class Order(bsonic.Model, collection="orders"):
     shard_key = bsonic.ShardKey("customer_id", "id")
 
 
+class ActiveMember(
+    bsonic.Model,
+    collection="active_members",
+    view_on=Member,
+    pipeline=lambda members: members.match(Member.number > 0).sort(Member.number.desc()),
+):
+    email: Attr[str]
+    number: Attr[int]
+
+
+class NumberedMember(
+    bsonic.Model, collection="numbered_members", view_on=Member, pipeline=bsonic.raw_pipeline([{"$match": {}}])
+):
+    number: Attr[int]
+
+
+class PlainView(bsonic.Model, collection="plain_members", view_on=Member):
+    email: Attr[str]
+
+
 def declarations() -> None:
     assert_type(bsonic.desc("joined"), tuple[str, Literal[-1]])
     assert_type(bsonic.hashed("id"), tuple[str, Literal["hashed"]])
@@ -93,6 +113,20 @@ async def deployment(client: bsonic.Client) -> None:
     assert_type(await client.ensure_indexes(module="myapp.models"), IndexReport)
     assert_type(await client.plan_indexes(module=["myapp.models", "myapp.billing"]), IndexReport)
     await client.ensure_indexes(*bsonic.declared_models(module="myapp"), modify=True)
+    views = await client.ensure_indexes(ActiveMember, NumberedMember, modify=True)
+    assert_type(views.created_collections, tuple[bsonic.CollectionEntry, ...])
+    assert_type(views.modified_collections, tuple[bsonic.CollectionEntry, ...])
+    created = views.created_collections[0]
+    assert_type(created.collection, str)
+    assert_type(created.kind, Literal["view"])
+    assert_type(created.options, tuple[str, ...])
+    assert_type(await ActiveMember.find(client).all(), list[ActiveMember])
+    assert_type(bsonic.schema_of(ActiveMember).view_on, type | None)
+    try:
+        await client.verify_indexes(ActiveMember)
+    except bsonic.CollectionMismatchError as error:
+        assert_type(error.collection, str | None)
+        assert_type(error.options, tuple[str, ...])
 
     bsonic.Index("a", allow="duplicate")  # type: ignore[arg-type]
     await client.ensure_indexes(3)  # type: ignore[arg-type]

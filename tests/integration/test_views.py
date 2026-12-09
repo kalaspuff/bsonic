@@ -1,0 +1,248 @@
+"""Views declared on models: created by ensure_indexes(), read like any model's, refused for writes."""
+
+from __future__ import annotations
+
+import pytest
+
+import bsonic
+import bsonic.testing
+from bsonic import Attr, field
+
+
+class Supplier(bsonic.Model, collection="suppliers"):
+    name: Attr[str]
+
+
+class Product(bsonic.Model, collection="products"):
+    name: Attr[str]
+    active: Attr[bool] = field(default=True)
+    price: Attr[float] = field(default=0.0)
+    supplier: Attr[bsonic.ObjectId | None] = field(default=None)
+
+
+class Food(Product, entity="food"):
+    calories: Attr[int] = field(default=0)
+
+
+class ActiveProduct(
+    bsonic.Model,
+    collection="active_products",
+    view_on=Product,
+    pipeline=lambda products: products.match(Product.active == True).sort(Product.price.desc()),  # noqa: E712
+):
+    name: Attr[str]
+    price: Attr[float]
+
+
+class Listing(bsonic.Document):
+    name: Attr[str]
+
+
+class SupplierListing(
+    bsonic.Model,
+    collection="supplier_listings",
+    view_on=Supplier,
+    pipeline=lambda suppliers: suppliers.lookup(Product, local=Supplier.id, foreign=Product.supplier, into="products"),
+):
+    """A view whose typed pipeline joins another collection (by the name the client gives it)."""
+
+    name: Attr[str]
+    products: Attr[list[Listing]] = field(default_factory=list)
+
+
+class InactiveProduct(
+    bsonic.Model,
+    collection="inactive_products",
+    view_on=Product,
+    pipeline=bsonic.raw_pipeline([{"$match": {"active": False}}, {"$project": {"name": 1}}]),
+):
+    name: Attr[str]
+
+
+class CheapActive(
+    bsonic.Model,
+    collection="cheap_active_products",
+    view_on=ActiveProduct,
+    pipeline=lambda active: active.match(ActiveProduct.price < 10),
+):
+    """A view of a view."""
+
+    name: Attr[str]
+    price: Attr[float]
+
+
+class FoodView(bsonic.Model, collection="food_view", view_on=Food):
+    """A view of a polymorphic subclass: its pipeline starts with the subclass's scope."""
+
+    name: Attr[str]
+    calories: Attr[int]
+
+
+class SameName(bsonic.Model, collection="active_products"):
+    """Another model of the view's name, declared as a plain collection."""
+
+    name: Attr[str]
+
+
+class Repiped(
+    bsonic.Model,
+    collection="active_products",
+    view_on=Product,
+    pipeline=lambda products: products.match(Product.price > 1),
+):
+    """The view of ActiveProduct, declared with another pipeline."""
+
+    name: Attr[str]
+    price: Attr[float]
+
+
+VIEWS = (ActiveProduct, SupplierListing, InactiveProduct, CheapActive, FoodView)
+
+
+async def stock(models: bsonic.Client) -> tuple[Supplier, list[Product]]:
+    supplier = await Supplier.create(models, name="acme")
+    products = [
+        await Product.create(models, name="pen", price=2.0, supplier=supplier.id),
+        await Product.create(models, name="desk", price=120.0, supplier=supplier.id),
+        await Product.create(models, name="old", price=5.0, active=False),
+        await Food.create(models, name="apple", price=1.0, calories=52),
+    ]
+    return supplier, products
+
+
+async def test_ensure_indexes_creates_the_views_once(models: bsonic.Client) -> None:
+    database = models.model(Product).collection.database.name
+    plan = await models.plan_indexes(Product, Food, *VIEWS)
+    assert {entry.collection for entry in plan.created_collections} == {
+        f"{database}.{bsonic.schema_of(model).collection}" for model in VIEWS
+    }
+    assert {entry.kind for entry in plan.created_collections} == {"view"}
+    created = await models.ensure_indexes(Product, Food, *VIEWS)
+    assert created.created_collections == plan.created_collections
+    again = await models.ensure_indexes(Product, Food, *VIEWS)
+    assert again.created_collections == ()
+    assert again.modified_collections == ()
+    assert (await models.verify_indexes(*VIEWS)).created_collections == ()
+    reply = await models.model(Product).collection.database.command(
+        {"listCollections": 1, "filter": {"name": "active_products"}}
+    )
+    (entry,) = reply["cursor"]["firstBatch"]
+    assert entry["type"] == "view"
+    assert entry["options"] == {
+        "viewOn": "products",
+        "pipeline": [{"$match": {"active": {"$eq": True}}}, {"$sort": {"price": -1}}],
+    }
+
+
+async def test_view_models_read_what_their_pipeline_returns(models: bsonic.Client) -> None:
+    await models.ensure_indexes(*VIEWS)
+    supplier, products = await stock(models)
+    assert [item.name for item in await ActiveProduct.find(models).all()] == ["desk", "pen", "apple"]
+    assert await ActiveProduct.find(models, ActiveProduct.price > 1.5).count() == 2
+    assert [item.name for item in await CheapActive.find(models).sort(CheapActive.price).all()] == ["apple", "pen"]
+    assert [item.name for item in await InactiveProduct.find(models).all()] == ["old"]
+    assert (await ActiveProduct.get(models, products[0].id)) is not None
+    assert await ActiveProduct.get(models, products[2].id) is None  # inactive: not in the view
+    (listing,) = await SupplierListing.find(models).all()
+    assert listing.id == supplier.id
+    assert sorted(item.name for item in listing.products) == ["desk", "pen"]
+    (food,) = await FoodView.find(models).all()
+    assert (food.name, food.calories) == ("apple", 52)
+    assert food.extra == {"_type": "food"} if hasattr(food, "extra") else True
+    grouped = await ActiveProduct.aggregate(models).group(None, total=bsonic.sum(ActiveProduct.price)).all()
+    assert grouped == [{"_id": None, "total": 123.0}]
+    assert sorted(await models.model(ActiveProduct).collection.distinct("name")) == ["apple", "desk", "pen"]
+    # The documents are the source's: a write through it shows in the view.
+    await models.model(Product).update_many(Product.name == "pen", Product.active.set(False))
+    assert [item.name for item in await ActiveProduct.find(models).all()] == ["desk", "apple"]
+
+
+async def test_writes_through_a_view_model_are_refused_before_any_request(models: bsonic.Client) -> None:
+    await models.ensure_indexes(ActiveProduct)
+    await stock(models)
+    item = await ActiveProduct.find(models).first()
+    assert item is not None
+    item.price = 1.0
+    with bsonic.testing.capture_events(models, "operation.*") as events:
+        for call in (
+            item.save,
+            item.delete,
+            lambda: ActiveProduct.create(models, name="x", price=1.0),
+            lambda: models.model(ActiveProduct).update_many(ActiveProduct.price > 0, ActiveProduct.price.set(0.0)),
+            lambda: models.model(ActiveProduct).delete_many(ActiveProduct.price > 0),
+        ):
+            with pytest.raises(TypeError, match="is a view of Product's collection"):
+                await call()
+    assert events == []  # no operation started
+    assert await Product.find(models, Product.price == 1.0).count() == 1  # the apple, as it was
+
+
+async def test_the_server_refuses_raw_writes_to_a_view(models: bsonic.Client) -> None:
+    await models.ensure_indexes(ActiveProduct)
+    view = models.model(ActiveProduct).collection
+    with pytest.raises(bsonic.WriteError) as refused:
+        await view.insert_one({"name": "x", "price": 1.0})
+    assert refused.value.code == 166
+    assert "is a view, not a collection" in str(refused.value)
+    with pytest.raises(bsonic.CommandError) as indexes:
+        await view.create_index("name")
+    assert (indexes.value.code, indexes.value.code_name) == (166, "CommandNotSupportedOnView")
+
+
+async def test_a_view_with_another_pipeline_is_changed_only_with_modify(models: bsonic.Client) -> None:
+    await models.ensure_indexes(ActiveProduct)
+    with pytest.raises(bsonic.CollectionMismatchError, match=r"exists with another pipeline .*modify=True") as raised:
+        await models.ensure_indexes(Repiped)
+    assert raised.value.options == ("pipeline",)
+    assert raised.value.collection is not None
+    assert raised.value.collection.endswith(".active_products")
+    with pytest.raises(bsonic.CollectionMismatchError, match="exists with another pipeline"):
+        await models.verify_indexes(Repiped)
+    planned = await models.plan_indexes(Repiped)
+    assert [(entry.kind, entry.options) for entry in planned.modified_collections] == [("view", ("pipeline",))]
+    report = await models.ensure_indexes(Repiped, modify=True)
+    assert [entry.options for entry in report.modified_collections] == [("pipeline",)]
+    await stock(models)
+    assert sorted(item.name for item in await Repiped.find(models).all()) == ["desk", "old", "pen"]
+    await models.verify_indexes(Repiped)
+
+
+async def test_a_missing_view_fails_verify_indexes(models: bsonic.Client) -> None:
+    with pytest.raises(bsonic.CollectionMismatchError, match="does not exist") as raised:
+        await models.verify_indexes(ActiveProduct)
+    assert raised.value.options == ("missing",)
+
+
+async def test_a_collection_where_a_view_is_declared_is_refused(models: bsonic.Client) -> None:
+    await SameName.create(models, name="kept")
+    with pytest.raises(bsonic.CollectionMismatchError, match="MongoDB cannot turn it into a view") as raised:
+        await models.ensure_indexes(ActiveProduct)
+    assert raised.value.options == ("type",)
+    assert [item.name for item in await SameName.find(models).all()] == ["kept"]
+
+
+async def test_the_command_line_creates_and_verifies_views(
+    models: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from bsonic import __main__ as cli
+
+    monkeypatch.setattr(bsonic, "import_models", lambda *modules: (Product, ActiveProduct))
+    view = f"{models.model(ActiveProduct).collection.full_name}"
+    out, err = io.StringIO(), io.StringIO()
+    assert await cli.ensure_indexes(models, ["app"], plan=True, out=out, err=err) == cli.DIFFERS
+    assert out.getvalue().splitlines() == [f"create    {view}  (view)"]
+    out = io.StringIO()
+    assert await cli.ensure_indexes(models, ["app"], verify=True, out=out, err=err) == cli.DIFFERS
+    assert "CollectionMismatchError: the view" in err.getvalue()
+    out = io.StringIO()
+    assert await cli.ensure_indexes(models, ["app"], out=out, err=err) == cli.IN_SYNC
+    assert out.getvalue().splitlines() == [f"created   {view}  (view)"]
+    monkeypatch.setattr(bsonic, "import_models", lambda *modules: (Product, Repiped))
+    out, err = io.StringIO(), io.StringIO()
+    assert await cli.ensure_indexes(models, ["app"], out=out, err=err) == cli.DIFFERS
+    assert "(--modify changes it in place)" in err.getvalue()
+    out = io.StringIO()
+    assert await cli.ensure_indexes(models, ["app"], modify=True, out=out, err=err) == cli.IN_SYNC
+    assert out.getvalue().splitlines() == [f"modified  {view}  (view: pipeline)"]

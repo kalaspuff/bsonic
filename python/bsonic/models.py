@@ -255,9 +255,9 @@ def resolve_options(
             )
     base_view = next((options for options in inherited if options.view_on is not None), None)
     if view_on is not None or pipeline is not None:
-        _check_view(where, view_on, pipeline, is_model=is_model, declares=collection is not None, abstract=abstract)
-        if base_collection is not None:
+        if is_model and base_collection is not None:
             raise TypeError(f"{where}: view_on= and pipeline= are declared where the collection is")
+        _check_view(where, view_on, pipeline, is_model=is_model, declares=collection is not None, abstract=abstract)
         if change_stream_images:
             raise TypeError(
                 f"{where}: a view has no change streams (MongoDB refuses them on views, 166), so no "

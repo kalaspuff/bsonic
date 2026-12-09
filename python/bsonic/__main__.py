@@ -204,7 +204,7 @@ async def ensure_indexes(
         missing, or one that exists with other keys or options) or :data:`FAILED` (2: a module
         that cannot be imported or defines no models).
     """
-    from bsonic.errors import ConfigurationError, IndexConflictError, MissingIndexError
+    from bsonic.errors import CollectionMismatchError, ConfigurationError, IndexConflictError, MissingIndexError
     from bsonic.indexes import IndexWarning
 
     try:
@@ -236,6 +236,11 @@ async def ensure_indexes(
         how = " (--modify changes it in place)" if "modify=True" in message else ""
         print(f"bsonic ensure-indexes: IndexConflictError: {message}{how}", file=err)
         return DIFFERS
+    except CollectionMismatchError as error:
+        message = str(error)
+        how = " (--modify changes it in place)" if "modify=True" in message else ""
+        print(f"bsonic ensure-indexes: CollectionMismatchError: {message}{how}", file=err)
+        return DIFFERS
     for lint in report.warnings:
         print(f"warning: {lint.collection} {lint.index}: {lint.message}", file=err)
     return _print_report(report, out, err, models=len(models), plan=plan, verify=verify)
@@ -254,6 +259,12 @@ def _print_report(report: IndexReport, out: TextIO, err: TextIO, *, models: int,
     for action, entries, suffix in changes:
         for entry in entries:
             print(_line(action, entry) + suffix, file=out)
+    for entry in report.created_collections:
+        action = "create" if plan else "created"
+        print(f"{action:<9} {entry.collection}  ({entry.kind})", file=out)
+    for entry in report.modified_collections:
+        action = "modify" if plan else "modified"
+        print(f"{action:<9} {entry.collection}  ({entry.kind}: {', '.join(entry.options)})", file=out)
     for collection in report.change_stream_images:
         action = "images" if planned else "imaged"
         print(f"{action:<9} {collection}  (keeps change stream pre- and post-images)", file=out)
@@ -261,7 +272,13 @@ def _print_report(report: IndexReport, out: TextIO, err: TextIO, *, models: int,
         print(_line("adopted", entry) + "  (declared under another name: kept)", file=out)
     for entry in report.undeclared:
         print(_line("undeclared", entry) + "  (no model declares it: left alone)", file=out)
-    pending = len(report.created) + len(report.modified) + len(report.change_stream_images)
+    pending = (
+        len(report.created)
+        + len(report.modified)
+        + len(report.change_stream_images)
+        + len(report.created_collections)
+        + len(report.modified_collections)
+    )
     if verify:
         counts = f"{len(report.created) + len(report.modified)} not built as declared (not required)"
     elif plan:
