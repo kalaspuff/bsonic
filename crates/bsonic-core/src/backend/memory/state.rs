@@ -505,7 +505,8 @@ impl State {
 
     /// The collection, created (with the index of `_id`) when it does not exist.
     pub(super) fn collection_mut(&mut self, namespace: &Namespace) -> &mut Collection {
-        if self.collection(namespace).is_none() {
+        // A creation is recorded only while the oplog records: until then, one lookup.
+        if self.oplog.recording() && self.collection(namespace).is_none() {
             self.insert_collection(namespace, Collection::new());
         }
         self.databases
@@ -560,7 +561,7 @@ impl State {
         delta: Option<bson::RawDocumentBuf>,
     ) -> Result<u64, Failure> {
         self.check_writer(writer)?;
-        if self.collection(namespace).is_none() {
+        if self.oplog.recording() && self.collection(namespace).is_none() {
             // A write creates its collection, in its transaction if it runs in one.
             let collection = Collection::new();
             self.log_creation(namespace, &collection, writer);
