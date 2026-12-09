@@ -468,7 +468,24 @@ class Query[M: _Persistence]:
                 ``User.address``, or read the fields into a smaller class with :meth:`project`),
                 or the model is a pydantic model, whose instances are whole.
         """
-        fields = (True, self._stored_keys(paths, "only"))
+        keys = self._stored_keys(paths, "only")
+        # A union whose member another field chooses (field(chosen_by=...)) and that field are read
+        # together: a save() of one alone would store it without the other to agree with.
+        siblings: list[str] = []
+        for path in paths:
+            field = path._field_spec()
+            if field is None:
+                continue
+            pairs = [field.chosen] if field.chosen is not None else []
+            pairs.extend(field.chooses)
+            for chosen in pairs:
+                sibling = chosen.sibling
+                siblings.extend((sibling.stored, *sibling.info.read_names))
+                # Every union the field chooses: a save() that changes it is checked against each.
+                for other in sibling.chooses:
+                    if other.union is not None:
+                        siblings.extend((other.union.stored, *other.union.info.read_names))
+        fields = (True, keys | frozenset(siblings))
         self._check_fields(fields)
         return self._replace(_fields=fields)
 
@@ -487,6 +504,25 @@ class Query[M: _Persistence]:
                 attribute, which partial instances always read.
         """
         keys = self._stored_keys(paths, "exclude")
+        for path in paths:
+            field = path._field_spec()
+            if field is None:
+                continue
+            model = self._repository.model_class.__name__
+            for chosen in field.chooses:
+                union = chosen.union
+                if union is not None and union.stored not in keys:
+                    raise ValueError(
+                        f"exclude() cannot leave out {model}.{field.name}, which chooses the member of "
+                        f"{model}.{union.name}: leave out {model}.{union.name} too"
+                    )
+            chosen = field.chosen
+            if chosen is not None and chosen.sibling.stored not in keys:
+                raise ValueError(
+                    f"exclude() cannot leave out {model}.{field.name}, whose member {model}.{chosen.sibling.name} "
+                    f"chooses: a save() would store {chosen.sibling.name} without it to agree with; leave out "
+                    f"{model}.{chosen.sibling.name} too"
+                )
         always = self._always_read()
         kept = [path._python for path in paths if str(path) in always]
         if kept:
@@ -1310,7 +1346,8 @@ class Query[M: _Persistence]:
         The order of the query does not apply; ``limit(0)`` returns ``[]`` without a request.
 
         Raises:
-            TypeError: The path is not one of the model's, or names elements (``each()``).
+            TypeError: The path is not one of the model's, names elements (``each()``), or is a
+                union whose member another field chooses (``chosen_by=``), which a value alone cannot tell.
             ValueError: The query has a ``skip()`` or a ``limit()`` other than 0: MongoDB's
                 ``distinct`` reads every document that matches.
             DocumentDecodeError: A stored value does not fit the field's type.
@@ -1324,6 +1361,15 @@ class Query[M: _Persistence]:
             raise TypeError(f"distinct() takes a path to a field, not {typed!r}, which names elements of an update")
         key = _Context(model).key(typed)
         self._refuse_joins("distinct")
+        spec = typed._type()
+        base = spec.inner if spec is not None and spec.form == "optional" else spec
+        if base is not None and base.form == "tagged" and len(base.kind) > 5:
+            sibling = base.kind[5]
+            raise TypeError(
+                f"distinct() of {typed!r}: its member is chosen by {sibling}, a field of the document that holds it, "
+                "which distinct values come without: read the documents (only() the two fields), or the distinct "
+                f"values of {sibling}"
+            )
         if self._empty():
             return []
         if self._skip is not None or self._limit is not None:

@@ -121,6 +121,13 @@ impl<'py> Encoder<'py> {
                 if tracking {
                     self.path.pop();
                 }
+                if let Some(chosen) = &field.chosen_by
+                    && !value.is_none()
+                    && self.pair_checked(&field.key, &body.fields[chosen.position].key)
+                {
+                    self.check_sibling(body, field, chosen, instance, overrides, &value)
+                        .at(|| Segment::Key(field.label.clone()))?;
+                }
             }
             if position == 0 && id_first {
                 self.entity(body)?;
@@ -551,6 +558,76 @@ impl<'py> Encoder<'py> {
 }
 
 impl<'py> Encoder<'py> {
+    /// Whether a write checks the union stored as `key` against the field stored as `sibling`
+    /// that chooses its member (both in the document being encoded): it stores either.
+    fn pair_checked(&self, key: &[u8], sibling: &[u8]) -> bool {
+        match &self.check {
+            None => false,
+            Some(crate::codec::Check::All) => true,
+            Some(check) => [key, sibling].iter().any(|key| {
+                let mut path = self.path.clone();
+                path.push(String::from_utf8_lossy(key).into_owned());
+                check.covers(&path)
+            }),
+        }
+    }
+
+    /// Refuses a member of a union (`value`, in `field`) other than the one that the field of the
+    /// same document which chooses it (`field(chosen_by=...)`) names: the document would read back
+    /// as that member.
+    fn check_sibling(
+        &mut self,
+        body: &crate::plan::Body,
+        field: &crate::plan::Field,
+        chosen: &crate::plan::ChosenBy,
+        instance: &Bound<'py, PyAny>,
+        overrides: Option<&Bound<'py, PyDict>>,
+        value: &Bound<'py, PyAny>,
+    ) -> Encoded {
+        let py = self.py;
+        let Some(tagged) = field.kind.chosen_by_sibling() else {
+            return Ok(());
+        };
+        let sibling = &body.fields[chosen.position];
+        let name = sibling.name.bind(py);
+        let found = match overrides.map(|overrides| overrides.get_item(name)).transpose().map_err(python)?.flatten() {
+            Some(found) => Some(found),
+            None => get_field(instance, name).map_err(python)?,
+        };
+        let Some(found) = found else {
+            return Ok(()); // a field that a partial read left out, which the write leaves as stored
+        };
+        let class = |plan: &Bound<'py, DocumentPlan>| {
+            plan.get().cls.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
+        };
+        let shown = found.repr().map_or_else(|_| "?".to_owned(), |shown| shown.to_string());
+        let Some(own) = plan_of(value).map_err(python)? else {
+            return Ok(()); // refused already, as a value of another type
+        };
+        match literal_tag(py, &found).map_err(python)?.and_then(|tag| tagged.plans.get(&tag)) {
+            Some(plan) if plan.bind(py).is(&own) => Ok(()),
+            Some(plan) => {
+                let (chosen, given) = (class(plan.bind(py)), class(&own));
+                let mut values: Vec<String> = tagged
+                    .plans
+                    .iter()
+                    .filter(|(_, plan)| plan.bind(py).is(&own))
+                    .map(|(tag, _)| tag.shown())
+                    .collect();
+                values.sort();
+                Err(refuse(format!(
+                    "a {given}, but {} is {shown}, which chooses {chosen}: it would read back as {chosen}; set {} to \
+                     {}, or {} to a {chosen}",
+                    sibling.label,
+                    sibling.label,
+                    values.join(" or "),
+                    field.label
+                )))
+            }
+            None => Err(refuse(format!("{} is {shown}, which chooses no member of {}", sibling.label, tagged.name))),
+        }
+    }
+
     /// Refuses a member of a union told apart by a function (`Discriminator(function)`) whose
     /// document, just written at `start`, the function would read back as another member, or as
     /// none: it is called with the document as a read gives it (a dict of the stored names and
@@ -620,7 +697,7 @@ impl<'py> Encoder<'py> {
 
 /// The tag a `Literal` field stores `value` as: a str, int or bool is its own, and an enum member
 /// stands for its value (`Literal[Color.RED]` holds the member, and stores `"red"`).
-fn literal_tag(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Tag>> {
+pub(crate) fn literal_tag(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Tag>> {
     if let Some(tag) = Tag::of(value)? {
         return Ok(Some(tag));
     }

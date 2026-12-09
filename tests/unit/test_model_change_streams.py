@@ -520,3 +520,34 @@ def test_change_stream_images_is_declared_where_the_collection_is() -> None:
         pass
 
     assert options(Ledger).change_stream_images
+
+
+class Grid(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Stack(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Layout(bsonic.Model, collection="layouts"):
+    layout: Attr[Literal["grid", "stack"]]
+    content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+
+
+async def test_a_union_chosen_by_a_field_is_as_stored_in_an_update_description(client: bsonic.Client) -> None:
+    # An updated field comes without the document that holds it, whose layout chooses the member.
+    description = {"updatedFields": {"content": {"size": 2}, "layout": "stack"}}
+    stream, _ = scripted(
+        client.model(Layout).watch(), ([event(1, "update", coll="layouts", updateDescription=description)], None)
+    )
+    change = await anext(stream)
+    assert change.update is not None
+    assert change.update.updated == {"content": {"size": 2}, "layout": "stack"}
+    document = {"_id": bsonic.ObjectId(), "layout": "stack", "content": {"size": 2}}
+    stream, _ = scripted(
+        client.model(Layout).watch(), ([event(2, "insert", coll="layouts", fullDocument=document)], None)
+    )
+    change = await anext(stream)
+    assert isinstance(change.new, Layout)
+    assert type(change.new.content) is Stack

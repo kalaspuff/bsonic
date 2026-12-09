@@ -162,8 +162,7 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   `push()`, `add_to_set()`, the branches of an `expr.cond()` that `set()` stores); values of
   conditions are not checked, so a filter still finds documents stored in a form to repair. The
   function sees the embedded document alone: a member that another field of the holder chooses
-  (`layout`) needs a tag field in the members, or a function that tells them apart by their own
-  keys. In a list, a dict or a tuple, the function goes in an inner `Annotated`, as a bare
+  (`layout`) takes `bsonic.ChosenBy(...)`, below. In a list, a dict or a tuple, the function goes in an inner `Annotated`, as a bare
   `Discriminator(shape)` or as `Field(discriminator=Discriminator(shape))`
   (`blocks: list[Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")], Discriminator(shape)]]`):
 
@@ -201,6 +200,51 @@ async def main() -> None:
         page = await Page.create(client, content=Rows(rows=2))
         read = await client.model(Page).get_or_raise(page.id)
         assert isinstance(read.content, Rows)  # stored as {"rows": 2}, read through shape()
+
+
+asyncio.run(main())
+```
+
+- **A member chosen by another field** of the model (a `layout` beside the `content`):
+  `Annotated[Grid | Stack, bsonic.ChosenBy("layout", {"grid": Grid, "stack": Stack})]`, the marker
+  of `field(chosen_by=...)`, whose rules the [modeling guide](modeling.md#a-member-chosen-by-another-field)
+  gives (the field is declared before the union, as a `Literal` or an enum; nothing more is
+  stored; reads, writes and update actions keep the two in agreement). Validation builds the
+  member that the field chooses from a dict of input, such as a request's JSON, where pydantic
+  alone would take the first member that validates; an instance of a member is kept as it is, and
+  a write refuses one that the field does not choose:
+
+<!-- check: script -->
+```python
+import asyncio
+from typing import Annotated, Literal
+
+from pydantic import BaseModel
+
+import bsonic
+from bsonic.testing import memory_client
+
+
+class Columns(BaseModel):
+    count: int = 1
+
+
+class Rows(BaseModel):
+    count: int = 1
+
+
+class Sheet(bsonic.PydanticModel, collection="sheets"):
+    layout: Literal["columns", "rows"]
+    body: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+
+
+async def main() -> None:
+    sheet = Sheet.model_validate_json('{"layout": "rows", "body": {"count": 2}}')
+    assert isinstance(sheet.body, Rows)  # pydantic alone would take Columns
+    async with memory_client() as client:
+        await client.model(Sheet).create(sheet)
+        read = await client.model(Sheet).get_or_raise(sheet.id)
+        assert isinstance(read.body, Rows)  # stored as {"count": 2}, chosen by layout
 
 
 asyncio.run(main())

@@ -68,6 +68,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `repr=` | Whether `repr()` shows the field (default `True`). |
 | `codec=` | How a type bsonic does not store itself is stored (see [Codecs](#codecs)). |
 | `discriminator=` | Which field tells the documents of a union apart, or a function that returns the class of a stored document (see [Unions](#unions)). |
+| `chosen_by=` | For a union of documents whose member another field of the same document chooses: that field and the member of each of its values, `("layout", {"grid": Grid, "stack": Stack})` (see [A member chosen by another field](#a-member-chosen-by-another-field)). |
 | `description=` | Documentation. |
 
 Defaults go in `field(default=...)`: a bare `= 0` works at runtime, but type checkers refuse
@@ -605,8 +606,82 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-A member chosen by another field of the document that holds the union (a `layout` beside the
-`marks`) needs a field in the members, or a function that tells them apart by their own keys.
+### A member chosen by another field
+
+When another field of the document that holds the union says which member it is (a `layout`
+beside the `content`), `chosen_by=` names that field and the member of each of its values. The
+field is declared before the union, as a `Literal` or an enum (not optional), and every value of it
+names a member, each member chosen by at least one value; the class is refused when it is created
+otherwise. Nothing more is stored: the members may store the same keys.
+
+<!-- check: script -->
+```python
+import asyncio
+from typing import Literal
+
+import bsonic
+from bsonic import Attr, field
+from bsonic.testing import memory_client
+
+
+class Grid(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Stack(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Page(bsonic.Model, collection="pages"):
+    layout: Attr[Literal["grid", "stack"]]
+    content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+
+
+async def main() -> None:
+    async with memory_client() as client:
+        page = await Page.create(client, layout="stack", content=Stack(size=2))
+        read = await client.model(Page).get_or_raise(page.id)
+        assert isinstance(read.content, Stack)  # stored as {"size": 2}, chosen by layout
+
+        page.layout = "grid"  # the content is still a Stack
+        try:
+            await page.save()
+        except bsonic.ValidationError as error:
+            print(error)  # content: a Stack, but layout is 'grid', which chooses Grid: ...
+        page.content = Grid(size=2)
+        await page.save()
+
+        # An update sets both, or one alone if the stored document agrees with it.
+        await client.model(Page).update(page, Page.layout.set("stack"), Page.content.set(Stack()))
+        await client.model(Page).update(page, Page.content.set(Stack(size=3)))
+
+
+asyncio.run(main())
+```
+
+- **Reads** take the field's stored value wherever it is in the document (before or after the
+  union; an old name in `read_names` too), and its default where a document lacks it. A document
+  whose value chooses no member, or that has none and no default, fails to read with
+  `DocumentDecodeError` naming both fields.
+- **Writes** of an instance (`create()`, `put()`, `save()` where it changes either field, in
+  repositories, batches and transactions) and update actions that store a whole holder
+  (`Board.main.set(Panel(...))`) refuse a member that the field's value does not choose, with a
+  `ValidationError` that says what to set.
+- **Update actions** set the two with `set()` (or both with `set_on_insert()`): together, their
+  values must agree; alone, the update's filter guards it with the stored field, so a document
+  whose stored member would no longer be the one it chooses is not changed (`ValidationError` from
+  an update of one document). Other actions on either, a computed value, `set_on_insert()` of one
+  alone and one alone through `each()` are refused, and so is an upsert that would insert one
+  beside the other as the instance or its default has it.
+- **Partial reads** read both or neither: `only(Page.content)` reads `layout` with it and
+  `only(Page.layout)` reads `content`, and the unions that `layout` also chooses (so that a `save()`
+  checks them together), and `exclude()` of
+  one alone is refused. `distinct(Page.content)` is refused (a value alone cannot tell), and in a change
+  stream's update description a changed `content` is as stored (a dict); `change.new` is typed.
+- **In an embedded document** the field and the union are fields of that document
+  (`panels: Attr[list[Panel]]`, each `Panel` with its own `layout` and `content`).
+- `bsonic.schema_of(Page).fields["content"].chosen_by` is `("layout", {"grid": Grid, "stack":
+  Stack})`. Pydantic models declare it with `bsonic.ChosenBy(...)` ([pydantic](pydantic.md)).
 
 ## References between models
 

@@ -218,6 +218,9 @@ class _Route:
         if len(kinds) >= _KINDS_KEPT:
             kinds.clear()
         spec = _type_at(cls, path)
+        base = spec.inner if spec is not None and spec.form == "optional" else spec
+        if base is not None and base.form == "tagged" and len(base.kind) > 5:
+            spec = None  # a union whose member a field beside it chooses (chosen_by=): a value alone cannot tell
         kind = None if spec is None else _value_kind(spec)
         kinds[key] = kind
         return kind

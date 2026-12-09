@@ -2610,6 +2610,7 @@ class Repository[M: _Persistence]:
             if value is None and spec.omit_none:
                 continue  # left out: reads give None
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}", True)
+        _check_chosen_inserts(cls, schema, touched, known)
         entity = _options(cls).entity
         if entity is not None:
             inserts[_options(cls).type_attribute or "_type"] = entity
@@ -4168,6 +4169,41 @@ def _chooses(schema: Schema) -> bool:
         return False
 
     return walk(schema)
+
+
+def _check_chosen_inserts(cls: type, schema: Schema, touched: set[str], known: Mapping[str, Any]) -> None:
+    """Refuses an upsert whose insert would store a union and the field that chooses its member in disagreement.
+
+    The update's actions set both or neither (the instance's values or the defaults then give both,
+    checked here): one alone would be inserted beside the other's value as the instance or the
+    default has it, which nothing checks against it.
+
+    Raises:
+        ValueError: One is set alone, or the values inserted disagree.
+    """
+    for spec in schema.fields.values():
+        chosen = spec.chosen
+        if chosen is None:
+            continue
+        sibling = chosen.sibling
+        union_set, sibling_set = spec.stored in touched, sibling.stored in touched
+        if union_set != sibling_set:
+            given, other = (spec.name, sibling.name) if union_set else (sibling.name, spec.name)
+            raise ValueError(
+                f"upsert of {cls.__name__}: {sibling.name} chooses the member of {spec.name}, and the new document "
+                f"would hold the {given} that the actions give beside {other} as the instance or its default has "
+                f"it: give {other} an action too (set_on_insert() for the new document alone)"
+            )
+        if union_set or spec.name not in known or sibling.name not in known:
+            continue
+        value, chooser = known[spec.name], known[sibling.name]
+        member = chosen.member(chooser)
+        if value is not None and member is not type(value):
+            raise ValueError(
+                f"upsert of {cls.__name__}: the new document would hold a {type(value).__name__} as "
+                f"{spec.name}, and {sibling.name} {chooser!r}, which chooses "
+                f"{member.__name__ if member is not None else 'no member'}"
+            )
 
 
 def _stored_bytes(instance: Any) -> bytes | None:

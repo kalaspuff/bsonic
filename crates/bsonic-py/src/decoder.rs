@@ -217,6 +217,17 @@ pub struct Top<'a, 'py> {
     pub target: Option<&'a Bound<'py, PyAny>>,
 }
 
+/// The value of `field` (the one that chooses the member of a union) in `doc`: under its key or
+/// an old name, else its default's tag.
+fn sibling_of(doc: &[u8], field: &crate::plan::Field, default: Option<&Tag>) -> Decoded<Sibling> {
+    for key in std::iter::once(&field.key).chain(&field.read_names) {
+        if let Some(element) = reader::find(doc, key)? {
+            return Ok(Sibling::Found(Tag::read(element.tag, element.value)));
+        }
+    }
+    Ok(default.map_or(Sibling::Missing, |tag| Sibling::Found(Some(tag.clone()))))
+}
+
 /// Turns raw BSON into Python objects, for one call: it shares the key strings of the dicts it
 /// builds.
 pub struct Decoder<'py> {
@@ -232,6 +243,19 @@ pub struct Decoder<'py> {
     validating: bool,
     /// The repository reading the documents: the references they hold fetch through it.
     pub source: Option<Bound<'py, PyAny>>,
+    /// What the field that chooses the member of the union being decoded holds (its holder's
+    /// field, `field(chosen_by=...)`), set by [`Decoder::instance`] for that union alone.
+    sibling: Sibling,
+}
+
+/// The value of the field that chooses the member of a union in another field of its document.
+enum Sibling {
+    /// No document is being read around the union (a value decoded alone).
+    Unknown,
+    /// The document has no such field, and the field has no default to read it as.
+    Missing,
+    /// The stored value (`None`: one that is not a str, an int or a bool).
+    Found(Option<Tag>),
 }
 
 impl<'py> Decoder<'py> {
@@ -246,6 +270,7 @@ impl<'py> Decoder<'py> {
             values: Vec::with_capacity(64),
             validating: false,
             source: None,
+            sibling: Sibling::Unknown,
         })
     }
 
@@ -632,6 +657,44 @@ impl<'py> Decoder<'py> {
                 if tag != reader::DOCUMENT {
                     return mismatch(kind, tag);
                 }
+                if let Some(sibling) = &tagged.sibling {
+                    let name = String::from_utf8_lossy(sibling);
+                    let plan = match std::mem::replace(&mut self.sibling, Sibling::Unknown) {
+                        Sibling::Found(Some(found)) => match tagged.plans.get(&found) {
+                            Some(plan) => plan,
+                            None => {
+                                return problem(format!(
+                                    "the document's {name} is {}, which chooses no member of {}",
+                                    found.shown(),
+                                    tagged.name
+                                ));
+                            }
+                        },
+                        Sibling::Found(None) => {
+                            return problem(format!(
+                                "the document's {name} is not a value that chooses a member of {}",
+                                tagged.name
+                            ));
+                        }
+                        Sibling::Missing => {
+                            return problem(format!(
+                                "a document without {name}, which chooses the member of {}",
+                                tagged.name
+                            ));
+                        }
+                        Sibling::Unknown => {
+                            return problem(format!(
+                                "{} is chosen by {name}, a field of the document that holds it, and was read without \
+                                 that document",
+                                tagged.name
+                            ));
+                        }
+                    };
+                    if depth > MAX_DEPTH {
+                        return Err(Invalid("documents and arrays nest too deep").into());
+                    }
+                    return self.instance(plan.bind(py), value, None, depth + 1, false);
+                }
                 if let Some(choose) = &tagged.choose {
                     let stored = self.dict(value, depth + 1, None)?;
                     let chosen = match choose.bind(py).call1((stored,)) {
@@ -831,7 +894,12 @@ impl<'py> Decoder<'py> {
                 if matches!(field.missing, Missing::Computed) {
                     continue; // computed again by the instance's property
                 }
-                match at(self.value(&field.kind, tag, value, depth), || Segment::Field(field.label.clone())) {
+                if let Some(chosen) = &field.chosen_by {
+                    self.sibling = sibling_of(doc, &fields[chosen.position], chosen.default.as_ref())?;
+                }
+                let decoded = self.value(&field.kind, tag, value, depth);
+                self.sibling = Sibling::Unknown;
+                match at(decoded, || Segment::Field(field.label.clone())) {
                     Ok(decoded) => {
                         self.values[slot] = Some(decoded);
                         if old && position < 64 {

@@ -145,6 +145,8 @@ class FieldSchema:
         read_names: Keys it was stored under before a rename.
         discriminator: The stored key that tells the documents of a union apart, when declared
             (``None`` when a function does: pydantic's ``Discriminator(function)``).
+        chosen_by: For a union of documents whose member another field of the document chooses
+            (``field(chosen_by=...)``): that field's name and the member of each of its values.
         on_delete: What a delete of a referenced document does to this field's documents (``"ignore"``
             unless declared).
         store_none: ``False`` when a ``None`` leaves the key out of the stored document (``store_none=False``
@@ -181,6 +183,7 @@ class FieldSchema:
     repr: bool = True
     read_names: tuple[str, ...] = ()
     discriminator: str | None = None
+    chosen_by: tuple[str, Mapping[Any, type]] | None = None
     on_delete: OnDeleteRule = "ignore"
     store_none: bool = True
     description: str | None = None
@@ -430,6 +433,14 @@ def _frozen(value: Any) -> Any:
     return value
 
 
+def _chosen_by(spec: FieldSpec) -> tuple[str, Mapping[Any, type]] | None:
+    chosen = spec.chosen
+    if chosen is None:
+        return None
+    values = chosen.sibling.type.kind[3]  # {stored tag: value}
+    return chosen.sibling.name, MappingProxyType({values[tag]: member for tag, member in chosen.by_tag.items()})
+
+
 def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
     info = spec.info
     declared = infos.get(spec.name)
@@ -468,6 +479,7 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
         read_names=tuple(info.read_names),
         # A field name; None when a function tells the documents apart (pydantic's Discriminator(function)).
         discriminator=info.discriminator if isinstance(info.discriminator, str) else None,
+        chosen_by=_chosen_by(spec),
         on_delete=info.on_delete,
         store_none=not spec.omit_none,
         description=info.description,
@@ -585,6 +597,11 @@ def _field_line(spec: FieldSchema) -> str:
         extras.append(f"on_delete={spec.on_delete!r}")
     if spec.type.codec is not None:
         extras.append(f"codec={type(spec.type.codec).__name__}")
+    if spec.chosen_by is not None:
+        name, members = spec.chosen_by
+        extras.append(
+            f"chosen by {name}: " + ", ".join(f"{value!r} -> {member.__name__}" for value, member in members.items())
+        )
     return f"{spec.name}: {spec.type.name}{stored}" + (f"  [{', '.join(extras)}]" if extras else "")
 
 

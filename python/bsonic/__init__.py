@@ -85,6 +85,7 @@ from bsonic.aggregation import sum as sum
 from bsonic.attributes import (
     TTL,
     BinaryOptions,
+    ChosenBy,
     CreatedAt,
     Id,
     Indexed,
@@ -271,6 +272,7 @@ __all__ = [
     "ChangeDecodeError",
     "ChangeStream",
     "ChangeStreamInvalidatedError",
+    "ChosenBy",
     "Client",
     "Code",
     "Codec",
