@@ -93,6 +93,7 @@ from bsonic._schema import (
     Invalid,
     Key,
     Schema,
+    Segment,
     TypeSpec,
     _check_datetime,
     _check_timedelta,
@@ -889,7 +890,7 @@ def _message(error: PydanticValidationError) -> str:
     )
 
 
-def problems_without_input(error: ValueError) -> list[tuple[tuple[int | Key, ...], str]]:
+def problems_without_input(error: ValueError) -> list[tuple[tuple[Segment, ...], str]]:
     """A pydantic error's problems as ``(path, message)`` pairs, without the input it quotes."""
     if not isinstance(error, PydanticValidationError):
         return [((), str(error))]
