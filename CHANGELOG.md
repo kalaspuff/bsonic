@@ -203,7 +203,7 @@ are listed first.
   `None` stores it as null, which `$push` and `$addToSet` add, so `into()` accepted a result model
   whose `list[str]` field then failed the read with `DocumentDecodeError`. `into()` now raises the
   `TypeError` that a `push()` of an expression that may be `None` gets: declare the elements as
-  `str | None`, or give the value a default with `if_null()`.
+  `str | None`, or give the value a default with `if_null()` ([#344](https://github.com/kalaspuff/bsonic/pull/344)).
 - **`ensure_indexes()`, `plan_indexes()` and `verify_indexes()` take every model of a collection**:
   given two unrelated models stored in one collection, they skipped the second, whose indexes were
   neither created nor reported. The indexes of all of them are now ensured together: an index both
@@ -215,7 +215,7 @@ are listed first.
   instance itself had its own unsaved changes reported, so its `save()` or `put()` was refused (or
   warned of), though that write is the one that stores them; and whatever the option, a `create()`
   or `put()` of a new instance that referred to itself was refused as referring to an instance never
-  written. The instance being written now counts as written and saved for its own references.
+  written. The instance being written now counts as written and saved for its own references ([#342](https://github.com/kalaspuff/bsonic/pull/342)).
 - **A union's discriminator given as `Field(discriminator=Discriminator(...))` inside a list, a dict, a
   tuple or `| None` picks the member, as at the top level of a field**: in an inner `Annotated`
   (`list[Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")],
