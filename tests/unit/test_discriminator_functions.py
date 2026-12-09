@@ -210,3 +210,98 @@ async def test_a_discriminator_inside_containers_round_trips() -> None:
         assert [type(item) for item in read.by_function] == [Circle, Square]
         assert [type(item) for item in read.by_name] == [Square, Circle]
         assert type(read.bare["x"]) is Circle
+
+
+class Sparse(BaseModel):
+    columns: Annotated[int | None, bsonic.StoreNone(False)] = None  # Sparse() is stored as {}
+
+
+class Dense(BaseModel):
+    rows: int = 1
+
+
+def lenient(value: Any) -> str:
+    """Reads any document without "rows" as a Sparse one, and one without keys as a Dense one: {} is Dense."""
+    if isinstance(value, dict):
+        return "dense" if not value or "rows" in value else "sparse"
+    return "sparse" if isinstance(value, Sparse) else "dense"
+
+
+def tell(value: Any) -> str | None:
+    """As the guide's shape(): a document without the keys of either member is no member's (None)."""
+    if isinstance(value, dict):
+        return "sparse" if "columns" in value else "dense" if "rows" in value else None
+    return "sparse" if isinstance(value, Sparse) else "dense"
+
+
+def picky(value: Any) -> str:
+    if isinstance(value, dict):
+        return {"columns": "sparse", "rows": "dense"}[next(iter(value))]  # KeyError or StopIteration on {}
+    return "sparse" if isinstance(value, Sparse) else "dense"
+
+
+type Lenient = Annotated[Annotated[Sparse, Tag("sparse")] | Annotated[Dense, Tag("dense")], Discriminator(lenient)]
+
+
+class Sheet(bsonic.PydanticModel, collection="fn_sheets"):
+    body: Lenient
+    pages: list[Lenient] = pydantic.Field(default_factory=list)
+    told: Annotated[Annotated[Sparse, Tag("sparse")] | Annotated[Dense, Tag("dense")], Discriminator(tell)] = (
+        pydantic.Field(default_factory=Dense)
+    )
+    picked: Annotated[Annotated[Sparse, Tag("sparse")] | Annotated[Dense, Tag("dense")], Discriminator(picky)] = (
+        pydantic.Field(default_factory=Dense)
+    )
+
+
+async def test_a_write_refuses_a_member_that_the_function_reads_back_as_another() -> None:
+    # Sparse() is stored as {} (store_none=False), which the function reads as Dense: the document
+    # would have read back as another member, silently. The write refuses it, naming the field.
+    async with memory_client() as client:
+        with pytest.raises(
+            bsonic.ValidationError,
+            match=r"body: the discriminator function of Sparse \| Dense gives 'dense' \(Dense\) for the document "
+            r"this Sparse is stored as: it would read back as Dense",
+        ):
+            await Sheet.create(client, body=Sparse())
+        with pytest.raises(bsonic.ValidationError, match=r"pages\[1\]: the discriminator function .*read back as Dense"):
+            await Sheet.create(client, body=Dense(), pages=[Sparse(columns=2), Sparse()])
+        sheet = await Sheet.create(client, body=Sparse(columns=2), pages=[Dense(rows=0)])
+        sheet.body = Sparse()
+        with pytest.raises(bsonic.ValidationError, match=r"body: the discriminator function"):
+            await sheet.save()
+        with pytest.raises(bsonic.ValidationError, match=r"body: the discriminator function"):
+            await Sheet.find(client).update(Sheet.body.set(Sparse()))  # type: ignore[arg-type]
+
+        async def in_transaction() -> None:
+            async with client.transaction() as tx:
+                tx.save(sheet)
+
+        with pytest.raises(bsonic.ValidationError, match=r"body: the discriminator function"):
+            await in_transaction()
+        batch = client.batch_writer()
+        batch.save(sheet)
+        with pytest.raises(bsonic.ValidationError, match=r"body: the discriminator function"):
+            await batch.flush()
+        assert (await client.model(Sheet).get_or_raise(sheet.id)).body == Sparse(columns=2)  # nothing was written
+
+
+async def test_a_write_refuses_a_member_whose_document_the_function_cannot_tell() -> None:
+    async with memory_client() as client:
+        # A function as the guide's shape() gives None for {}: a tag that no member has.
+        with pytest.raises(
+            bsonic.ValidationError,
+            match=r"told: the discriminator function of Sparse \| Dense gives None, a tag that Sparse \| Dense does "
+            r"not declare, for the document this Sparse is stored as",
+        ):
+            await Sheet.create(client, body=Dense(), told=Sparse())
+        # A function that raises on it refuses the write too, with its exception.
+        with pytest.raises(
+            bsonic.ValidationError,
+            match=r"picked: the discriminator function of Sparse \| Dense cannot read the document this Sparse is "
+            r"stored as: StopIteration",
+        ):
+            await Sheet.create(client, body=Dense(), picked=Sparse())
+        written = await Sheet.create(client, body=Dense(), told=Sparse(columns=0), picked=Sparse(columns=1))
+        assert await client.model(Sheet).get_or_raise(written.id) == written
+

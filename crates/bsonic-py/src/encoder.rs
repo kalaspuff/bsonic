@@ -489,7 +489,11 @@ impl<'py> Encoder<'py> {
                 if !tagged.plans.values().any(|plan| plan.bind(py).is(&own)) {
                     return Err(expected(kind, value));
                 }
+                let start = self.buffer.len();
                 self.instance(&own, value, depth + 1, None)?;
+                if let Some(choose) = &tagged.choose {
+                    self.check_chosen(tagged, choose.bind(py), &own, start, depth + 1)?;
+                }
                 Ok(reader::DOCUMENT)
             }
             Kind::Codec(codec) => {
@@ -512,6 +516,71 @@ impl<'py> Encoder<'py> {
                 Err(_) => Err(expected(kind, value)),
             },
             _ => Err(expected(kind, value)),
+        }
+    }
+}
+
+impl<'py> Encoder<'py> {
+    /// Refuses a member of a union told apart by a function (`Discriminator(function)`) whose
+    /// document, just written at `start`, the function would read back as another member, or as
+    /// none: it is called with the document as a read gives it (a dict of the stored names and
+    /// values), so what is written reads back as the member written.
+    fn check_chosen(
+        &mut self,
+        tagged: &crate::plan::Tagged,
+        choose: &Bound<'py, PyAny>,
+        own: &Bound<'py, DocumentPlan>,
+        start: usize,
+        depth: usize,
+    ) -> Encoded {
+        let py = self.py;
+        let class = |plan: &Bound<'py, DocumentPlan>| {
+            plan.get().cls.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
+        };
+        let mut decoder = crate::decoder::Decoder::new(py).map_err(python)?;
+        let Some(stored) = decoder.stored(&self.buffer[start..], depth).map_err(python)? else {
+            return Ok(()); // what has no Python form fails the read anyway, naming the value
+        };
+        let chosen = match choose.call1((stored,)) {
+            Ok(chosen) => chosen,
+            // As on reads: any `Exception` but `MemoryError` is a document the function cannot read.
+            Err(error)
+                if error.is_instance_of::<pyo3::exceptions::PyException>(py)
+                    && !error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) =>
+            {
+                let kind =
+                    error.get_type(py).qualname().map_or_else(|_| "an exception".to_owned(), |name| name.to_string());
+                let detail = error.value(py).str().map(|text| text.to_string()).unwrap_or_default();
+                return Err(refuse(format!(
+                    "the discriminator function of {} cannot read the document this {} is stored as: {kind}{}",
+                    tagged.name,
+                    class(own),
+                    if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                )));
+            }
+            Err(error) => return Err(python(error)),
+        };
+        let shown = || chosen.repr().map_or_else(|_| "?".to_owned(), |shown| shown.to_string());
+        match Tag::of(&chosen).map_err(python)?.and_then(|found| tagged.plans.get(&found)) {
+            Some(plan) if plan.bind(py).is(own) => Ok(()),
+            Some(plan) => {
+                let other = class(plan.bind(py));
+                Err(refuse(format!(
+                    "the discriminator function of {} gives {} ({other}) for the document this {} is stored as: it \
+                     would read back as {other}; have the function tell apart every document the members store",
+                    tagged.name,
+                    shown(),
+                    class(own)
+                )))
+            }
+            None => Err(refuse(format!(
+                "the discriminator function of {} gives {}, a tag that {} does not declare, for the document this {} is \
+                 stored as: it would not read back; have the function tell apart every document the members store",
+                tagged.name,
+                shown(),
+                tagged.name,
+                class(own)
+            ))),
         }
     }
 }

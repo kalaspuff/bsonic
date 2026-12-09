@@ -419,6 +419,16 @@ impl<'py> Decoder<'py> {
         })
     }
 
+    /// A document as a dict of its stored names and values, as a discriminator function is given
+    /// it (`Kind::Tagged`'s `choose`); `None` when a value has no Python form (a date beyond year 9999).
+    pub fn stored(&mut self, doc: &[u8], depth: usize) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match self.dict(doc, depth, None) {
+            Ok(dict) => Ok(Some(dict)),
+            Err(Problem::Fields(_)) => Ok(None),
+            Err(Problem::Fatal(error)) => Err(error),
+        }
+    }
+
     /// A document as a dict, its values decoded as `kind` (any value when `None`).
     fn dict(&mut self, doc: &[u8], depth: usize, kind: Option<&Kind>) -> Decoded<Bound<'py, PyDict>> {
         if depth > MAX_DEPTH {
