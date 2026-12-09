@@ -386,7 +386,7 @@ fn type_mismatch(message: String) -> Error {
 }
 
 /// The name MongoDB gives a BSON value's type in its messages.
-fn type_name(value: RawBsonRef<'_>) -> &'static str {
+pub(super) fn type_name(value: RawBsonRef<'_>) -> &'static str {
     match value {
         RawBsonRef::Double(_) => "double",
         RawBsonRef::String(_) => "string",

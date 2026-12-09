@@ -26,6 +26,7 @@ mod index;
 mod namespaces;
 mod session;
 mod state;
+mod timeseries;
 mod views;
 
 use std::fmt;
@@ -1082,7 +1083,24 @@ fn insert(
         state.check_writer(writer)?;
         return Err(Failure::Refused(error));
     }
+    if let Some(series) = timeseries::of(state, namespace) {
+        let refusal = if writer == Writer::Direct {
+            timeseries::check_insert(series, document)
+        } else {
+            Some(timeseries::in_transaction(namespace, "insert", version))
+        };
+        if let Some(error) = refusal {
+            state.check_writer(writer)?;
+            return Err(Failure::Refused(error));
+        }
+    }
     state.write(namespace, None, Some(Arc::clone(document)), writer)
+}
+
+/// Whether a write's refusal fails the whole command rather than as a write error: a transaction
+/// that is gone (251), or a write MongoDB takes in no transaction (263).
+fn command_level(error: &Error) -> bool {
+    matches!(error.code, Some(251 | 263))
 }
 
 /// The `_id` of a stored document.
@@ -1112,7 +1130,7 @@ fn refused<T>(failure: Failure, index: Option<usize>) -> Step<T> {
     match failure {
         Failure::Blocked(owner) => Step::Blocked(owner),
         Failure::Conflict => Step::Done(Err(write_conflict())),
-        Failure::Refused(error) if error.code == Some(251) => Step::Done(Err(error)),
+        Failure::Refused(error) if command_level(&error) => Step::Done(Err(error)),
         Failure::Refused(error) => Step::Done(Err(as_write_error(error, index))),
     }
 }
@@ -1297,6 +1315,44 @@ struct Progress {
 /// A new `_id` for an upserted document.
 fn new_id() -> Bson {
     Bson::ObjectId(bson::oid::ObjectId::from_bytes(crate::oid::generate()))
+}
+
+impl MemoryBackend {
+    /// The refusal of an update of the time series collection `namespace` (`update` is `None`
+    /// for a replacement): a write error (72), or in a transaction the command's (263).
+    #[allow(clippy::too_many_arguments)]
+    fn timeseries_update(
+        &self,
+        state: &State,
+        session: Option<&MemorySession>,
+        namespace: &Namespace,
+        filter: &RawDocument,
+        update: Option<&Update>,
+        many: bool,
+        upsert: bool,
+    ) -> Option<Error> {
+        let series = timeseries::of(state, namespace)?;
+        if let Some(error) = timeseries::check_update(series, filter, update, many, upsert) {
+            return Some(as_write_error(error, None));
+        }
+        session
+            .is_some_and(MemorySession::in_transaction_now)
+            .then(|| timeseries::in_transaction(namespace, "update", self.engine().version))
+    }
+
+    /// The refusal of a delete of many documents of the time series collection `namespace` in a
+    /// transaction (263).
+    fn timeseries_delete(
+        &self,
+        state: &State,
+        session: Option<&MemorySession>,
+        namespace: &Namespace,
+        many: bool,
+    ) -> Option<Error> {
+        timeseries::of(state, namespace)?;
+        (many && session.is_some_and(MemorySession::in_transaction_now))
+            .then(|| timeseries::in_transaction(namespace, "delete", self.engine().version))
+    }
 }
 
 impl MemoryBackend {
@@ -1600,7 +1656,7 @@ impl Backend for MemoryBackend {
             };
             match insert(state, namespace, &document, writer, self.engine().version) {
                 Ok(_) => Step::Done(Ok(())),
-                Err(Failure::Refused(error)) if error.code != Some(251) => {
+                Err(Failure::Refused(error)) if !command_level(&error) => {
                     Step::Done(Err(as_write_error(named_only(error), None)))
                 }
                 Err(failure) => refused(failure, None),
@@ -1633,7 +1689,7 @@ impl Backend for MemoryBackend {
             while next < documents.len() {
                 match insert(state, namespace, &documents[next], writer, self.engine().version) {
                     Ok(_) => {}
-                    Err(Failure::Refused(error)) if error.code != Some(251) => {
+                    Err(Failure::Refused(error)) if !command_level(&error) => {
                         write_errors.push(as_write_error(named_only(error), Some(next)));
                         // In a transaction, the first error aborts it.
                         if ordered || writer != Writer::Direct {
@@ -1763,6 +1819,13 @@ impl Backend for MemoryBackend {
                 Ok(parsed) => parsed,
                 Err(error) => return Step::Done(Err(error.clone())),
             };
+            let (filter, many, upsert) = (&request.filter, request.many, request.upsert);
+            let changes = Some(&request.update);
+            if let Some(error) =
+                self.timeseries_update(state, session.as_deref(), namespace, filter, changes, many, upsert)
+            {
+                return Step::Done(Err(error));
+            }
             self.update_documents(
                 state,
                 session,
@@ -1803,6 +1866,12 @@ impl Backend for MemoryBackend {
                 Ok(parsed) => parsed,
                 Err(error) => return Step::Done(Err(error.clone())),
             };
+            let filter = &request.filter;
+            if let Some(error) =
+                self.timeseries_update(state, session.as_deref(), namespace, filter, None, false, request.upsert)
+            {
+                return Step::Done(Err(error));
+            }
             self.update_documents(
                 state,
                 session,
@@ -1837,6 +1906,9 @@ impl Backend for MemoryBackend {
                 Err(error) => return Step::Done(Err(error.clone())),
             };
             let hint = request.options.hint.as_ref();
+            if let Some(error) = self.timeseries_delete(state, session.as_deref(), namespace, request.many) {
+                return Step::Done(Err(error));
+            }
             self.delete_documents(state, session, namespace, find, request.many, hint, &mut deleted)
         })
         .await
@@ -1912,57 +1984,89 @@ impl Backend for MemoryBackend {
                         (Ok(Planned::Insert(document)), _) => match insert(state, namespace, document, writer, version)
                         {
                             Ok(_) => Ok(WriteOutcome::Inserted),
-                            Err(Failure::Refused(error)) if error.code != Some(251) => Err(as_write_error(error, None)),
+                            Err(Failure::Refused(error)) if !command_level(&error) => Err(as_write_error(error, None)),
                             Err(failure) => return refused(failure, Some(next)),
                         },
                         (Ok(Planned::Update { find, update }), WriteModel::Update(request)) => {
                             let hint = request.options.hint.as_ref();
                             let (upsert, many) = (request.upsert, request.many);
-                            match self.update_documents(
+                            let (filter, changes) = (&request.filter, Some(&request.update));
+                            let refused = self.timeseries_update(
                                 state,
-                                session.as_deref_mut(),
+                                session.as_deref(),
                                 namespace,
-                                find,
-                                update,
-                                upsert,
+                                filter,
+                                changes,
                                 many,
-                                hint,
-                                &mut progress,
-                            ) {
-                                Step::Done(done) => {
-                                    done.map(WriteOutcome::Updated).map_err(|error| ran("update", error))
+                                upsert,
+                            );
+                            if let Some(error) = refused {
+                                Err(error)
+                            } else {
+                                match self.update_documents(
+                                    state,
+                                    session.as_deref_mut(),
+                                    namespace,
+                                    find,
+                                    update,
+                                    upsert,
+                                    many,
+                                    hint,
+                                    &mut progress,
+                                ) {
+                                    Step::Done(done) => {
+                                        done.map(WriteOutcome::Updated).map_err(|error| ran("update", error))
+                                    }
+                                    Step::Blocked(owner) => return Step::Blocked(owner),
                                 }
-                                Step::Blocked(owner) => return Step::Blocked(owner),
                             }
                         }
                         (Ok(Planned::Update { find, update }), WriteModel::Replace(request)) => {
                             let hint = request.options.hint.as_ref();
-                            match self.update_documents(
+                            let filter = &request.filter;
+                            let refused = self.timeseries_update(
                                 state,
-                                session.as_deref_mut(),
+                                session.as_deref(),
                                 namespace,
-                                find,
-                                update,
-                                request.upsert,
+                                filter,
+                                None,
                                 false,
-                                hint,
-                                &mut progress,
-                            ) {
-                                Step::Done(done) => {
-                                    done.map(WriteOutcome::Updated).map_err(|error| ran("update", error))
+                                request.upsert,
+                            );
+                            if let Some(error) = refused {
+                                Err(error)
+                            } else {
+                                match self.update_documents(
+                                    state,
+                                    session.as_deref_mut(),
+                                    namespace,
+                                    find,
+                                    update,
+                                    request.upsert,
+                                    false,
+                                    hint,
+                                    &mut progress,
+                                ) {
+                                    Step::Done(done) => {
+                                        done.map(WriteOutcome::Updated).map_err(|error| ran("update", error))
+                                    }
+                                    Step::Blocked(owner) => return Step::Blocked(owner),
                                 }
-                                Step::Blocked(owner) => return Step::Blocked(owner),
                             }
                         }
                         (Ok(Planned::Delete(find)), WriteModel::Delete(request)) => {
                             let hint = request.options.hint.as_ref();
                             let many = request.many;
-                            let session = session.as_deref_mut();
-                            match self.delete_documents(state, session, namespace, find, many, hint, &mut deleted) {
-                                Step::Done(done) => {
-                                    done.map(WriteOutcome::Deleted).map_err(|error| ran("delete", error))
+                            if let Some(error) = self.timeseries_delete(state, session.as_deref(), namespace, many) {
+                                Err(error)
+                            } else {
+                                let session = session.as_deref_mut();
+                                match self.delete_documents(state, session, namespace, find, many, hint, &mut deleted) {
+                                    Step::Done(done) => {
+                                        done.map(WriteOutcome::Deleted).map_err(|error| ran("delete", error))
+                                    }
+                                    Step::Blocked(owner) => return Step::Blocked(owner),
                                 }
-                                Step::Blocked(owner) => return Step::Blocked(owner),
                             }
                         }
                         (Ok(_), _) => unreachable!("a write is planned as what it is"),
@@ -2066,6 +2170,16 @@ impl Backend for MemoryBackend {
                     Ok(writer) => writer,
                     Err(error) => return Step::Done(Err(error)),
                 };
+                if timeseries::of(state, namespace).is_some() {
+                    let retryable = writer == Writer::Direct
+                        && self.retry_writes
+                        && self.store.options.topology != Topology::Standalone;
+                    let delete = update.is_none();
+                    let version = self.engine().version;
+                    if let Some(error) = timeseries::check_find_and_modify(namespace, delete, retryable, version) {
+                        return Step::Done(Err(error));
+                    }
+                }
                 let hint = request.options.hint.as_ref();
                 let found = match self.select(state, namespace, find, hint, writer.reader(), Query::FindAndModify) {
                     Ok(found) => found,
@@ -2307,6 +2421,11 @@ impl Backend for MemoryBackend {
             };
             if state.collection(namespace).is_none()
                 && let Err(error) = namespaces::creates_buckets(namespace, self.engine().version)
+            {
+                return Step::Done(Err(error));
+            }
+            if let Some(series) = timeseries::of(state, namespace)
+                && let Some(error) = indexes.iter().find_map(|spec| timeseries::check_index(series, spec))
             {
                 return Step::Done(Err(error));
             }

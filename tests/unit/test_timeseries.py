@@ -1,0 +1,339 @@
+"""Time series collections declared on models (``timeseries=``): declarations and writes refused before any request."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
+
+import pytest
+
+import bsonic
+import bsonic.testing
+from bsonic import Attr, field
+
+URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
+
+
+START = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class Sensor(bsonic.Document):
+    name: Attr[str]
+    site: Attr[str] = field(default="lab")
+
+
+class Station(bsonic.Model, collection="stations"):
+    name: Attr[str]
+
+
+class Reading(
+    bsonic.Model,
+    collection="readings",
+    timeseries=bsonic.TimeSeries("taken_at", meta_field="sensor", granularity="minutes", expire_after=86_400),
+):
+    taken_at: Attr[datetime]
+    sensor: Attr[Sensor]
+    celsius: Attr[float] = field(default=0.0)
+
+
+@pytest.fixture
+def client() -> bsonic.Client:
+    return bsonic.Client(URI)
+
+
+def declare(timeseries: Any, body: dict[str, Any] | None = None, **keywords: Any) -> type[bsonic.Model]:
+    """A model class with a time field and a meta field, declared with ``timeseries`` and ``keywords``."""
+    annotations: dict[str, Any] = {"taken_at": Attr[datetime], "sensor": Attr[str], "value": Attr[float]}
+    namespace: dict[str, Any] = {"__annotations__": annotations, "__module__": __name__, **(body or {})}
+    keywords.setdefault("collection", "declared")
+    return cast(
+        "type[bsonic.Model]",
+        type(bsonic.Model)("Declared", (bsonic.Model,), namespace, timeseries=timeseries, **keywords),
+    )
+
+
+# ---- TimeSeries ----------------------------------------------------------------------------------
+
+
+def test_time_series_options_are_kept_in_whole_seconds() -> None:
+    series = bsonic.TimeSeries("taken_at", meta_field="sensor", expire_after=timedelta(days=1))
+    assert (series.time_field, series.meta_field, series.granularity) == ("taken_at", "sensor", None)
+    assert (series.bucket_max_span, series.expire_after, series.span) == (None, 86_400, 3_600)
+    custom = bsonic.TimeSeries("taken_at", bucket_max_span=timedelta(hours=6))
+    assert (custom.bucket_max_span, custom.span) == (21_600, 21_600)
+    assert bsonic.TimeSeries("t", granularity="hours").span == 2_592_000
+    assert bsonic.TimeSeries("t", expire_after=0).expire_after == 0
+
+
+@pytest.mark.parametrize(
+    ("keywords", "error", "message"),
+    [
+        ({"time_field": ""}, TypeError, "time_field must be a field name"),
+        ({"time_field": "a.b"}, ValueError, "is a path"),
+        ({"meta_field": "m.x"}, ValueError, "meta_field 'm.x' is a path"),
+        ({"meta_field": "t"}, ValueError, "meta_field and time_field are both 't'"),
+        ({"granularity": "days"}, ValueError, 'granularity must be "seconds", "minutes" or "hours"'),
+        ({"bucket_max_span": 0}, ValueError, "bucket_max_span must be a positive number of seconds"),
+        ({"bucket_max_span": 1.5}, ValueError, "bucket_max_span must be whole seconds"),
+        ({"bucket_max_span": 31_536_001}, ValueError, "at most 31536000 seconds"),
+        ({"bucket_max_span": 3600, "granularity": "seconds"}, ValueError, "not both"),
+        ({"expire_after": -1}, ValueError, "expire_after must be a non-negative number"),
+        ({"expire_after": "1d"}, TypeError, "expire_after must be a number of seconds or a timedelta"),
+        ({"expire_after": 2**31}, ValueError, "expire_after is at most 2147483647 seconds"),
+    ],
+)
+def test_time_series_options_that_mongodb_refuses_are_refused(
+    keywords: dict[str, Any], error: type[Exception], message: str
+) -> None:
+    given: dict[str, Any] = {"time_field": "t", **keywords}
+    with pytest.raises(error, match=message):
+        bsonic.TimeSeries(**given)
+
+
+# ---- declarations --------------------------------------------------------------------------------
+
+
+def test_a_time_series_model_keeps_its_options_and_subclasses_inherit_them() -> None:
+    options = type.__getattribute__(Reading, "__bsonic_options__")
+    assert options.timeseries == bsonic.TimeSeries(
+        "taken_at", meta_field="sensor", granularity="minutes", expire_after=86_400
+    )
+
+    class Outdoor(Reading, entity="outdoor"):
+        wind: Attr[float] = field(default=0.0)
+
+    assert type.__getattribute__(Outdoor, "__bsonic_options__").timeseries is options.timeseries
+    schema = bsonic.schema_of(Reading)
+    assert schema.timeseries is options.timeseries
+    assert "time series of 'taken_at' by 'sensor'" in str(schema)
+    assert bsonic.schema_of(Station).timeseries is None
+
+
+@pytest.mark.parametrize(
+    ("timeseries", "body", "keywords", "message"),
+    [
+        ("taken_at", {}, {}, "timeseries takes a bsonic.TimeSeries"),
+        (bsonic.TimeSeries("taken"), {}, {}, r"time_field 'taken' names no field of Declared \(did you mean 'taken_at"),
+        (bsonic.TimeSeries("taken_at", meta_field="id"), {}, {}, "meta_field 'id' is the id"),
+        (bsonic.TimeSeries("value"), {}, {}, r"Declared\.value: the time field .* value is float"),
+        (
+            bsonic.TimeSeries("taken_at"),
+            {"value": field(unique=True)},
+            {},
+            r"Declared\.value: .* time series collection, and MongoDB refuses unique indexes on one",
+        ),
+        (
+            bsonic.TimeSeries("taken_at"),
+            {"by_value": bsonic.Index(bsonic.text("sensor"))},
+            {},
+            "refuses text indexes on one",
+        ),
+        (
+            bsonic.TimeSeries("taken_at", meta_field="sensor"),
+            {"expiry": bsonic.Index("taken_at", expire_after=60)},
+            {},
+            r"TTL indexes that are not filtered on the meta field on one \(72\): expire documents with TimeSeries\(",
+        ),
+        (
+            bsonic.TimeSeries("taken_at"),
+            {"shard_key": bsonic.ShardKey("sensor")},
+            {},
+            "bsonic leaves sharded time series collections out",
+        ),
+        (
+            bsonic.TimeSeries("taken_at"),
+            {"version": bsonic.version()},
+            {},
+            r"bsonic\.version\(\) changes on each update",
+        ),
+        (
+            bsonic.TimeSeries("taken_at"),
+            {"changed": bsonic.updated_at()},
+            {},
+            r"bsonic\.updated_at\(\) changes on each update",
+        ),
+        (
+            bsonic.TimeSeries("taken_at"),
+            {},
+            {"change_stream_images": True},
+            "no change streams of time series collections",
+        ),
+    ],
+)
+def test_time_series_declarations_that_mongodb_refuses_are_refused(
+    timeseries: Any, body: dict[str, Any], keywords: dict[str, Any], message: str
+) -> None:
+    annotations: dict[str, Any] = {}
+    if "version" in body:
+        annotations["version"] = Attr[str]
+    if "changed" in body:
+        annotations["changed"] = Attr[datetime]
+    namespace = dict(body)
+    if annotations:
+        namespace["__annotations__"] = {
+            "taken_at": Attr[datetime],
+            "sensor": Attr[str],
+            "value": Attr[float],
+            **annotations,
+        }
+    with pytest.raises(TypeError, match=message):
+        declare(timeseries, namespace, **keywords)
+
+
+def test_a_ttl_index_filtered_on_the_meta_field_is_taken() -> None:
+    model = declare(
+        bsonic.TimeSeries("taken_at", meta_field="sensor"),
+        {"expiry": bsonic.Index("taken_at", expire_after=60, partial_filter={"sensor": {"$exists": True}})},
+    )
+    assert [index.expire_after for index in bsonic.schema_of(model).indexes] == [60]
+
+
+def test_timeseries_is_declared_where_the_collection_is_and_on_models_only() -> None:
+    with pytest.raises(TypeError, match=r"timeseries= is declared where the collection is"):
+
+        class Sub(Station, timeseries=bsonic.TimeSeries("taken_at")):  # type: ignore[call-arg]
+            taken_at: Attr[datetime]
+
+    with pytest.raises(TypeError, match="timeseries= is for models"):
+
+        class Embedded(bsonic.Document, timeseries=bsonic.TimeSeries("taken_at")):  # type: ignore[call-arg]
+            taken_at: Attr[datetime]
+
+    with pytest.raises(TypeError, match=r"a view \(view_on=\) or a time series collection \(timeseries=\), not both"):
+        declare(bsonic.TimeSeries("taken_at"), view_on=Station)
+
+
+def test_delete_rules_other_than_deny_are_refused_on_a_time_series_model() -> None:
+    for rule in ("cascade", "nullify"):
+        with pytest.raises(TypeError, match=rf"on_delete='{rule}' writes Logged's documents .* \(263\)"):
+
+            class Logged(  # type: ignore[call-arg]
+                bsonic.Model, collection="logged", timeseries=bsonic.TimeSeries("taken_at")
+            ):
+                taken_at: Attr[datetime]
+                station: Attr[bsonic.Ref[Station] | None] = field(default=None, on_delete=rule)
+
+    class Denied(bsonic.Model, collection="denied", timeseries=bsonic.TimeSeries("taken_at")):
+        taken_at: Attr[datetime]
+        station: Attr[bsonic.Ref[Station]] = field(on_delete="deny")
+
+    assert bsonic.schema_of(Denied).fields["station"].on_delete == "deny"
+
+
+def test_pydantic_models_declare_time_series_collections_too() -> None:
+    pydantic = pytest.importorskip("pydantic")
+    assert pydantic
+
+    class Sample(bsonic.PydanticModel, collection="samples", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+        at: datetime
+        source: str
+        value: float
+
+    assert bsonic.schema_of(Sample).timeseries == bsonic.TimeSeries("at", meta_field="source")
+    with pytest.raises(TypeError, match=r"Sample\.put\(\): Sample's collection is a time series collection"):
+        bsonic.Client(URI).model(Sample)._refuse_timeseries("put", "and so on")
+
+
+# ---- writes --------------------------------------------------------------------------------------
+
+
+def reading() -> Reading:
+    return Reading.from_document({"_id": bsonic.ObjectId(), "taken_at": START, "sensor": {"name": "a"}})
+
+
+async def test_writes_that_mongodb_refuses_on_a_time_series_collection_are_refused_before_any_request(
+    client: bsonic.Client,
+) -> None:
+    readings = client.model(Reading)
+    stored = reading()
+    calls = [
+        ("put", "replaces no document", lambda: readings.put(stored)),
+        ("save", "updates no single document", lambda: readings.save(stored)),
+        ("update", "updates no single document", lambda: readings.update(stored.id, Reading.celsius.set(2.0))),
+        ("update", "updates no single document", lambda: readings.update(stored, Reading.celsius.set(2.0))),
+        (
+            "find_one_and_update",
+            "updates no single document",
+            lambda: readings.find_one_and_update(Reading.celsius > 0, Reading.sensor.name.set("b")),
+        ),
+        ("find_one_and_delete", "refuses findAndModify", lambda: readings.find_one_and_delete(Reading.celsius > 0)),
+        (
+            "get_or_create",
+            "refuses findAndModify",
+            lambda: readings.get_or_create(Reading.sensor.name == "a", taken_at=START, sensor=Sensor(name="a")),
+        ),
+        ("delete", r"delete\(returning=False\) sends deleteOne", lambda: readings.delete(stored)),
+        (
+            "update_many",
+            "upserts no document",
+            lambda: readings.update_many(Reading.sensor.name == "a", Reading.sensor.name.set("b"), upsert=True),
+        ),
+        (
+            "update_many",
+            "by a filter on its meta field 'sensor' alone, and this one reads 'celsius'",
+            lambda: readings.update_many(Reading.celsius > 0, Reading.sensor.name.set("b")),
+        ),
+        (
+            "update_many",
+            r"reads \$expr",
+            lambda: readings.update_many(
+                bsonic.raw_filter({"$expr": {"$eq": ["$sensor.name", "a"]}}), Reading.sensor.name.set("b")
+            ),
+        ),
+        (
+            "update_many",
+            "updates its meta field 'sensor' alone of its documents, and this update changes 'celsius'",
+            lambda: readings.update_many(Reading.sensor.name == "a", Reading.celsius.set(1.0)),
+        ),
+        (
+            "update_many",
+            "no pipeline update",
+            lambda: readings.update_many(
+                Reading.sensor.name == "a", cast("Any", bsonic.raw_pipeline([{"$set": {"sensor.name": "b"}}]))
+            ),
+        ),
+    ]
+    for method, why, call in calls:
+        with pytest.raises(TypeError, match=rf"Reading\.{method}\(\): Reading's collection is a time series .*{why}"):
+            await call()
+    with bsonic.use(client), pytest.raises(TypeError, match=r"Reading\.delete\(\): .* sends deleteOne"):
+        await stored.delete()
+    with pytest.raises(TypeError, match=r"watch\(\) of Reading: .* no change streams"):
+        readings.watch()
+
+
+async def test_a_transaction_takes_only_deletes_of_one_document_of_a_time_series_collection() -> None:
+    async with bsonic.testing.memory_client() as client:
+        stored = reading()
+        steps = [
+            ("create", lambda tx: tx.create(reading())),
+            ("put", lambda tx: tx.put(stored)),
+            ("update_many", lambda tx: tx.update_many(Reading.sensor.name == "a", Reading.sensor.name.set("b"))),
+            ("delete_many", lambda tx: tx.delete_many(Reading.sensor.name == "a")),
+        ]
+        for method, step in steps:
+            with pytest.raises(TypeError, match=rf"tx\.{method}\(\) of Reading: .* but the delete of one document"):
+                async with client.transaction() as tx:
+                    step(tx)
+        async with client.transaction() as tx:
+            tx.delete(stored)  # registered: MongoDB takes the delete of one document in a transaction
+        async with client.start_session() as session:
+            await session.start_transaction()
+            with pytest.raises(TypeError, match=r"Reading\.create\(\): .* in a transaction"):
+                await session.model(Reading).create(reading())
+            with pytest.raises(TypeError, match=r"Reading\.delete_many\(\): .* in a transaction"):
+                await session.model(Reading).delete_many(Reading.sensor.name == "a")
+            await session.abort_transaction()
+
+
+async def test_a_batch_writer_refuses_a_replacement_of_a_time_series_document() -> None:
+    async with bsonic.testing.memory_client() as client:
+        with pytest.raises(TypeError, match=r"Reading\.put\(\): .* replaces no document"):
+            async with client.batch_writer() as batch:
+                batch.put(reading())
+
+
+async def test_plan_indexes_reports_the_time_series_collection_to_create() -> None:
+    async with bsonic.testing.memory_client(default_database="lab") as client:
+        report = await client.plan_indexes(Reading)
+        assert report.created_collections == (bsonic.CollectionEntry("lab.readings", "timeseries"),)

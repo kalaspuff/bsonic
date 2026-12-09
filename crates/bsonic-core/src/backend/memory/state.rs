@@ -208,6 +208,9 @@ pub(super) struct Collection {
     /// What it is a view of, when it is a view (`create` with `viewOn`): a view has no records
     /// and no indexes, and reads run its pipeline over its source ([`super::views`]).
     pub view: Option<View>,
+    /// Its options, when it is a time series collection (`create` with `timeseries`): stored as
+    /// a plain collection ([`super::timeseries`]).
+    pub timeseries: Option<super::timeseries::TimeSeries>,
 }
 
 /// A view: the collection (or view) of the same database that it reads, and the pipeline it
@@ -229,12 +232,18 @@ impl Collection {
             indexes: vec![Index::id()],
             images: false,
             view: None,
+            timeseries: None,
         }
     }
 
     /// A view, which holds no documents.
     pub(super) fn of_view(view: View) -> Self {
         Collection { indexes: Vec::new(), view: Some(view), ..Collection::new() }
+    }
+
+    /// A time series collection: no index of `_id` (MongoDB keeps none on one).
+    pub(super) fn of_timeseries(series: super::timeseries::TimeSeries) -> Self {
+        Collection { indexes: Vec::new(), timeseries: Some(series), ..Collection::new() }
     }
 
     /// The documents `reader` sees, in the collection's order, with their records.
@@ -433,6 +442,20 @@ impl State {
     /// The view of the namespace, if it is one.
     pub(super) fn view(&self, namespace: &Namespace) -> Option<&View> {
         self.collection(namespace)?.view.as_ref()
+    }
+
+    /// The collection, if it exists.
+    pub(super) fn collection_mut_existing(&mut self, namespace: &Namespace) -> Option<&mut Collection> {
+        self.databases.get_mut(&namespace.database)?.collections.get_mut(&namespace.collection)
+    }
+
+    /// Adds `collection` as `namespace` (which does not exist).
+    pub(super) fn insert_collection(&mut self, namespace: &Namespace, collection: Collection) {
+        self.databases
+            .entry(namespace.database.clone())
+            .or_default()
+            .collections
+            .insert(namespace.collection.clone(), collection);
     }
 
     /// The collection, created (with the index of `_id`) when it does not exist.

@@ -44,8 +44,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
 
 * **Class keywords where the collection is declared**, as `collection=` and
   `change_stream_images=` are: `view_on=Source` and `pipeline=` for a view, and
-  `timeseries=bsonic.TimeSeries(time_field=..., meta_field=..., granularity=..., bucket_max_span=...,
-  expire_after=...)` for a time series collection. Indexes and shard keys are class attributes
+  `timeseries=bsonic.TimeSeries("taken_at", meta_field=..., granularity=..., bucket_max_span=...,
+  expire_after=...)` for a time series collection, whose fields are named by their Python names
+  (bsonic sends the stored ones). Indexes and shard keys are class attributes
   because they name fields and there can be several; a collection has one kind, which the class
   statement says next to its name. Subclasses inherit them, and declaring them anywhere but on the
   class of the collection is refused.
@@ -71,7 +72,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   `expire_after`, a coarser granularity or a longer bucket span. What MongoDB cannot change raises
   `bsonic.CollectionMismatchError` (a `ConfigurationError`, naming the collection and the options)
   before anything changes: a collection of another kind under the name, other time or meta fields,
-  a finer granularity or a shorter span. `verify_indexes()` raises it at start-up for a declared
+  a finer granularity or a shorter span. A `collMod` of the time series options and one of the
+  expiry are sent apart, since 8.0 refuses them together (72). `verify_indexes()` raises it at
+  start-up for a declared
   view or time series collection that is missing or differs, whatever `strict=` says: writes to a
   missing time series collection would create a plain one.
 * **What MongoDB refuses, refused before any I/O.** When the class is created: indexes, a shard
@@ -79,13 +82,16 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   `change_stream_images=` on either; on a time series model, unique, text and TTL indexes
   (`expire_after=` of the collection expires documents), `version()` and `updated_at()` (they need
   updates of one document), a time field that is not a required `datetime` field, a meta field
-  that is the id or the time field, and a shard key (sharding time series collections is left out
-  for now). When a write is made: every write through a view's model (`TypeError`, naming the
-  source to write through), and change streams of both. On a time series model: `put()`, a
-  `save()` or `update()` of a stored document, `find_one_and_update()`, `find_one_and_delete()`,
-  `get_or_create()`, upserts and pipeline updates, an `update_many()` whose filter or actions
-  touch other fields than the meta field, and in a transaction every write but a delete of one
-  document. The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
+  that is the id or the time field, a shard key (sharding time series collections is left out
+  for now), and delete rules other than `"deny"` on a time series model's fields: a cascade or a
+  nullify writes many of its documents in the delete's transaction, which MongoDB refuses (263).
+  When a write is made: every write through a view's model (`TypeError`, naming the source to
+  write through), and change streams of both. On a time series model: `put()`, a `save()` or
+  `update()` of a stored document, `find_one_and_update()`, `find_one_and_delete()`,
+  `get_or_create()`, a `delete()` that returns the document (a `findAndModify`:
+  `delete(returning=False)` sends `deleteOne`), upserts and pipeline updates, an `update_many()`
+  whose filter or actions touch other fields than the meta field, and in a transaction every write
+  but a delete of one document. The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
   is refused everywhere rather than taken only on 8.0 and later without retryable writes.
 * **The in-memory MongoDB answers views**: a view is its pipeline over its source's documents (a
   view of a view too), for finds, counts, distincts, aggregations and `$lookup`, with the server's
@@ -93,8 +99,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   and 8.0). A time series collection is stored as a plain collection that keeps its options, lists
   them as a server does, and checks `create` and `collMod` as a server checks them; it refuses the
   writes a server refuses on one (with the server's codes), so that a test on the in-memory MongoDB
-  fails where the server would. It does not bucket documents: field order and the absence of a
-  unique `_id` are not modelled.
+  fails where the server would; it creates the index of the meta and time fields that MongoDB
+  creates. It does not bucket documents (field order and the absence of a unique `_id` are not
+  modelled), nor expire them.
 
 ## Consequences
 
