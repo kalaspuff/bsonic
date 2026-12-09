@@ -28,6 +28,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   override and `await order.save(session)` raises `TypeError` from it; and `put` is a name of the
   model API, which a field cannot take (keep its stored name with `bsonic.StoredName("put")` on a
   field of another name).
+- **`find_one` is a name of the model API** ([#323](https://github.com/kalaspuff/bsonic/issues/323)):
+  a field named `find_one` is refused when the class is created; keep its stored name with
+  `bsonic.StoredName("find_one")` on a field of another name.
 
 ### Features
 
@@ -106,6 +109,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   keeps in the request's context: one query per model for every reference a request asks for, and
   none for references `fetch()` loaded. Without `refs=`, a reference stays its `ID`. See [With
   references](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
+- **`Model.find_one(client, *conditions)`** and `client.model(Model).find_one(*conditions)`: the
+  first document that meets the conditions, or `None`, in one call, as `find(...).first()` (and on
+  `PydanticModel`), through the repository's `find()`
+  ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
 
 ### Changes in behaviour
 
@@ -130,6 +137,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   call with a session raises `TypeError` from it), and a field named `put` is refused when the class
   is created, as other names of the model API are
   ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
+- **`find_one` is reserved**: a field named `find_one` is refused when the class is created, as
+  other names of the model API are ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
 
 ### Bug fixes
 

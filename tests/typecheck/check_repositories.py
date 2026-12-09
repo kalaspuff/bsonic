@@ -215,6 +215,10 @@ async def models(client: bsonic.Client, user_id: Any) -> None:
     assert_type(await User.get_or_raise(client, user_id), User)
     await User.delete(client, user_id)  # type: ignore[call-overload]
     assert_type(User.find(client, User.age >= 18), Query[User])
+    assert_type(await User.find_one(client, User.age >= 18), User | None)
+    assert_type(await User.find_one(client), User | None)
+    assert_type(await User.find_one(User.age >= 18, User.name == "a"), User | None)
+    assert_type(await client.model(User).find_one(User.age >= 18), User | None)
     await client.model(User).create(email="a@example.com")  # type: ignore[call-arg]
     assert_type(await User.create(client, email="a@example.com", age=3), User)
     assert_type(await User(email="a@example.com").create(client), User)
@@ -285,6 +289,8 @@ async def models_without_client(client: bsonic.Client, session: bsonic.Session, 
     User.find(None)  # type: ignore[call-overload]
     User.find("age > 3")  # type: ignore[call-overload]
     User.find(client, client)  # type: ignore[call-overload]
+    await User.find_one("age > 3")  # type: ignore[call-overload]
+    await User.find_one(client, client)  # type: ignore[call-overload]
 
 
 # A model's own delete() (a soft delete) overrides the instance method as any method does: with its
