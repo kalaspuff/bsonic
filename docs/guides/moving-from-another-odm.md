@@ -926,10 +926,12 @@ assert (await client.model(Customer).get_or_raise(ada.id)).name == "Ada Lovelace
 ```
 
 To find the places where the old ODM's cascade did that save, make the client check it:
-`bsonic.Client(..., unsaved_refs="raise")` refuses a write of an instance that holds a fetched
-reference whose instance has unsaved changes, naming the field (`"warn"` gives a
-`bsonic.UnsavedRefWarning` and writes). An instance saved in the same `client.transaction()` or
-batch counts as saved, in any order, and so does the instance being written, for references to
+`bsonic.Client(..., unsaved_refs="raise")` refuses a `create()`, `put()` or `save()` of an instance
+that holds a fetched reference whose instance has unsaved changes, naming the field (`"warn"` gives
+a `bsonic.UnsavedRefWarning` and writes). `update()` is not checked: it writes its actions' values,
+not the instance. An instance that the same
+`client.transaction()` or batch creates, puts or saves counts as saved, in any order (a delete or an
+update of it does not store its changes), and so does the instance being written, for references to
 itself. A session's transaction (`client.start_session()`, `run_transaction()`) sends each write as
 it is made, and cannot know that a later one will save the referenced instance: save it first there.
 Turn it on in the test suite (and in staging, with `"warn"`) while the port goes on; off, the

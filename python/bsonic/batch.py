@@ -36,7 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Final, Literal, Self
 
 from bsonic._delete_rules import refuse_batch
 from bsonic.concerns import NONE, Concerns
@@ -82,6 +82,9 @@ if TYPE_CHECKING:
 __all__ = ["BatchWriter"]
 
 type WriteKind = Literal["create", "put", "save", "update", "delete"]
+
+#: The writes that store an instance as it is: a reference to it counts as written (:func:`prepare`).
+_STORES: Final = frozenset({"create", "put", "save"})
 
 #: The hook that runs after each kind of write.
 _AFTER: dict[str, str] = {
@@ -276,7 +279,8 @@ async def prepare(queued: Sequence[Queued], positions: Sequence[int] | None = No
             in the batch (nothing is sent).
     """
     prepared: list[tuple[Queued, _Prepared]] = []
-    written = _WrittenIds(lambda: (entry.target for entry in queued))
+    # Only a write that stores the instance writes its changes: a delete or an update (its actions) does not.
+    written = _WrittenIds(lambda: (entry.target for entry in queued if entry.kind in _STORES))
     for position, entry in zip(positions if positions is not None else range(len(queued)), queued, strict=True):
         try:
             write = await entry.prepared(written)
@@ -939,7 +943,7 @@ class BatchWriter:
             self._unsent(pending, found, but=position)
             raise error
         prepared: list[tuple[Queued, _Prepared]] = []
-        written = _WrittenIds(lambda: (entry.target for entry in pending))
+        written = _WrittenIds(lambda: (entry.target for entry in pending if entry.kind in _STORES))
         for position, entry in enumerate(pending) if found is None else found.sending:
             try:
                 write = await entry.prepared(written)

@@ -8,7 +8,7 @@ import json
 import pickle
 import re
 import warnings
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any
 
 import pytest
@@ -44,6 +44,16 @@ class Order(bsonic.Model, collection="orders"):
     tags: Attr[list[Ref[Tag]]] = field(default_factory=list)
     lines: Attr[list[Line]] = field(default_factory=list)
     labels: Attr[dict[str, Ref[Customer]]] = field(default_factory=dict)
+
+
+class Member(bsonic.Model, collection="members"):
+    name: Attr[str] = field(default="")
+    visits: Attr[int] = field(default=0)
+
+
+class Ticket(bsonic.Model, collection="tickets"):
+    member: Attr[Ref[Member]]
+    note: Attr[str] = field(default="")
 
 
 class Category(bsonic.Model, collection="categories"):
@@ -959,6 +969,73 @@ async def test_unsaved_refs_in_a_session_transaction_counts_what_was_saved_befor
             tx.save(order)
             tx.save(customer)
         assert (await strict.model(Customer).get_or_raise(ada.id)).name == "Ada N."
+
+
+async def _changed_member(client: bsonic.Client) -> tuple[Ticket, Member]:
+    """A ticket whose fetched member has an unsaved change of its name."""
+    member = await Member.create(client, name="Ada")
+    ticket = await Ticket.create(client, member=Ref(member))
+    await ticket.member.fetch()
+    held = ticket.member.value
+    assert held is not None
+    held.name = "Ada L."
+    return ticket, held
+
+
+async def test_unsaved_refs_counts_only_a_write_that_stores_the_referenced_instance() -> None:
+    # A transaction or a batch counted any write of the referenced instance as saving it: a delete did
+    # not store the changes, and let the holder's write through. (An update of an instance with unsaved
+    # changes is refused on its own; now the holder's write ahead of it is refused first.)
+    unsaved = r"member: refers to an instance of Member with unsaved changes \(name\)"
+    async with memory_client(unsaved_refs="raise") as strict:
+        ticket, member = await _changed_member(strict)
+        ticket.note = "changed"
+
+        async def in_transaction(also: Callable[[bsonic.Transaction], object]) -> None:
+            async with strict.transaction() as tx:
+                tx.save(ticket)
+                also(tx)
+
+        with pytest.raises(ValidationError, match=unsaved):
+            await in_transaction(lambda tx: tx.update(member, Member.visits.increment()))
+        with pytest.raises(ValidationError, match=unsaved):
+            await in_transaction(lambda tx: tx.delete(member))
+        batch = strict.batch_writer()
+        batch.put(ticket)
+        batch.update(member, Member.visits.increment())
+        with pytest.raises(ValidationError, match=unsaved):
+            await batch.flush()
+        batch = strict.batch_writer()
+        batch.save(ticket)
+        batch.delete(member)
+        with pytest.raises(ValidationError, match=unsaved):
+            await batch.flush()
+        assert (await strict.model(Member).get_or_raise(member.id)).visits == 0  # nothing was sent
+        # A write that stores the instance counts, in either order.
+        batch = strict.batch_writer()
+        batch.save(ticket)
+        batch.save(member)
+        await batch.flush()
+        assert (await strict.model(Member).get_or_raise(member.id)).name == "Ada L."
+
+
+async def test_unsaved_refs_checks_the_writes_that_store_an_instance_not_updates() -> None:
+    # update() writes its actions' values, not the instance: as a cascading ODM's update never saved
+    # what the document refers to, it is not checked (create(), put() and save() are).
+    async with memory_client(unsaved_refs="raise") as strict:
+        ticket, member = await _changed_member(strict)
+        await ticket.update(Ticket.note.set("updated"))
+        await strict.model(Ticket).update(ticket.id, Ticket.member.set(Ref(member)))
+        async with strict.transaction() as tx:
+            tx.update(ticket, Ticket.note.set("in a transaction"))
+        assert (await strict.model(Member).get_or_raise(member.id)).name == "Ada"
+        await ticket.refresh()  # read again after the update by id: its reference is not fetched
+        await ticket.member.fetch()
+        assert ticket.member.value is not None
+        ticket.member.value.name = "Ada M."
+        ticket.note = "saved"
+        with pytest.raises(ValidationError, match=r"member: .*unsaved changes \(name\)"):
+            await ticket.save()
 
 
 @pytest.mark.parametrize("how", ["raise", "warn"])
