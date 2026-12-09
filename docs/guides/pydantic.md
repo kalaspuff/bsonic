@@ -147,7 +147,9 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   stored; a document the function gives no member's tag of fails the read, naming the field. The
   function sees the embedded document alone: a member that another field of the holder chooses
   (`layout`) needs a tag field in the members, or a function that tells them apart by their own
-  keys:
+  keys. In a list, a dict or a tuple, the function goes in an inner `Annotated`, as a bare
+  `Discriminator(shape)` or as `Field(discriminator=Discriminator(shape))`
+  (`blocks: list[Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")], Discriminator(shape)]]`):
 
 <!-- check: script -->
 ```python

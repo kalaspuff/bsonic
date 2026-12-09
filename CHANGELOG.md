@@ -216,6 +216,15 @@ are listed first.
   warned of), though that write is the one that stores them; and whatever the option, a `create()`
   or `put()` of a new instance that referred to itself was refused as referring to an instance never
   written. The instance being written now counts as written and saved for its own references.
+- **A union's discriminator given as `Field(discriminator=Discriminator(...))` inside a list, a dict, a
+  tuple or `| None` picks the member, as at the top level of a field**: in an inner `Annotated`
+  (`list[Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")],
+  Field(discriminator=Discriminator(shape))]]`), the `Discriminator` that pydantic's `Field` holds was
+  not unwrapped, so the class was refused with an error that asked for the discriminator it had been
+  given; `Field(discriminator=Discriminator("kind"))` there was skipped alike. The function or the
+  field it names is now used, as for a bare `Discriminator(...)`, and documents round-trip through a
+  write and a read
+  ([#355](https://github.com/kalaspuff/bsonic/pull/355)).
 
 ## [0.4.0] - 2026-12-08
 

@@ -42,3 +42,26 @@ async def test_a_union_told_apart_by_a_function_is_written_and_read_back(models:
     await found[0].save()
     again = await models.model(Screen).get_or_raise(screen.id)
     assert again.content == Rows(rows=9)
+
+
+type Tagged = Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")]
+
+
+class Layout(bsonic.PydanticModel, collection="fn_layouts"):
+    # The function given as Field(discriminator=Discriminator(...)) inside a list and a dict.
+    blocks: list[Annotated[Tagged, pydantic.Field(discriminator=Discriminator(shape))]] = pydantic.Field(
+        default_factory=list
+    )
+    named: dict[str, Annotated[Tagged, pydantic.Field(discriminator=Discriminator(shape))]] = pydantic.Field(
+        default_factory=dict
+    )
+
+
+async def test_a_function_given_as_field_discriminator_in_a_container_is_written_and_read_back(
+    models: bsonic.Client,
+) -> None:
+    layout = await Layout.create(models, blocks=[Rows(rows=2), Grid()], named={"side": Grid(columns=5)})
+    found = await Layout.find(models).all()
+    assert found == [layout]
+    assert [type(block) for block in found[0].blocks] == [Rows, Grid]
+    assert found[0].named == {"side": Grid(columns=5)}
