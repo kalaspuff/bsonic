@@ -186,7 +186,7 @@ are listed first.
   saying that the client or session goes first. Called on the class (`Order.update(client, ...)`,
   `Order.save(client)`), the instance writes raise `TypeError` naming the instance call, not a
   `RuntimeError` about an unbound `Client` instance
-  ([#329](https://github.com/kalaspuff/bsonic/pull/329)).
+  ([#346](https://github.com/kalaspuff/bsonic/pull/346)).
 
 ### Documentation
 
