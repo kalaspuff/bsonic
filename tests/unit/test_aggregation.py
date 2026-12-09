@@ -888,3 +888,28 @@ def test_str_len_and_size_are_refused_in_every_part_of_a_condition(client: bsoni
     with pytest.raises(TypeError, match=r"User\.name is missing where .*\$strLenCP fails"):
         joined.project(Kept, qty=bsonic.expr.cond(bsonic.expr.str_len(User.name) > 3, then=1, otherwise=0))
     joined.project(Kept, qty=bsonic.expr.cond(bsonic.expr.str_len(User.name.if_null("")) > 3, then=1, otherwise=0))
+
+
+class Totals(bsonic.Document):
+    items: Attr[int]
+    total: Attr[float] = field(default=0.0)
+
+
+def test_sums_of_elements_go_in_projections_groups_and_accumulators(client: bsonic.Client) -> None:
+    # #369: the elements of an array, summed without unwind().
+    orders = client.model(Order).aggregate()
+    items = bsonic.expr.sum_of(Order.lines, Line.qty)
+    summed = {"$sum": {"$map": {"input": "$lines", "in": "$$this.qty"}}}
+    assert orders.project(Totals, items=items, total=Order.total).to_pipeline()[0]["$project"]["items"] == summed
+    assert orders.group(None, items=bsonic.sum(items)).to_pipeline() == [
+        {"$group": {"_id": None, "items": {"$sum": summed}}}
+    ]
+    assert orders.group(items).to_pipeline() == [{"$group": {"_id": summed}}]
+    assert orders.match(items > 2).to_pipeline() == [{"$match": {"$expr": {"$gt": [summed, {"$literal": 2}]}}}]
+    # A sum is never None: a field that cannot hold None takes it, also after unwind(preserve_empty=True).
+    kept = orders.unwind(Order.lines, preserve_empty=True)
+    with pytest.raises(TypeError, match=r"project\(Totals, items=...\): Order.lines is one element in each document"):
+        kept.project(Totals, items=items)
+    # Elements' paths are refused outside sum_of() where the aggregation compiles them.
+    with pytest.raises(TypeError, match=r"relative to Line documents"):
+        orders.project(Totals, items=Line.qty * 2)
