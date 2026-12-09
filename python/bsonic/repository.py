@@ -1000,6 +1000,23 @@ class Repository[M: _Persistence]:
                 "outside the transaction",
             )
 
+    def _refuse_timeseries_delete_many(self, method: str, rules: Sequence[_rules.Rule], *, atomic: bool) -> None:
+        """Refuses a delete of many documents of a time series model with delete rules, before any request.
+
+        MongoDB deletes no more than one document of a time series collection in a transaction
+        (263): neither in the application's, nor in the one that applies the rules with the delete.
+        """
+        name = "find(...).delete" if method == "delete" else method
+        self._refuse_timeseries_transaction(name)
+        if atomic:
+            self._refuse_timeseries(
+                name,
+                f"and {_rules.describe(rules)}, whose delete rules run in a transaction with the delete, where "
+                "MongoDB deletes no more than one document of a time series collection (263): say atomic=False to "
+                "apply them after the delete, without a transaction (a failure part way leaves what was written), "
+                "or rules=False to delete without them",
+            )
+
     def _namespace(self) -> tuple[str, str]:
         """The names of the database and of the collection that the repository writes to."""
         collection = self.collection
@@ -3302,6 +3319,9 @@ class Repository[M: _Persistence]:
             ReferencedError: A reference to a document says ``on_delete="deny"``, or the cascades
                 would delete more than ``max_cascade`` documents (nothing is deleted).
             UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
+            TypeError: The model's collection is a time series collection, rules apply, and
+                ``atomic=False`` or ``rules=False`` is not said: MongoDB deletes many of its
+                documents outside transactions only (also in the application's transaction).
         """
         if max_cascade is not _rules.MAX_CASCADE:
             _rules.check_max_cascade(max_cascade, "delete_many")

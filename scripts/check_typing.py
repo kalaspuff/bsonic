@@ -9,7 +9,8 @@ must be refused. mypy (``--warn-unused-ignores``) and pyright (``reportUnnecessa
 in ``tests/typecheck/pyrightconfig.json``) check the marks themselves; pyrefly runs with ``# type:
 ignore`` disabled, and its errors must fall on exactly the marked lines. A line marked ``# pyright:
 ignore[<rule>]`` must be refused by pyright and pyrefly only, for what mypy does not check (it reads
-``LiteralString`` as ``str``).
+``LiteralString`` as ``str``), and one marked ``# pyright: ignore[<rule>]  # pyright only`` by pyright
+alone, for what neither of the others checks (a model's class keywords).
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ SUITE = ROOT / "tests" / "typecheck"
 #: The oldest Python bsonic supports, so that newer syntax in the suite or the examples fails.
 PYTHON_VERSION = "3.12"
 IGNORE = re.compile(r"#\s*(?:type|pyright):\s*ignore\b")
+#: A line that pyright alone refuses: mypy and pyrefly accept it.
+PYRIGHT_ONLY = re.compile(r"#\s*pyright:\s*ignore\[[^\]]*\]\s*#\s*pyright only\b")
 
 
 def run(name: str, command: list[str]) -> bool:
@@ -61,7 +64,8 @@ def pyrefly() -> bool:
         path = file.relative_to(ROOT).as_posix()
         with file.open("rb") as source:
             for token in tokenize.tokenize(source.readline):
-                if token.type == tokenize.COMMENT and IGNORE.match(token.string):
+                comment = token.type == tokenize.COMMENT
+                if comment and IGNORE.match(token.string) and not PYRIGHT_ONLY.match(token.string):
                     expected.add((path, token.start[0]))
     problems = [
         f"{path}:{line}: unexpected error: {message}"

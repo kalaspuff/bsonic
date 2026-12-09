@@ -149,3 +149,63 @@ async def test_an_upsert_whose_filter_gives_the_field_that_chooses(models: bsoni
     assert (await repository.get_or_raise(result.upserted_id)).content == Stack(size=7)
     with pytest.raises(ValueError, match=r"gives Board.content a Stack, and Board.layout is set to 'grid'"):
         await repository.update_many(Board.content == Stack(size=7), Board.layout.set("grid"), upsert=True)
+
+
+class Renamed(bsonic.Model, collection="chosen_renamed"):
+    layout: Attr[Literal["grid", "stack"]] = field(default="grid", read_names=["kind"])
+    content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+
+
+async def test_the_union_set_alone_where_the_field_that_chooses_has_an_old_name(models: bsonic.Client) -> None:
+    # Reads take layout from its old name "kind" where the document lacks "layout": so does the guard.
+    collection = models.collection("chosen_renamed")
+    repository = models.model(Renamed)
+    oid = bsonic.ObjectId()
+    await collection.insert_one({"_id": oid, "kind": "stack", "content": {"size": 2}})
+    page = await repository.get_or_raise(oid)
+    assert (page.layout, page.content) == ("stack", Stack(size=2))
+    with pytest.raises(bsonic.ValidationError, match=r"content: the document's layout chooses another member"):
+        await repository.update(page, Renamed.content.set(Grid(size=5)))
+    assert (await repository.get_or_raise(oid)).content == Stack(size=2)
+    page = await repository.update(page, Renamed.content.set(Stack(size=5)))
+    assert page.content == Stack(size=5)
+    # The key itself is read before the old name; a document with neither reads as the default, "grid".
+    for stored in ({"layout": "grid", "kind": "stack"}, {}):
+        await collection.replace_one({"_id": oid}, {**stored, "content": {"size": 1}})
+        page = await repository.update(await repository.get_or_raise(oid), Renamed.content.set(Grid(size=3)))
+        assert (page.layout, page.content) == ("grid", Grid(size=3))
+    await collection.replace_one({"_id": oid}, {"layout": "stack", "kind": "grid", "content": {"size": 1}})
+    with pytest.raises(bsonic.ValidationError, match=r"content: the document's layout chooses another member"):
+        await repository.update(await repository.get_or_raise(oid), Renamed.content.set(Grid(size=3)))
+
+
+class Card(bsonic.Model, collection="chosen_cards"):
+    layout: Attr[Literal["grid", "stack"]]
+    body: Attr[Grid | Stack | None] = field(
+        default=None, read_names=["old_body"], chosen_by=("layout", {"grid": Grid, "stack": Stack})
+    )
+    back: Attr[Grid | Stack | None] = field(default_factory=Stack, chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+
+
+async def test_the_field_that_chooses_set_alone_where_the_union_has_an_old_name(models: bsonic.Client) -> None:
+    # Reads take body from its old name "old_body" where the document lacks "body": it is no None then.
+    collection = models.collection("chosen_cards")
+    repository = models.model(Card)
+    oid = bsonic.ObjectId()
+    await collection.insert_one({"_id": oid, "layout": "stack", "old_body": {"size": 2}, "back": None})
+    card = await repository.get_or_raise(oid)
+    assert (card.body, card.back) == (Stack(size=2), None)
+    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's body is a member that 'grid'"):
+        await repository.update(card, Card.layout.set("grid"))
+    assert (await repository.get_or_raise(oid)).body == Stack(size=2)
+    # None under the key itself, or under the old name, or no body at all: any layout takes it.
+    for stored in ({"body": None, "old_body": {"size": 2}}, {"old_body": None}, {}):
+        await collection.replace_one({"_id": oid}, {**stored, "layout": "stack", "back": None})
+        card = await repository.update(await repository.get_or_raise(oid), Card.layout.set("grid"))
+        assert (card.layout, card.body) == ("grid", None)
+    # A document without back reads as its default, a Stack, which "grid" does not choose.
+    await collection.replace_one({"_id": oid}, {"layout": "stack"})
+    card = await repository.get_or_raise(oid)
+    assert card.back == Stack()
+    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's back is a member that 'grid'"):
+        await repository.update(card, Card.layout.set("grid"))
