@@ -1034,6 +1034,34 @@ def test_a_text_index_compares_as_listindexes_shows_it() -> None:
     assert differences(place, {"key": {"at": "2dsphere"}, "name": "at_2dsphere", "2dsphereIndexVersion": 3}) == []
 
 
+class Stock(bsonic.Model, collection="stock"):
+    sku: Attr[str]
+    kind: Attr[str]
+    count: Attr[int]
+
+    of_kinds = bsonic.Index("sku", partial_filter=F("kind").is_in({"a", "b", "c", "d"}))
+    over_five = bsonic.Index("count", partial_filter={"count": {"$gt": bsonic.Int64(5)}})
+
+
+def test_a_partial_filter_compares_as_listindexes_shows_it() -> None:
+    from bsonic.indexes import differences
+
+    indexes = declared(Stock)
+    of_kinds = indexes["Stock.of_kinds"]
+    for kinds in (["a", "b", "c", "d"], ["d", "c", "b", "a"]):  # MongoDB takes them for the same filter (85)
+        existing = {"key": {"sku": 1}, "name": "other", "partialFilterExpression": {"kind": {"$in": kinds}}}
+        assert differences(of_kinds, existing) == []
+    other = {"key": {"sku": 1}, "name": "other", "partialFilterExpression": {"kind": {"$in": ["a", "b"]}}}
+    assert differences(of_kinds, other) == ["partialFilterExpression"]
+    # listIndexes reads a long that fits in 32 bits back as an int.
+    over_five = indexes["Stock.over_five"]
+    existing = {"key": {"count": 1}, "name": over_five.name, "partialFilterExpression": {"count": {"$gt": 5}}}
+    assert differences(over_five, existing) == []
+    assert differences(over_five, {**existing, "partialFilterExpression": {"count": {"$gt": 6}}}) == [
+        "partialFilterExpression"
+    ]
+
+
 def test_text_keys_are_on_text_fields() -> None:
     with pytest.raises(TypeError, match=re.escape("bsonic.text('count') indexes words, and M.count is int")):
 

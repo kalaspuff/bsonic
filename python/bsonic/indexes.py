@@ -1373,9 +1373,39 @@ def _same_keys(declared: Sequence[tuple[str, int | str]], existing: Mapping[str,
 
 
 def _same_document(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
+    """Whether a declared partial filter is the one that ``listIndexes`` lists.
+
+    Both are compared as read back (:func:`_as_listed`), and the values of each ``$in`` in any
+    order: the server takes ``{"$in": ["a", "b"]}`` and ``{"$in": ["b", "a"]}`` for the same
+    filter (85 IndexOptionsConflict, "Index already exists with a different name").
+    """
     if declared is None or existing is None:
         return declared is None and existing is None
-    return _core.encode(declared) == _core.encode(existing)
+    return _core.encode(_unordered_in(_as_listed(declared))) == _core.encode(_unordered_in(_as_listed(existing)))
+
+
+def _as_listed(document: Mapping[str, Any]) -> dict[str, Any]:
+    """``document`` as the server lists it back: decoded the way bsonic decodes its replies.
+
+    Decoding is not the identity: a ``bsonic.Int64`` that fits in 32 bits is read back as an
+    ``int``, which encodes as a 32-bit int. A declaration and what the server stores of it compare
+    equal only in that one form.
+    """
+    return _core.decode(_core.encode(document))
+
+
+def _unordered_in(value: Any) -> Any:
+    """A filter with the values of each ``$in`` in an order of their own (that of their BSON)."""
+    if isinstance(value, Mapping):
+        return {
+            key: sorted(item, key=lambda one: _core.encode({"": one}))
+            if key == "$in" and isinstance(item, list)
+            else _unordered_in(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_unordered_in(item) for item in value]
+    return value
 
 
 def _same_collation(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
@@ -1974,8 +2004,9 @@ def _plan_view(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, modify:
     differ = []
     if options.get("viewOn") != view["viewOn"]:
         differ.append("viewOn")
-    if _core.encode({"pipeline": list(options.get("pipeline") or [])}) != _core.encode(
-        {"pipeline": list(view["pipeline"])}
+    # Compared as read back: the declared pipeline as the server would list it (a small Int64 is an int).
+    if _core.encode(_as_listed({"pipeline": list(options.get("pipeline") or [])})) != _core.encode(
+        _as_listed({"pipeline": list(view["pipeline"])})
     ):
         differ.append("pipeline")
     if differ and not modify:

@@ -177,6 +177,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
   docstring, the configuration reference and the guide say the same
   ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
+- **An index's partial filter of a set of values is the same in every process**: `partial_filter=
+  Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
+  next, so the index's name and its filter differed between processes, and `ensure_indexes()` in
+  another one failed with an `IndexConflictError` (MongoDB's 85, "Index already exists with a
+  different name"). `is_in()`, `not_in()`, `contains_any()`, `contains_all()` and `==` of a set now
+  sort the set's values, and an index that exists with the values of its `$in` in another order is
+  adopted. A `partial_filter={...}` holding a `bsonic.Int64` that fits in 32 bits (which the
+  server lists back as an int) no longer differs from the index it created.
 - **`unsaved_refs` counts only a write that stores the referenced instance**: in a
   `client.transaction()` or a batch, any write of the referenced instance counted it as saved, so
   a `delete()` of it let the holder's write through though nothing stored its changes (an

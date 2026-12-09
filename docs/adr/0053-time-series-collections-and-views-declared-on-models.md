@@ -68,7 +68,8 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   collection, its kind, the options changed in place), and the command prints them.
 * **Differences are reported like those of indexes.** What MongoDB changes in place is changed by
   `ensure_indexes(modify=True)` through `collMod`, and refused without it: a view's source and
-  pipeline (compared as BSON, as `listCollections` lists them), a time series collection's
+  pipeline (compared as BSON, the declared one decoded first as `listCollections` lists it back: a
+  `bsonic.Int64` that fits in 32 bits reads back as an int), a time series collection's
   `expire_after`, a coarser granularity or a longer bucket span. What MongoDB cannot change raises
   `bsonic.CollectionMismatchError` (a `ConfigurationError`, naming the collection and the options)
   before anything changes: a collection of another kind under the name, other time or meta fields,
