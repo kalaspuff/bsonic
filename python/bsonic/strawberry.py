@@ -432,8 +432,9 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
     Strawberry's ``to_pydantic()`` makes a new instance, which a ``save()`` would write as a new
     document. When the instance ``from_pydantic()`` was given was read or written by a
     repository, ``to_pydantic()`` converts the type's values as Strawberry does (``ids``: the
-    fields of ``ID`` s, which become the model's references and ids) and assigns those that differ
-    to that instance, which validates each as an assignment does (``save()`` then writes the
+    fields of ``ID`` s, which become the model's references and ids), validates them with the
+    instance's other values as the model validates a new instance (its validators see the new
+    values together), and stores those that differ in that instance (``save()`` then writes the
     fields whose values differ from the stored document). A value the model refuses raises, and
     the instance keeps the values it had. An instance never stored gives a new one, as Strawberry
     makes it.
@@ -442,6 +443,7 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
 
     from strawberry.experimental.pydantic.conversion import convert_strawberry_class_to_pydantic_model
 
+    from bsonic._pydantic import _ASSIGNING
     from bsonic.refs import is_bound
 
     from_original = cls.from_pydantic
@@ -466,17 +468,21 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
             value = convert_strawberry_class_to_pydantic_model(getattr(self, name))
             values[name] = _from_id(ids[name], value) if name in ids else value
         values.update(kwargs)
-        previous: dict[str, Any] = {}
+        # Checked together, as the model checks a new instance (its validators see every new value at
+        # once), then stored: a value the model refuses changes nothing.
+        state = {name: getattr(source, name) for name in fields}
+        state.update(values)
+        token = _ASSIGNING.set(builtins.type(source))  # the fields bsonic sets are the instance's own here
         try:
-            for name, value in values.items():
-                current = getattr(source, name)
-                if value != current:
-                    previous[name] = current
-                    setattr(source, name, value)
-        except BaseException:
-            for name, value in previous.items():  # as it was: changed() compares with the stored document
-                setattr(source, name, value)
-            raise
+            fresh = builtins.type(source).model_validate(state, by_alias=False, by_name=True)
+        finally:
+            _ASSIGNING.reset(token)
+        stored = source.__dict__
+        for name in fields:
+            value = fresh.__dict__[name]
+            if value != stored[name]:
+                stored[name] = value
+                source.__pydantic_fields_set__.add(name)
         return source
 
     cls.from_pydantic = staticmethod(from_pydantic)

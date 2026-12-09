@@ -513,3 +513,43 @@ async def test_to_pydantic_of_a_stored_instance_returns_it_with_the_changes(clie
     made = NoteType.from_pydantic(fresh).to_pydantic()
     assert made is not fresh
     assert made.text == "new"
+
+
+class Span(bsonic.PydanticModel, collection="gql_spans"):
+    low: int
+    high: int
+    label: str = pydantic.Field(default="", max_length=5)
+
+    @pydantic.model_validator(mode="after")
+    def ordered(self) -> "Span":
+        if self.low > self.high:
+            raise ValueError("low must not exceed high")
+        return self
+
+
+@bsonic_strawberry.type(model=Span)
+class SpanType:
+    low: strawberry.auto
+    high: strawberry.auto
+    label: strawberry.auto
+
+
+@in_memory_client
+async def test_to_pydantic_validates_the_changes_together(client: bsonic.Client) -> None:
+    span = await Span.create(low=1, high=5)
+    shown = SpanType.from_pydantic(span)
+    shown.low = 10  # valid only with the new high
+    shown.high = 20
+    assert shown.to_pydantic() is span
+    assert (span.low, span.high) == (10, 20)
+    assert bsonic.changed(span) == {"low", "high"}
+    await span.save()
+    refused = SpanType.from_pydantic(span)
+    refused.low, refused.high, refused.label = 1, 2, "too long"
+    with pytest.raises(pydantic.ValidationError, match="label"):
+        refused.to_pydantic()
+    assert (span.low, span.high, span.label) == (10, 20, "")  # as it was
+    assert bsonic.changed(span) == frozenset()
+    with pytest.raises(pydantic.ValidationError, match="low must not exceed high"):
+        SpanType.from_pydantic(span).to_pydantic(low=30)
+    assert span.low == 10
