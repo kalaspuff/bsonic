@@ -1655,13 +1655,13 @@ async def test_a_cancelled_write_is_settled_and_refreshed_once_the_core_finished
 
 @pytest.mark.parametrize("cancel", [cancel_once_answered, cancel_once_handed_over])
 async def test_a_write_cancelled_once_it_finished_is_reported_and_remembered(
-    models: bsonic.Client, cancel: Callable[[Awaitable[object]], Awaitable[None]]
+    models: bsonic.Client, cancel: Callable[[Awaitable[object], bsonic.Client], Awaitable[None]]
 ) -> None:
     reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
     models.on("operation.cancelled", reported.put_nowait)
     notes = models.model(Note)
     note = await notes.create(Note(title="draft"))
-    await cancel(notes.update(note, Note.stars.increment()))
+    await cancel(notes.update(note, Note.stars.increment()), models)
     event = await asyncio.wait_for(reported.get(), 10)
     assert (event.fields["outcome"], event.fields["operation"]) == ("applied", "find_one_and_update")
     assert note.stars == 0  # as before the call, with the update remembered
@@ -1671,7 +1671,7 @@ async def test_a_write_cancelled_once_it_finished_is_reported_and_remembered(
     assert note.stars == 1
     users = models.model(User)
     ada = await users.create(User(email="ada@example.com", name="Ada"))
-    await cancel(users.update(ada, User.visits.increment()))
+    await cancel(users.update(ada, User.visits.increment()), models)
     assert (await asyncio.wait_for(reported.get(), 10)).fields["outcome"] == "applied"
     assert await users.update(ada, User.visits.increment()) is ada  # its retry: settled, not sent again
     assert ada.visits == 1

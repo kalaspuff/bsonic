@@ -319,19 +319,19 @@ async def test_a_write_cancelled_once_it_finished_reports_its_outcome(
     client.on("operation.cancelled", reported.put_nowait)
     await collection.insert_one({"_id": 1})
     for cancel in (cancel_once_answered, cancel_once_handed_over):
-        await cancel(collection.insert_one({"_id": cancel.__name__}))
+        await cancel(collection.insert_one({"_id": cancel.__name__}), client)
         applied = await asyncio.wait_for(reported.get(), 10)
         assert (applied.fields["outcome"], applied.fields["operation"]) == ("applied", "insert_one"), cancel
         assert (applied.fields["database"], applied.fields["collection"]) == (collection.database.name, "items")
         assert applied.level == "warning"
-        await cancel(collection.insert_one({"_id": 1}))
+        await cancel(collection.insert_one({"_id": 1}), client)
         refused = await asyncio.wait_for(reported.get(), 10)
         assert (refused.fields["outcome"], refused.fields["error"], refused.fields["code"]) == (
             "refused",
             "duplicate_key",
             "11000",
         ), cancel
-        await cancel(collection.update_one({"_id": 1}, {"$inc": {"n": 1}}))
+        await cancel(collection.update_one({"_id": 1}, {"$inc": {"n": 1}}), client)
         updated = await asyncio.wait_for(reported.get(), 10)
         assert (updated.fields["outcome"], updated.fields["operation"]) == ("applied", "update_one"), cancel
     assert await collection.count_documents() == 3
