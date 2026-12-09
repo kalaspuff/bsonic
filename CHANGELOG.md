@@ -17,6 +17,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **A union of documents whose member another field chooses**: `content: Attr[Grid | Stack] =
+  field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))` (pydantic: `Annotated[Grid | Stack,
+  bsonic.ChosenBy("layout", {...})]`) reads a stored document as the member that the `layout`
+  field of the same document names, wherever it is stored, with nothing more stored. The field is
+  declared before the union, as a `Literal` or an enum, and each of its values names a member;
+  the class is refused when it is created otherwise. Writes of instances and update actions that
+  store a holder whole refuse a member the field does not choose; an update sets both together
+  (checked) or one alone, guarded by the stored field. pydantic validation builds the chosen member
+  from a dict of input. `schema_of()` shows it as `FieldSchema.chosen_by`
+  ([#325](https://github.com/kalaspuff/bsonic/issues/325)).
 - **Views declared on models, created by `ensure_indexes()`**: `class ActiveProduct(bsonic.Model,
   collection="active_products", view_on=Product, pipeline=lambda products:
   products.match(Product.active == True))` declares a view, whose pipeline is built with the

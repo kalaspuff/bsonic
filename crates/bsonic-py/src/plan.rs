@@ -95,6 +95,15 @@ impl Tag {
         }
     }
 
+    /// The tag as messages show it, as Python would (`'grid'`, `2`, `True`).
+    pub fn shown(&self) -> String {
+        match self {
+            Self::Str(text) => format!("'{text}'"),
+            Self::Int(number) => number.to_string(),
+            Self::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
+        }
+    }
+
     /// The BSON types a value of this tag may be stored as.
     fn bson_types(&self) -> &'static [u8] {
         match self {
@@ -125,13 +134,17 @@ pub struct Union {
     pub name: String,
 }
 
-/// Documents of several classes in one field, told apart by a discriminator field or a function.
+/// Documents of several classes in one field, told apart by a discriminator field, a function,
+/// or a field of the document that holds them.
 pub struct Tagged {
-    /// The discriminator's stored key (empty when `choose` tells them apart).
+    /// The discriminator's stored key (empty when `choose` or `sibling` tells them apart).
     pub key: Box<[u8]>,
     /// A function (pydantic's `Discriminator(function)`) called with the stored document as a
     /// dict, which returns the tag of the class it is.
     pub choose: Option<Py<PyAny>>,
+    /// The stored key of a field of the document that holds the union (`field(chosen_by=...)`),
+    /// whose value is the tag of the class: the plan's [`Field::chosen_by`] finds it.
+    pub sibling: Option<Box<[u8]>>,
     /// Each discriminator value's plan.
     pub plans: FxMap<Tag, Py<DocumentPlan>>,
     /// How messages name the union.
@@ -299,8 +312,19 @@ impl Kind {
                     })?;
                     plans.insert(tag, plan.cast::<DocumentPlan>()?.clone().unbind());
                 }
-                let choose = if tuple.len() > 4 { Some(item(4)?.unbind()) } else { None };
-                Self::Tagged(Box::new(Tagged { key: key.into_bytes().into_boxed_slice(), choose, plans, name }))
+                let choose = if tuple.len() > 4 { Some(item(4)?).filter(|found| !found.is_none()) } else { None };
+                let sibling = if tuple.len() > 5 {
+                    Some(item(5)?.extract::<String>()?.into_bytes().into_boxed_slice())
+                } else {
+                    None
+                };
+                Self::Tagged(Box::new(Tagged {
+                    key: key.into_bytes().into_boxed_slice(),
+                    choose: choose.map(Bound::unbind),
+                    sibling,
+                    plans,
+                    name,
+                }))
             }
             "codec" => {
                 let name: String = item(1)?.extract()?;
@@ -419,6 +443,30 @@ pub struct Field {
     pub read_names: Vec<Box<[u8]>>,
     /// A `None` value writes no key (`store_none=False`).
     pub omit_none: bool,
+    /// For a union whose member another field of the document chooses (`field(chosen_by=...)`):
+    /// that field.
+    pub chosen_by: Option<ChosenBy>,
+}
+
+/// The field of a document that chooses the member of a union in another of its fields.
+pub struct ChosenBy {
+    /// The field's position in the plan.
+    pub position: usize,
+    /// The tag of the field's default (an immutable one), which chooses the member of a document
+    /// without the field.
+    pub default: Option<Tag>,
+}
+
+impl Kind {
+    /// The union of documents whose member a field of the holder chooses: the kind itself, or
+    /// what an optional kind holds.
+    pub fn chosen_by_sibling(&self) -> Option<&Tagged> {
+        match self {
+            Self::Tagged(tagged) if tagged.sibling.is_some() => Some(tagged),
+            Self::Optional(inner) => inner.chosen_by_sibling(),
+            _ => None,
+        }
+    }
 }
 
 /// Whether documents may hold keys that no field declares.
@@ -694,7 +742,29 @@ impl DocumentPlan {
                 missing,
                 read_names: read_names.iter().map(|old| old.as_bytes().into()).collect(),
                 omit_none,
+                chosen_by: None,
             });
+        }
+        let mut chosen = Vec::new();
+        for (position, field) in parsed.iter().enumerate() {
+            if let Some(sibling) = field.kind.chosen_by_sibling().and_then(|tagged| tagged.sibling.as_ref()) {
+                let found = parsed.iter().position(|other| other.key == *sibling).ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "{}.{}: no field is stored as {:?}, which chooses its member",
+                        self.name,
+                        field.label,
+                        String::from_utf8_lossy(sibling)
+                    ))
+                })?;
+                let default = match &parsed[found].missing {
+                    Missing::Value(value) => crate::encoder::literal_tag(py, value.bind(py))?,
+                    _ => None,
+                };
+                chosen.push((position, ChosenBy { position: found, default }));
+            }
+        }
+        for (position, chosen_by) in chosen {
+            parsed[position].chosen_by = Some(chosen_by);
         }
         for (position, field) in parsed.iter().enumerate() {
             for old in &field.read_names {

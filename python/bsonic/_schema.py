@@ -910,6 +910,123 @@ def _class_chosen_spec(members: list[Any], choose: Callable[[Any], Any], where: 
     )
 
 
+class Chosen:
+    """How a field of a document chooses the member of a union in another of its fields (``chosen_by=``).
+
+    Attributes:
+        sibling: The field that chooses (declared before the union, a ``Literal`` or an enum).
+        by_tag: The member of each stored value of the sibling.
+        union: The field that holds the union (set once it is made).
+    """
+
+    __slots__ = ("by_tag", "sibling", "union")
+
+    def __init__(self, sibling: FieldSpec, by_tag: dict[Any, type]) -> None:
+        self.sibling = sibling
+        self.by_tag = by_tag
+        self.union: FieldSpec | None = None
+
+    def member(self, value: Any) -> type | None:
+        """The member that a value of the sibling (an enum member or a literal value) chooses."""
+        return self.by_tag.get(value.value if isinstance(value, enum.Enum) else value)
+
+    def values_of(self, member: type) -> list[Any]:
+        """The values of the sibling (as its type holds them) that choose ``member``."""
+        stored = self.sibling.type.kind[3]  # {tag: value}, of an enum's or a literal's kind
+        return [stored[tag] for tag, cls in self.by_tag.items() if cls is member]
+
+
+def chosen_union(
+    annotation: Any, where: str, info: FieldInfo, earlier: Sequence[FieldSpec], *, pydantic: bool
+) -> tuple[TypeSpec, Chosen]:
+    """The type of a union of documents whose member a field declared before it chooses (``chosen_by=``).
+
+    Raises:
+        TypeError: The field is not such a union, the field that chooses is not declared before it
+            as a ``Literal`` or an enum, or the members its values name do not match the union's.
+    """
+    assert info.chosen_by is not None
+    sibling_name, given = info.chosen_by
+    spelled = "bsonic.ChosenBy(...)" if pydantic else "chosen_by="
+    if info.discriminator is not None or info.codec is not None:
+        other = "a codec" if info.codec is not None else "a discriminator"
+        raise TypeError(f"{where}: {spelled} chooses the member of the union, and the field has {other} too")
+    while True:
+        if isinstance(annotation, typing.TypeAliasType):
+            annotation = annotation.__value__
+        elif typing.get_origin(annotation) is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+        else:
+            break
+    origin = typing.get_origin(annotation)
+    members = list(typing.get_args(annotation)) if origin is types.UnionType or origin is typing.Union else []
+    nullable = type(None) in members
+    members = [member for member in members if member is not type(None)]
+    if len(members) < 2 or not all(_is_document_class(member) for member in members):
+        raise TypeError(
+            f"{where}: {spelled} is for a field whose value is a union of embedded documents (Grid | Stack, or "
+            f"Grid | Stack | None), got {getattr(annotation, '__name__', None) or annotation!r}"
+        )
+    name = " | ".join(member.__name__ for member in members)
+    sibling = next((spec for spec in earlier if spec.name == sibling_name), None)
+    if sibling is None:
+        raise TypeError(
+            f"{where}: {spelled} names {sibling_name!r}, which is not a field declared before it: declare the field "
+            "whose value chooses the member first"
+        )
+    base = sibling.type
+    if base.form not in ("literal", "enum"):
+        raise TypeError(
+            f"{where}: {spelled} names {sibling_name}, which is {base.name}: the field whose value chooses the "
+            "member is a Literal or an enum (and not optional)"
+        )
+    stored: dict[Any, Any] = base.kind[3]  # pyrefly: ignore[bad-assignment] - an enum's or a literal's kind
+    by_tag: dict[Any, type] = {}
+    for value, member in given.items():
+        try:
+            checked = base.check(value)
+        except (ValueError, Invalid):
+            raise TypeError(
+                f"{where}: {spelled} gives a member for {value!r}, which is not a value of {sibling_name} ({base.name})"
+            ) from None
+        if member not in members:
+            raise TypeError(
+                f"{where}: {spelled} gives {member.__name__} for {value!r}, which is not a member of {name}"
+            )
+        tag = checked.value if isinstance(checked, enum.Enum) else checked
+        if tag in by_tag and by_tag[tag] is not member:
+            raise TypeError(f"{where}: {spelled} gives two members for {value!r}")
+        by_tag[tag] = member
+    left = [repr(value) for tag, value in stored.items() if tag not in by_tag]
+    if left:
+        raise TypeError(
+            f"{where}: {spelled} gives no member for {', '.join(left)}, a value of {sibling_name}: give the member "
+            "of each of its values"
+        )
+    unchosen = [member.__name__ for member in members if member not in by_tag.values()]
+    if unchosen:
+        raise TypeError(
+            f"{where}: no value of {sibling_name} chooses {', '.join(unchosen)}, a member of {name}: give it a value, "
+            "or leave it out of the union"
+        )
+    accepted = tuple(members)
+
+    def check(value: Any) -> Any:
+        if isinstance(value, accepted):
+            return value
+        raise ValueError(f"expected {name}, got {_got(value)}")
+
+    spec = TypeSpec(
+        name,
+        ("tagged", name, "", {tag: plan_of(member) for tag, member in by_tag.items()}, None, sibling.stored),
+        check,
+        lambda value: isinstance(value, accepted),
+        frozenset({"object"}),
+        documents=accepted,
+    )
+    return (_optional_spec(spec) if nullable else spec), Chosen(sibling, by_tag)
+
+
 def _inferred_discriminator(classes: list[type], where: str) -> str | None:
     """The field that tells a union of documents apart without ``discriminator=``, or ``None``.
 
@@ -1662,11 +1779,14 @@ class FieldSpec:
     __slots__ = (
         "annotation",
         "check",
+        "chooses",
+        "chosen",
         "info",
         "init",
         "missing",
         "name",
         "omit_none",
+        "paired",
         "role",
         "step",
         "stored",
@@ -1694,6 +1814,12 @@ class FieldSpec:
         self.missing = missing
         #: ``None`` leaves the key out of the stored document (``store_none=False``; see ``omits_none()``).
         self.omit_none = False
+        #: A union of documents whose member another field chooses (``chosen_by=``): how.
+        self.chosen: Chosen | None = None
+        #: The unions of documents whose member this field chooses.
+        self.chooses: tuple[Chosen, ...] = ()
+        #: Either of the two: update actions keep the value they set (``UpdateAction._given``).
+        self.paired = False
         self.init = info.init
         step: tuple[str, Callable[[Any], Any], int, Any]
         if info.default_factory is not None:
@@ -1708,6 +1834,15 @@ class FieldSpec:
 
     def __repr__(self) -> str:
         return f"FieldSpec({self.name}: {self.type.name})"
+
+
+def choose(union: FieldSpec, chosen: Chosen) -> None:
+    """Records that ``chosen.sibling`` chooses the member of ``union``."""
+    chosen.union = union
+    union.chosen = chosen
+    union.paired = True
+    chosen.sibling.chooses = (*chosen.sibling.chooses, chosen)
+    chosen.sibling.paired = True
 
 
 def _is_binary(spec: TypeSpec) -> bool:
@@ -2252,7 +2387,11 @@ def _build_fields(cls: type, models: Any) -> Schema:
                 "reads the _id of an aggregation's results)"
             )
         annotation = _unwrap_attr(hints[attr])
-        spec = resolve_type(annotation, where, info)
+        chosen: Chosen | None = None
+        if info.chosen_by is not None:
+            spec, chosen = chosen_union(annotation, where, info, specs, pydantic=False)
+        else:
+            spec = resolve_type(annotation, where, info)
         stored = "_id" if role == "id" else (info.stored_name or attr)
         problem = check_key(stored)
         if problem is not None:
@@ -2311,6 +2450,8 @@ def _build_fields(cls: type, models: Any) -> Schema:
             missing = ("required",)
         made = FieldSpec(attr, stored, spec, check, info, role, missing, annotation)
         made.omit_none = omits_none(where, spec, info, options, missing, role)
+        if chosen is not None:
+            choose(made, chosen)
         specs.append(made)
         nested.extend(spec.documents)
     if is_model and (not specs or specs[0].role != "id"):

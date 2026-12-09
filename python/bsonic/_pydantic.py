@@ -87,6 +87,7 @@ from bsonic._schema import (
     _ALL_BSON,
     _BUILD_LOCK,
     _TAG_TYPES,
+    Chosen,
     Declared,
     FieldSpec,
     Invalid,
@@ -99,6 +100,8 @@ from bsonic._schema import (
     check_key,
     check_same_id,
     check_time_codec,
+    choose,
+    chosen_union,
     epoch_millis,
     finish,
     omits_none,
@@ -115,6 +118,7 @@ from bsonic.attributes import (
     MISSING,
     TTL,
     BinaryOptions,
+    ChosenBy,
     CreatedAt,
     FieldInfo,
     Id,
@@ -447,6 +451,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             options["on_delete"] = marker.rule
         elif isinstance(marker, StoreNone):
             options["store_none"] = marker.store
+        elif isinstance(marker, ChosenBy):
+            options["chosen_by"] = (marker.field, marker.members)
         elif isinstance(marker, BinaryOptions):
             options["subtype"] = marker.subtype
         elif isinstance(marker, _MARKERS):
@@ -1428,7 +1434,11 @@ def build_schema(cls: type) -> Schema:
         if field.metadata:
             annotation = Annotated[(annotation, *field.metadata)]  # pyrefly: ignore[invalid-annotation]
         fallback.secret = False
-        spec = resolve_type(annotation, where, info, fallback=fallback)
+        chosen: Chosen | None = None
+        if info.chosen_by is not None:
+            spec, chosen = chosen_union(annotation, where, info, specs, pydantic=True)
+        else:
+            spec = resolve_type(annotation, where, info, fallback=fallback)
         if fallback.secret:
             info.secret = True
         stored = "_id" if role == "id" else (info.stored_name or attr)
@@ -1450,6 +1460,8 @@ def build_schema(cls: type) -> Schema:
         missing = _missing(role, field)
         made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
         made.omit_none = omits_none(where, spec, info, options, missing, role)
+        if chosen is not None:
+            choose(made, chosen)
         specs.append(made)
         nested.extend(spec.documents)
     if is_model and (not specs or specs[0].role != "id"):

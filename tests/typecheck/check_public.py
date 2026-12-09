@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Annotated, Any, assert_type
+from typing import Annotated, Any, Literal, assert_type
 from uuid import UUID
+
+import pydantic
 
 import bsonic
 from bsonic import Attr, Client, Collection
@@ -123,6 +125,14 @@ def hooks(ticket: Ticket) -> None:
     assert_type(ticket.deleting(), None)
 
 
+class Card(pydantic.BaseModel):
+    last4: str = ""
+
+
+class Invoice(pydantic.BaseModel):
+    number: int = 0
+
+
 class Account(bsonic.PydanticModel, collection="accounts"):
     # Markers are values in Annotated, whose arguments are checked.
     email: Annotated[str, bsonic.Indexed(), bsonic.StoredName("e", read_names=("mail",))]
@@ -130,6 +140,8 @@ class Account(bsonic.PydanticModel, collection="accounts"):
     changed: Annotated[datetime | None, bsonic.UpdatedAt()] = None
     expires: Annotated[datetime, bsonic.TTL()]
     nickname: Annotated[str | None, bsonic.StoreNone(False)] = None
+    via: Literal["card", "transfer"] = "card"
+    method: Annotated[Card | Invoice, bsonic.ChosenBy("via", {"card": Card, "transfer": Invoice})] = Card()
 
 
 def pydantic_markers(account: Account) -> None:
@@ -137,6 +149,8 @@ def pydantic_markers(account: Account) -> None:
     bsonic.StoredName(5)  # type: ignore[arg-type]
     bsonic.UseCodec("uuid")  # type: ignore[arg-type]
     bsonic.StoreNone("no")  # type: ignore[arg-type]
+    assert_type(account.method, Card | Invoice)
+    bsonic.ChosenBy("via")  # type: ignore[call-arg]
 
 
 def stored_properties() -> None:

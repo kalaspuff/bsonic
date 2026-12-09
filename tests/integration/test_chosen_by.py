@@ -1,0 +1,74 @@
+"""Unions of embedded documents whose member another field chooses (``chosen_by=``), on a real server."""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+import pydantic
+import pytest
+
+import bsonic
+from bsonic import Attr, field
+
+
+class Grid(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Stack(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Panel(bsonic.Document):
+    layout: Attr[Literal["grid", "stack"]] = field(default="grid")
+    content: Attr[Grid | Stack] = field(default_factory=Grid, chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+
+
+class Page(bsonic.Model, collection="chosen_pages"):
+    layout: Attr[Literal["grid", "stack"]]
+    content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+    panels: Attr[list[Panel]] = field(default_factory=list)
+
+
+async def test_reads_writes_and_updates_keep_the_member_the_field_chooses(models: bsonic.Client) -> None:
+    repository = models.model(Page)
+    page = await Page.create(
+        models, layout="stack", content=Stack(size=2), panels=[Panel(), Panel(layout="stack", content=Stack())]
+    )
+    read = await repository.get_or_raise(page.id)
+    assert type(read.content) is Stack
+    assert [type(panel.content) for panel in read.panels] == [Grid, Stack]
+    stored = await models.collection("chosen_pages").find_one({"_id": page.id})
+    assert stored is not None
+    assert stored["content"] == {"size": 2}
+    # One alone is guarded by the stored field: the server leaves a document that disagrees as it is.
+    with pytest.raises(bsonic.ValidationError, match=r"content: the document's layout chooses another member"):
+        await repository.update(read, Page.content.set(Grid()))
+    read = await repository.update(read, Page.content.set(Stack(size=3)))
+    read = await repository.update(read, Page.layout.set("grid"), Page.content.set(Grid(size=4)))
+    assert (await repository.get_or_raise(page.id)).content == Grid(size=4)
+    result = await repository.update_many(Page.id == page.id, Page.layout.set("stack"))
+    assert result.modified_count == 0
+    read.layout = "stack"
+    with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout is 'stack'"):
+        await read.save()
+
+
+class Columns(pydantic.BaseModel):
+    count: int = 1
+
+
+class Rows(pydantic.BaseModel):
+    count: int = 1
+
+
+class Sheet(bsonic.PydanticModel, collection="chosen_sheets"):
+    layout: Literal["columns", "rows"]
+    body: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+
+
+async def test_a_pydantic_union_chosen_by_a_field(models: bsonic.Client) -> None:
+    sheet = await models.model(Sheet).create(Sheet.model_validate({"layout": "rows", "body": {"count": 2}}))
+    read = await models.model(Sheet).get_or_raise(sheet.id)
+    assert type(read.body) is Rows
+    assert read == sheet

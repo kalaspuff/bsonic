@@ -1,0 +1,351 @@
+"""Unions of embedded documents whose member another field of the document chooses (``field(chosen_by=...)``)."""
+
+from __future__ import annotations
+
+import enum
+from typing import Annotated, Literal
+
+import pydantic
+import pytest
+
+import bsonic
+from bsonic import Attr, field
+from bsonic.testing import memory_client
+
+# ---- native models ---------------------------------------------------------------------------------
+
+
+class Grid(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Stack(bsonic.Document):
+    size: Attr[int] = field(default=1)  # stored as Grid is: only the layout tells them apart
+
+
+class Page(bsonic.Model, collection="chosen_pages"):
+    layout: Attr[Literal["grid", "stack"]]
+    content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+    title: Attr[str] = field(default="")
+
+
+async def test_the_member_is_the_one_the_field_chooses() -> None:
+    async with memory_client() as client:
+        page = await Page.create(client, layout="stack", content=Stack(size=2))
+        stored = await client.collection("chosen_pages").find_one({"_id": page.id})
+        assert stored is not None
+        assert stored["content"] == {"size": 2}  # nothing is stored to tell the members apart
+        read = await client.model(Page).get_or_raise(page.id)
+        assert type(read.content) is Stack
+        assert read == page
+        # Wherever the field is stored: here after the union, as another writer stored it.
+        await client.collection("chosen_pages").insert_one({"content": {"size": 5}, "layout": "grid"})
+        assert [type(page.content) for page in await Page.find(client).sort(Page.layout.asc()).all()] == [Grid, Stack]
+
+
+async def test_a_document_whose_field_chooses_no_member_fails_to_read() -> None:
+    async with memory_client() as client:
+        collection = client.collection("chosen_pages")
+        key = bsonic.ObjectId()
+        await collection.insert_one({"_id": key, "content": {"size": 1}})
+        with pytest.raises(bsonic.DocumentDecodeError, match=r"content: a document without layout, which chooses"):
+            await client.model(Page).get(key)
+        await collection.replace_one({"_id": key}, {"layout": 1.5, "content": {"size": 1}})
+        with pytest.raises(bsonic.DocumentDecodeError, match=r"content: the document's layout is not a value that"):
+            await client.model(Page).get(key)
+        await collection.replace_one({"_id": key}, {"layout": "list", "content": {"size": 1}})
+        with pytest.raises(
+            bsonic.DocumentDecodeError, match=r"content: the document's layout is 'list', which chooses no member of"
+        ):
+            await client.model(Page).get(key)
+        assert await Page.find(client).on_decode_error("skip").all() == []
+
+
+class Shape(enum.Enum):
+    ROUND = 1
+    SQUARE = 2
+
+
+class Circle(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Square(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Badge(bsonic.Model, collection="chosen_badges"):
+    shape: Attr[Shape] = field(default=Shape.ROUND)  # documents stored before it existed read as ROUND
+    mark: Attr[Circle | Square | None] = field(
+        default=None, chosen_by=("shape", {Shape.ROUND: Circle, Shape.SQUARE: Square})
+    )
+
+
+async def test_an_enum_chooses_and_its_default_chooses_for_documents_without_it() -> None:
+    async with memory_client() as client:
+        badge = await Badge.create(client, shape=Shape.SQUARE, mark=Square(size=3))
+        assert await client.model(Badge).get_or_raise(badge.id) == badge
+        stored = await client.collection("chosen_badges").find_one({"_id": badge.id})
+        assert stored is not None
+        assert stored["shape"] == 2
+        key = bsonic.ObjectId()
+        await client.collection("chosen_badges").insert_one({"_id": key, "mark": {"size": 4}})
+        old = await client.model(Badge).get_or_raise(key)
+        assert old.shape is Shape.ROUND
+        assert type(old.mark) is Circle
+        # None is a value of the union whatever the field holds.
+        await Badge.create(client, shape=Shape.SQUARE)
+
+
+async def test_a_write_refuses_a_member_that_the_field_does_not_choose() -> None:
+    async with memory_client() as client:
+        with pytest.raises(
+            bsonic.ValidationError,
+            match=r"content: a Stack, but layout is 'grid', which chooses Grid: it would read back as Grid; set "
+            r"layout to 'stack', or content to a Grid",
+        ):
+            await Page.create(client, layout="grid", content=Stack())
+        page = await Page.create(client, layout="grid", content=Grid())
+        page.layout = "stack"  # the union stays a Grid
+        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout is 'stack'"):
+            await page.save()
+        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout is 'stack'"):
+            await client.model(Page).put(page)
+        batch = client.batch_writer()
+        batch.save(page)
+        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout is 'stack'"):
+            await batch.flush()
+        page.content = Stack(size=4)  # both changed: they agree again
+        await page.save()
+        assert (await client.model(Page).get_or_raise(page.id)).content == Stack(size=4)
+        page.title = "x"  # a save of other fields changes neither
+        await page.save()
+
+
+async def test_update_actions_keep_the_field_and_the_union_in_agreement() -> None:
+    async with memory_client() as client:
+        repository = client.model(Page)
+        page = await Page.create(client, layout="grid", content=Grid())
+        # Both at once: checked when the update is compiled.
+        with pytest.raises(ValueError, match=r"Page.content is set to a Stack, and Page.layout to 'grid'"):
+            await repository.update(page, Page.layout.set("grid"), Page.content.set(Stack()))
+        page = await repository.update(page, Page.layout.set("stack"), Page.content.set(Stack(size=2)))
+        assert type(page.content) is Stack
+        # One alone: guarded by the stored field, so a document that disagrees is left as it is.
+        with pytest.raises(bsonic.ValidationError, match=r"content: the document's layout chooses another member"):
+            await repository.update(page, Page.content.set(Grid()))
+        page = await repository.update(page, Page.content.set(Stack(size=3)))
+        assert page.content == Stack(size=3)
+        with pytest.raises(bsonic.ValidationError, match=r"layout: the document's content is a member that 'grid'"):
+            await repository.update(page, Page.layout.set("grid"))
+        page = await repository.update(page, Page.layout.set("stack"))
+        result = await repository.update_many(Page.id == page.id, Page.content.set(Grid()))
+        assert result.modified_count == 0
+        assert (await repository.get_or_raise(page.id)).content == Stack(size=3)
+        # What bsonic cannot check is refused before anything is sent.
+        for refused in (
+            lambda: client.model(Badge).update_many(Badge.id == page.id, Badge.shape.remove()),
+            lambda: repository.update(page, Page.content.set_on_insert(Stack())),
+            lambda: repository.update(page, Page.content.set(Page.content)),
+        ):
+            with pytest.raises((ValueError, TypeError), match=r"(layout|shape) chooses the member of (content|mark)"):
+                await refused()
+
+
+async def test_an_upserts_insert_sets_both() -> None:
+    async with memory_client() as client:
+        repository = client.model(Page)
+        await repository.update_many(
+            Page.title == "new",
+            Page.layout.set_on_insert("stack"),
+            Page.content.set_on_insert(Stack()),
+            Page.title.set_on_insert("new"),
+            upsert=True,
+        )
+        assert type((await Page.find(client).one()).content) is Stack
+        # One alone would be inserted beside the other as the instance has it: refused.
+        page = Page(layout="grid", content=Grid())
+        with pytest.raises(
+            ValueError, match=r"give content an action too \(set_on_insert\(\) for the new document alone\)"
+        ):
+            await repository.update(page, Page.layout.set("stack"), upsert=True)
+        # Neither: the instance's values are inserted, and checked.
+        page.layout = "stack"
+        with pytest.raises(ValueError, match=r"would hold a Grid as content, and layout 'stack', which chooses Stack"):
+            await repository.update(page, Page.title.set("x"), upsert=True)
+        page.content = Stack()
+        await repository.update(page, Page.title.set("x"), upsert=True)
+        assert type((await repository.get_or_raise(page.id)).content) is Stack
+
+
+class Panel(bsonic.Document):
+    layout: Attr[Literal["grid", "stack"]] = field(default="grid")
+    content: Attr[Grid | Stack] = field(default_factory=Grid, chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+
+
+class Board(bsonic.Model, collection="chosen_boards"):
+    panels: Attr[list[Panel]] = field(default_factory=list)
+    main: Attr[Panel] = field(default_factory=Panel)
+
+
+async def test_the_field_and_the_union_in_an_embedded_document() -> None:
+    async with memory_client() as client:
+        board = await Board.create(client, panels=[Panel(), Panel(layout="stack", content=Stack(size=2))])
+        read = await client.model(Board).get_or_raise(board.id)
+        assert [type(panel.content) for panel in read.panels] == [Grid, Stack]
+        with pytest.raises(bsonic.ValidationError, match=r"panels\[1\]\.content: a Grid, but layout is 'stack'"):
+            await Board.create(client, panels=[Panel(), Panel(layout="stack")])
+        read.main.layout = "stack"
+        with pytest.raises(bsonic.ValidationError, match=r"main\.content: a Grid, but layout is 'stack'"):
+            await read.save()
+        read.main.content = Stack()
+        await read.save()
+        repository = client.model(Board)
+        # A value an update stores whole is checked as a write of an instance is.
+        with pytest.raises(bsonic.ValidationError, match=r"main\.content: a Grid, but layout is 'stack'"):
+            Board.main.set(Panel(layout="stack"))
+        with pytest.raises(bsonic.ValidationError, match=r"panels\[\*\]\.content: a Grid, but layout is 'stack'"):
+            Board.panels.push(Panel(layout="stack"))
+        board = await repository.update(read, Board.main.content.set(Stack(size=7)))
+        assert board.main.content == Stack(size=7)
+        with pytest.raises(bsonic.ValidationError, match=r"main\.content: the document's layout chooses another"):
+            await repository.update(board, Board.main.content.set(Grid()))
+        with pytest.raises(ValueError, match=r"cannot check in several elements at once: set layout with it"):
+            await repository.update(board, Board.panels.each().content.set(Grid()))
+        board = await repository.update(
+            board, Board.panels.each().layout.set("grid"), Board.panels.each().content.set(Grid(size=9))
+        )
+        assert [panel.content for panel in board.panels] == [Grid(size=9), Grid(size=9)]
+
+
+def test_the_declaration_is_checked_when_the_class_is_created() -> None:
+    members = {"grid": Grid, "stack": Stack}
+    with pytest.raises(TypeError, match=r"names 'layout', which is not a field declared before it"):
+
+        class After(bsonic.Model, collection="x"):
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", members))
+            layout: Attr[Literal["grid", "stack"]]
+
+    with pytest.raises(TypeError, match=r"layout, which is str: the field whose value chooses the member is a Literal"):
+
+        class Plain(bsonic.Model, collection="x"):
+            layout: Attr[str]
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", members))
+
+    with pytest.raises(TypeError, match=r"gives no member for 'list', a value of layout"):
+
+        class Short(bsonic.Model, collection="x"):
+            layout: Attr[Literal["grid", "stack", "list"]]
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", members))
+
+    with pytest.raises(TypeError, match=r"gives a member for 'list', which is not a value of layout"):
+
+        class Unknown(bsonic.Model, collection="x"):
+            layout: Attr[Literal["grid", "stack"]]
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", {**members, "list": Grid}))
+
+    with pytest.raises(TypeError, match=r"gives Circle for 'stack', which is not a member of Grid \| Stack"):
+
+        class Outside(bsonic.Model, collection="x"):
+            layout: Attr[Literal["grid", "stack"]]
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Circle}))
+
+    with pytest.raises(TypeError, match=r"no value of layout chooses Stack"):
+
+        class Unchosen(bsonic.Model, collection="x"):
+            layout: Attr[Literal["grid", "stack"]]
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Grid}))
+
+    with pytest.raises(TypeError, match=r"chosen_by= is for a field whose value is a union of embedded documents"):
+
+        class Listed(bsonic.Model, collection="x"):
+            layout: Attr[Literal["grid", "stack"]]
+            content: Attr[list[Grid | Stack]] = field(chosen_by=("layout", members))
+
+    with pytest.raises(TypeError, match=r"chosen_by= chooses the member of the union, and the field has a discrim"):
+
+        class Both(bsonic.Model, collection="x"):
+            layout: Attr[Literal["grid", "stack"]]
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", members), discriminator=lambda _: Grid)
+
+    with pytest.raises(TypeError, match=r"chosen_by= takes the name of a field and the member of each of its values"):
+        field(chosen_by="layout")  # type: ignore[arg-type]
+
+
+def test_schema_of_names_the_field_that_chooses() -> None:
+    schema = bsonic.schema_of(Page).fields["content"]
+    assert schema.type.kind == "tagged"
+    assert schema.type.classes == (Grid, Stack)
+    assert schema.chosen_by == ("layout", {"grid": Grid, "stack": Stack})
+    assert schema.discriminator is None
+    assert bsonic.schema_of(Badge).fields["mark"].chosen_by == ("shape", {Shape.ROUND: Circle, Shape.SQUARE: Square})
+    assert "chosen by layout" in str(bsonic.schema_of(Page))
+
+
+# ---- pydantic models -------------------------------------------------------------------------------
+
+
+class Columns(pydantic.BaseModel):
+    count: int = 1
+
+
+class Rows(pydantic.BaseModel):
+    count: int = 1
+
+
+class Sheet(bsonic.PydanticModel, collection="chosen_sheets"):
+    layout: Literal["columns", "rows"]
+    body: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+    extra: Annotated[Columns | Rows | None, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})] = None
+
+
+async def test_a_pydantic_union_chosen_by_a_field() -> None:
+    # Validation builds the member the field chooses from a dict of input (pydantic alone takes the first).
+    sheet = Sheet.model_validate({"layout": "rows", "body": {"count": 2}, "extra": {"count": 3}})
+    assert type(sheet.body) is Rows
+    assert type(sheet.extra) is Rows
+    assert type(Sheet.model_validate_json('{"layout": "columns", "body": {}}').body) is Columns
+    async with memory_client() as client:
+        await client.model(Sheet).create(sheet)
+        read = await client.model(Sheet).get_or_raise(sheet.id)
+        assert read == sheet
+        assert type(read.body) is Rows
+        with pytest.raises(bsonic.ValidationError, match=r"body: a Columns, but layout is 'rows', which chooses Rows"):
+            await Sheet.create(client, layout="rows", body=Columns())
+        repository = client.model(Sheet)
+        with pytest.raises(bsonic.ValidationError, match=r"body: the document's layout chooses another member"):
+            await repository.update(read, bsonic.attr(Sheet.body).set(Columns()))
+
+
+def test_a_pydantic_declaration_is_checked_when_the_class_is_created() -> None:
+    with pytest.raises(TypeError, match=r"bsonic.ChosenBy\(...\) names 'layout', which is not a field declared"):
+
+        class After(bsonic.PydanticModel, collection="x"):
+            body: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+            layout: Literal["columns", "rows"]
+
+    with pytest.raises(TypeError, match=r"bsonic.ChosenBy\(\) gives the member of each value of layout, and gives"):
+        bsonic.ChosenBy("layout", {})
+
+
+def test_schema_of_a_pydantic_union_chosen_by_a_field() -> None:
+    assert bsonic.schema_of(Sheet).fields["body"].chosen_by == ("layout", {"columns": Columns, "rows": Rows})
+
+
+async def test_partial_reads_read_the_field_that_chooses_with_the_union() -> None:
+    async with memory_client() as client:
+        await Page.create(client, layout="stack", content=Stack(size=2), title="t")
+        partial = await Page.find(client).only(Page.content).one()
+        assert type(partial.content) is Stack
+        assert partial.layout == "stack"  # read with it
+        partial = await Page.find(client).exclude(Page.layout, Page.content).one()
+        assert partial.title == "t"
+        with pytest.raises(ValueError, match=r"cannot leave out Page.layout, which chooses the member of Page.content"):
+            Page.find(client).exclude(Page.layout)
+
+
+async def test_distinct_values_of_the_union_are_refused() -> None:
+    async with memory_client() as client:
+        with pytest.raises(TypeError, match=r"distinct\(\) of Page.content: its member is chosen by layout"):
+            await Page.find(client).distinct(Page.content)
+        assert await Page.find(client).distinct(Page.layout) == []
