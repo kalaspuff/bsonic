@@ -41,7 +41,7 @@ from bsonic._utils import seconds, slot_copier
 from bsonic.concerns import read_concern_argument, read_preference_argument
 from bsonic.errors import DocumentDecodeError, DocumentNotFoundError, InvalidResponseError
 from bsonic.events import EventKind
-from bsonic.expr import Expression, _check_holds, _info, _info_of_spec, _refuse_forms, _Test
+from bsonic.expr import _NEVER_NULL, Expression, _check_holds, _info, _info_of_spec, _refuse_forms, _Test
 from bsonic.expressions import (
     _ABSOLUTE,
     _ANY,
@@ -527,11 +527,6 @@ def _refuse_failing(value: object, context: _Shape, what: str) -> None:
             _refuse_failing(part, context, what)
     for part in getattr(value, "parts", ()) or ():
         _refuse_failing(part, context, what)
-
-
-#: Operators whose value is never null, whatever their operands: "" for a null or missing string, 0 for an
-#: array's sum (``expr.sum_of()``).
-_NEVER_NULL: Final = frozenset({"$toUpper", "$toLower", "$substrCP", "$sum"})
 
 
 def _null_where(value: object, context: _Shape, preserved: frozenset[str]) -> str | None:
