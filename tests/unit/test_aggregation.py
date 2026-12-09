@@ -770,7 +770,7 @@ def test_pushes_of_expressions_that_may_be_none_need_elements_that_hold_none(cli
         users.group(None, values=bsonic.push(User.age + 1)).into(Pushed)
     with pytest.raises(TypeError, match="whose elements cannot be None"):
         users.group(None, values=bsonic.add_to_set(User.age + 1)).into(Pushed)
-    users.group(None, values=bsonic.push(User.age)).into(Pushed)  # a path: a missing value adds nothing
+    users.group(None, values=bsonic.push(User.score)).into(Pushed)  # a path that is never None
     kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
     with pytest.raises(TypeError, match=r"adds None for the documents where Order.lines is empty"):
         kept.group(None, values=bsonic.push(Order.lines.qty * 2)).into(Pushed)
@@ -785,6 +785,49 @@ def test_upper_lower_and_substr_of_a_missing_string_are_empty(client: bsonic.Cli
     kept.group(bsonic.expr.lower(Order.lines.sku)).into(Named)
     with pytest.raises(TypeError, match="cannot hold None"):
         kept.project(Line, sku=Order.lines.sku + "!", qty=Order.lines.qty.if_null(0))
+
+
+class Nicked(bsonic.Model, collection="nicked"):
+    city: Attr[str]
+    nick: Attr[str | None] = field(default=None)
+    alias: Attr[str | None] = field(default=None, store_none=False)
+    address: Attr[Address | None] = field(default=None)
+
+
+class Nicks(bsonic.Document):
+    city: Attr[str] = field(stored_name="_id")
+    nicks: Attr[list[str]] = field(default_factory=list)
+    maybe: Attr[list[str | None]] = field(default_factory=list)
+
+
+def test_pushes_of_nullable_fields_need_elements_that_hold_none(client: bsonic.Client) -> None:
+    users = client.model(Nicked).aggregate()
+    # A None is stored as null, which $push and $addToSet add, as they add an expression's null.
+    with pytest.raises(
+        TypeError, match=r"Nicks.nicks is list\[str\], whose elements cannot be None, and .* Nicked.nick is None"
+    ):
+        users.group(Nicked.city, nicks=bsonic.push(Nicked.nick)).into(Nicks)
+    with pytest.raises(TypeError, match="whose elements cannot be None"):
+        users.group(Nicked.city, nicks=bsonic.add_to_set(Nicked.nick)).into(Nicks)
+    users.group(Nicked.city, maybe=bsonic.push(Nicked.nick)).into(Nicks)
+    users.group(Nicked.city, nicks=bsonic.push(Nicked.nick.if_null(""))).into(Nicks)
+    # A field that leaves None out of the document (store_none=False) is missing, which adds nothing.
+    users.group(Nicked.city, nicks=bsonic.add_to_set(Nicked.alias)).into(Nicks)
+    # A path through a None value is missing too: only the field it ends at counts.
+    users.group(Nicked.city, nicks=bsonic.push(Nicked.address.city)).into(Nicks)
+    users.group(Nicked.city, nicks=bsonic.push(Nicked.city)).into(Nicks)
+
+
+class Alias(bsonic.Document):
+    alias: Attr[str] = field(default="")
+
+
+def test_projections_of_fields_that_leave_none_out_take_the_default(client: bsonic.Client) -> None:
+    users = client.model(Nicked).aggregate()
+    # store_none=False leaves the key out, so the result model's default applies.
+    users.project(Alias, alias=Nicked.alias)
+    with pytest.raises(TypeError, match=r"Alias.alias is str, which cannot hold None, and Nicked.nick is None"):
+        users.project(Alias, alias=Nicked.nick)
 
 
 class Unpushed(bsonic.Document):
