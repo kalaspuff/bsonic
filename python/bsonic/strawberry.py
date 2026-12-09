@@ -350,10 +350,10 @@ def _converted_target(given: tuple[Any, ...], shown: str) -> tuple[builtins.type
         raise TypeError(f"{shown}: {target_type!r} is not a Strawberry type (@strawberry.type)")
     if getattr(definition, "is_input", False):
         raise TypeError(f"{shown}: {target_type.__name__} is an input type: refs= makes fields object types")
-    if not callable(convert) or isinstance(convert, builtins.type):
+    if not callable(convert) or isinstance(convert, builtins.type) or not isinstance(convert, collections.abc.Hashable):
         raise TypeError(
             f"{shown}: ({target_type.__name__}, convert) takes a function that builds a {target_type.__name__} from "
-            f"the referenced document, got {convert!r}"
+            f"the referenced document (hashable: the request's loaders are kept by it), got {convert!r}"
         )
     return target_type, convert
 

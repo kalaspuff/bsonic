@@ -5,6 +5,7 @@ Without ``from __future__ import annotations``: Strawberry reads ``Private`` and
 """
 
 import collections.abc
+import dataclasses
 import functools
 import inspect
 import typing
@@ -627,11 +628,75 @@ async def test_refs_takes_a_type_and_a_converter_for_a_native_target(client: bso
     assert [record.collection for record in usage.records] == ["gql_tours", "gql_venues"]  # with the read
 
 
+class Stage(bsonic.PydanticModel, collection="gql_stages"):
+    main: bsonic.Ref[Venue]
+    backup: bsonic.Ref[Venue] | None = None
+
+
+def shouted_venue(venue: Venue) -> VenueObject:
+    return VenueObject(name=venue.name.upper())
+
+
+@bsonic_strawberry.type(model=Stage, refs={"main": (VenueObject, venue_object), "backup": (VenueObject, shouted_venue)})
+class StageType:
+    main: strawberry.auto
+    backup: strawberry.auto
+
+
+@strawberry.type
+class StageQuery:
+    @strawberry.field
+    async def stages(self) -> list[StageType]:
+        return [StageType.from_pydantic(stage) for stage in await Stage.find().all()]  # type: ignore[attr-defined]
+
+
+@in_memory_client
+async def test_fields_of_one_type_and_different_functions_load_through_loaders_of_their_own(
+    client: bsonic.Client,
+) -> None:
+    hall = await Venue.create(name="Hall")
+    await Stage.create(main=bsonic.Ref(hall), backup=bsonic.Ref(hall))
+    with bsonic.collect() as usage:
+        result = await strawberry.Schema(StageQuery).execute(
+            "{ stages { main { name } backup { name } } }", context_value={}
+        )
+    assert result.errors is None
+    assert result.data == {"stages": [{"main": {"name": "Hall"}, "backup": {"name": "HALL"}}]}
+    assert [record.collection for record in usage.records] == ["gql_stages", "gql_venues", "gql_venues"]
+
+
 def test_refs_of_a_type_and_a_converter_refuses_what_is_no_strawberry_type_or_function() -> None:
     with pytest.raises(TypeError, match=r"refs=\{'venue': \.\.\.\}: \(VenueObject, convert\) takes a function"):
 
         @bsonic_strawberry.type(model=Gig, refs={"venue": (VenueObject, "venue_object")})  # type: ignore[dict-item]
         class Bad:
+            venue: strawberry.auto
+
+    with pytest.raises(TypeError, match=r"a tuple of refs= is \(StrawberryType, convert\), got 3 items"):
+
+        @bsonic_strawberry.type(model=Gig, refs={"venue": (VenueObject, venue_object, None)})  # type: ignore[dict-item]
+        class Bad3:
+            venue: strawberry.auto
+
+    @strawberry.input
+    class VenueInput:
+        name: str
+
+    with pytest.raises(TypeError, match=r"VenueInput is an input type: refs= makes fields object types"):
+
+        @bsonic_strawberry.type(model=Gig, refs={"venue": (VenueInput, venue_object)})
+        class Bad4:
+            venue: strawberry.auto
+
+    @dataclasses.dataclass
+    class Converter:  # eq=True without frozen=True: no __hash__
+        def __call__(self, venue: Venue) -> VenueObject:
+            return VenueObject(name=venue.name)
+
+    with pytest.raises(TypeError, match=r"takes a function .*\(hashable: the request's loaders are kept by it\)"):
+
+        @bsonic_strawberry.type(model=Gig, refs={"venue": (VenueObject, Converter())})
+        class Bad5:
             venue: strawberry.auto
 
     class Plain:
