@@ -1592,7 +1592,8 @@ await readings.delete(latest, returning=False)  # deleteOne
 - **What the class may declare**: unique and text indexes are refused, hashed keys of the time
   field and of measurement fields (a field of the meta field may be hashed), and TTL indexes but
   those of the time field whose partial filter reads the meta field alone, through `$and` and
-  `$or` too (`expire_after=` expires documents); so are `version()` and
+  `$or` too (`expire_after=` expires documents; a subclass's are refused too, since its indexes cover
+  its documents through the type attribute, a measurement field); so are `version()` and
   `updated_at()`, which change on each update of one document, a shard key (sharded time series
   collections are left to the dict-level API), and delete rules other than `"deny"`, whose writes
   run in the delete's transaction.

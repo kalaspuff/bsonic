@@ -822,9 +822,22 @@ def _check_timeseries(
                 f"{expire}"
             )
         if not _on_meta(index, meta):
-            raise TypeError(
-                f"{refused} TTL indexes unless their partial filter reads the meta field alone on one (72): {expire}"
-            )
+            ttl = f"{refused} TTL indexes unless their partial filter reads the meta field alone on one (72)"
+            covered = index.model
+            scope = _entity_filter(covered, root) if covered is not None else None
+            if covered is not None and scope is not None:
+                # A subclass's indexes cover its entities through the type attribute, a measurement field.
+                (attribute,) = scope
+                read: list[str] = []
+                _filter_fields(index.partial_filter or {}, read)
+                if all(_under(path, meta) for path in read if path != attribute):
+                    model = covered.__name__
+                    raise TypeError(
+                        f"{ttl}, and {model}'s indexes cover its documents alone through a partial filter on "
+                        f"{attribute}, a measurement field: declare it on {name}, or expire documents with "
+                        "TimeSeries(expire_after=...)"
+                    )
+            raise TypeError(f"{ttl}: {expire}")
     if key is not None:
         raise TypeError(
             f"{name}.shard_key: bsonic leaves sharded time series collections out: shard the collection with "
