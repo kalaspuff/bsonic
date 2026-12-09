@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **`field(discriminator=function)` on native models**: a union of embedded documents stored
+  without a tag field is told apart by a function that returns the class of a stored document,
+  given it as a dict of its stored names and values, as pydantic models do with
+  `Discriminator(function)`. Nothing is stored to tell the members apart; a document the function
+  gives no member of fails to read, and a write refuses an instance that would read back as another
+  member, naming the field ([#325](https://github.com/kalaspuff/bsonic/issues/325)).
+
 ### Bug fixes
 
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,

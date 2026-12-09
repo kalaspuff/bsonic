@@ -65,3 +65,34 @@ async def test_a_function_given_as_field_discriminator_in_a_container_is_written
     assert found == [layout]
     assert [type(block) for block in found[0].blocks] == [Rows, Grid]
     assert found[0].named == {"side": Grid(columns=5)}
+
+
+class Line(bsonic.Document):
+    length: bsonic.Attr[float]
+
+
+class Dot(bsonic.Document):
+    x: bsonic.Attr[float]
+    y: bsonic.Attr[float]
+
+
+def mark_of(document: dict[str, Any]) -> type:
+    return Line if "length" in document else Dot
+
+
+class Sketch(bsonic.Model, collection="fn_sketches"):
+    main: bsonic.Attr[Line | Dot] = bsonic.field(discriminator=mark_of)
+    marks: bsonic.Attr[list[Line | Dot]] = bsonic.field(default_factory=list, discriminator=mark_of)
+
+
+async def test_a_native_union_told_apart_by_a_function_is_written_and_read_back(models: bsonic.Client) -> None:
+    sketch = await Sketch.create(models, main=Dot(x=1, y=2), marks=[Line(length=2), Dot(x=0, y=0)])
+    found = await Sketch.find(models).all()
+    assert found == [sketch]
+    assert [type(mark) for mark in found[0].marks] == [Line, Dot]
+    stored = await models.model(Sketch).collection.find_one({"_id": sketch.id})
+    assert stored is not None
+    assert stored["main"] == {"x": 1.0, "y": 2.0}
+    await sketch.update(Sketch.marks.push(Line(length=5)))
+    read = await models.model(Sketch).get_or_raise(sketch.id)
+    assert isinstance(read.marks[-1], Line)

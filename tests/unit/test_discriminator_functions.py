@@ -304,3 +304,71 @@ async def test_a_write_refuses_a_member_whose_document_the_function_cannot_tell(
             await Sheet.create(client, body=Dense(), picked=Sparse())
         written = await Sheet.create(client, body=Dense(), told=Sparse(columns=0), picked=Sparse(columns=1))
         assert await client.model(Sheet).get_or_raise(written.id) == written
+
+
+# ---- native models: field(discriminator=function), whose function returns the class ----------------
+
+
+class Panel(bsonic.Document):
+    columns: bsonic.Attr[int | None] = bsonic.field(default=None, store_none=False)
+
+
+class Strip(bsonic.Document):
+    rows: bsonic.Attr[int] = bsonic.field(default=1)
+
+
+def panel_or_strip(document: dict[str, Any]) -> type:
+    """The class of a stored document: Strip has "rows"; anything else is a Panel."""
+    return Strip if "rows" in document else Panel
+
+
+def known_only(document: dict[str, Any]) -> type | None:
+    return Panel if "columns" in document else Strip if "rows" in document else None
+
+
+class Desk(bsonic.Model, collection="fn_desks"):
+    main: bsonic.Attr[Panel | Strip] = bsonic.field(discriminator=panel_or_strip)
+    more: bsonic.Attr[list[Panel | Strip]] = bsonic.field(default_factory=list, discriminator=panel_or_strip)
+    side: bsonic.Attr[Panel | Strip | None] = bsonic.field(default=None, discriminator=known_only)
+
+
+async def test_a_native_union_told_apart_by_a_function_that_returns_the_class() -> None:
+    async with memory_client() as client:
+        board = await Desk.create(client, main=Strip(rows=2), more=[Panel(columns=2), Strip()], side=Panel(columns=1))
+        read = await client.model(Desk).get_or_raise(board.id)
+        assert read == board
+        assert isinstance(read.main, Strip)
+        assert [type(item) for item in read.more] == [Panel, Strip]
+        stored = await client.collection("fn_desks").find_one({"_id": board.id})
+        assert stored is not None
+        assert stored["main"] == {"rows": 2}  # nothing is stored to tell them apart
+        # A stored document the function gives no class of is refused, naming the field.
+        await client.collection("fn_desks").update_one({"_id": board.id}, {"$set": {"side": {"other": 1}}})
+        with pytest.raises(bsonic.DocumentDecodeError, match=r"side: .*discriminator function gave None"):
+            await client.model(Desk).get(board.id)
+
+
+async def test_a_native_union_told_apart_by_a_function_refuses_a_write_that_reads_back_as_another() -> None:
+    async with memory_client() as client:
+        # Panel(columns=None) is stored as {}, which the function reads as a Panel: fine.
+        await Desk.create(client, main=Panel(columns=None))
+        # known_only() gives None for {}: the write is refused, naming the field.
+        with pytest.raises(
+            bsonic.ValidationError, match=r"side: the discriminator function of Panel \| Strip gives None"
+        ):
+            await Desk.create(client, main=Strip(), side=Panel(columns=None))
+
+
+def test_a_native_function_discriminator_names_classes_of_their_own() -> None:
+    class Other(bsonic.Document):  # another class named Panel
+        pass
+
+    Other.__name__ = "Panel"
+    with pytest.raises(TypeError, match=r"two members of the union are named Panel"):
+
+        class Clash(bsonic.Model, collection="fn_clash"):
+            main: bsonic.Attr[Panel | Other] = bsonic.field(discriminator=panel_or_strip)
+
+    schema = bsonic.schema_of(Desk).fields["main"]
+    assert schema.type.kind == "tagged"
+    assert schema.discriminator is None

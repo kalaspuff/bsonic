@@ -27,7 +27,7 @@ import typing
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, override
 
 from bsonic._core import DocumentPlan, EncodedValue, ObjectId, Ref, ValueKind
 from bsonic._delete_rules import check_fields
@@ -751,16 +751,21 @@ def _tagged_spec(classes: list[type], discriminator: str, where: str) -> TypeSpe
     )
 
 
-def _chosen_spec(members: list[Any], choose: Callable[[Any], Any], where: str) -> TypeSpec:
+def _chosen_spec(members: list[Any], choose: Callable[[Any], Any], where: str, *, native: bool = False) -> TypeSpec:
     """A union of documents told apart by a function (pydantic's ``Discriminator(function)``).
 
     Each member is ``Annotated[Cls, Tag("tag")]``. A stored document is read as the member whose
     tag the function returns when called with the document as a dict of its stored names (as
     pydantic calls it with a dict of input); nothing of the member is stored besides its fields.
+    A native model's ``field(discriminator=function)`` names plain classes, and its function
+    returns the class (``native``): each class's name is its tag.
 
     Raises:
-        TypeError: A member is not a document class with a ``Tag``, or two members share a tag.
+        TypeError: A member is not a document class with a ``Tag`` (a class of a native model's
+            union), or two members share a tag.
     """
+    if native and not any(typing.get_origin(member) is typing.Annotated for member in members):
+        return _class_chosen_spec(members, choose, where)
     plans: dict[Any, DocumentPlan] = {}
     classes: list[type] = []
     for member in members:
@@ -790,6 +795,60 @@ def _chosen_spec(members: list[Any], choose: Callable[[Any], Any], where: str) -
     return TypeSpec(
         name,
         ("tagged", name, "", plans, choose),
+        check,
+        lambda value: isinstance(value, accepted),
+        frozenset({"object"}),
+        documents=accepted,
+    )
+
+
+class _NoMember:
+    """What a native model's discriminator function returned that is not a class of its union."""
+
+    __slots__ = ("found",)
+
+    def __init__(self, found: object) -> None:
+        self.found = found
+
+    @override
+    def __repr__(self) -> str:
+        return repr(self.found)
+
+
+def _class_chosen_spec(members: list[Any], choose: Callable[[Any], Any], where: str) -> TypeSpec:
+    """A native model's union of documents told apart by a function that returns the class.
+
+    The plan's tags are the classes' names: the function's class is turned into its name, and
+    anything else into a :class:`_NoMember` that no tag equals (a read or a write names it).
+
+    Raises:
+        TypeError: A member is not a document class, or two members share a name.
+    """
+    classes = [_document_class(member, where) for member in members]
+    tags: dict[type, str] = {}
+    for cls in classes:
+        if cls.__name__ in tags.values():
+            raise TypeError(
+                f"{where}: two members of the union are named {cls.__name__}, which a discriminator function's "
+                "class is stored and named by: rename one"
+            )
+        tags[cls] = cls.__name__
+
+    def chosen(document: Any) -> Any:
+        found = choose(document)
+        return tags[found] if isinstance(found, type) and found in tags else _NoMember(found)
+
+    name = " | ".join(cls.__name__ for cls in classes)
+    accepted = tuple(classes)
+
+    def check(value: Any) -> Any:
+        if isinstance(value, accepted):
+            return value
+        raise ValueError(f"expected {name}, got {_got(value)}")
+
+    return TypeSpec(
+        name,
+        ("tagged", name, "", {tag: plan_of(cls) for cls, tag in tags.items()}, chosen),
         check,
         lambda value: isinstance(value, accepted),
         frozenset({"object"}),
@@ -1125,7 +1184,7 @@ def resolve_type(
                 raise TypeError(f"{where}: a field with {spelled} is one type, or one type | None")
             inner = _codec_spec(codec, where)
         elif callable(discriminator):
-            inner = _chosen_spec(members, discriminator, where)
+            inner = _chosen_spec(members, discriminator, where, native=fallback is None)
         elif discriminator is not None:
             classes = [_document_class(member, where) for member in members]
             inner = _tagged_spec(classes, discriminator, where)

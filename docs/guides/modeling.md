@@ -67,7 +67,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `secret=` | Keep the value out of `repr()`, and out of the reprs of conditions, updates, queries and change descriptions (they show `<secret>`), of page cursors and of paths that API clients choose. |
 | `repr=` | Whether `repr()` shows the field (default `True`). |
 | `codec=` | How a type bsonic does not store itself is stored (see [Codecs](#codecs)). |
-| `discriminator=` | Which field tells the documents of a union apart (see [Unions](#unions)). |
+| `discriminator=` | Which field tells the documents of a union apart, or a function that returns the class of a stored document (see [Unions](#unions)). |
 | `description=` | Documentation. |
 
 Defaults go in `field(default=...)`: a bare `= 0` works at runtime, but type checkers refuse
@@ -556,6 +556,54 @@ Reads, writes and conditions do the same with the field inferred as with it name
 document is read as the member its value names, and one with another value, or none, fails to read
 with `DocumentDecodeError`. The discriminator applies to the union wherever it is in the field:
 alone, in a list or a dict, or with `| None`.
+
+Documents stored without such a field (written by another application, or before the union
+existed) are told apart by a function: `discriminator=` takes one that returns the class of a stored
+document, given it as a dict of its stored names and values. Nothing is stored to tell the members
+apart, a document the function gives no member of fails to read with `DocumentDecodeError`, and a
+write calls the function too, with the document it is about to store, and refuses an instance that
+would read back as another member (a `ValidationError` naming the field). The members' class names
+are told apart in messages, so two members may not share one:
+
+<!-- check: script -->
+```python
+import asyncio
+from typing import Any
+
+import bsonic
+from bsonic import Attr, field
+from bsonic.testing import memory_client
+
+
+class Line(bsonic.Document):
+    length: Attr[float]
+
+
+class Dot(bsonic.Document):
+    x: Attr[float]
+    y: Attr[float]
+
+
+def mark_of(document: dict[str, Any]) -> type:
+    return Line if "length" in document else Dot
+
+
+class Sketch(bsonic.Model, collection="sketches"):
+    marks: Attr[list[Line | Dot]] = field(default_factory=list, discriminator=mark_of)
+
+
+async def main() -> None:
+    async with memory_client() as client:
+        sketch = await Sketch.create(client, marks=[Line(length=2), Dot(x=1, y=1)])
+        read = await client.model(Sketch).get_or_raise(sketch.id)
+        assert isinstance(read.marks[0], Line)  # stored as {"length": 2.0}
+
+
+asyncio.run(main())
+```
+
+A member chosen by another field of the document that holds the union (a `layout` beside the
+`marks`) needs a field in the members, or a function that tells them apart by their own keys.
 
 ## References between models
 

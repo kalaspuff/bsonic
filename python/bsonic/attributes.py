@@ -205,7 +205,7 @@ class FieldInfo:
         validators: Sequence[Callable[[Any], Any]] = (),
         immutable: bool = False,
         secret: bool = False,
-        discriminator: str | None = None,
+        discriminator: str | Callable[[dict[str, Any]], type | None] | None = None,
         description: str | None = None,
         repr: bool = True,
         role: Role | None = None,
@@ -293,7 +293,7 @@ def field(
     validators: Sequence[Callable[[Any], Any]] = (),
     immutable: bool = False,
     secret: bool = False,
-    discriminator: str | None = None,
+    discriminator: str | Callable[[dict[str, Any]], type | None] | None = None,
     description: str | None = None,
     repr: bool = True,
     on_delete: OnDeleteRule = "ignore",
@@ -339,8 +339,12 @@ def field(
             queries and change descriptions (``<secret>``). Page cursors and ``bsonic.path()``
             refuse the field, and embedded documents that hold it.
         discriminator: For a union of embedded documents: the field whose ``Literal`` value tells
-            which class a stored document is (``field(discriminator="kind")``). Without it, the
-            one field that every member declares as a ``Literal`` of a value of its own is.
+            which class a stored document is (``field(discriminator="kind")``), or a function
+            that returns the class of a stored document, given it as a dict of its stored names
+            and values (``field(discriminator=shape)``: nothing is stored to tell them apart, and
+            a write refuses an instance whose document it would read back as another class).
+            Without it, the one field that every member declares as a ``Literal`` of a value of
+            its own is.
         description: Documentation of the field.
         repr: Show the field in ``repr()``.
         on_delete: For a field of references (``Ref[Author]``, optional, or a list, tuple or set of
