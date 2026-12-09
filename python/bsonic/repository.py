@@ -1525,7 +1525,7 @@ class Repository[M: _Persistence]:
             await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="create")
         if schema.validators:
             _run_validators(instance, schema)
-        check_written(instance, schema, queued)
+        check_written(instance, schema, queued, self.client._unsaved_refs)
         now = _now() if kind.timed else None
         stamps = _stamps(kind, now, created=now)
         # What the encoding takes besides the slots: a model without stored properties needs no call.
@@ -1595,7 +1595,7 @@ class Repository[M: _Persistence]:
             await _run_hooks(instance, kind.schema, "before_save", skip=self._skip, repository=self, operation="put")
         if kind.schema.validators:
             _run_validators(instance, kind.schema)
-        check_written(instance, kind.schema, queued)
+        check_written(instance, kind.schema, queued, self.client._unsaved_refs)
         raw = _get(instance, "_bsonic_raw")
         if kind.immutable and (raw is MISSING or raw is None) and _read_as(instance) & _READ_ONLY:
             fields = ", ".join(f"{cls.__name__}.{name}" for name in kind.immutable.values())
@@ -1695,7 +1695,7 @@ class Repository[M: _Persistence]:
             await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="save")
         if schema.validators:
             _run_validators(instance, schema)
-        check_written(instance, schema, queued)
+        check_written(instance, schema, queued, self.client._unsaved_refs)
         loaded, as_read, baseline, old_keys = self._baseline(instance, kind, raw)
         computed = stored_values(schema, instance)
         current = _encode_values(schema, instance, computed, raw)

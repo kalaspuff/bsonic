@@ -918,6 +918,33 @@ async with client.transaction() as tx:  # both, or neither
 assert (await client.model(Customer).get_or_raise(ada.id)).name == "Ada Lovelace"
 ```
 
+To find the places where the old ODM's cascade did that save, make the client check it:
+`bsonic.Client(..., unsaved_refs="raise")` refuses a write of an instance that holds a fetched
+reference whose instance has unsaved changes, naming the field (`"warn"` gives a
+`bsonic.UnsavedRefWarning` and writes). An instance saved in the same transaction or batch counts
+as saved. Turn it on in the test suite (and in staging, with `"warn"`) while the port goes on;
+off, the default, it costs nothing:
+
+<!-- check -->
+```python
+async with bsonic.testing.memory_client(unsaved_refs="raise") as strict:
+    lin = await Customer.create(strict, email="lin@example.com", name="Lin")
+    held = await Invoice.create(strict, number=10, customer=bsonic.Ref(lin))
+    await held.customer.fetch()
+    assert held.customer.value is not None
+    held.customer.value.name = "Lin Ma"
+    held.number = 11
+    try:
+        await held.save()
+    except bsonic.ValidationError as error:
+        assert "unsaved changes (name): save it too" in str(error)  # customer: refers to ...
+    else:
+        raise AssertionError("the unsaved customer was not refused")
+    async with strict.transaction() as tx:  # both: refused no more
+        tx.save(held.customer.value)
+        tx.save(held)
+```
+
 ## From MongoEngine
 
 MongoEngine is synchronous, declares fields as classes (`StringField()`), reads references on access
