@@ -108,3 +108,21 @@ async def test_the_union_set_alone_where_the_field_that_chooses_is_missing(model
         await repository.update(board, Board.content.set(Stack()))
     result = await repository.update_many(Board.id == oid, Board.content.set(Grid(size=6)))
     assert result.modified_count == 1
+
+
+async def test_the_field_that_chooses_set_alone_where_it_is_missing(models: bsonic.Client) -> None:
+    # A document without layout reads as its default, "grid", which chooses the stored Grid.
+    oid = bsonic.ObjectId()
+    await models.collection("chosen_boards").insert_one({"_id": oid, "content": {"size": 1}, "views": 0})
+    repository = models.model(Board)
+    board = await repository.update(await repository.get_or_raise(oid), Board.layout.set("grid"))
+    assert board.layout == "grid"
+    stored = await models.collection("chosen_boards").find_one({"_id": oid})
+    assert stored is not None
+    assert stored["layout"] == "grid"
+    await models.collection("chosen_boards").update_one({"_id": oid}, {"$unset": {"layout": ""}})
+    result = await repository.update_many(Board.id == oid, Board.layout.set("grid"))
+    assert result.modified_count == 1
+    await models.collection("chosen_boards").update_one({"_id": oid}, {"$unset": {"layout": ""}})
+    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's content is a member that 'stack'"):
+        await repository.update(board, Board.layout.set("stack"))

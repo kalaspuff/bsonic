@@ -3423,6 +3423,8 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             assert member is not None
             values = chosen.values_of(member)
             condition = sibling_path.is_in(values)
+            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member:
+                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
             if union.type.nullable:
                 union_path = Path._make(
                     path._model,
