@@ -674,7 +674,8 @@ asyncio.run(main())
   alone and one alone through `each()` are refused, and so is an upsert that would insert one
   beside the other as the instance or its default has it.
 - **Partial reads** read both or neither: `only(Page.content)` reads `layout` with it and
-  `only(Page.layout)` reads `content` (so that a `save()` checks them together), and `exclude()` of
+  `only(Page.layout)` reads `content`, and the unions that `layout` also chooses (so that a `save()`
+  checks them together), and `exclude()` of
   one alone is refused. `distinct(Page.content)` is refused (a value alone cannot tell), and in a change
   stream's update description a changed `content` is as stored (a dict); `change.new` is typed.
 - **In an embedded document** the field and the union are fields of that document

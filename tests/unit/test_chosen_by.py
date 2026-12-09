@@ -360,3 +360,26 @@ async def test_distinct_values_of_the_union_are_refused() -> None:
         with pytest.raises(TypeError, match=r"distinct\(\) of Page.content: its member is chosen by layout"):
             await Page.find(client).distinct(Page.content)
         assert await Page.find(client).distinct(Page.layout) == []
+
+
+class Spread(bsonic.Model, collection="chosen_spreads"):
+    layout: Attr[Literal["grid", "stack"]]
+    left: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+    right: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
+    title: Attr[str] = field(default="")
+
+
+async def test_partial_reads_of_one_union_read_every_union_the_field_chooses() -> None:
+    async with memory_client() as client:
+        await Spread.create(client, layout="grid", left=Grid(), right=Grid(size=2))
+        partial = await Spread.find(client).only(Spread.left).one()
+        assert partial.right == Grid(size=2)  # read with it
+        partial.layout = "stack"
+        partial.left = Stack()
+        with pytest.raises(bsonic.ValidationError, match=r"right: a Grid, but layout is 'stack'"):
+            await partial.save()
+        stored = await client.collection("chosen_spreads").find_one({})
+        assert stored is not None
+        assert stored["layout"] == "grid"
+        with pytest.raises(ValueError, match=r"cannot leave out Spread.layout, which chooses the member of Spread.r"):
+            Spread.find(client).exclude(Spread.layout, Spread.left)

@@ -479,9 +479,12 @@ class Query[M: _Persistence]:
             pairs = [field.chosen] if field.chosen is not None else []
             pairs.extend(field.chooses)
             for chosen in pairs:
-                siblings.extend((chosen.sibling.stored, *chosen.sibling.info.read_names))
-                if chosen.union is not None:
-                    siblings.extend((chosen.union.stored, *chosen.union.info.read_names))
+                sibling = chosen.sibling
+                siblings.extend((sibling.stored, *sibling.info.read_names))
+                # Every union the field chooses: a save() that changes it is checked against each.
+                for other in sibling.chooses:
+                    if other.union is not None:
+                        siblings.extend((other.union.stored, *other.union.info.read_names))
         fields = (True, keys | frozenset(siblings))
         self._check_fields(fields)
         return self._replace(_fields=fields)
