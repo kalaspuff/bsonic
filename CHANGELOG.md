@@ -16,6 +16,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
   (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
   `Moment | None` (`HttpUrl | None`).
+- **`to_pydantic()` of a `bsonic.strawberry` type returns the stored instance it came from**
+  ([#324](https://github.com/kalaspuff/bsonic/issues/324)): code that used it to copy a stored
+  instance (and changed the copy without wanting the original changed) makes the copy itself,
+  `instance.model_copy()`.
 - **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
   `id`** ([#317](https://github.com/kalaspuff/bsonic/issues/317)): read `ref.key` for the stored
   `_id`, or `ref.value.id` for the field once fetched.
@@ -82,6 +86,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   references](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
 
 ### Changes in behaviour
+
+- **`to_pydantic()` of an object made by `from_pydantic()` of a stored instance returns that
+  instance** ([#324](https://github.com/kalaspuff/bsonic/issues/324)), with the object's values
+  that differ assigned to it (checked as Strawberry checks them; a refused value changes nothing),
+  so a mutation that edits a `bsonic.strawberry` object type and saves the model behind it updates
+  its document, and writes the changed fields alone; before, it made a new instance, whose
+  `save()` wrote another document. An instance never stored still gives a new one. See [GraphQL
+  with Strawberry](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
 
 - **A codec field whose default is `None` must allow `None`**: a field stored by a codec (its own,
   or its type's) whose default was `None` while its type did not allow `None` was accepted when the

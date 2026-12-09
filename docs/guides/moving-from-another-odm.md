@@ -550,7 +550,10 @@ DataLoader that reads the objects of a request with one query per model
 the nested object (`comment { author { name } }`) keeps it with `refs=`:
 `bsonic.strawberry.type(model=Comment, refs={"author": AuthorType})` makes `author:
 strawberry.auto` the `AuthorType`, read through the request's `ref_loader()`, with no resolver
-to write; without it the field quietly becomes an `ID`, which changes the public schema. A document of the target in place of
+to write; without it the field quietly becomes an `ID`, which changes the public schema. A
+mutation that edits an object type and saves the model behind it can call `to_pydantic()`: for an
+object made by `from_pydantic()` of a stored instance, it returns that instance with the
+changes, so `save()` updates the document rather than writing a new one. A document of the target in place of
 an id (an export that embedded it) is refused by validation, with a message that says to take its
 `_id` first.
 

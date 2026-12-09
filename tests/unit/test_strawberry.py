@@ -451,3 +451,42 @@ def test_refs_refuses_what_is_not_a_reference_or_not_the_targets_type() -> None:
         @bsonic_strawberry.type(model=Note, is_input=True, refs={"writer": WriterType})
         class Input:
             writer: strawberry.auto
+
+
+@in_memory_client
+async def test_to_pydantic_of_a_stored_instance_returns_it_with_the_changes(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    grace = await Writer.create(name="Grace")
+    note = await Note.create(text="t", writer=bsonic.Ref(ada), editors=[bsonic.Ref(grace)], tags=[bsonic.ObjectId()])
+    shown = NoteType.from_pydantic(note)
+    shown.text = "changed"
+    shown.editors = [str(ada.id)]  # an ID from a client
+    back = shown.to_pydantic()
+    assert back is note  # the instance read, so that save() updates its document
+    assert note.text == "changed"
+    assert note.editors == [bsonic.Ref(ada)]
+    assert bsonic.changed(note) == {"text", "editors"}  # only what changed: the other fields are not written
+    await back.save()
+    stored = await Note.get(note.id)
+    assert stored is not None
+    assert (stored.text, stored.editors, stored.writer) == ("changed", [bsonic.Ref(ada)], bsonic.Ref(ada))
+    assert await Note.find().count() == 1
+    # A type of some of the fields keeps the others; refs= types give their references back.
+    assert NoteIdsType.from_pydantic(note).to_pydantic() is note
+    objects = NoteObjectsType.from_pydantic(note)
+    objects.text = "again"
+    assert objects.to_pydantic() is note
+    assert bsonic.changed(note) == {"text"}
+    # Keywords change fields too; a value the model refuses is refused, and the instance keeps its own.
+    assert NoteIdsType.from_pydantic(note).to_pydantic(text="kw") is note
+    assert note.text == "kw"
+    refused = NoteType.from_pydantic(note)
+    refused.editors = ["not an id"]
+    with pytest.raises(pydantic.ValidationError):
+        refused.to_pydantic()
+    assert note.editors == [bsonic.Ref(ada)]
+    # An instance never stored: a new one, as Strawberry makes it.
+    fresh = Note(text="new", writer=bsonic.Ref(ada))
+    made = NoteType.from_pydantic(fresh).to_pydantic()
+    assert made is not fresh
+    assert made.text == "new"
