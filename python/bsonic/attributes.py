@@ -22,7 +22,7 @@ import enum
 import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload, override
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -860,9 +860,13 @@ class ChosenBy:
     a dict of input (a request's JSON), and a write refuses a member that the field's value does
     not name.
 
+    The marker goes at the top of the field's annotation, or of a type alias that the field names,
+    around the whole union: an optional field's ``| None`` goes inside it (``Annotated[Grid | Stack
+    | None, bsonic.ChosenBy(...)]``). Anywhere else, the class is refused when it is created.
+
     Attributes:
         field: The name of the field whose value chooses the member.
-        members: The member of each of its values.
+        members: The member of each of its values (a copy of the mapping given).
     """
 
     field: str
@@ -872,6 +876,11 @@ class ChosenBy:
         name, checked = check_chosen_by((field, members), "bsonic.ChosenBy()")
         object.__setattr__(self, "field", name)
         object.__setattr__(self, "members", checked)
+
+    @override
+    def __hash__(self) -> int:
+        # Hashable as the other markers, so that annotations that hold it are (list[Annotated[...]]).
+        return hash((self.field, frozenset(self.members.items())))
 
     def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
         """Builds the member that the field names from a dict of input, before pydantic validates the union."""

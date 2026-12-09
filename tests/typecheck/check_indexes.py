@@ -172,6 +172,32 @@ async def deployment(client: bsonic.Client) -> None:
     await client.ensure_indexes(Member, modify="yes")  # type: ignore[arg-type]
 
 
+def view_keywords() -> None:
+    # pyright checks a model's class keywords (against its metaclass's __new__), and types a
+    # pipeline function's parameter: mypy checks no class keywords of a class whose metaclass is not
+    # type's, and pyrefly none at all (pyright only).
+    class Embedded(bsonic.Model, collection="a", view_on=Probe):  # pyright: ignore[reportArgumentType]  # pyright only
+        email: Attr[str]
+
+    class Named(bsonic.Model, collection="b", view_on="Member"):  # pyright: ignore[reportArgumentType]  # pyright only
+        email: Attr[str]
+
+    class Listed(bsonic.Model, collection="c", view_on=Member, pipeline=[{"$match": {}}]):  # pyright: ignore[reportArgumentType]  # pyright only
+        email: Attr[str]
+
+    class Stages(bsonic.Model, collection="d", view_on=Member, pipeline=lambda m: m.to_pipeline()):  # pyright: ignore[reportArgumentType]  # pyright only
+        email: Attr[str]
+
+    class Missing(bsonic.Model, collection="e", view_on=Member, pipeline=lambda m: m.nonexistent()):  # pyright: ignore[reportAttributeAccessIssue]  # pyright only
+        email: Attr[str]
+
+    def numbered(members: bsonic.Aggregation[dict[str, Any]]) -> bsonic.Aggregation[Any]:
+        return members.match(Member.number > 0)
+
+    class Function(bsonic.Model, collection="f", view_on=Member, pipeline=numbered):
+        email: Attr[str]
+
+
 async def repositories(client: bsonic.Client, order_id: bsonic.ObjectId, customer: bsonic.ObjectId) -> None:
     members = client.model(Member)
     created = await members.get_or_create(Member.email == "a@example.com", org_id=customer, number=1)

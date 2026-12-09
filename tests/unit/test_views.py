@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, cast
 
 import pytest
@@ -17,6 +18,8 @@ class Product(bsonic.Model, collection="products"):
     name: Attr[str]
     active: Attr[bool] = field(default=True)
     price: Attr[float] = field(default=0.0)
+
+    by_name = bsonic.Index("name")
 
 
 class Supplier(bsonic.Model, collection="suppliers", database="catalog"):
@@ -192,6 +195,39 @@ async def test_a_transaction_refuses_a_view_model_when_a_step_is_added() -> None
                 async with client.transaction() as tx:
                     step(tx)
         assert await client.model(Product).find().count() == 0
+
+
+# ---- queries -------------------------------------------------------------------------------------
+
+
+def test_a_view_takes_the_hint_of_an_index_of_its_source(client: bsonic.Client) -> None:
+    class CheapActive(
+        bsonic.Model,
+        collection="cheap_active_products",
+        view_on=ActiveProduct,
+        pipeline=lambda active: active.match(ActiveProduct.price < 10),
+    ):
+        name: Attr[str]
+
+    class Other(bsonic.Model, collection="others"):
+        name: Attr[str]
+
+        by_name = bsonic.Index("name")
+
+    # MongoDB hints a view's reads with its source's indexes (the view has none).
+    assert ActiveProduct.find(client).hint(Product.by_name)._hint == "name_1"
+    assert CheapActive.find(client).hint(Product.by_name)._hint == "name_1"  # through a view of a view
+    assert ActiveProduct.aggregate(client).hint(Product.by_name)._hint == "name_1"
+    message = (
+        "hint() of the view CheapActive takes an index declared on ActiveProduct or Product (or a base), whose "
+        "indexes its reads use, its name, or its keys"
+    )
+    with pytest.raises(TypeError, match=re.escape(message)):
+        CheapActive.find(client).hint(Other.by_name)
+    with pytest.raises(TypeError, match=re.escape(message)):
+        CheapActive.aggregate(client).hint(Other.by_name)
+    with pytest.raises(TypeError, match=re.escape("hint() takes an index declared on Other (or a base)")):
+        Other.find(client).hint(Product.by_name)
 
 
 # ---- the ensure step: what the pipeline function returns -----------------------------------------
