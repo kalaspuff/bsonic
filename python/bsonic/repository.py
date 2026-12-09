@@ -22,6 +22,7 @@ import contextlib
 import contextvars
 import copy as _copy
 import dataclasses
+import datetime as _dt
 import difflib
 import inspect
 import secrets
@@ -34,7 +35,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Self,
 from bsonic import _core
 from bsonic import _delete_rules as _rules
 from bsonic._normalize import stored_forms
-from bsonic._schema import epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
+from bsonic._schema import Invalid, epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -2566,6 +2567,7 @@ class Repository[M: _Persistence]:
         acted: set[str] = set()  # the fields that the actions change
         set_whole: set[str] = set()
         schema = kind.schema
+        _check_inserted(cls, schema, update, given)
         # MongoDB copies an equality with None into the insert as a null: a field that leaves None
         # out has no key then (and documents that match keep none).
         removed = [key for key in sorted(nulls) if not any(key in fields for fields in update.values())]
@@ -2774,6 +2776,42 @@ class Repository[M: _Persistence]:
             ):
                 return index.name
         return None
+
+    def _refuse_guarded_upsert(
+        self, method: str, guards: Sequence[tuple[Condition, FieldError]], given: frozenset[str]
+    ) -> None:
+        """Refuses an upsert by filter whose actions are checked in its filter, unless a unique index holds them.
+
+        A bound or a ``max_length`` that an action keeps is checked in the update's filter, and so
+        is the dict that holds a key an action changes (``labels['de']``: a document stored before
+        the field was declared has none): a document that the filter finds and the check skips
+        does not match, and the upsert would insert another beside it. A unique index of the
+        filter's equalities refuses that insert (``UniqueConstraintError``), as the ``_id`` index
+        refuses that of an update by id.
+
+        Raises:
+            ValueError: The update has such a check, and no unique index of the model holds the
+                fields that the filter's equalities give.
+        """
+        if not guards or "_id" in given:
+            return
+        model = self.model_class
+        for index in model_indexes(model):
+            if (
+                index.unique
+                and frozenset(path for path, _ in index.keys) <= given
+                and (index.model is None or issubclass(model, index.model))
+                and (index.source is None or index.source.partial_filter is None)
+            ):
+                return
+        error = guards[0][1]
+        raise ValueError(
+            f"{method}(upsert=True) of {model.__name__}: {error.path}: {error.message}, which the update checks in its "
+            "filter: a document that the filter finds and the check skips would not match, and the upsert would "
+            "insert another beside it; filter with equalities on the fields of a unique index "
+            f"({self._unique_choices()}), whose index refuses that insert, or create the document first "
+            "(get_or_create()) and update it without upsert=True"
+        )
 
     def _unique_choices(self) -> str:
         model = self.model_class
@@ -3099,7 +3137,10 @@ class Repository[M: _Persistence]:
             DocumentDecodeError: The update was applied, and the document returned does not fit
                 the model (it runs no rules across fields); the message says so.
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
-                equality on the whole shard key.
+                equality on the whole shard key; or an upsert's action has a bound or
+                ``max_length=`` (or the dict that holds a key it changes) checked in the filter
+                and no unique index holds the filter's equalities, or its insert would store what
+                a field refuses or leave a required field out.
         """
         if self._read_only is not None:
             self._refuse_write("find_one_and_update")
@@ -3122,6 +3163,7 @@ class Repository[M: _Persistence]:
             if upsert:
                 given, partial, nulls = _equalities(document, kind)
                 self._complete(update, model, kind, None, given, partial, nulls, pinned)
+                self._refuse_guarded_upsert("find_one_and_update", guards, given)
             await self._check_shard_key(query, "find_one_and_update")
             try:
                 data = await self.collection._find_and_modify_raw(
@@ -3217,7 +3259,12 @@ class Repository[M: _Persistence]:
             UniqueConstraintError: A unique index refused a document's new value (the documents
                 updated before it keep their change).
             ValueError: An upsert would leave a field without a value, or an action or the filter
-                changes part of a field that an insert would create with that part only.
+                changes part of a field that an insert would create with that part only, or an
+                action's bound or ``max_length=`` (or the dict that holds a key it changes) is
+                checked in the filter and no unique index holds the filter's equalities (a
+                document that the check skips would get another beside it), or the insert would
+                store what a field refuses (an increment's amount, too few elements for
+                ``min_length=``) or leave a required field out (``pull()``).
             TypeError: An upsert takes a ``raw_pipeline()``.
         """
         write = self._plan_update_many(filter, actions, upsert, "update_many")
@@ -3254,6 +3301,7 @@ class Repository[M: _Persistence]:
         if upsert:
             given, partial, nulls = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial, nulls, pinned)
+            self._refuse_guarded_upsert(method, guards, given)
         return _Prepared(
             "update",
             self,
@@ -4292,6 +4340,72 @@ def _check_chosen_inserts(
                 f"{member.__name__ if member is not None else 'no member'}: put {name}.{sibling.name} == "
                 f"{' or '.join(repr(value) for value in chosen.values_of(type(value)))} in the filter"
             )
+
+
+#: The update operators whose upsert stores nothing in a new document, by the methods that send them.
+_REMOVING: Final = {"$pull": "pull() or discard()", "$pullAll": "pull()", "$pop": "pop_first() or pop_last()"}
+
+
+def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given: frozenset[str]) -> None:
+    """Refuses an upsert whose insert would store, from what its actions give a new document, what the model refuses.
+
+    In a new document, ``$inc`` stores the amount (``increment(1)`` of a field with ``ge=3``
+    would insert 1), ``$push`` and ``$addToSet`` store the elements they add (which
+    ``min_length=`` counts), and ``$pull``, ``$pullAll`` and ``$pop`` store nothing (a required
+    field that only they name would be missing, and every read of the document would fail). A
+    field that the filter's equalities give is left alone: the actions apply to its value.
+
+    Raises:
+        ValueError: The field refuses what the insert would store, or would have no value.
+    """
+    created = {
+        key.partition(".")[0] for operator, fields in update.items() if operator not in _REMOVING for key in fields
+    }
+    for operator, fields in update.items():
+        for key, value in fields.items():
+            spec = schema.by_stored.get(key)
+            if spec is None or key in given:
+                continue
+            if operator == "$inc":
+                amount = value.decode() if isinstance(value, _core.EncodedValue) else value
+                base = _unwrap(spec.type)
+                if base is not None and base.form == "timedelta" and isinstance(amount, int):
+                    amount = _dt.timedelta(milliseconds=amount)  # (stored as milliseconds)
+                try:
+                    spec.check(amount)
+                except Invalid as error:
+                    problem = "; ".join(message for _, message in error.problems)
+                except ValueError as error:
+                    problem = str(error)
+                else:
+                    continue
+                raise ValueError(
+                    f"upsert of {cls.__name__}: an insert would store {spec.name} as the amount of its increment: "
+                    f"{problem}; create the document first (get_or_create()), or give {spec.name} in the filter "
+                    f"({cls.__name__}.{spec.name} == ...)"
+                )
+            if operator in ("$push", "$addToSet"):
+                least = spec.info.min_length
+                if not least or not isinstance(value, Mapping) or "$each" not in value:
+                    continue
+                added = value["$each"]
+                # $addToSet stores each distinct value once (BSON equality: field order counts).
+                count = len({_core.encode({"": item}) for item in added}) if operator == "$addToSet" else len(added)
+                kept = value.get("$slice")
+                if isinstance(kept, int):
+                    count = min(count, abs(kept))
+                if count < least:
+                    raise ValueError(
+                        f"upsert of {cls.__name__}: an insert would store {count} element"
+                        f"{'' if count == 1 else 's'} of {spec.name}, which takes at least min_length={least}; "
+                        "create the document first (get_or_create()), or set() the whole list"
+                    )
+            elif operator in _REMOVING and key not in created and spec.missing == ("required",):
+                raise ValueError(
+                    f"upsert of {cls.__name__}: {_REMOVING[operator]} of {spec.name} leaves a new document without "
+                    f"it, and it is required: create the document first (get_or_create()), or give {spec.name} in "
+                    f"the filter ({cls.__name__}.{spec.name} == ...)"
+                )
 
 
 def _set_on_insert(update: Mapping[str, Any], key: str) -> Any:
