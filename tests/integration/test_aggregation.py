@@ -16,7 +16,7 @@ from opentelemetry.trace import SpanKind
 from pydantic import BaseModel
 
 import bsonic
-from bsonic import Attr, F, ObjectId, field
+from bsonic import Attr, F, ObjectId, expr, field
 from tests.integration.conftest import cancel_once_answered
 
 
@@ -116,6 +116,26 @@ class Latest(bsonic.Model, collection="latest_orders"):
     """A model as a result: the id is the group's key."""
 
     total: Attr[float]
+
+
+class Scored(bsonic.Document):
+    name: Attr[str]
+    points: Attr[float]
+    label: Attr[str]
+    age_next: Attr[int | None]
+
+
+class AgeGroup(bsonic.Document):
+    kind: Attr[str] = field(stored_name="_id")
+    points: Attr[float]
+    best: Attr[float | None]
+    names: Attr[list[str]]
+    balance: Attr[Decimal | None]
+
+
+class Revenue(bsonic.Document):
+    year: Attr[int] = field(stored_name="_id")
+    doubled: Attr[float]
 
 
 class Line(BaseModel):
@@ -268,6 +288,102 @@ async def test_projections_send_constants_as_literals(models: bsonic.Client) -> 
     await models.model(User).create(User(name="$age"))
     found = await User.aggregate(models).match(User.name == "$age").project(Card, label="{'$gt': 1}").all()
     assert found == [Card(name="$age", label="{'$gt': 1}")]
+
+
+async def test_projections_compute_expressions(models: bsonic.Client) -> None:
+    await people(models)
+    scored = await (
+        User.aggregate(models)
+        .sort(User.name)
+        .project(Scored, points=User.score * 2, label=expr.upper(User.name) + "-$x", age_next=User.age + 1)
+        .all()
+    )
+    assert scored == [
+        Scored(name="Ada", points=1.0, label="ADA-$x", age_next=37),
+        Scored(name="Alan", points=7.0, label="ALAN-$x", age_next=None),
+        Scored(name="Edsger", points=5.0, label="EDSGER-$x", age_next=73),
+        Scored(name="Grace", points=3.0, label="GRACE-$x", age_next=86),
+    ]
+
+
+async def test_groups_and_accumulators_compute_expressions(models: bsonic.Client) -> None:
+    await people(models)
+    groups = await (
+        User.aggregate(models)
+        .sort(User.name)
+        .group(
+            expr.cond(User.age >= 50, then="senior", otherwise="junior"),  # no age: junior, as a filter has it
+            points=bsonic.sum(User.score * 2),
+            best=bsonic.max(User.score + 1),
+            names=bsonic.push(expr.lower(User.name)),
+            balance=bsonic.avg(User.balance * 2),
+        )
+        .into(AgeGroup)
+        .sort(AgeGroup.kind)
+        .all()
+    )
+    assert groups == [
+        AgeGroup(kind="junior", points=8.0, best=4.5, names=["ada", "alan"], balance=Decimal(3)),
+        AgeGroup(kind="senior", points=8.0, best=3.5, names=["edsger", "grace"], balance=Decimal(3)),
+    ]
+
+
+async def test_what_expressions_give_for_missing_values(models: bsonic.Client) -> None:
+    await people(models)
+    await models.model(User).create(User(name="Nobody"))  # no address
+    # upper() of a missing string is "", and push() of an expression adds its None.
+    cards = (
+        await User.aggregate(models)
+        .match(User.name.is_in(["Ada", "Nobody"]))
+        .sort(User.name)
+        .project(Card, label=expr.upper(User.address.city))
+        .all()
+    )
+    assert cards == [Card(name="Ada", label="LONDON"), Card(name="Nobody", label="")]
+    ages = await User.aggregate(models).sort(User.name).group(None, ages=bsonic.push(User.age + 1)).all()
+    assert ages == [{"_id": None, "ages": [37, None, 73, 86, None]}]
+
+
+async def test_comparisons_after_a_lookup_hold_where_both_sides_have_a_value(models: bsonic.Client) -> None:
+    ada, grace, *_ = await people(models)
+    orders = models.model(Order)
+    placed = datetime(2026, 12, 1, tzinfo=UTC)
+    for customer, total in [(ada, 10.0), (ada, 20.0), (grace, 5.0)]:
+        await orders.create(Order(customer_id=customer.id, total=total, placed=placed))
+    joined = (
+        User.aggregate(models)
+        .lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")
+        .unwind(F("orders"), preserve_empty=True)  # Alan and Edsger stay, without an order
+    )
+    # Order.total is missing for them, which an expression orders before every number: not less than 100.
+    cheap = await joined.match(Order.total * 2 < 100).group(None, orders=bsonic.count()).all()
+    assert cheap == [{"_id": None, "orders": 3}]
+    spent = await joined.group(User.name, doubled=bsonic.sum(Order.total * 2)).sort(F("_id")).all()
+    assert [(row["_id"], row["doubled"]) for row in spent] == [
+        ("Ada", 60.0),
+        ("Alan", 0),
+        ("Edsger", 0),
+        ("Grace", 10.0),
+    ]
+
+
+@pytest.mark.server("the in-memory MongoDB has no date parts ($year)")
+async def test_groups_by_a_date_part(models: bsonic.Client) -> None:
+    ada, *_ = await people(models)
+    orders = models.model(Order)
+    for placed, total in [(datetime(2025, 12, 31, 23, tzinfo=UTC), 1.0), (datetime(2026, 1, 1, tzinfo=UTC), 2.0)]:
+        await orders.create(Order(customer_id=ada.id, total=total, placed=placed))
+    revenue = await (
+        Order.aggregate(models)
+        .group(expr.year(Order.placed), doubled=bsonic.sum(Order.total * 2))
+        .into(Revenue)
+        .sort(Revenue.year)
+        .all()
+    )
+    assert revenue == [Revenue(year=2025, doubled=2.0), Revenue(year=2026, doubled=4.0)]
+    # In Oslo, the last hour of 2025 is in 2026.
+    oslo = await Order.aggregate(models).group(expr.year(Order.placed, timezone="Europe/Oslo")).all()
+    assert [row["_id"] for row in oslo] == [2026]
 
 
 async def test_unwind_gives_a_document_per_element(models: bsonic.Client) -> None:

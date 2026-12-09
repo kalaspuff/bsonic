@@ -80,8 +80,7 @@ testing · recipes of a web application · limits of this release.
     clients or databases, and call nothing "to make sure the collection exists".
 11. **Porting code from another ODM: these differ without an error** (each has its fix and a
     checked example in the moving guide, "Traps that change data or results without an error"):
-    `ref.id` is the target's stored `_id` even when the target has a field named `id`; a `Ref` never
-    equals the instance it refers to, and models compare field by field (an id-based `__eq__` and
+    a `Ref` never equals the instance it refers to, and models compare field by field (an id-based `__eq__` and
     `__hash__` go in a base class, at the cost of equal-by-id for stale copies); `model_dump_json()`
     gives a `Ref` as its id, never the nested document; a content hash over "every field but
     these" changes when a field is added (`include=` the fields); indexes exist only after
@@ -167,7 +166,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
-| other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins) |
+| other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins). A codec never sees `None` but on a field of `Any` or `object`: a field that defaults to `None` is `Attr[X | None]` (pydantic: `X | None = None`), and `X = None` is refused when the class is created |
 
 | `field()` option | Meaning |
 | --- | --- |
@@ -313,7 +312,7 @@ order = await Order.create(
     client, customer=bsonic.Ref(ada), tags=[bsonic.Ref(urgent)]
 )  # or bsonic.Ref(Customer, ada_id)
 customer = await order.customer.fetch()  # Customer | None, one read when asked
-order.customer.id  # the id (typed Any)
+order.customer.id  # the id (typed Any); order.customer.key is the stored _id of any target
 orders = await Order.find(client, Order.customer == ada).all()  # conditions take an instance, ref or id
 await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
 orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
@@ -326,7 +325,9 @@ adas = await (
 
 - A reference loads only when asked, and the query that reads asks best: `.fetch(Order.customer,
   Order.lines.product)` loads the paths (one `$in` per target model per batch; `first()`/`one()`
-  one aggregate), then `order.customer.value` is the `Customer` (no cast). `Order.customer.name`
+  one aggregate), then `order.customer.value` is the `Customer` (no cast). References of references:
+  `.fetch(Order.customer, through=(Customer.region,))` (one more `find` per model and level, never a
+  `$lookup`; `fetch_refs(orders, Order.customer, through=...)` too). `Order.customer.name`
   is no path: filter with `.join(Order.customer, Customer.name == "Ada")` (one aggregate, typed
   results, the joined reference loaded: `fetch()` the others in the same query, or reading their
   `.value` raises `RefNotFetchedError`; sort and pages by `Order`'s fields only). For instances read
@@ -454,6 +455,14 @@ stored as that text without an error: give it a codec of its type if other progr
 a number. A
 `PydanticModel` has every repository operation of a `bsonic.Model`; bsonic imports pydantic only
 when it is used. pydantic 2.11 or later.
+
+A model with validators validates each document it reads, before any reference is fetched, and
+validates an instance again before each write: a validator that derives a value from referenced
+documents (`self.customer.value`) computes it only when `not bsonic.is_stored_validation(info)`
+(construction; `True` for bsonic's reads and revalidations) and `self.customer.fetched` (an
+assignment to an instance read without its references runs the validators with the predicate
+`False`), and only while the field is unset (assigning runs the validators again), else reads fail
+with `DocumentDecodeError` and saves and assignments with `RefNotFetchedError`.
 
 ### Describing a model
 
@@ -1152,7 +1161,7 @@ async def client():
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
-  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
+  one, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
   `$near` (`near()`), geospatial operators on stored lines and polygons, bitwise operators, `2d`
   and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not

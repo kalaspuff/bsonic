@@ -2269,7 +2269,8 @@ class Repository[M: _Persistence]:
         update = write.update
         if isinstance(update, list):
             raise TypeError(
-                f"{method}() of {name} with a raw_pipeline(): bsonic computes its stored properties "
+                f"{method}() of {name} with a pipeline (a raw_pipeline(), or a set() of a path or an expression): "
+                "bsonic computes its stored properties "
                 f"({_names(schema.computed)}) from the document, and cannot tell what a pipeline stores; change the "
                 "fields on the instance and save() it"
             )
@@ -2377,6 +2378,10 @@ class Repository[M: _Persistence]:
             return {"$set": stamps}, [], []
         compiled = compile_update(typing.cast("Sequence[UpdateAction]", actions), cls)
         update = compiled.update
+        if isinstance(update, list):  # an action sets an expression: a pipeline
+            if stamps:
+                update.append({"$set": {key: {"$literal": value} for key, value in stamps.items()}})
+            return update, compiled.array_filters, compiled.guards
         if stamps:
             sets = update.setdefault("$set", {})
             for key, value in stamps.items():
@@ -2406,7 +2411,10 @@ class Repository[M: _Persistence]:
                 filter changes part of a field that an insert would create with that part only.
         """
         if isinstance(update, list):
-            raise TypeError("update(upsert=True) takes update actions, not a raw_pipeline()")
+            raise TypeError(
+                "an upsert takes update operators, not a pipeline (a raw_pipeline(), or a set() of a path or an "
+                "expression, whose pipeline has no $setOnInsert to fill an inserted document with)"
+            )
         for source, target in update.get("$rename", {}).items():
             for key in (source, target):
                 if key.partition(".")[0] in kind.schema.by_stored:
@@ -2565,7 +2573,9 @@ class Repository[M: _Persistence]:
                 if value is None and field is not None and field.omit_none:
                     continue  # a None that the model leaves out: the new document has no key
                 actions.append(path.set_on_insert(value))
-            update: dict[str, Any] = compile_update(actions, model).update if actions else {}
+            compiled = compile_update(actions, model).update if actions else {}
+            assert isinstance(compiled, dict)  # set_on_insert() values only
+            update: dict[str, Any] = compiled
             inserts = update.setdefault("$setOnInsert", {})
             now = _now()
             for spec, value in ((kind.created_at, now), (kind.updated_at, now), (kind.version, None)):
@@ -4045,6 +4055,20 @@ def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Reposito
     )
 
 
+def _refuse_expr(document: Mapping[str, Any]) -> None:
+    """Refuses ``$expr`` in an upsert's filter, which MongoDB refuses (a comparison of fields or expressions)."""
+    for key, value in document.items():
+        if key == "$expr":
+            raise TypeError(
+                "an upsert's filter cannot compare fields or expressions ($expr, which MongoDB refuses in the query of "
+                "an upsert): upsert by equalities, or find the document first"
+            )
+        if key in ("$and", "$or", "$nor") and isinstance(value, list):
+            for part in value:
+                if isinstance(part, Mapping):
+                    _refuse_expr(part)
+
+
 def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], dict[str, str], frozenset[str]]:
     """What an upsert's insert takes from a filter's equalities (``$eq``), which MongoDB copies into it.
 
@@ -4055,6 +4079,7 @@ def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], 
         that leave ``None`` out (``store_none=False``) that it would take as nulls. A key of a
         dict field makes a dict of one key, which is whole.
     """
+    _refuse_expr(document)
     whole: set[str] = set()
     partial: dict[str, str] = {}
     nulls: set[str] = set()

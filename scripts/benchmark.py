@@ -5,8 +5,9 @@
 
 It fills a collection with 100,000 documents of a model of 10 fields, one of them an embedded
 document (about 310 bytes of BSON each), and measures the reads of one document by id, of 100,
-10,000 and 100,000 documents, the insert of one document, and the insert of 1,000 in one call, done
-by:
+10,000 and 100,000 documents, the update of one field of a document by id (by an update operator,
+and by the value MongoDB computes from the document), the insert of one document, and the insert of
+1,000 in one call, done by:
 
 - bsonic models: a repository (``client.model(User)``), which validates what it writes and reads
   documents straight into instances;
@@ -420,6 +421,48 @@ async def reads(
     return results
 
 
+async def updates(
+    setup: Setup, ids: list[bsonic.ObjectId], rounds: int, seconds: float
+) -> dict[str, dict[str, Timing]]:
+    """An update of one field of a document by id, without reading it back (``returning=False``).
+
+    Once as an update operator (``$inc``), and once as the value MongoDB computes from the document
+    (``set(User.balance + 1)``, a pipeline update), when this build of bsonic has expressions.
+    """
+    users = setup.client.model(User)
+    documents = setup.client.database(setup.database)["users"]
+    turn = iter(range(1 << 62))
+
+    def next_id() -> bsonic.ObjectId:
+        return ids[next(turn) % len(ids)]
+
+    increment: dict[str, Call] = {
+        "bsonic models": lambda: users.update(next_id(), User.balance.increment(1), returning=False),
+        "bsonic dicts": lambda: documents.update_one({"_id": next_id()}, {"$inc": {"balance": 1}}),
+    }
+    pipeline = [{"$set": {"balance": {"$add": ["$balance", {"$literal": 1}]}}}]
+    computed: dict[str, Call] = {}
+    if "Expression" in bsonic.__all__:  # a build of bsonic from before expressions has no such row
+        balance: Any = User.balance
+        computed["bsonic models"] = lambda: users.update(next_id(), balance.set(balance + 1), returning=False)
+        computed["bsonic dicts"] = lambda: documents.update_one({"_id": next_id()}, pipeline)
+    if setup.pymongo is not None:
+        collection = setup.pymongo[setup.database]["users"]
+        object_id = importlib.import_module("bson").ObjectId
+        pymongo_ids = [object_id(str(each)) for each in ids]
+
+        def next_pymongo_id() -> Any:
+            return pymongo_ids[next(turn) % len(pymongo_ids)]
+
+        increment["PyMongo dicts"] = lambda: collection.update_one({"_id": next_pymongo_id()}, {"$inc": {"balance": 1}})
+        if computed:
+            computed["PyMongo dicts"] = lambda: collection.update_one({"_id": next_pymongo_id()}, pipeline)
+    results = {"update one by id": await compare("update one by id", increment, rounds, seconds)}
+    if computed:
+        results["update one by id, computed"] = await compare("update one by id, computed", computed, rounds, seconds)
+    return results
+
+
 async def writes(setup: Setup, rounds: int, seconds: float) -> dict[str, dict[str, Timing]]:
     written = setup.client.model(Written)
     documents = setup.client.database(setup.database)["writes"]
@@ -541,6 +584,7 @@ async def run(arguments: argparse.Namespace) -> int:
         sizes = tuple(size for size in arguments.sizes if size <= arguments.documents)
         ids = await seed(setup, arguments.documents)
         results = await reads(setup, ids, sizes, arguments.rounds, arguments.seconds)
+        results |= await updates(setup, ids, arguments.rounds, arguments.seconds)
         results |= await writes(setup, arguments.rounds, arguments.seconds)
     finally:
         await client.close()

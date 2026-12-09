@@ -624,9 +624,9 @@ def test_conditions_and_sorts_on_epoch_millis_compare_milliseconds() -> None:
     assert _core.decode(_core.encode(compile_filter(within, Reading))) == {
         "at": {"$gte": 1714559415123, "$lte": 1714559416123}
     }
-    assert _core.decode(_core.encode(compile_update([Reading.at.set(since)], Reading).update)) == {
-        "$set": {"at": 1714559415123}
-    }
+    update = compile_update([Reading.at.set(since)], Reading).update
+    assert isinstance(update, dict)
+    assert _core.decode(_core.encode(update)) == {"$set": {"at": 1714559415123}}
     with pytest.raises(ValidationError, match="has microseconds"):
         _ = Reading.at > datetime(2024, 1, 1, 0, 0, 0, 1, tzinfo=UTC)
     now = datetime.now(UTC)

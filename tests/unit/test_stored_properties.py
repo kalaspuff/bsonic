@@ -220,7 +220,7 @@ async def test_updates_that_cannot_compute_the_stored_properties_are_refused() -
         await articles.update(article, Article.tags.append(["y"]))
     with pytest.raises(ValueError, match=r"Article\.slug is a stored property, which computes its value"):
         await articles.update(article, bsonic.F("slug").set("x"))
-    with pytest.raises(TypeError, match="with a raw_pipeline"):
+    with pytest.raises(TypeError, match="with a pipeline"):
         await articles.update(article, bsonic.raw_pipeline([{"$set": {"title": "B"}}]))
 
 

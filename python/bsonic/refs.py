@@ -33,8 +33,10 @@ from bsonic._core import Ref
 from bsonic.errors import RefNotFetchedError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
+    from bsonic import _joins
+    from bsonic.aggregation import _RefPath
     from bsonic.client import Client
     from bsonic.expressions import Path
     from bsonic.models import _Persistence
@@ -135,7 +137,7 @@ def _repository[M: _Persistence](
 async def _fetch(ref: Ref[Any], client: Client | Session | None) -> Any:
     """``ref.fetch(client)``: reads the referenced document, and keeps it as the reference's value."""
     repository = _repository(ref.model, client, ref._source, "Ref.fetch()")
-    found = await repository.get(ref.id)
+    found = await repository.get(ref.key)
     ref._set_value(found)
     return found
 
@@ -176,7 +178,7 @@ def _pydantic_schema(source: Any, handler: Any) -> Any:
 
 
 def _id_of(ref: Any) -> Any:
-    return ref.id if isinstance(ref, Ref) else ref
+    return ref.key if isinstance(ref, Ref) else ref
 
 
 def _id_annotation(target: Any) -> Any:
@@ -278,38 +280,73 @@ def check_written(instance: Any, schema: Any, queued: Any = None) -> None:
 
 @overload
 async def fetch_refs[M](
-    refs: Iterable[Ref[M] | None], /, *, client: Client | Session | None = None
+    refs: Iterable[Ref[M] | None], /, *, client: Client | Session | None = None, through: Sequence[_RefPath] = ()
 ) -> dict[Ref[M], M]: ...
 @overload
 async def fetch_refs(
-    refs: Iterable[Ref[Any] | None], /, *, client: Client | Session | None = None
+    refs: Iterable[Ref[Any] | None], /, *, client: Client | Session | None = None, through: Sequence[_RefPath] = ()
 ) -> dict[Ref[Any], Any]: ...
 @overload
 async def fetch_refs[M](
-    instances: Iterable[object], path: Path[Ref[M]], /, *, client: Client | Session | None = None
+    instances: Iterable[object],
+    path: Path[Ref[M]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
 @overload
 async def fetch_refs[M](
-    instances: Iterable[object], path: Path[Ref[M] | None], /, *, client: Client | Session | None = None
+    instances: Iterable[object],
+    path: Path[Ref[M] | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
 @overload
 async def fetch_refs[M](
-    instances: Iterable[object], path: Path[list[Ref[M]]], /, *, client: Client | Session | None = None
+    instances: Iterable[object],
+    path: Path[list[Ref[M]]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
 @overload
 async def fetch_refs[M](
-    instances: Iterable[object], path: Path[list[Ref[M]] | None], /, *, client: Client | Session | None = None
+    instances: Iterable[object],
+    path: Path[list[Ref[M]] | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
 @overload
 async def fetch_refs[M](
-    instances: Iterable[object], path: Path[set[Ref[M]]], /, *, client: Client | Session | None = None
+    instances: Iterable[object],
+    path: Path[set[Ref[M]]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
 @overload
 async def fetch_refs[M](
-    instances: Iterable[object], path: Path[tuple[Ref[M], ...]], /, *, client: Client | Session | None = None
+    instances: Iterable[object],
+    path: Path[tuple[Ref[M], ...]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
 async def fetch_refs(
-    items: Iterable[Any], path: Path[Any] | None = None, /, *, client: Client | Session | None = None
+    items: Iterable[Any],
+    path: Path[Any] | None = None,
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
 ) -> dict[Ref[Any], Any]:
     """Fetches many references at once: one read for each model they point to, never one per reference.
 
@@ -328,10 +365,18 @@ async def fetch_refs(
         await bsonic.fetch_refs(orders, Order.customer)
         names = [order.customer.value.name for order in orders if order.customer.value]
 
+    ``through`` goes on through the documents loaded, level by level, as :meth:`bsonic.Query.fetch`'s
+    does: ``fetch_refs(orders, Order.customer, through=(Customer.region,))`` reads the customers,
+    then their regions, one read per model and level; the result maps the first level's references.
+
     Raises:
         TypeError: ``path`` is not a field of references of the instances' model, an instance is of
-            another model, or there is no client to read with; before any I/O.
+            another model, a path of ``through`` is of a model no level loads or leads back to its
+            model, or there is no client to read with; before any I/O.
     """
+    from bsonic import _joins
+
+    further: tuple[_joins.Reference, ...] = ()
     if path is None:
         refs = [item for item in items if item is not None]
         for ref in refs:
@@ -340,12 +385,23 @@ async def fetch_refs(
                     f"fetch_refs() takes references (or instances and a field of references: fetch_refs(orders, "
                     f"Order.customer)), got {type(ref).__name__}"
                 )
+        if through:
+            further = _joins.through_paths((), through, "fetch_refs", starts=dict.fromkeys(ref.model for ref in refs))
     else:
-        refs = _refs_at(items, path)
+        refs, first = _refs_at(items, path)
+        if through:
+            further = _joins.through_paths((first,), through, "fetch_refs")
     models = dict.fromkeys(ref.model for ref in refs)
     source = next((ref._source for ref in refs if ref._source is not None), None)
     repositories = {model: _repository(model, client, source, "fetch_refs()") for model in models}
-    return await _load(refs, repositories)
+    found = await _load(refs, repositories)
+    if further:
+
+        def repository(model: type) -> Repository[Any]:
+            return _repository(typing.cast("Any", model), client, source, "fetch_refs()")
+
+        await _joins.load_through(refs, further, repository)
+    return found
 
 
 async def _load(refs: list[Ref[Any]], repositories: Mapping[type, Repository[Any]]) -> dict[Ref[Any], Any]:
@@ -364,7 +420,7 @@ async def _load(refs: list[Ref[Any]], repositories: Mapping[type, Repository[Any
     for model, group in by_model.items():
         repository = repositories[model]
         key = id_key(repository)
-        keys = [key(ref.id) for ref in group]
+        keys = [key(ref.key) for ref in group]
         unique = list(dict.fromkeys(keys))
         encode = repository._id_path._encode
         name = repository._id_name
@@ -445,8 +501,10 @@ def _target(path: Path[Any], call: str) -> type[_Persistence]:
     return typing.cast("type[_Persistence]", spec.kind[3])  # ("ref", name, the id's kind, the model)
 
 
-def _refs_at(instances: Iterable[Any], path: Path[Any]) -> list[Ref[Any]]:
+def _refs_at(instances: Iterable[Any], path: Path[Any]) -> tuple[list[Ref[Any]], _joins.Reference]:
     """The references that the field ``path`` of each instance holds (through embedded documents and lists of them).
+
+    Returns them, and the path checked.
 
     Raises:
         TypeError: ``path`` is not a field of references of a model, or an instance is not of its model.
@@ -467,4 +525,4 @@ def _refs_at(instances: Iterable[Any], path: Path[Any]) -> list[Ref[Any]]:
             raise TypeError(
                 f"fetch_refs(..., {path!r}) takes instances of {model.__name__}, got {type(instance).__name__}"
             )
-    return found.refs(items)
+    return found.refs(items), found

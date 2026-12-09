@@ -16,6 +16,7 @@ from bsonic.testing import memory_client
 class Owner(bsonic.Model, collection="owners"):
     name: Attr[str] = field(default="")
     nickname: Attr[str] = field(default="", stored_name="nick")
+    region: Attr[Ref[Region] | None] = field(default=None)
 
 
 class Archive(bsonic.Model, collection="archive", database="elsewhere"):
@@ -163,6 +164,8 @@ def test_join_refuses_conditions_of_another_model_and_other_databases(client: bs
         houses.join(House.owner, Owner.name == "a").join(House.owner, Owner.nickname == "b")
     with pytest.raises(TypeError, match=r"join\(House.owner, \.\.\.\): a condition compiles to \$expr"):
         houses.join(House.owner, bsonic.raw_filter({"$expr": {"$eq": ["$name", "$nick"]}}))  # refused in $elemMatch
+    with pytest.raises(TypeError, match=r"a condition compiles to \$expr \(a comparison of fields or expressions"):
+        houses.join(House.owner, Owner.name == Owner.nickname)
     with pytest.raises(TypeError, match=r"Archive is stored in another database.*fetch\(\) its references instead"):
         houses.join(House.archive)
     houses.fetch(House.archive)  # fetch() reads it with a find
@@ -256,3 +259,48 @@ def test_split_takes_the_results_of_a_join_apart() -> None:
     ):
         with pytest.raises(InvalidResponseError, match=message):
             _core.RawBatch.from_documents([_core.encode(shape)]).split("d", ["j0"])
+
+
+class Country(bsonic.Model, collection="countries"):
+    name: Attr[str] = field(default="")
+
+
+class Region(bsonic.Model, collection="regions"):
+    name: Attr[str] = field(default="")
+    country: Attr[Ref[Country] | None] = field(default=None)
+    parent: Attr[Ref[Region] | None] = field(default=None)
+    owner: Attr[Ref[Owner] | None] = field(default=None)
+
+
+class Holder(bsonic.Model, collection="holders"):
+    owner: Attr[Ref[Owner]]
+    region: Attr[Ref[Region] | None] = field(default=None)
+
+
+class Lord(bsonic.Model, collection="lords"):
+    region: Attr[Ref[Region]]
+
+
+async def test_fetch_through_refuses_paths_no_level_reaches_and_cycles(client: bsonic.Client) -> None:
+    holders = Holder.find(client)
+    with pytest.raises(TypeError, match=r"through=\(Region\.owner\): Region is not what Holder\.owner refers to"):
+        holders.fetch(Holder.owner, through=(Region.owner,))
+    with pytest.raises(TypeError, match=r"takes a tuple of paths"):
+        holders.fetch(Holder.region, through=Region.owner)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"Region\.name holds str, not references"):
+        holders.fetch(Holder.region, through=(Region.name,))  # type: ignore[list-item]
+    with pytest.raises(TypeError, match=r"Region\.parent refers to Region again.*fetch_refs\(\)"):
+        holders.fetch(Holder.region, through=(Region.parent,))
+    holders.fetch(Holder.region, through=(Region.owner,))
+    holders.fetch(Holder.region).fetch(Holder.owner, through=(Region.owner,))  # what earlier calls fetch counts
+    # A later call's through= goes on from what an earlier call's through= loads.
+    chained = holders.fetch(Holder.owner, through=(Owner.region,)).fetch(Holder.owner, through=(Region.country,))
+    assert [reference.key for reference in chained._through] == ["region", "country"]
+    with pytest.raises(TypeError, match=r"Region\.parent refers to Region again"):
+        holders.fetch(Holder.region, through=(Region.owner,)).fetch(Holder.region, through=(Region.parent,))
+    with pytest.raises(TypeError, match=r"Region is not what"):
+        await bsonic.fetch_refs([], Holder.owner, through=(Region.owner,))
+    with pytest.raises(TypeError, match=r"Region\.parent refers to Region again"):
+        await bsonic.fetch_refs([], through=(Region.parent,))
+    shown = repr(holders.fetch(Holder.region, through=(Region.owner,)))
+    assert shown.endswith("fetch(Holder.region, through=(Region.owner,))>")

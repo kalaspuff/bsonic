@@ -307,7 +307,7 @@ compiled form.
 
 <!-- check -->
 ```python
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from bsonic import expr
 
@@ -374,10 +374,52 @@ expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
 * **Paths through arrays are refused** (`Order.lines.qty + 1`): an expression reads them as the
   list of the elements' values. So are positions (`Order.tags[0]`) and paths relative to an
   embedded document class.
+* **Aggregations take them too**: `project()`, `group()` and the accumulators
+  ([Computed values](aggregation.md#computed-values)).
 * **The in-memory MongoDB** evaluates arithmetic, `if_null()`, `cond()`, the comparisons,
   `concat()`, `lower()`, `upper()`, `str_len()`, `abs()`, `floor()`, `ceil()`, `mod()`, `size()`
   and `now()`. It refuses the date functions, `trim()`, `substr()` and `round()` by name, as it
   refuses what it does not implement: tests of them run on a server.
+
+### Comparing fields
+
+A comparison of a path or an expression with another path or expression is a condition, which
+MongoDB evaluates for each document (`$expr`). It combines with `&`, `|` and `~` and goes wherever
+a condition goes: `find()`, `count()`, `update_many()`, `delete_many()`, `update(condition=...)`,
+`Aggregation.match()` and `expr.cond()`.
+
+<!-- check -->
+```python
+late = Order.shipped_at > Order.paid_at + timedelta(days=2)
+late.to_filter()
+# {"$expr": {"$gt": ["$shipped_at", {"$add": ["$paid_at", {"$literal": 172800000}]}]}}
+(Order.price * Order.qty > 100).to_filter()
+# {"$expr": {"$gt": [{"$multiply": ["$price", "$qty"]}, {"$literal": 100}]}}
+
+paid = datetime(2026, 3, 2, tzinfo=UTC)
+await Order.create(client, price=40.0, qty=3, paid_at=paid, shipped_at=paid + timedelta(days=7))
+await Order.create(client, price=10.0, qty=1, paid_at=paid)
+assert await Order.find(client, late).count() == 1  # an order not shipped is not late
+assert await Order.find(client, (Order.name == "") & (Order.price * Order.qty > 100)).count() == 1
+```
+
+* **The meaning of a filter.** `<`, `<=`, `>` and `>=` hold only where both sides have a value:
+  where the side that must be the smaller one may be null or missing, bsonic adds
+  `{"$gt": [side, null]}` (an expression of its own orders null before every value). `==` and `!=`
+  treat null and missing alike, as `== None` does in a filter.
+* **A comparison of a field and a value stays a filter** (`Order.qty > 100`), which an index can
+  serve; MongoDB evaluates `$expr` for each document it reads. Put conditions on a field and a value
+  beside one that compares fields (`(Order.status == "paid") & (Order.shipped_at > Order.paid_at)`)
+  so that an index narrows the documents first.
+* **Values stay values.** A constant compared with an expression goes as `{"$literal": ...}`,
+  encoded as the other side's values are stored: `expr.lower(User.email) == "$where"` compares
+  with the text `$where`.
+* **Where MongoDB refuses `$expr`, bsonic refuses it first** with `TypeError`, when the condition
+  is built: in `elem_match()`, `pull()` and `where()` (`$expr` reads the top-level document, not an
+  element's fields), in the conditions of `join()` (which go in an `$elemMatch` of the documents
+  it looks up: compare them in an aggregation's `match()` after a `lookup()`), and in a partial
+  index's filter; and when an upsert is planned, before anything is sent (MongoDB refuses `$expr`
+  in the query of an upsert).
 
 ## Values from user input
 
@@ -431,6 +473,7 @@ when the action is built, before any I/O:
 | `User.lines[0].qty.set(3)` | `$set` of `lines.0.qty` |
 | `User.lines.each().qty.increment()` | `$inc` of `lines.$[].qty` |
 | `User.lines.where(Line.sku == "x").qty.set(0)` | `$set` of `lines.$[l0].qty`, with `arrayFilters: [{"l0.sku": {"$eq": "x"}}]` |
+| `User.display.set(User.first + " " + User.last)` | a pipeline update: the value MongoDB computes from the document ([below](#computed-updates)) |
 
 * **What an update cannot change is refused when the action is built**: the id, `updated_at`
   and `version` (which bsonic sets), a required field's `remove()`, an array element's
@@ -472,3 +515,62 @@ when the action is built, before any I/O:
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
   change several elements at once.
+
+### Computed updates
+
+`set()` of a path or an expression has MongoDB compute the value from the document it updates:
+the update is sent as a pipeline (`update`'s `u` an array), one `$set` stage of every `set()`, then
+an `$unset` stage of every `remove()`. Each expression reads the document as it was before the
+update, and the values set beside them are `$literal`s.
+
+<!-- check -->
+```python
+from datetime import UTC, datetime
+
+from bsonic import expr
+
+
+class Item(bsonic.Model, collection="items"):
+    price: Attr[float]
+    qty: Attr[int] = field(default=0, ge=0, le=1_000)
+    total: Attr[float] = field(default=0.0)
+    sku: Attr[str] = field(default="")
+    checked_at: Attr[datetime | None] = field(default=None)
+
+
+Item.total.set(Item.price * Item.qty)
+# UpdateAction([{"$set": {"total": {"$multiply": ["$price", "$qty"]}}}])
+
+item = await Item.create(client, price=2.5, qty=4, sku="ab-1")
+await item.update(
+    Item.total.set(Item.price * Item.qty),
+    Item.sku.set(expr.upper(Item.sku)),
+    Item.checked_at.set(expr.now()),
+)
+assert (item.total, item.sku) == (10.0, "AB-1")  # the instance holds the stored result
+await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
+```
+
+* **The field's type holds the values.** pyright, mypy and pyrefly refuse `Item.qty.set(Item.price)`
+  (a float into an `int` field) and `Order.price.set(Order.discount)` (a value that may be `None`
+  into a field that takes none), and so does bsonic when the action is built; give such a value a
+  default with `if_null()`. An `int` result in a `float` or `Decimal` field stays an int, as MongoDB
+  computes it, which those fields read. A `None` result is stored as `set(None)` stores it: no key
+  in a field with `store_none=False`, and `null` otherwise, also where the expression's field is
+  missing.
+* **Bounds become guards.** A field's `ge=`, `gt=`, `le=` and `lt=`, and a string's `min_length=`
+  and `max_length=`, are checked by the update's filter on the value computed from the same
+  document (`$expr`): an `update()` whose value is out of bounds changes nothing and raises
+  `ValidationError`, and `update_many()` leaves those documents as they are. A field with
+  validators or a `pattern=` (or pydantic constraints) refuses an expression, since bsonic never
+  sees the value to check; so does a field with a codec.
+* **Only `set()` and `remove()` join it.** A pipeline takes no update operators: an increment,
+  `append()` or `raw_update()` beside a `set()` of an expression is refused (write the increment as
+  `Item.qty.set(Item.qty + 1)`), as are positions and paths through arrays.
+* **Rules across fields do not run** before such an `update()` of an instance, as for increments:
+  bsonic does not know the values. A model with stored properties refuses it, upserts refuse it (a
+  pipeline has no `$setOnInsert` to complete the inserted document), and `save()` writes the values
+  an instance holds, never an expression.
+* **Everywhere an update goes**: `update()` and `find_one_and_update()` of a repository, a model
+  and an instance, `update_many()`, a query's `update()`, `BatchWriter.update()` and a
+  transaction's `update()`. The in-memory MongoDB runs these pipelines too.
