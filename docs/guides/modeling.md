@@ -1595,12 +1595,15 @@ await readings.delete(latest, returning=False)  # deleteOne
   collections are left to the dict-level API), and delete rules other than `"deny"`, whose writes
   run in the delete's transaction.
 - **Changes**: `ensure_indexes(modify=True)` changes the expiry, a coarser granularity or a longer
-  bucket span in place (`collMod`), which raise `CollectionMismatchError` without it. MongoDB
-  changes nothing else: other time or meta fields, a finer granularity, a shorter span or a plain
-  collection or a view under the name raise `CollectionMismatchError` even with `modify=True` (copy
-  the documents into a new collection). So does a model without `timeseries=` whose name holds a
-  time series collection, before any index is created on it. MongoDB creates an index of the meta and time fields itself,
-  which reports list as undeclared.
+  bucket span in place (`collMod`), which raise `CollectionMismatchError` without it; a bucket
+  span becomes a granularity only if the granularity's span and rounding are at least as long
+  (seconds: 3600 s and 60 s, minutes: 86400 s and 3600 s, hours: 2592000 s and 86400 s; a
+  `bucket_max_span` rounds to itself). MongoDB changes nothing else: other time or meta fields, a
+  finer granularity, a shorter span or a plain collection or a view under the name raise
+  `CollectionMismatchError` even with `modify=True` (copy the documents into a new collection). So
+  does a model without `timeseries=` whose name holds a time series collection, before any index
+  is created on it. MongoDB creates an index of the meta and time fields itself, which reports
+  list as undeclared.
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.

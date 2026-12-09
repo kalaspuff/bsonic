@@ -57,6 +57,9 @@ MAX_EXPIRE_AFTER: Final = 2_147_483_647
 MAX_BUCKET_SPAN: Final = 31_536_000
 #: The granularities of time series collections, and the bucket span of each (MongoDB's).
 GRANULARITY_SPANS: Final[Mapping[str, int]] = {"seconds": 3_600, "minutes": 86_400, "hours": 2_592_000}
+#: The bucket rounding of each granularity, in seconds (MongoDB's): a collection with a bucket span of
+#: its own takes a granularity only if its span and rounding are at least as long as the collection's.
+_GRANULARITY_ROUNDINGS: Final[Mapping[str, int]] = {"seconds": 60, "minutes": 3_600, "hours": 86_400}
 #: What a partial filter may use (MongoDB's partial indexes).
 _PARTIAL_OPERATORS: Final = frozenset({"$eq", "$exists", "$gt", "$gte", "$lt", "$lte", "$type", "$in"})
 #: The kinds of keys that model indexes take.
@@ -1951,8 +1954,9 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
 
     Raises:
         CollectionMismatchError: The name holds a collection of another kind, or a time series
-            collection with other time or meta fields, a finer granularity or a shorter bucket
-            span (which MongoDB cannot change), or another expiry, granularity or span (without
+            collection with other time or meta fields, a finer granularity, a shorter bucket
+            span, or a granularity whose span or rounding is shorter than the bucket span of its
+            own (which MongoDB cannot change), or another expiry, granularity or span (without
             ``modify``).
     """
     from bsonic.errors import CollectionMismatchError
@@ -1990,6 +1994,7 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
                 _GRANULARITIES.index(granularity) > _GRANULARITIES.index(current)
                 if current in _GRANULARITIES
                 else GRANULARITY_SPANS[granularity] >= (existing.get("bucketMaxSpanSeconds") or 0)
+                and _GRANULARITY_ROUNDINGS[granularity] >= (existing.get("bucketRoundingSeconds") or 0)
             )
             (changed if coarser else fixed).append("granularity")
             change["timeseries"] = {"granularity": granularity}
@@ -2004,11 +2009,23 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
         changed.append("expireAfterSeconds")
         change["expireAfterSeconds"] = expire if expire is not None else "off"
     if fixed:
-        found = ", ".join(f"{key} {existing.get(key)!r}" for key in fixed if key in existing or key in wanted)
+        found = ", ".join(
+            f"{key} {existing.get(key)!r}"
+            if key != "granularity" or "granularity" in existing
+            else ", ".join(f"{option} {existing.get(option)!r}" for option in _SPAN_OPTIONS)
+            for key in fixed
+            if key in existing or key in wanted
+        )
         raise CollectionMismatchError(
             f"{name}: the time series collection exists with another {' and '.join(fixed)} than its model declares "
             f"({found}), which MongoDB cannot change (it makes a granularity coarser and a bucket span longer "
-            "only): copy its documents into a new time series collection, or declare what exists",
+            "only, and a bucket span of its own a granularity only where the granularity's span and rounding "
+            "are at least as long: "
+            + ", ".join(
+                f"{granularity} {GRANULARITY_SPANS[granularity]} s and {_GRANULARITY_ROUNDINGS[granularity]} s"
+                for granularity in _GRANULARITIES
+            )
+            + "): copy its documents into a new time series collection, or declare what exists",
             collection=name,
             options=fixed,
         )
@@ -2025,6 +2042,8 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
 
 #: The granularities of time series collections, finest first (MongoDB makes them coarser only).
 _GRANULARITIES: Final = ("seconds", "minutes", "hours")
+#: The options of a bucket span of a time series collection's own.
+_SPAN_OPTIONS: Final = ("bucketMaxSpanSeconds", "bucketRoundingSeconds")
 
 
 def _plan_view(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, modify: bool) -> None:

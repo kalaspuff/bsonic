@@ -73,8 +73,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   `expire_after`, a coarser granularity or a longer bucket span. What MongoDB cannot change raises
   `bsonic.CollectionMismatchError` (a `ConfigurationError`, naming the collection and the options)
   before anything changes: a collection of another kind under the name, other time or meta fields,
-  a finer granularity or a shorter span. A `collMod` of the time series options and one of the
-  expiry are sent apart, since 8.0 refuses them together (72). `verify_indexes()` raises it at
+  a finer granularity, a shorter span, or a granularity in place of a bucket span whose own span
+  or rounding (60 s, 3600 s, 86400 s) is shorter than the collection's. A `collMod` of the time
+  series options and one of the expiry are sent apart, since 8.0 refuses them together (72). `verify_indexes()` raises it at
   start-up for a declared
   view or time series collection that is missing or differs, whatever `strict=` says: writes to a
   missing time series collection would create a plain one.
