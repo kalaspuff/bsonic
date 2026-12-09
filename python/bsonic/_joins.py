@@ -25,7 +25,7 @@ from bsonic._core import Ref
 from bsonic.expressions import _ABSOLUTE, Condition, Path, _compile, _Context, and_, searches
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from bsonic._core import RawBatch
     from bsonic.query import DecodeErrorPolicy, Query
@@ -281,6 +281,114 @@ async def fetch(query: Query[Any], instances: list[Any], references: Sequence[Re
         if model not in repositories:
             repositories[model] = target_repository(query, model)
     await _load(refs, repositories)
+
+
+def through_paths(
+    references: Sequence[Reference], paths: object, method: str, *, starts: Iterable[type] | None = None
+) -> tuple[Reference, ...]:
+    """The paths of ``through=`` of ``fetch()`` or ``fetch_refs()``, checked: each goes on from what a level loads.
+
+    ``references`` are the paths of the first level, whose targets ``starts`` gives instead when
+    there are none (``fetch_refs()`` of references; ``None``: not known, nothing to check).
+
+    Raises:
+        TypeError: ``paths`` is not a tuple or list of paths of references; a path is of a model that
+            no level loads; or the paths go round (``Region.parent``), which would read without end.
+    """
+    if isinstance(paths, (Path, str)) or not isinstance(paths, (tuple, list)):
+        raise TypeError(
+            f"{method}(): through= takes a tuple of paths of references of the models it loads "
+            f"(through=(Customer.region,)), got {type(paths).__name__}"
+        )
+    found: list[Reference] = []
+    for path in typing.cast("Sequence[object]", paths):
+        if not isinstance(path, Path) or path._model is None:
+            raise TypeError(
+                f"{method}(): through= takes paths of references of the models it loads (through=(Customer.region,)), "
+                f"got {path!r}"
+            )
+        reference_ = reference(path._model, path, method)
+        if not any(known.key == reference_.key and known.model is reference_.model for known in found):
+            found.append(reference_)
+    _check_cycles(found)
+    if starts is None:
+        starts = [known.target for known in references]
+        shown = " or ".join(repr(known.path) for known in references)
+    else:
+        starts = list(starts)
+        shown = " or ".join(model.__name__ for model in starts)
+        if not starts:
+            return tuple(found)
+    reached = list(starts)
+    left = list(found)
+    while left:
+        reachable = [known for known in left if any(_related(known.model, model) for model in reached)]
+        if not reachable:
+            first = left[0]
+            raise TypeError(
+                f"through=({first.path!r}): {first.model.__name__} is not what {shown} refers to, nor what another "
+                f"path of through= refers to, so no level loads its documents: fetch the path that refers to "
+                f"{first.model.__name__} too"
+            )
+        left = [known for known in left if not any(known is other for other in reachable)]
+        reached.extend(known.target for known in reachable)
+    return tuple(found)
+
+
+def _related(one: type, other: type) -> bool:
+    return issubclass(one, other) or issubclass(other, one)
+
+
+def _check_cycles(references: Sequence[Reference]) -> None:
+    """Refuses paths of ``through=`` that lead back to a model they start from (each level would load another).
+
+    Raises:
+        TypeError: A path refers, directly or through others, to the model of a path before it.
+    """
+
+    def visit(current: Reference, trail: list[Reference]) -> None:
+        for after in references:
+            if not _related(current.target, after.model):
+                continue
+            if any(after is known for known in trail):  # (a Path's == is a condition)
+                raise TypeError(
+                    f"through=: {current.path!r} refers to {after.model.__name__} again, so the levels would go on "
+                    "without end: fetch the next levels with bsonic.fetch_refs() of what this one loaded"
+                )
+            visit(after, [*trail, after])
+
+    for start in references:
+        visit(start, [start])
+
+
+async def load_through(
+    refs: Iterable[Ref[Any]], through: Sequence[Reference], repository: Callable[[type], Repository[Any]]
+) -> None:
+    """Loads the paths of ``through=`` level by level from the documents ``refs`` hold.
+
+    Each level reads the references that the paths hold in the documents the level before loaded,
+    one ``batch_get()`` per model they point to; the paths go round nowhere (:func:`through_paths`),
+    so the levels end.
+    """
+    from bsonic.refs import _load
+
+    seen: set[int] = set()
+    level = list(refs)
+    while level:
+        instances: list[Any] = []
+        for ref in level:
+            if ref.fetched:
+                value = ref.value
+                if value is not None and id(value) not in seen:
+                    seen.add(id(value))
+                    instances.append(value)
+        level = [ref for known in through for ref in known.refs(instances)]
+        if level:
+            repositories: dict[type, Repository[Any]] = {}
+            for ref in level:
+                if ref.model not in repositories:
+                    repositories[ref.model] = repository(ref.model)
+            await _load(level, repositories)
 
 
 def lookups(query: Query[Any], references: Sequence[Reference], first: int) -> list[dict[str, Any]]:
