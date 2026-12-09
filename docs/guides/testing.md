@@ -440,7 +440,9 @@ answers with a guess.
   An aggregation reports such an error in the batch a server reports it in.
 - **TTL indexes** delete documents only when `testing.purge_expired()` is called (below).
 - **Time series collections** are stored as plain collections that keep their options: their
-  documents are not bucketed (their fields keep their order) and never expire.
+  documents are not bucketed (their fields keep their order), and the collection's own
+  `expire_after=` (`expireAfterSeconds`) never deletes any; a TTL index whose partial filter reads
+  the meta field does, when `testing.purge_expired()` is called.
 - **Databases**: `list_database_names()` leaves out `admin`, `config` and `local`, which a
   server lists.
 - **Indexes with a collation**: `list_indexes()` shows the collation as it was given (a server
