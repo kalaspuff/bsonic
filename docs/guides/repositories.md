@@ -1033,7 +1033,10 @@ Each write of an instance takes a client or a session first, as the classmethods
 `await user.delete(session)` and `await user.refresh(session)` go through `session.model(User)`,
 in the session and its transaction, and bind the instance to it, exactly as
 `session.model(User).save(user)` does. That is how an instance read before a transaction is
-written in it: without the session, its write runs outside the transaction, with no error. A
+written in it: without the session, its write runs outside the transaction, with no error.
+`None` in its place is no client, so that a function can pass along a session it may not have
+(`session: bsonic.Session | None`), and `update()` raises `TypeError` before any I/O for anything
+among its actions that is not one, such as a session given after them. A
 model's own `delete()`, `save()` or `refresh()` that overrides the instance method keeps the client
 first, passes it on, and adds its own keywords after the `*`:
 `async def delete(self, client=None, /, *, soft=False, **options)`; an override of `update()` takes

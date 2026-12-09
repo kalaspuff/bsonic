@@ -98,6 +98,68 @@ async def test_anything_else_first_is_refused_before_any_io(client: bsonic.Clien
     assert await stored(client, order) is not None
 
 
+async def test_none_first_is_no_client_for_every_instance_write(client: bsonic.Client) -> None:
+    # Code that forwards an optional session passes None when it has none.
+    order = await Order.create(client)
+    order.status = "paid"
+    assert await order.save(None) is order
+    assert await order.update(None, Order.qty.set(2)) is order
+    assert order.qty == 2
+    assert await order.update(None, Order.qty.increment(), returning=False) is None
+    assert await order.refresh(None) is order
+    assert order.qty == 3
+    assert await order.put(None) is order
+    assert await order.delete(None, returning=False) is True
+
+
+async def test_update_refuses_a_non_action_before_any_io(client: bsonic.Client) -> None:
+    order = await Order.create(client)
+    async with client.start_session() as session:
+        for late in (session, client, None):
+            with pytest.raises(
+                TypeError,
+                match=r"Order\.update\(\) of an instance takes the client or session first, then the update actions",
+            ):
+                await order.update(Order.qty.set(2), late)  # type: ignore[call-overload]
+            with pytest.raises(TypeError, match=r"Order\.update\(\) of an instance takes the client or session first"):
+                await order.update(session, late, Order.qty.set(2))  # type: ignore[call-overload]
+    for other in ("qty", Order.qty == 2, 2):
+        with pytest.raises(
+            TypeError, match=r"Order\.update\(\) takes update actions \(Order\.field\.set\(value\)\) or one"
+        ):
+            await order.update(other)  # type: ignore[call-overload]
+    # On the class, a client is no instance.
+    with pytest.raises(
+        TypeError, match=r"update\(\) is a method of model instances, called on the class with a Client"
+    ):
+        await Order.update(client, Order.qty.set(2))  # type: ignore[arg-type]
+    with pytest.raises(
+        TypeError, match=r"save\(\) is a method of model instances, called on the class with a NoneType"
+    ):
+        await Order.save(None)  # type: ignore[arg-type]
+    assert (await stored(client, order) or {})["qty"] == 1
+
+
+async def test_repository_writes_refuse_a_non_action_before_any_io(client: bsonic.Client) -> None:
+    order = await Order.create(client)
+    orders = client.model(Order)
+    async with client.start_session() as session:
+        with pytest.raises(TypeError, match=r"update\(\) takes update actions \(Order\.field\.set\(value\)\) or one"):
+            await orders.update(order, Order.qty.set(2), session)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"update\(\) takes update actions .*, got NoneType"):
+        await orders.update(order.id, None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"update_many\(\) takes update actions .*, got str"):
+        await orders.update_many(Order.qty == 1, "qty")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"update\(\) takes update actions .*, got int"):
+        await Order.find(client, Order.qty == 1).update(3)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"find_one_and_update\(\) takes update actions .*, got Client: to write in a"):
+        await orders.find_one_and_update(Order.qty == 1, client)  # type: ignore[arg-type]
+    async with client.batch_writer() as batch:
+        with pytest.raises(TypeError, match=r"update\(\) takes update actions .*, got NoneType"):
+            batch.update(order, None)  # type: ignore[arg-type]
+    assert (await stored(client, order) or {})["qty"] == 1
+
+
 async def test_put_is_a_name_of_the_model_api() -> None:
     with pytest.raises(TypeError, match=r"Shelf\.put: put is a name of the model API"):
 
