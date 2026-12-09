@@ -227,36 +227,6 @@ are listed first.
   field it names is now used, as for a bare `Discriminator(...)`, and documents round-trip through a
   write and a read
   ([#355](https://github.com/kalaspuff/bsonic/pull/355)).
-- **A distance too large for a double raises `ValueError`, not `OverflowError`**: `near(max_distance=...)`,
-  `near(min_distance=...)` and `within_distance()` given an int beyond any double (`10**400`, which a JSON
-  body may hold) raised `OverflowError`, which pydantic does not turn into a `ValidationError` (a 500 in
-  FastAPI), rather than the `ValueError` they document for invalid distances
-  ([#341](https://github.com/kalaspuff/bsonic/pull/341)).
-- **`set()` of an expression refuses paths through arrays when the action is built**: `Order.qty.set(Order.lines.qty * 2)`
-  and `Order.name.set(Order.tags[0])` were built without error and raised `TypeError` only when the
-  update was sent; they now raise it as the action is built, as other misuse of an action does
-  ([#343](https://github.com/kalaspuff/bsonic/pull/343)).
-- **A changed text index is refused before anything is created, with how to replace it**: a collection
-  has one text index, so a model whose text index changed (a field added, or a key before or after it)
-  was planned as a new index beside the old one: `verify_indexes()` passed and `ensure_indexes()`
-  failed at the create with MongoDB's `CommandError` 67, after it had created the indexes of the
-  collections planned before it. `plan_indexes()`, `verify_indexes()` and `ensure_indexes()` now raise
-  `IndexConflictError` naming both indexes and saying to drop the old one first, before anything is
-  created on any collection; the guides no longer suggest `name=` for a changed text index, which
-  MongoDB refuses as well ([#345](https://github.com/kalaspuff/bsonic/pull/345)).
-- **`refs=` keeps a reference field's pydantic alias as its GraphQL name**: a field declared
-  `buyer: bsonic.Ref[Customer] = Field(alias="customer")` was `customer: ID!` without `refs=` and became
-  `buyer: CustomerType` with it, renaming a field of a public schema. The field now gets the name
-  Strawberry gives the other fields (its pydantic alias, unless `use_pydantic_alias=False`) and its
-  description ([#354](https://github.com/kalaspuff/bsonic/pull/354)).
-- **`to_pydantic()` of a stored instance refuses changes to frozen fields**: a change to a field marked
-  `Field(frozen=True)`, or to any field of a `frozen=True` model, was written into the instance, which
-  only `save()` refused later, with the instance already changed. It now raises the `ValidationError`
-  that an assignment raises, before anything is stored. A reference shown as an `ID` is no longer
-  counted as changed on every call (which ran the model's validators with no edits), and keywords that
-  name no field of the model go to its validation (`extra=` decides), as Strawberry's own
-  `to_pydantic()` does, instead of raising `AttributeError`
-  ([#356](https://github.com/kalaspuff/bsonic/pull/356)).
 
 ## [0.4.0] - 2026-12-08
 
