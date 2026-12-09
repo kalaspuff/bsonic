@@ -1250,7 +1250,9 @@ class Aggregation[R]:
         Raises:
             TypeError: ``model`` is not a model or a path of references, ``local=`` and
                 ``foreign=`` are missing with a model or given with a path, the model's collection
-                is in another database, or a path does not name a field of its documents.
+                is in another database, a path does not name a field of its documents, or
+                ``local=`` or ``foreign=`` is a path of references to one of several models
+                (whose stored ``{"model", "id"}`` never equals an id).
             ValueError: ``into`` is a name MongoDB would read as an operator or a path.
         """
         repository = self._repository
