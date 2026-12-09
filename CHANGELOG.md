@@ -117,6 +117,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   first document that meets the conditions, or `None`, in one call, as `find(...).first()` (and on
   `PydanticModel`), through the repository's `find()`
   ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
+- **A check for changes of fetched references left unsaved** ([#316](https://github.com/kalaspuff/bsonic/issues/316)):
+  `bsonic.Client(..., unsaved_refs="raise")` refuses a write of an instance that holds a fetched
+  reference whose instance has unsaved changes (`bsonic.changed(ref.value)`), with a
+  `ValidationError` that names the field; `"warn"` gives a `bsonic.UnsavedRefWarning` and writes.
+  It finds the saves that an ODM which saved references in cascade made; off by default, at no
+  cost. See [Moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md#cascading-saves-become-explicit-saves-and-saving-the-holder-loses-the-changes-of-what-it-refers-to).
 - **Unions of embedded models told apart by a function** ([#325](https://github.com/kalaspuff/bsonic/issues/325)):
   a pydantic field `Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")],
   Discriminator(shape)]` was refused when the class was created; bsonic now calls the function
@@ -157,6 +163,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
 - **`find_one` is reserved**: a field named `find_one` is refused when the class is created, as
   other names of the model API are ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
+
+### Documentation
+
+- **The guide for moving from another ODM** gains a recipe for filter layers that edit dict filters
+  (a list of conditions combined at the end, sort names through an allowlist, cache keys from the
+  `repr()` of the list), the minimum releases of pydantic (2.11) and Strawberry (0.345) in its first step, and
+  `count()` of a paged query among the traps
+  ([#322](https://github.com/kalaspuff/bsonic/issues/322)).
 
 ### Bug fixes
 

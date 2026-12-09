@@ -43,7 +43,16 @@ if TYPE_CHECKING:
     from bsonic.repository import Repository
     from bsonic.session import Session
 
-__all__ = ["Ref", "fetch_refs"]
+__all__ = ["Ref", "UnsavedRefWarning", "fetch_refs"]
+
+
+class UnsavedRefWarning(UserWarning):
+    """The warning of a write that leaves a fetched referenced instance with unsaved changes.
+
+    Given by writes of a client made with ``unsaved_refs="warn"`` (``"raise"`` refuses them with a
+    :class:`~bsonic.ValidationError` instead): saving the holder writes it alone, never what its
+    references point to.
+    """
 
 
 # ---- what the native Ref calls --------------------------------------------------------------
@@ -211,12 +220,20 @@ def is_bound(instance: Any) -> bool:
     return False
 
 
-def find_unwritten(value: Any, path: str, queued: Any, found: list[tuple[str, Any]]) -> None:
+def find_unwritten(
+    value: Any,
+    path: str,
+    queued: Any,
+    found: list[tuple[str, Any]],
+    unsaved: list[tuple[str, Any, frozenset[str]]] | None = None,
+) -> None:
     """Adds to ``found`` the references in ``value`` that hold an instance never written, as ``(path, instance)``.
 
     References, in lists, sets, tuples, dicts and the embedded documents that have some, are
     looked at; a reference built from an id holds no instance and is never checked. An instance
-    in ``queued`` (ids of the instances a batch or transaction writes) counts as written.
+    in ``queued`` (ids of the instances a batch or transaction writes) counts as written. With
+    ``unsaved`` (a client's ``unsaved_refs``), the references that hold an instance read or
+    written whose fields changed since (not a ``queued`` one) are added to it, with the fields.
     """
     from bsonic.models import _Persistence
 
@@ -224,19 +241,43 @@ def find_unwritten(value: Any, path: str, queued: Any, found: list[tuple[str, An
     if kind is Ref:
         if value.fetched:
             held = value.value
-            if isinstance(held, _Persistence) and not is_bound(held) and (queued is None or id(held) not in queued):
-                found.append((path, held))
+            if isinstance(held, _Persistence) and (queued is None or id(held) not in queued):
+                if not is_bound(held):
+                    found.append((path, held))
+                elif unsaved is not None:
+                    fields = _changed(held)
+                    if fields:
+                        unsaved.append((path, held, fields))
     elif kind in (list, tuple, set, frozenset):
         for position, item in enumerate(value):
-            find_unwritten(item, f"{path}[{position}]", queued, found)
+            find_unwritten(item, f"{path}[{position}]", queued, found, unsaved)
     elif kind is dict:
         for key, item in value.items():
-            find_unwritten(item, f"{path}[{key!r}]", queued, found)
+            find_unwritten(item, f"{path}[{key!r}]", queued, found, unsaved)
     elif not isinstance(value, _Persistence):
         schema = type.__getattribute__(kind, "__dict__").get("__bsonic_schema__")
         if schema is not None:
             for name in schema.refs:
-                find_unwritten(getattr(value, name, None), f"{path}.{name}", queued, found)
+                find_unwritten(getattr(value, name, None), f"{path}.{name}", queued, found, unsaved)
+
+
+def _changed(instance: Any) -> frozenset[str]:
+    """``bsonic.changed(instance)`` of an instance that holds its stored document, else nothing.
+
+    An instance deleted since it was read holds none (a save of it would create it again), and one
+    read with ``read_only()`` keeps no copy to compare with: neither is reported.
+    """
+    from bsonic.attributes import MISSING
+    from bsonic.models import _get
+    from bsonic.repository import changed
+
+    raw = _get(instance, "_bsonic_raw")
+    if raw is MISSING or raw is None:
+        return frozenset()
+    try:
+        return changed(instance)
+    except ValueError:
+        return frozenset()
 
 
 def refuse_unwritten(model: type, found: list[tuple[str, Any]]) -> None:
@@ -259,20 +300,55 @@ def refuse_unwritten(model: type, found: list[tuple[str, Any]]) -> None:
     )
 
 
-def check_written(instance: Any, schema: Any, queued: Any = None) -> None:
+def check_written(instance: Any, schema: Any, queued: Any = None, unsaved_refs: str | None = None) -> None:
     """Refuses the instance of a model that holds a reference to an instance that was never written.
+
+    With ``unsaved_refs`` (the client's option), a reference that holds an instance read or
+    written whose fields changed since, and that ``queued`` does not name, is refused
+    (``"raise"``) or warned of (``"warn"``, :class:`UnsavedRefWarning`) too.
 
     Raises:
         ValidationError: A reference holds an instance that no repository read or wrote, and
-            that ``queued`` does not name.
+            that ``queued`` does not name; or (``unsaved_refs="raise"``) one with unsaved changes.
     """
     refs = schema.refs
     if not refs:
         return
     found: list[tuple[str, Any]] = []
+    unsaved: list[tuple[str, Any, frozenset[str]]] | None = [] if unsaved_refs is not None else None
     for name in refs:
-        find_unwritten(getattr(instance, name, None), name, queued, found)
+        find_unwritten(getattr(instance, name, None), name, queued, found, unsaved)
     refuse_unwritten(type(instance), found)
+    if unsaved:
+        _refuse_unsaved(type(instance), unsaved, unsaved_refs)
+
+
+def _refuse_unsaved(model: type, unsaved: list[tuple[str, Any, frozenset[str]]], how: str | None) -> None:
+    """Raises (``how="raise"``) or warns of the references whose instances have unsaved changes."""
+    from bsonic._schema import raise_invalid
+    from bsonic.errors import FieldError
+
+    def message(held: Any, fields: frozenset[str]) -> str:
+        return (
+            f"refers to an instance of {type(held).__name__} with unsaved changes ({', '.join(sorted(fields))}): "
+            "save it too (in a transaction when they must change together); saving this document writes it alone"
+        )
+
+    if how == "raise":
+        raise_invalid(model, [FieldError(path, message(held, fields)) for path, held, fields in unsaved])
+    import os
+    import warnings
+
+    from bsonic._schema import mask_keys
+
+    # Shown at the application's call (save(), a transaction's end, ...): bsonic's own frames are skipped.
+    package = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    for path, held, fields in unsaved:
+        warnings.warn(
+            f"{model.__name__}.{mask_keys(path)} {message(held, fields)}",
+            UnsavedRefWarning,
+            skip_file_prefixes=(package,),
+        )
 
 
 # ---- fetching many ----------------------------------------------------------------------------

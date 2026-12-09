@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import timedelta
-from typing import Any, assert_type
+from typing import Any, Literal, assert_type
 
 import bsonic
 from bsonic import Client, Collection, Cursor, Database, Index, Session, WriteConcern
@@ -28,6 +28,10 @@ async def client_api(client: Client) -> None:
     async with client as entered:
         assert_type(entered, Client)
     await client.ping(1)  # type: ignore[call-arg]
+    strict = Client(unsaved_refs="raise")
+    assert_type(strict.unsaved_refs, Literal["raise", "warn"] | None)
+    Client(unsaved_refs="always")  # type: ignore[arg-type]
+    assert_type(bsonic.UnsavedRefWarning("x"), bsonic.UnsavedRefWarning)
     server = await client.server_version()
     assert_type(server, bsonic.ServerVersion)
     assert_type(server.major, int)

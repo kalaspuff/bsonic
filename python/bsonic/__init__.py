@@ -220,7 +220,7 @@ from bsonic.models import (
     validator,
 )
 from bsonic.query import DecodeErrorPolicy, Page, Query, QueryCursor
-from bsonic.refs import Ref, fetch_refs
+from bsonic.refs import Ref, UnsavedRefWarning, fetch_refs
 from bsonic.repository import Repository, changed
 from bsonic.results import (
     BatchWriteResult,
@@ -393,6 +393,7 @@ __all__ = [
     "UUIDCodec",
     "Unique",
     "UniqueConstraintError",
+    "UnsavedRefWarning",
     "UnsupportedFeatureError",
     "UnsupportedTopologyError",
     "UpdateAction",

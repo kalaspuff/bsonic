@@ -157,6 +157,12 @@ class Client:
             :meth:`collection` (``"dev_"``), to keep environments that share a deployment apart.
         collection_names: Physical names of logical collection names (``{"users": "users_v2"}``);
             they take no prefix.
+        unsaved_refs: Check that a write of an instance leaves no fetched reference it holds with
+            unsaved changes (``bsonic.changed(ref.value)`` not empty; saving the holder writes it
+            alone): ``"raise"`` refuses the write with a :class:`~bsonic.ValidationError` that names
+            the field, ``"warn"`` gives a :class:`~bsonic.UnsavedRefWarning` and writes; ``None``
+            (the default) checks nothing, at no cost. An instance written in the same batch or
+            transaction counts as saved. For moving from an ODM that saved references in cascade.
         store: Use this in-memory MongoDB instead of a deployment (see :mod:`bsonic.testing`,
             whose :func:`~bsonic.testing.memory_client` makes one): the connection string and the
             options of connections are not used.
@@ -191,12 +197,16 @@ class Client:
         collection_prefix: str = "",
         collection_names: Mapping[str, str] | None = None,
         store: MemoryStore | None = None,
+        unsaved_refs: Literal["raise", "warn"] | None = None,
     ) -> None:
         if not isinstance(uri, str):
             raise TypeError(f"uri must be a str, got {type(uri).__name__}")
         if store is not None and not isinstance(store, MemoryStore):
             raise TypeError(f"store must be a bsonic.testing.MemoryStore, got {type(store).__name__}")
         self._store = store
+        if unsaved_refs not in (None, "raise", "warn"):
+            raise ValueError(f"unsaved_refs must be 'raise', 'warn' or None, got {unsaved_refs!r}")
+        self._unsaved_refs: Literal["raise", "warn"] | None = unsaved_refs
         if not isinstance(collection_prefix, str):
             raise TypeError(f"collection_prefix must be a str, got {type(collection_prefix).__name__}")
         names = dict(collection_names or {})
@@ -277,6 +287,11 @@ class Client:
         if self._store is not None:
             return "<bsonic.Client memory>"
         return f"<bsonic.Client {_core.redact_uri(self._config['uri'])}>"
+
+    @property
+    def unsaved_refs(self) -> Literal["raise", "warn"] | None:
+        """What a write of an instance does when a fetched reference it holds has unsaved changes (``unsaved_refs``)."""
+        return self._unsaved_refs
 
     @property
     def store(self) -> MemoryStore | None:
