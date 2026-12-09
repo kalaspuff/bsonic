@@ -54,6 +54,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   indexes. A comparison of two fields or of a computed value (`bsonic.expr`) and an array's size, which no
   index answers, now raise `TypeError` when the query is built; the queries guide says which
   conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362)).
+- **A write checks a union told apart by a function against what it stores**: with
+  `Discriminator(function)`, bsonic stored a member without asking the function how it would read
+  the document back, so an instance whose document the function reads as another member (or as
+  none) was written, and read back as that member, or not at all. A write of an instance now calls
+  the function with the document it is about to store, as a read does (`create()` and `put()` the
+  whole document, `save()` where it sets or unsets a path; in repositories, batches and
+  transactions), and refuses such an instance with a `ValidationError` that names the field and the
+  member it would read back as. Values of update actions are not checked yet. Models without a
+  function discriminator do no more work ([#353](https://github.com/kalaspuff/bsonic/issues/353)).
 
 ## [0.5.0] - 2026-12-09
 
