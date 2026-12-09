@@ -8,7 +8,8 @@
 //! database, or the deployment), each built in the server's field order and passed through the
 //! stream's stages; a `getMore` that finds none waits for writes up to the stream's
 //! `max_await_time`. Dropping the watched collection (or database) reports the drop and an
-//! invalidation, which ends the stream.
+//! invalidation, which ends the stream. A stream that shows expanded events also reports the
+//! creations, indexes and `collMod`s of collections, with each event's `collectionUUID`.
 //!
 //! After a resumable error (a fault labelled `ResumableChangeStreamError`, or of a code the
 //! change streams specification resumes after) the stream opens again from its last resume token,

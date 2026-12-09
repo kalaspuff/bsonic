@@ -11006,6 +11006,266 @@ setup: { create: "v", viewOn: "c", pipeline: [] }
 watch: collection [ { $changeStream: {} } ]
 event: error 73: $changeStream may not be opened on the internal bsonic_mql_stream.system.views collection
 
+### stream/expanded/an insert creates its collection
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { insert: "c", documents: [ { _id: 1 } ] }
+event: { batch: Long(2) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+
+### stream/expanded/an upsert creates its collection
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { update: "c", updates: [ { q: { _id: 1 }, u: { $set: { a: 1 } }, multi: false, upsert: true } ] }
+event: { batch: Long(2) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), fullDocument: { _id: 1, a: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+
+### stream/expanded/the inserts of a new collection
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { insert: "c", documents: [ { _id: 1 }, { _id: 2 }, { _id: 3 } ] }
+event: { batch: Long(4) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), fullDocument: { _id: 2 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 2 } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(4, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), fullDocument: { _id: 3 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 3 } }
+
+### stream/expanded/createIndexes creates its collection, then reports each index
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { createIndexes: "c", indexes: [ { key: { x: 1 }, name: "x_1" }, { key: { y: -1 }, name: "y", unique: true, sparse: true } ] }
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, unique: true, key: { y: -1 }, name: "y", sparse: true } ] } }
+
+### stream/expanded/index specifications in the server's order
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c" }
+step: { createIndexes: "c", indexes: [ { key: { t: 1 }, name: "ttl", expireAfterSeconds: Long(60) }, { key: { p: 1 }, name: "partial", partialFilterExpression: { p: { $gt: 1 } }, hidden: true }, { key: { s: "text" }, name: "text" }, { key: { g: "2dsphere" }, name: "geo" }, { key: { h: "hashed" }, name: "hash" }, { key: { a: 1, b: -1 }, name: "ab", unique: true, partialFilterExpression: { a: { $exists: true } } } ] }
+event: { batch: Long(7) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { t: 1 }, name: "ttl", expireAfterSeconds: Long(60) } ] } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, hidden: true, key: { p: 1 }, name: "partial", partialFilterExpression: { p: { $gt: 1 } } } ] } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(4, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { _fts: "text", _ftsx: 1 }, name: "text", weights: { s: 1 }, default_language: "english", language_override: "language", textIndexVersion: 3 } ] } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(5, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { g: "2dsphere" }, name: "geo", "2dsphereIndexVersion": 3 } ] } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(6, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { h: "hashed" }, name: "hash" } ] } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(7, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, unique: true, key: { a: 1, b: -1 }, name: "ab", partialFilterExpression: { a: { $exists: true } } } ] } }
+
+### stream/expanded/dropIndexes reports each index dropped
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c" }
+step: { createIndexes: "c", indexes: [ { key: { x: 1 }, name: "x_1" } ] }
+step: { createIndexes: "c", indexes: [ { key: { y: 1 }, name: "y_1", hidden: true } ] }
+step: { createIndexes: "c", indexes: [ { key: { z: 1 }, name: "z_1" } ] }
+step: { dropIndexes: "c", index: "z_1" }
+step: { dropIndexes: "c", index: "*" }
+event: { batch: Long(7) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, hidden: true, key: { y: 1 }, name: "y_1" } ] } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(4, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { z: 1 }, name: "z_1" } ] } }
+event: { _id: { _data: "…" }, operationType: "dropIndexes", clusterTime: Timestamp(5, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { z: 1 }, name: "z_1" } ] } }
+event: { _id: { _data: "…" }, operationType: "dropIndexes", clusterTime: Timestamp(6, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+event: { _id: { _data: "…" }, operationType: "dropIndexes", clusterTime: Timestamp(7, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, hidden: true, key: { y: 1 }, name: "y_1" } ] } }
+
+### stream/expanded/an index or a collection that exists already is no event
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c" }
+step: { create: "c" }
+step: { createIndexes: "c", indexes: [ { key: { x: 1 }, name: "x_1" } ] }
+step: { createIndexes: "c", indexes: [ { key: { x: 1 }, name: "x_1" } ] }
+event: { batch: Long(2) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+
+### stream/expanded/a createIndexes that fails creates no index
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c" }
+step: { createIndexes: "c", indexes: [ { key: { x: 1 }, name: "x_1" } ] }
+step: { createIndexes: "c", indexes: [ { key: { y: 1 }, name: "y_1" }, { key: { x: 1 }, name: "other" } ] }
+event: { stepFailed: "{ createIndexes: \"c\"… (101 bytes)" }
+event: { batch: Long(2) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+
+### stream/expanded/a collection that keeps images
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c", changeStreamPreAndPostImages: { enabled: true } }
+event: { batch: Long(1) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { changeStreamPreAndPostImages: { enabled: true }, idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+
+### stream/expanded/collMod of images: what it sets, and what was before
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c", changeStreamPreAndPostImages: { enabled: true } }
+step: { collMod: "c", changeStreamPreAndPostImages: { enabled: false } }
+step: { collMod: "c", changeStreamPreAndPostImages: { enabled: false } }
+step: { collMod: "c", changeStreamPreAndPostImages: { enabled: true } }
+step: { collMod: "c" }
+event: { batch: Long(5) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { changeStreamPreAndPostImages: { enabled: true }, idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { changeStreamPreAndPostImages: { enabled: false } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101'), changeStreamPreAndPostImages: { enabled: true } } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { changeStreamPreAndPostImages: { enabled: false } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(4, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { changeStreamPreAndPostImages: { enabled: true } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(5, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: {}, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101'), changeStreamPreAndPostImages: { enabled: true } } } }
+
+### stream/expanded/collMod of an index: its TTL whenever set, whether it is hidden when that changes
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c" }
+step: { createIndexes: "c", indexes: [ { key: { t: 1 }, name: "t_1", expireAfterSeconds: Long(5) } ] }
+step: { collMod: "c", index: { keyPattern: { t: 1 }, expireAfterSeconds: Long(9) } }
+step: { collMod: "c", index: { name: "t_1", expireAfterSeconds: Long(9) } }
+step: { collMod: "c", index: { name: "t_1", hidden: true } }
+step: { collMod: "c", index: { name: "t_1", hidden: true } }
+step: { collMod: "c", index: { name: "t_1", hidden: false, expireAfterSeconds: Long(7) } }
+step: { collMod: "c", index: { name: "t_1", hidden: true }, changeStreamPreAndPostImages: { enabled: true } }
+step: { collMod: "c", changeStreamPreAndPostImages: { enabled: false }, index: { name: "t_1", hidden: false } }
+step: { collMod: "c", index: { name: "t_1", expireAfterSeconds: 11 } }
+step: { collMod: "c", index: { name: "t_1", expireAfterSeconds: Long(12) } }
+step: { collMod: "c", index: { name: "missing", hidden: true } }
+event: { stepFailed: "{ collMod: \"c\", index: { name: \"missing\", hidden: true } }" }
+event: { batch: Long(11) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { t: 1 }, name: "t_1", expireAfterSeconds: Long(5) } ] } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { index: { name: "t_1", expireAfterSeconds: Long(9) } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') }, indexOptions: { expireAfterSeconds: Long(5) } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(4, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { index: { name: "t_1", expireAfterSeconds: Long(9) } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') }, indexOptions: { expireAfterSeconds: Long(9) } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(5, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { index: { name: "t_1", hidden: true } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') }, indexOptions: { hidden: false } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(6, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: {}, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(7, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { index: { name: "t_1", expireAfterSeconds: Long(7), hidden: false } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') }, indexOptions: { expireAfterSeconds: Long(9), hidden: true } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(8, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { index: { name: "t_1", hidden: true }, changeStreamPreAndPostImages: { enabled: true } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') }, indexOptions: { hidden: false } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(9, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { index: { name: "t_1", hidden: false }, changeStreamPreAndPostImages: { enabled: false } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101'), changeStreamPreAndPostImages: { enabled: true } }, indexOptions: { hidden: true } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(10, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { index: { name: "t_1", expireAfterSeconds: Long(11) } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') }, indexOptions: { expireAfterSeconds: Long(7) } } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(11, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { index: { name: "t_1", expireAfterSeconds: Long(12) } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') }, indexOptions: { expireAfterSeconds: Long(11) } } }
+
+### stream/expanded/a view's creation, collMod and drop
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c" }
+step: { create: "v", viewOn: "c", pipeline: [ { $project: { a: 1 } } ] }
+step: { collMod: "v", viewOn: "c", pipeline: [ { $match: { a: 1 } } ] }
+step: { collMod: "v", viewOn: "c" }
+step: { drop: "v" }
+event: { batch: Long(5) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "v" }, operationDescription: { viewOn: "c", pipeline: [ { $project: { a: 1 } } ] } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(3, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "v" }, operationDescription: { viewOn: "c", pipeline: [ { $match: { a: 1 } } ] } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(4, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "v" }, operationDescription: { viewOn: "c", pipeline: [ { $match: { a: 1 } } ] } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(5, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "v" } }
+
+### stream/expanded/a time series collection: its creation, its span and its drop
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "ts", timeseries: { timeField: "t", metaField: "m", granularity: "minutes" }, expireAfterSeconds: 100 }
+step: { insert: "ts", documents: [ { t: Date(4102444800000), m: 1 } ] }
+step: { collMod: "ts", expireAfterSeconds: 200 }
+step: { collMod: "ts", timeseries: { granularity: "minutes" } }
+step: { collMod: "ts", timeseries: { granularity: "hours" } }
+step: { createIndexes: "ts", indexes: [ { key: { m: 1 }, name: "m_1" } ] }
+step: { drop: "ts" }
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "ts" }, operationDescription: { viewOn: "system.buckets.ts", pipeline: [ { $_internalUnpackBucket: { timeField: "t", metaField: "m", bucketMaxSpanSeconds: 86400 } } ] } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "ts" }, operationDescription: { viewOn: "system.buckets.ts", pipeline: [ { $_internalUnpackBucket: { timeField: "t", metaField: "m", bucketMaxSpanSeconds: 2592000 } } ] } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(3, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "ts" } }
+
+### stream/expanded/time series collections of a bucket span and without a meta field
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "ts", timeseries: { timeField: "t", granularity: "seconds" } }
+step: { create: "spans", timeseries: { timeField: "t", metaField: "m", bucketMaxSpanSeconds: 500, bucketRoundingSeconds: 500 } }
+step: { collMod: "spans", timeseries: { bucketMaxSpanSeconds: 700, bucketRoundingSeconds: 700 } }
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "ts" }, operationDescription: { viewOn: "system.buckets.ts", pipeline: [ { $_internalUnpackBucket: { timeField: "t", bucketMaxSpanSeconds: 3600 } } ] } }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "spans" }, operationDescription: { viewOn: "system.buckets.spans", pipeline: [ { $_internalUnpackBucket: { timeField: "t", metaField: "m", bucketMaxSpanSeconds: 500 } } ] } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(3, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "spans" }, operationDescription: { viewOn: "system.buckets.spans", pipeline: [ { $_internalUnpackBucket: { timeField: "t", metaField: "m", bucketMaxSpanSeconds: 700 } } ] } }
+
+### stream/expanded/a database's drop reports its collections, not its views
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c" }
+step: { create: "v", viewOn: "c", pipeline: [] }
+step: { create: "ts", timeseries: { timeField: "t" } }
+step: { dropDatabase: 1 }
+event: { batch: Long(6) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "v" }, operationDescription: { viewOn: "c", pipeline: [] } }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(3, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "ts" }, operationDescription: { viewOn: "system.buckets.ts", pipeline: [ { $_internalUnpackBucket: { timeField: "t", bucketMaxSpanSeconds: 3600 } } ] } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(4, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" } }
+event: { _id: { _data: "…" }, operationType: "dropDatabase", clusterTime: Timestamp(5, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream" } }
+event: { _id: { _data: "…" }, operationType: "invalidate", clusterTime: Timestamp(5, 0), wallTime: Date(0) }
+
+### stream/expanded/updates disambiguate their paths
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { insert: "c", documents: [ { _id: 1, a: { "1": { x: 1 } }, arr: [ { "b.c": 1 } ], o: { "d.e": 1 } } ] }
+step: { update: "c", updates: [ { q: { _id: 1 }, u: { $set: { "a.1.x": 2, "arr.0.z": 5 } }, multi: false, upsert: false } ] }
+step: { update: "c", updates: [ { q: { _id: 1 }, u: [ { $set: { o: { $literal: { "d.e": 7 } } } } ], multi: false, upsert: false } ] }
+step: { update: "c", updates: [ { q: { _id: 1 }, u: { $unset: { "a.1": "" } }, multi: false, upsert: false } ] }
+step: { update: "c", updates: [ { q: { _id: 1 }, u: { $set: { "5": 1 } }, multi: false, upsert: false } ] }
+event: { batch: Long(6) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), fullDocument: { _id: 1, a: { "1": { x: 1 } }, arr: [ { "b.c": 1 } ], o: { "d.e": 1 } }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "update", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 }, updateDescription: { updatedFields: { "a.1.x": 2, "arr.0.z": 5 }, removedFields: [], truncatedArrays: [], disambiguatedPaths: { "a.1.x": [ "a", "1", "x" ] } } }
+event: { _id: { _data: "…" }, operationType: "update", clusterTime: Timestamp(4, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 }, updateDescription: { updatedFields: { o: { "d.e": 7 } }, removedFields: [], truncatedArrays: [], disambiguatedPaths: {} } }
+event: { _id: { _data: "…" }, operationType: "update", clusterTime: Timestamp(5, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 }, updateDescription: { updatedFields: {}, removedFields: [ "a.1" ], truncatedArrays: [], disambiguatedPaths: { "a.1": [ "a", "1" ] } } }
+event: { _id: { _data: "…" }, operationType: "update", clusterTime: Timestamp(6, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 }, updateDescription: { updatedFields: { "5": 1 }, removedFields: [], truncatedArrays: [], disambiguatedPaths: {} } }
+
+### stream/expanded/a transaction's write creates its collection in the transaction
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "other" }
+step: transaction [{ insert: "n", documents: [ { _id: 1 } ] }, { insert: "n", documents: [ { _id: 2 } ] }]
+event: { batch: Long(4) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "other" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { txnNumber: Long(1), lsid: { id: BinData(4, '01010101010101010101010101010101'), uid: BinData(0, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') }, _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '02020202020202020202020202020202'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "n" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { txnNumber: Long(1), lsid: { id: BinData(4, '01010101010101010101010101010101'), uid: BinData(0, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') }, _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '02020202020202020202020202020202'), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "n" }, documentKey: { _id: 1 } }
+event: { txnNumber: Long(1), lsid: { id: BinData(4, '01010101010101010101010101010101'), uid: BinData(0, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') }, _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '02020202020202020202020202020202'), wallTime: Date(0), fullDocument: { _id: 2 }, ns: { db: "bsonic_mql_stream", coll: "n" }, documentKey: { _id: 2 } }
+
+### stream/expanded/a stream resumes after a creation
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "c" }
+step: { createIndexes: "c", indexes: [ { key: { x: 1 }, name: "x_1" } ] }
+then: After(0)
+event: { batch: Long(2) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+event: { resumed: "After(0)" }
+event: { batch: Long(1) }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+
+### stream/expanded/a collection stream sees its collection's creation and catalog
+watch: collection [ { $changeStream: { showExpandedEvents: true } } ]
+step: { insert: "c", documents: [ { _id: 1 } ] }
+step: { createIndexes: "c", indexes: [ { key: { x: 1 }, name: "x_1" } ] }
+step: { collMod: "c", changeStreamPreAndPostImages: { enabled: true } }
+step: { dropIndexes: "c", index: "x_1" }
+step: { drop: "c" }
+event: { batch: Long(7) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "createIndexes", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(4, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { changeStreamPreAndPostImages: { enabled: true } }, stateBeforeChange: { collectionOptions: { uuid: BinData(4, '01010101010101010101010101010101') } } }
+event: { _id: { _data: "…" }, operationType: "dropIndexes", clusterTime: Timestamp(5, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { indexes: [ { v: 2, key: { x: 1 }, name: "x_1" } ] } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(6, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" } }
+event: { _id: { _data: "…" }, operationType: "invalidate", clusterTime: Timestamp(6, 0), wallTime: Date(0) }
+
+### stream/expanded/a deployment stream
+watch: deployment [ { $changeStream: { showExpandedEvents: true, allChangesForCluster: true } } ]
+step: { create: "c" }
+step: { insert: "c", documents: [ { _id: 1 } ] }
+event: { batch: Long(2) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+
+### stream/expanded/a stream without expanded events sees none of them
+watch: database [ { $changeStream: {} } ]
+step: { create: "c" }
+step: { createIndexes: "c", indexes: [ { key: { x: 1 }, name: "x_1" } ] }
+step: { collMod: "c", index: { name: "x_1", hidden: true } }
+step: { insert: "c", documents: [ { _id: 1, a: { "1": 1 } } ] }
+step: { update: "c", updates: [ { q: { _id: 1 }, u: { $set: { "a.1": 2 } }, multi: false, upsert: false } ] }
+step: { create: "v", viewOn: "c", pipeline: [] }
+step: { drop: "v" }
+step: { create: "ts", timeseries: { timeField: "t" } }
+step: { drop: "ts" }
+step: { dropIndexes: "c", index: "x_1" }
+step: { drop: "c" }
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(1, 0), wallTime: Date(0), fullDocument: { _id: 1, a: { "1": 1 } }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "update", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 }, updateDescription: { updatedFields: { "a.1": 2 }, removedFields: [], truncatedArrays: [] } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(3, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" } }
+
 ### stream/$group is refused
 setup: { create: "c" }
 watch: collection [ { $changeStream: {} }, { $group: { _id: null } } ]

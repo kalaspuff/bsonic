@@ -72,9 +72,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   order, update descriptions, the cluster times that a transaction's changes or a batch of inserts
   or deletes share, pre- and post-images, invalidations, `resume_after`, `start_after` and
   `start_at_operation_time`, the stages a stream takes and the errors of those it refuses, and
-  events over 16 MiB split. Resume tokens are its own, and `show_expanded_events=True` is refused
-  with `UnsupportedFeatureError`. Differential cases compare its events with those of 7.0 and 8.0
-  replica sets ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
+  events over 16 MiB split, and with `show_expanded_events=True` the creations, indexes and
+  `collMod`s of collections, views and time series collections, with `collectionUUID`. Resume
+  tokens are its own. Differential cases compare its events with those of 7.0 and 8.0 replica sets
+  ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
   (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
   Strawberry type written by hand and the function that builds it from the document, read through

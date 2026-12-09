@@ -160,6 +160,54 @@ async def test_database_and_deployment_streams(items: bsonic.Collection) -> None
         }
 
 
+@pytest.mark.usefixtures("replicated")
+async def test_expanded_events_report_creations_indexes_and_collmod(database: bsonic.Database) -> None:
+    """``show_expanded_events=True`` adds a collection's creation, its indexes and its ``collMod``s, with its UUID."""
+    items = database["items"]
+    async with database.watch(show_expanded_events=True, max_await_time=WAIT) as stream:
+        await items.insert_one({"_id": 1, "a": {"1": 1}})
+        await items.update_one({"_id": 1}, {"$set": {"a.1": 2}})
+        await items.create_indexes([bsonic.Index("name")])
+        await database.command({"collMod": "items", "index": {"name": "name_1", "hidden": True}})
+        await items.drop_index("name_1")
+        await items.drop()
+        seen = await changes(stream, 7)
+    assert [event["operationType"] for event in seen] == [
+        "create",
+        "insert",
+        "update",
+        "createIndexes",
+        "modify",
+        "dropIndexes",
+        "drop",
+    ]
+    assert len({event["collectionUUID"] for event in seen}) == 1
+    assert seen[0]["operationDescription"] == {"idIndex": {"v": 2, "key": {"_id": 1}, "name": "_id_"}}
+    assert seen[2]["updateDescription"]["disambiguatedPaths"] == {"a.1": ["a", "1"]}
+    assert seen[3]["operationDescription"] == {"indexes": [{"v": 2, "key": {"name": 1}, "name": "name_1"}]}
+    assert seen[4]["operationDescription"] == {"index": {"name": "name_1", "hidden": True}}
+    assert seen[4]["stateBeforeChange"]["indexOptions"] == {"hidden": False}
+    hidden = {"v": 2, "key": {"name": 1}, "name": "name_1", "hidden": True}
+    assert seen[5]["operationDescription"] == {"indexes": [hidden]}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_streams_without_expanded_events_leave_them_out(database: bsonic.Database) -> None:
+    items = database["items"]
+    async with database.watch(max_await_time=WAIT) as stream:
+        await items.insert_one({"_id": 1, "a": {"1": 1}})
+        await items.update_one({"_id": 1}, {"$set": {"a.1": 2}})
+        await items.create_indexes([bsonic.Index("name")])
+        await database.command({"create": "names", "viewOn": "items", "pipeline": []})
+        await database["names"].drop()
+        await items.drop()
+        seen = await changes(stream, 3)
+        assert await stream.try_next() is None
+    assert [event["operationType"] for event in seen] == ["insert", "update", "drop"]
+    assert all("collectionUUID" not in event for event in seen)
+    assert "disambiguatedPaths" not in seen[1]["updateDescription"]
+
+
 def invalid_utf8(id: int) -> bsonic.RawDocument:
     """A document with a string that is not valid UTF-8, as another writer's driver may store one."""
     data = bytes(bsonic._core.encode({"_id": id, "title": "MARKER"}))

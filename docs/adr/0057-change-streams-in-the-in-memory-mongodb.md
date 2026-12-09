@@ -16,7 +16,8 @@ tests that never watch anything, and how close to the server's events the report
 
 * **An oplog per deployment, from its first stream on.** Each `MemoryStore` keeps a log of what its
   writes changed: an insert (the document), an update (the delta MongoDB logs, `$v: 2`'s `diff`), a
-  replacement, a deletion, the drop of a collection and of a database. Every write path records
+  replacement, a deletion, the drop of a collection and of a database, and the changes of the
+  catalog that expanded events report (below), each with its collection's UUID. Every write path records
   through the one place that writes records (`State::write`), so `insert`, `update` (operators and
   pipelines), `findAndModify`, `bulkWrite`, deletes, TTL purges, `drop` and `dropDatabase` all do.
   It records nothing until the first `watch()` on the store, so that a write costs a check of a
@@ -62,18 +63,26 @@ tests that never watch anything, and how close to the server's events the report
   as the server does, and without it such an event fails the batch with 10334. Batches end at the
   stream's batch size or 16 MiB, and a read that finds nothing waits up to `max_await_time` for a
   write.
-* **Options honoured or refused by name.** Every option of `Backend::watch()` is honoured but
-  `showExpandedEvents=True` (the events of creations, indexes and `collMod`), which is refused with
-  `UnsupportedFeatureError` until it is built, and a collation other than the simple one, as
-  everywhere in memory ([ADR 0025](0025-in-memory-collations.md)). A standalone in-memory
+* **Expanded events.** Collections get a UUID when they are created. A stream with
+  `showExpandedEvents=True` also reports what the server reports to one: the creation of a
+  collection (by `create`, or by the first write or `createIndexes`, in the write's transaction),
+  of a view and of a time series collection (described as the view of its buckets, without a
+  UUID), each index created and dropped (its specification as the server's catalog keeps it,
+  `unique` and `hidden` before `key`), `collMod` of a collection, an index (its TTL whenever set,
+  `hidden` when it changes, with `stateBeforeChange`) or a view, and the drops of views and time
+  series collections, which other streams leave out; each event carries `collectionUUID`, a
+  creation `nsType` on 8.0, and an update `disambiguatedPaths`.
+* **Options honoured or refused by name.** Every option of `Backend::watch()` is honoured but a
+  collation other than the simple one, as everywhere in memory ([ADR 0025](0025-in-memory-collations.md)). A standalone in-memory
   deployment refuses change streams as a standalone server does (40573), and faults meet the
   stream's `aggregate` and `getMore` as they meet a server's, so the resumption after resumable
   errors is tested in memory too.
 * **Checked against servers.** The differential cases of `tests/mql_differential` (the `stream/`
   group) open the same stream on a replica set of 7.0 and of 8.0 and on the in-memory MongoDB,
-  make the same writes, and compare the events and errors, with tokens, cluster times (numbered by
-  first appearance, so that events that share one must still share it), wall clock times and
-  session ids normalised. The parity job of CI runs them on replica sets.
+  make the same writes, and compare the events and errors byte for byte (so in the server's field
+  order), with tokens, cluster times and collection UUIDs (numbered by first appearance, so that
+  events that share one must still share it), wall clock times and transactions normalised. The
+  parity job of CI runs them on replica sets.
 
 ## Consequences
 
@@ -87,6 +96,6 @@ tests that never watch anything, and how close to the server's events the report
 * The log holds documents a test wrote after its streams closed, up to 64 MiB per store; a test
   that writes much more and resumes far back gets `ChangeStreamHistoryLost`, as it would on a
   server with a small oplog.
-* Left for later: `showExpandedEvents` (and with it `collectionUUID`, `disambiguatedPaths` and the
-  DDL events), `renameCollection`, which the in-memory MongoDB does not run at all, and the batches
-  that the server cuts short by time (a batch of deletes after 5 ms).
+* Left for later: `renameCollection`, which the in-memory MongoDB does not run at all, and the
+  batches that the server cuts short by time (a batch of deletes after 5 ms). `listCollections`
+  does not list a collection's UUID yet.
