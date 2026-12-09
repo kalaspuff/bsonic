@@ -181,7 +181,8 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `codec=`, `discriminator=`, `description=` | A codec; which `Literal` field tells a union of documents apart; documentation |
 
 - Defaults go in `field(default=...)` (type checkers refuse a bare `= 0`). A field without a
-  default is required; `X | None` makes `None` a value, not a default.
+  default is required; `X | None` makes `None` a value, not a default. A default of `None` needs
+  `X | None` (pydantic too: `n: int = None` is refused when the class is created).
 - Every model has an id, stored as `_id`: the field `id`, a new `ObjectId` by default. Redeclare it
   for another type: `id: Attr[str] = bsonic.id_field()` (required), or
   `id: Attr[UUID] = bsonic.id_field(default_factory=uuid4)`. Or make another field the id:

@@ -244,7 +244,12 @@ asyncio.run(main())
   which must then be `str`, `int` or `bool`.
 
 As in pydantic, `x: int | None` without a default is required: a stored document without it does
-not fit the model.
+not fit the model. A default of `None` needs a type that allows `None`: pydantic checks no default,
+so `n: int = None` would hold `None` and fail the write, and bsonic refuses it when the class is
+created (`Order.n: the default is None, but the field does not allow None: declare it int | None`).
+`int | None`, `Optional[int]`, a union with `None`, a type alias of one and `Any` take it. A field
+whose default pydantic validates (`Field(None, validate_default=True)`, or `validate_default=True`
+in the model's configuration) is left to its validators, which may turn `None` into a value.
 
 ## Field names, aliases and stored names
 
