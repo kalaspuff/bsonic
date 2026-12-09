@@ -871,7 +871,7 @@ def test_sum_of_refuses_what_it_cannot_read_when_it_is_built() -> None:
     with pytest.raises(TypeError, match=r"Line.qty is not a field of the elements of Basket.scores \(int\)"):
         expr.sum_of(Basket.scores, Line.qty)
     with pytest.raises(TypeError, match="goes through the array 'lines'"):
-        expr.sum_of(Basket.lines.parts)  # type: ignore[arg-type]
+        compiled(expr.sum_of(Basket.lines.parts, Part.qty))  # where it is compiled, as other paths
     with pytest.raises(TypeError, match="each\\(\\), where\\(\\)"):
         expr.sum_of(Basket.lines, lambda line: line.parts.each().qty)
     # A field that one member of a union declares with another type than another member.

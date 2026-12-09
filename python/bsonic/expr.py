@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload, override
 from bsonic._schema import Invalid, resolve_type, schema_of
 from bsonic.errors import FieldError
 from bsonic.expressions import (
-    _ABSOLUTE,
     _ANY,
     _ARRAYS,
     _ELEMENT,
@@ -1774,8 +1773,10 @@ def sum_of(array: Any, value: Any = None, /) -> Expression[Any]:
         shown = "of any type" if spec is None or spec.form == "any" else spec.name
         raise TypeError(f"{what} takes the path of a list or a set (Order.lines); {array!r} is {shown}")
     element = spec.element
-    if array._root == _ABSOLUTE:
-        _Context(None).operand(array, what)  # an array inside another, by position, ...: refused now
+    if array._positional():
+        raise TypeError(f"{what}: {array!r} names elements for updates (each(), where()), not a value")
+    # A path through another array is checked where the expression is compiled, as other paths
+    # are: an aggregation reads it as one array after unwind() of the outer one.
     if value is None:
         info = _info_of_spec(element)
         summed: Path[Any] | Expression[Any] = array

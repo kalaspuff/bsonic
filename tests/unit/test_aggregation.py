@@ -36,9 +36,14 @@ class User(bsonic.Model, collection="users"):
     by_age = bsonic.Index("age")
 
 
+class Part(bsonic.Document):
+    qty: Attr[int] = field(default=1)
+
+
 class Line(bsonic.Document):
     sku: Attr[str]
     qty: Attr[int] = field(default=1)
+    parts: Attr[list[Part]] = field(default_factory=list)
 
 
 class Order(bsonic.Model, collection="orders"):
@@ -910,6 +915,13 @@ def test_sums_of_elements_go_in_projections_groups_and_accumulators(client: bson
     kept = orders.unwind(Order.lines, preserve_empty=True)
     with pytest.raises(TypeError, match=r"project\(Totals, items=...\): Order.lines is one element in each document"):
         kept.project(Totals, items=items)
+    # An array inside an array that unwind() made one element is one array there.
+    parts = bsonic.expr.sum_of(Order.lines.parts, Part.qty)
+    assert orders.unwind(Order.lines).project(Totals, items=parts).to_pipeline()[1]["$project"]["items"] == {
+        "$sum": {"$map": {"input": "$lines.parts", "in": "$$this.qty"}}
+    }
+    with pytest.raises(TypeError, match=r"goes through the array 'lines', .* unwind"):
+        orders.project(Totals, items=parts)
     # Elements' paths are refused outside sum_of() where the aggregation compiles them.
     with pytest.raises(TypeError, match=r"relative to Line documents"):
         orders.project(Totals, items=Line.qty * 2)
