@@ -863,7 +863,7 @@ async def test_unsaved_refs_refuses_a_write_that_leaves_a_fetched_reference_chan
         assert customer is not None
         customer.name = "Ada L."
         found.tags = [Ref(Tag, 1)]
-        with pytest.raises(ValidationError, match=r"customer: .*Customer.*unsaved changes \(name\): save it too"):
+        with pytest.raises(ValidationError, match=r"customer: .*Customer.*unsaved changes \(name\): save it first"):
             await found.save()
         product = found.lines[0].product.value
         assert product is not None
@@ -906,6 +906,59 @@ async def test_unsaved_refs_refuses_a_write_that_leaves_a_fetched_reference_chan
         plain.customer.value.name = "changed"
         plain.tags = [Ref(Tag, 3)]
         await plain.save()
+
+
+async def test_unsaved_refs_in_a_session_transaction_counts_what_was_saved_before() -> None:
+    # A session's transaction sends each write as it is made: when the order is saved, bsonic cannot know
+    # that the customer will be saved after it. The refusal says what works: the customer first, or both
+    # in client.transaction() (or a batch), which counts the writes it holds whatever their order.
+    async with memory_client(unsaved_refs="raise") as strict:
+        ada = await Customer.create(strict, name="Ada")
+        order = await Order.create(strict, customer=Ref(ada))
+        await order.customer.fetch()
+        held = order.customer.value
+        assert held is not None
+        customer: Customer = held  # (narrowed in the functions below too)
+        customer.name = "Ada L."
+        order.tags = [Ref(Tag, 1)]
+        advice = (
+            r"customer: refers to an instance of Customer with unsaved changes \(name\): save it first \(in the same "
+            r"transaction when they must change together\), or both in client\.transaction\(\) or a batch; saving "
+            r"this document writes it alone"
+        )
+        async with strict.start_session() as session:
+            await session.start_transaction()
+            with pytest.raises(ValidationError, match=advice):
+                await order.save(session)
+            await customer.save(session)  # first: then the order's save is not refused
+            await order.save(session)
+            await session.commit_transaction()
+        assert (await strict.model(Customer).get_or_raise(ada.id)).name == "Ada L."
+
+        customer.name = "Ada M."
+        order.tags = [Ref(Tag, 2)]
+
+        async def wrong_order(session: bsonic.Session) -> None:
+            await order.save(session)
+            await customer.save(session)
+
+        with pytest.raises(ValidationError, match=advice):
+            await strict.run_transaction(wrong_order)
+
+        async def right_order(session: bsonic.Session) -> None:
+            await customer.save(session)
+            await order.save(session)
+
+        await strict.run_transaction(right_order)
+        assert (await strict.model(Customer).get_or_raise(ada.id)).name == "Ada M."
+        assert (await strict.model(Order).get_or_raise(order.id)).tags == [Ref(Tag, 2)]
+
+        customer.name = "Ada N."
+        order.tags = [Ref(Tag, 3)]
+        async with strict.transaction() as tx:  # any order: the transaction counts what it holds
+            tx.save(order)
+            tx.save(customer)
+        assert (await strict.model(Customer).get_or_raise(ada.id)).name == "Ada N."
 
 
 @pytest.mark.parametrize("how", ["raise", "warn"])

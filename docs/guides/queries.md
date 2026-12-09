@@ -280,6 +280,15 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
   `lookup()`, but not through `group()`, whose documents have none (MongoDB would sort by nothing
   and project no score): project it into a field before `group()` and group by or accumulate that
   field (`bsonic.max(Hit.score)`).
+- **Under `|`, an index must answer every other condition.** `bsonic.text_search("cake") |
+  (Cafe.rating == 5)` works where the collection has an index on `rating` (declare one with
+  `bsonic.Index("rating")`; `_id` always has one), and MongoDB refuses it when it is sent where it
+  has none (`CommandError`, code 291, `NoQueryExecutionPlans`), which bsonic cannot know when it
+  builds the query. What no index ever answers, bsonic refuses as the query is built: a comparison
+  of two fields or of a computed value (`Cafe.rating * 2 > 9`, `expr.str_len(Cafe.name) == 3`) and
+  an array's size. MongoDB 7.0 cannot `sort(bsonic.text_score())` such a query either (code 40218,
+  no text score); 8.0 and later can. Combine the conditions with `&` instead, or run a query for
+  each side.
 - **`near()` orders by distance**, in meters, with `min_distance=` and `max_distance=`, and needs a
   2dsphere index. A query has one, at the top of its filter or under `&`: never under `|` or `~`,
   inside `elem_match()`, in `count()`, in a `join()` (the query's or the join's own conditions,

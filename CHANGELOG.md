@@ -15,6 +15,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
   projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
   project the score into a field before it and group by or accumulate that field (PR).
+- **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
+  fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
+  transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each
+  write as it is made, and cannot count a save that comes after the one it checks. It now says
+  "save it first (in the same transaction when they must change together), or both in
+  `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
+  docstring, the configuration reference and the guide say the same
+  ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
   `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
   field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of
@@ -22,6 +30,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   for March 1), and `date_diff()` counted weeks and months across the wrong boundaries. They now raise
   `TypeError` when the expression is built: leave out `timezone=`, whose parts in UTC are the date's
   own, or store a `datetime` to compute in a time zone ([#359](https://github.com/kalaspuff/bsonic/pull/359)).
+- **`text_search()` under `|` is refused when the query is built beside a condition that no index
+  answers**: MongoDB takes `$text` under `$or` only where an index answers each other condition, and
+  refused `bsonic.text_search("cake") | (Cafe.rating * 2 > 9)` when it was sent, whatever the
+  indexes. A comparison of two fields or of a computed value (`bsonic.expr`) and an array's size, which no
+  index answers, now raise `TypeError` when the query is built; the queries guide says which
+  conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362)).
 
 ## [0.5.0] - 2026-12-09
 
