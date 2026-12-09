@@ -566,7 +566,9 @@ await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
   sees the value to check; so does a field with a codec.
 * **Only `set()` and `remove()` join it.** A pipeline takes no update operators: an increment,
   `append()` or `raw_update()` beside a `set()` of an expression is refused (write the increment as
-  `Item.qty.set(Item.qty + 1)`), as are positions and paths through arrays.
+  `Item.qty.set(Item.qty + 1)`), as are positions and paths through arrays, which a stage reads
+  otherwise. `set()` of an expression refuses those of its field and of the paths it reads when the
+  action is built: `Order.qty.set(Order.lines.qty * 2)` raises `TypeError`.
 * **Rules across fields do not run** before such an `update()` of an instance, as for increments:
   bsonic does not know the values. A model with stored properties refuses it, upserts refuse it (a
   pipeline has no `$setOnInsert` to complete the inserted document), and `save()` writes the values

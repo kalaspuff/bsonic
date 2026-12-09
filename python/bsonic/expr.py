@@ -737,7 +737,16 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
     what = f"{path!r}.set()"
     operand = _operand(value, what)
     path._writable("set")
-    _Context(None).operand(path, what)  # a stage reads a path otherwise than an operator: refuse those now
+    # A stage reads a path otherwise than an operator does (an index, through an array): refuse those
+    # of the target and of the value now. An update is never compiled inside an aggregation (no
+    # unwind() makes a path through an array read one value), so the checks of _compile_pipeline are
+    # final here already.
+    context = _Context(None)
+    context.operand(path, what)
+    if isinstance(operand, Path):
+        context.operand(operand, "set()")
+    else:
+        operand._compile(context)
     field = path._field_spec()
     target = _info_of_spec(path._type())
     result = _info(operand)

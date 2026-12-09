@@ -193,6 +193,10 @@ are listed first.
   declare alike is one index, and one name declared with other keys or options, a second text index, a
   second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
   refused before anything is created ([#313](https://github.com/kalaspuff/bsonic/pull/313)).
+- **`set()` of an expression refuses the paths a pipeline misreads when it is built**: it refused a
+  position or a path through an array as the field it sets, but not among the paths its value reads,
+  so `Order.qty.set(Order.lines.qty * 2)` and `Order.name.set(Order.tags[0])` were built and raised
+  `TypeError` only when the update was sent. They now raise the same `TypeError` from `set()`.
 
 ## [0.4.0] - 2026-12-08
 
