@@ -13,7 +13,7 @@ import pickle
 import subprocess
 import sys
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
@@ -308,6 +308,13 @@ def test_a_native_document_in_a_pydantic_model_that_allows_arbitrary_types_is_he
 
     order = Order(lines=[Line(qty=2)])
     assert order.lines[0].qty == 2
+    # A type bsonic stores as pydantic dumps it to JSON: refused as before, naming the field.
+    with pytest.raises(TypeError, match=r"^Listed\.lines: bsonic stores .* as pydantic dumps it to JSON"):
+
+        class Listed(bsonic.PydanticModel, collection="listed"):
+            model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+            lines: Sequence[Line]
+
     with pytest.raises(pydantic.ValidationError):
         Order(lines=[{"qty": 2}])  # pyright: ignore[reportArgumentType]  # pyrefly: ignore[bad-argument-type]
 

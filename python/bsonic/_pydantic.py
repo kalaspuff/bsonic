@@ -261,6 +261,10 @@ def _where(handler: Any) -> str:
     return f"{owner.__name__}.{field_name}: " if isinstance(owner, type) else f"{field_name}: "
 
 
+class _NativeTypeError(TypeError):
+    """A native document or ``Attr[...]`` in a pydantic schema: refused, with what to write instead."""
+
+
 def native_schema(source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
     """Pydantic's schema of a native document class (``bsonic.Document.__get_pydantic_core_schema__``).
 
@@ -278,7 +282,7 @@ def native_schema(source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
     name = source.__name__
     where = _where(handler)
     if getattr(source, "__bsonic_options__", None) is not None and source.__bsonic_options__.is_model:
-        raise TypeError(
+        raise _NativeTypeError(
             f"{where}{name} is a native bsonic.Model, which a pydantic model cannot hold: refer to it with "
             f"bsonic.Ref[{name}], embed a pydantic model of its fields (class {name}Data(pydantic.BaseModel)), or "
             "declare the model that holds it a native bsonic.Model with Attr[...] fields throughout"
@@ -287,7 +291,7 @@ def native_schema(source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
     with contextlib.suppress(TypeError, NameError):  # a class whose fields cannot be resolved yet
         spec = next(iter(schema_of(source).fields.values()), None)
         plain = f" ({spec.name}: {spec.type.name})" if spec is not None else ""
-    raise TypeError(
+    raise _NativeTypeError(
         f"{where}{name} is a native bsonic.Document, which a pydantic model cannot hold: embed a pydantic model "
         f"(class {name}(pydantic.BaseModel)) with fields of plain types{plain}, or declare the model that holds "
         "it a native bsonic.Model with Attr[...] fields throughout"
@@ -305,7 +309,7 @@ def attr_schema(source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
     inner = _type_text(arguments[0]) if arguments else "X"
     field_name = getattr(handler, "field_name", None)
     example = field_name if isinstance(field_name, str) else "name"
-    raise TypeError(
+    raise _NativeTypeError(
         f"{_where(handler)}{_type_text(source)} declares a field of a native model (bsonic.Model, bsonic.Document); "
         f"a pydantic model's field is the type alone ({example}: {inner}), with Annotated[{inner}, ...] for "
         "constraints and bsonic's markers"
@@ -1001,7 +1005,7 @@ class _Fallback:
         )
         try:
             adapter: TypeAdapter[Any] = TypeAdapter(annotation)
-        except PydanticSchemaGenerationError:
+        except (PydanticSchemaGenerationError, _NativeTypeError):  # the adapter allows no arbitrary types
             raise TypeError(refusal) from None
         if adapter.core_schema.get("type") == "is-instance":
             raise TypeError(refusal)
