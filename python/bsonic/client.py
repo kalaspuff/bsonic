@@ -162,8 +162,11 @@ class Client:
             alone): ``"raise"`` refuses the write with a :class:`~bsonic.ValidationError` that names
             the field, ``"warn"`` gives a :class:`~bsonic.UnsavedRefWarning` and writes; ``None``
             (the default) checks nothing, at no cost. An instance written in the same batch or
-            transaction counts as saved, and so does the instance being written (a reference to
-            itself). For moving from an ODM that saved references in cascade.
+            :meth:`transaction` counts as saved, whatever the order of the writes, and so does
+            the instance being written (a reference to itself). A session's transaction
+            (:meth:`start_session`, :meth:`run_transaction`) sends each write as it is made, so
+            there the referenced instance is saved first. For moving from an ODM that saved
+            references in cascade.
         store: Use this in-memory MongoDB instead of a deployment (see :mod:`bsonic.testing`,
             whose :func:`~bsonic.testing.memory_client` makes one): the connection string and the
             options of connections are not used.
