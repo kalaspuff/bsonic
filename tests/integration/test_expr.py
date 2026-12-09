@@ -7,7 +7,7 @@ them (null rules, ``$literal`` values, the types of results) holds where they ru
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -231,6 +231,35 @@ async def test_date_functions(orders: bsonic.Client) -> None:
     }
     assert results[1]["days"] == 1
     assert results[1]["shipped"] == 3
+
+
+class Delivery(bsonic.Model, collection="deliveries"):
+    day: Attr[date]
+    due: Attr[date]
+
+
+@pytest.mark.server("the in-memory MongoDB does not implement $year, $dayOfMonth, $dayOfWeek and $dateDiff")
+async def test_date_functions_of_dates(models: bsonic.Client) -> None:
+    # a Sunday, and the first of the month: the day before is in another week and another month
+    await models.model(Delivery).create(Delivery(day=date(2026, 3, 1), due=date(2026, 4, 1)))
+    parts = {
+        "year": expr.year(Delivery.day),
+        "month": expr.month(Delivery.day),
+        "day": expr.day(Delivery.day),
+        "weekday": expr.day_of_week(Delivery.day),
+        "months": expr.date_diff(Delivery.day, Delivery.due, "month"),
+    }
+    zoned = {"$dayOfMonth": {"date": "$day", "timezone": "America/New_York"}}
+    stage = {name: expression.to_expression() for name, expression in parts.items()}
+    pipeline = bsonic.raw_pipeline([{"$project": {"_id": 0, **stage, "zoned": zoned}}])
+    (result,) = await Delivery.aggregate(models, pipeline).all()
+    # a date is stored as midnight UTC: its parts in UTC are its own, and New York's day is the day before,
+    # which is why bsonic refuses timezone= of a date
+    assert result == {"year": 2026, "month": 3, "day": 1, "weekday": 1, "months": 1, "zoned": 28}
+    with pytest.raises(TypeError, match="a date: bsonic stores a date as midnight UTC"):
+        expr.day(Delivery.day, timezone="America/New_York")
+    with pytest.raises(TypeError, match="a date: bsonic stores a date as midnight UTC"):
+        expr.date_diff(Delivery.day, Delivery.due, "month", timezone="America/New_York")
 
 
 @pytest.mark.server("the in-memory MongoDB does not implement $trim, $substrCP and $round")

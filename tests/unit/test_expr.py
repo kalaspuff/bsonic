@@ -289,9 +289,7 @@ def test_cond_refuses_conditions_without_an_expression_form(condition: Any) -> N
 
 def test_date_functions() -> None:
     assert compiled(expr.year(Order.paid_at)) == {"$year": "$paid_at"}
-    assert compiled(expr.day(Order.day, timezone="+02:00")) == {
-        "$dayOfMonth": {"date": "$day", "timezone": {"$literal": "+02:00"}}
-    }
+    assert compiled(expr.day(Order.day)) == {"$dayOfMonth": "$day"}
     assert compiled(expr.date_add(Order.paid_at, 30, "day")) == {
         "$dateAdd": {"startDate": "$paid_at", "unit": "day", "amount": {"$literal": 30}}
     }
@@ -321,6 +319,40 @@ def test_date_functions_refuse_misuse() -> None:
         expr.year(Order.paid_at, timezone="")
     with pytest.raises(TypeError, match="has a codec"):
         expr.year(Order.seen)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: expr.day(Order.day, timezone="America/New_York"),
+        lambda: expr.year(Order.day, timezone="+02:00"),
+        lambda: expr.week(Order.day.if_null(date(2026, 1, 1)), timezone="Europe/Oslo"),
+        lambda: expr.day_of_week(expr.cond(Order.qty > 1, then=Order.day, otherwise=None), timezone="UTC"),
+        lambda: expr.date_diff(Order.day, Order.paid_at, "day", timezone="Europe/Oslo"),
+        lambda: expr.date_diff(Order.paid_at, Order.day, "month", timezone="-05:00"),
+    ],
+)
+def test_date_functions_refuse_a_timezone_of_dates(build: Any) -> None:
+    # bsonic stores a date as midnight UTC: in a time zone west of UTC that is the day before
+    with pytest.raises(
+        TypeError, match=r"timezone= does not apply to .*, a date: bsonic stores a date as midnight UTC"
+    ):
+        build()
+
+
+def test_date_functions_of_dates_without_a_timezone() -> None:
+    assert compiled(expr.month(Order.day)) == {"$month": "$day"}
+    assert compiled(expr.date_diff(Order.day, Order.day, "day")) == {
+        "$dateDiff": {"startDate": "$day", "endDate": "$day", "unit": "day"}
+    }
+    assert compiled(expr.date_diff(Order.paid_at, Order.shipped_at, "day", timezone="Europe/Oslo")) == {
+        "$dateDiff": {
+            "startDate": "$paid_at",
+            "endDate": "$shipped_at",
+            "unit": "day",
+            "timezone": {"$literal": "Europe/Oslo"},
+        }
+    }
 
 
 def test_string_functions() -> None:
