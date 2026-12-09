@@ -916,18 +916,18 @@ class Applying:
         def delete(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
             return self._delete(repository, referring(part))
 
+        def changing(part: Sequence[Any]) -> Any:
+            if rule.action == "nullify":
+                return path.set(None)
+            held = values(part)
+            return path.pull(lambda element: element.is_in(held))
+
         if rule.hooks:  # the documents are read whole, and their hooks run (ADR 0059)
             for part in _chunks(ids):
                 if rule.action == "cascade":
                     await self._cascade_hooked(rule, holder, repository, deleted, part, referring, depth, following)
                 else:
-                    held = values(part)
-                    change = (
-                        path.set(None)
-                        if rule.action == "nullify"
-                        else path.pull(lambda element, held=held: element.is_in(held))
-                    )
-                    await self._update_hooked(holder, repository, deleted, part, referring, change)
+                    await self._update_hooked(holder, repository, deleted, part, referring, changing)
             return
         for part in _chunks(ids):
             condition = referring(part)
@@ -1054,7 +1054,7 @@ class Applying:
         deleted: type,
         part: Sequence[Any],
         referring: Callable[[Sequence[Any]], Condition],
-        change: Any,
+        changing: Callable[[Sequence[Any]], Any],
     ) -> None:
         """Plans a ``"nullify"`` or ``"pull"`` with ``hooks=True`` for the documents of ``deleted`` with ``part`` ids.
 
@@ -1084,7 +1084,7 @@ class Applying:
         for found_part in _chunks(found):
 
             def update(part: Sequence[Any], found_part: Sequence[Any] = found_part) -> Callable[[], Awaitable[object]]:
-                send = self._update(repository, and_(referring(part), id_path.is_in(found_part)), change)
+                send = self._update(repository, and_(referring(part), id_path.is_in(found_part)), changing(part))
 
                 async def sent() -> object:
                     result = await send()

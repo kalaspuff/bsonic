@@ -145,8 +145,8 @@ async def library(ready: bsonic.Client, replicated: None) -> bsonic.Client:
 async def board_with_cards(client: bsonic.Client, name: str = "b", *titles: str) -> Board:
     board = await client.model(Board).create(Board(name=name))
     for title in titles or ("one", "two"):
-        card = await client.model(Card).create(Card(board=board, title=title))
-        await client.model(Comment).create(Comment(card=card, text=f"on {title}"))
+        card = await client.model(Card).create(Card(board=Ref(board), title=title))
+        await client.model(Comment).create(Comment(card=Ref(card), text=f"on {title}"))
     return board
 
 
@@ -157,7 +157,7 @@ async def test_a_cascade_with_hooks_runs_the_hooks_of_the_documents_it_deletes(
     if atomic and topology == "standalone":
         pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
     board = await board_with_cards(ready)
-    await ready.model(Sticker).create(Sticker(board=board))
+    await ready.model(Sticker).create(Sticker(board=Ref(board)))
     log.clear()
     assert await board.delete(atomic=atomic) is not None
     # Every before_* hook ran before anything was deleted, level by level;
@@ -206,13 +206,19 @@ async def test_an_after_hook_that_raises_does_not_keep_the_others_from_running(
     ]
 
 
-async def test_nullify_and_pull_with_hooks_run_the_update_hooks(library: bsonic.Client, log: list[str]) -> None:
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_nullify_and_pull_with_hooks_run_the_update_hooks(
+    ready: bsonic.Client, topology: str, atomic: bool, log: list[str]
+) -> None:
+    if atomic and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    library = ready
     board = await library.model(Board).create(Board(name="b"))
     other = await library.model(Board).create(Board(name="other"))
-    await library.model(Pin).create(Pin(board=board, label="p"))
-    await library.model(Shelf).create(Shelf(boards=[board, other], label="s"))
+    await library.model(Pin).create(Pin(board=Ref(board), label="p"))
+    await library.model(Shelf).create(Shelf(boards=[Ref(board), Ref(other)], label="s"))
     log.clear()
-    await board.delete()
+    await board.delete(atomic=atomic)
     assert sorted(log) == [
         "after_delete board b",
         "after_update pin p board=False",  # as stored after the rule's update
@@ -223,6 +229,8 @@ async def test_nullify_and_pull_with_hooks_run_the_update_hooks(library: bsonic.
     assert log.index("before_update pin p board=True") < log.index("after_delete board b")
     pin = await library.model(Pin).find().one()
     assert pin.board is None
+    shelf = await library.model(Shelf).find().one()
+    assert shelf.boards == [Ref(other)]
 
 
 async def test_the_hooks_of_a_delete_by_filter_and_of_find_one_and_delete_run(
@@ -317,7 +325,7 @@ async def test_a_cascade_with_hooks_deletes_the_files_its_documents_own(library:
     board = await library.model(Board).create(Board(name="b"))
     sheets = library.gridfs("ch_sheets")
     file_id = await sheets.upload("sheet.txt", b"text")
-    await library.model(Sheet).create(Sheet(board=board, file_id=file_id))
+    await library.model(Sheet).create(Sheet(board=Ref(board), file_id=file_id))
     with capture_events(library, "gridfs.*") as events:
         await board.delete()
     assert "after_delete sheet" in log
@@ -327,7 +335,7 @@ async def test_a_cascade_with_hooks_deletes_the_files_its_documents_own(library:
 
 async def test_pydantic_models_run_the_hooks_of_their_rules(library: bsonic.Client, log: list[str]) -> None:
     board = await library.model(Board).create(Board(name="b"))
-    await library.model(Badge).create(Badge(board=board))
+    await library.model(Badge).create(Badge(board=Ref(board)))
     log.clear()
     await board.delete()
     assert log == ["before_delete badge", "after_delete board b"]
