@@ -295,9 +295,10 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
   builds the query. What no index ever answers, bsonic refuses as the query is built: a comparison
   of two fields or of a computed value (`Cafe.rating * 2 > 9`, `expr.str_len(Cafe.name) == 3`), `!=`
   of an expression (`Cafe.opened != expr.now()`), an array's size, and `~` of an `|` of several
-  conditions (`~((Cafe.rating == 4) | (Cafe.rating == 5))`; `~` of an `&` is answered) or of what
-  holds one of these or a comparison with an expression other than `==`
-  (`~(Cafe.opened > expr.now())`). MongoDB 7.0 cannot
+  conditions (`~((Cafe.rating == 4) | (Cafe.rating == 5))`) or of what holds one of these or a
+  comparison with an expression other than `==` (`~(Cafe.opened > expr.now())`). `~` of an `&` is
+  left to MongoDB: 7.0 and 9.0 refuse one of two fields (`~((Cafe.rating == 4) & (Cafe.name ==
+  "Kaffe"))`) when it is sent, and 9.0 answers one that is a range of one field. MongoDB 7.0 cannot
   `sort(bsonic.text_score())` such a query either (code 40218, no text score); 8.0 and later can.
   Combine the conditions with `&` instead, or run a query for each side.
 - **`near()` orders by distance**, in meters, with `min_distance=` and `max_distance=`, and needs a
