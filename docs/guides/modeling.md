@@ -1577,6 +1577,10 @@ await readings.delete(latest, returning=False)  # deleteOne
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.
+- MongoDB, and the in-memory MongoDB, store the embedded documents of the meta field with their
+  fields sorted by name, whatever order the model declares them in: a condition on the whole
+  embedded document (`Reading.sensor == Sensor(...)`) matches only where the model declares its
+  fields in that order, so compare its fields one by one (`Reading.sensor.name == "t1"`).
 
 ## Codecs
 
