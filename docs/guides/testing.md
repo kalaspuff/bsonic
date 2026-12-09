@@ -48,7 +48,7 @@ a dependency of the package (the plugin imports it, so enable it where pytest is
 | `bsonic_client` | A new client for each test, closed after it: an in-memory MongoDB of its own (below), or a database of its own on a server |
 | `bsonic_use` | The same client, with model calls that pass none using it ([`bsonic.use()`](repositories.md#without-passing-the-client)); `bsonic_use = true` makes every test request it |
 | `bsonic_store` | The test's in-memory MongoDB (`bsonic.testing.MemoryStore`), for clients that share it; the test is skipped when the tests run on a server |
-| `bsonic_client_options` | The keyword arguments of the client (`default_database`, `timeout`, `retry_writes`, ...), empty unless you override the fixture |
+| `bsonic_client_options` | The keyword arguments of the client (`timeout`, `unsaved_refs`, `collection_prefix`, ...; leave `default_database` out, below), empty unless you override the fixture |
 
 Annotate the fixtures a test takes (`bsonic_client: bsonic.Client`, `bsonic_use: bsonic.Client`,
 `bsonic_store: bsonic.testing.MemoryStore`): pytest passes them by name, so a type checker knows
@@ -141,8 +141,10 @@ import pytest
 async def test_dashboard_facets(bsonic_use: bsonic.Client) -> None: ...
 ```
 
-They are skipped unless a connection string is given. `bsonic_store` skips its tests on a
-server, as it has no store.
+They are skipped unless a connection string is given. The other way round, a test of what only
+the in-memory MongoDB does (its refusal of `$near`, `inject_fault()`) takes the `bsonic_store`
+fixture, which skips it on a server, as there is no store there; without it such a test fails on
+a server (`DID NOT RAISE`).
 
 ### Async tests, and parallel runs
 

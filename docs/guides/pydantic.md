@@ -143,7 +143,10 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
 - **A discriminator that is a function** (pydantic's `Discriminator(function)`, each member
   `Annotated[Grid, Tag("grid")]`) tells the members apart without a tag field: bsonic calls the
   function with each stored document as a dict of its stored keys, as pydantic calls it with a
-  dict of input, and reads the document as the member whose tag it returns. Nothing more is
+  dict of input, and reads the document as the member whose tag it returns. pydantic also calls
+  it with an instance of a member, when a model is built from one (`Page(content=Rows(rows=2))`):
+  a function that reads only dicts fails there with `Unable to extract tag using discriminator`,
+  so it answers both, as `shape()` below does. Nothing more is
   stored; a document the function gives no member's tag of fails the read, naming the field. A
   write of an instance calls the function too, with the document it is about to store (`create()`
   and `put()` the whole document, `save()` the fields it changes), and refuses one that would read
@@ -427,6 +430,56 @@ await ada.update(bsonic.attr(Customer.visits).increment(2))
 first = await Customer.find(client).sort(bsonic.attr(Customer.name)).first()  # Customer | None
 if first is not None:
     await first.update(bsonic.attr(Customer.visits).increment())
+```
+
+Every argument that takes a path takes `bsonic.attr()` of a pydantic class's attribute, not only
+conditions, update actions and sort keys: `fetch()` and its `through=`, `join()`, `lookup()`,
+`group()`, the accumulators and expressions. Without it each runs, and pyright refuses it with a
+message that does not say why (`"Ref[Supplier]" is not assignable to "_RefPath"`, `No overloads
+for "sum" match`). A path through a list of embedded models goes on from the list's path,
+`bsonic.attr(Purchase.lines).product`:
+
+<!-- check: alone -->
+```python
+from pydantic import BaseModel
+
+
+class Supplier(bsonic.PydanticModel, collection="suppliers"):
+    name: str
+
+
+class Product(bsonic.PydanticModel, collection="products"):
+    name: str
+    supplier: bsonic.Ref[Supplier]
+
+
+class Line(BaseModel):
+    product: bsonic.Ref[Product]
+    qty: int
+
+
+class Purchase(bsonic.PydanticModel, collection="purchases"):
+    lines: list[Line]
+    total: float
+
+
+class Spent(bsonic.Document):
+    total: bsonic.Attr[float]
+
+
+acme = await Supplier.create(client, name="Acme")
+lamp = await Product.create(client, name="Lamp", supplier=bsonic.Ref(acme))
+await Purchase.create(client, lines=[Line(product=bsonic.Ref(lamp), qty=2)], total=20.0)
+
+purchases = (
+    await Purchase.find(client)
+    .fetch(bsonic.attr(Purchase.lines).product, through=(bsonic.attr(Product.supplier),))
+    .all()
+)
+product = purchases[0].lines[0].product.value
+assert product is not None and product.supplier.value is not None
+spent = await Purchase.aggregate(client).group(None, total=bsonic.sum(bsonic.attr(Purchase.total))).into(Spent).all()
+assert spent[0].total == 20.0
 ```
 
 <!-- check: raises ValidationError -->
