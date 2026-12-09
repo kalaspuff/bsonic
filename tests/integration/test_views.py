@@ -96,6 +96,28 @@ class Repiped(
     price: Attr[float]
 
 
+class Priced(
+    bsonic.Model,
+    collection="priced_products",
+    view_on=Product,
+    pipeline=bsonic.raw_pipeline([{"$match": {"price": {"$gt": bsonic.Int64(5)}}}]),
+):
+    """A view whose pipeline holds a long that fits in 32 bits, which a reply decodes as an int."""
+
+    name: Attr[str]
+
+
+class Named(
+    bsonic.Model,
+    collection="named_products",
+    view_on=Product,
+    pipeline=lambda products: products.match(Product.name.is_in({"desk", "lamp", "chair", "sofa", "pen"})),
+):
+    """A view whose pipeline takes a set of values, whose order changes from one process to the next."""
+
+    name: Attr[str]
+
+
 VIEWS = (ActiveProduct, SupplierListing, InactiveProduct, CheapActive, FoodView)
 
 
@@ -132,6 +154,17 @@ async def test_ensure_indexes_creates_the_views_once(models: bsonic.Client) -> N
         "viewOn": "products",
         "pipeline": [{"$match": {"active": {"$eq": True}}}, {"$sort": {"price": -1}}],
     }
+
+
+async def test_a_view_compares_with_its_declaration_as_the_server_stores_it(models: bsonic.Client) -> None:
+    created = await models.ensure_indexes(Priced, Named)
+    assert len(created.created_collections) == 2
+    await models.verify_indexes(Priced, Named)
+    again = await models.ensure_indexes(Priced, Named, modify=True)
+    assert (again.created_collections, again.modified_collections) == ((), ())
+    await stock(models)
+    assert sorted(item.name for item in await Named.find(models).all()) == ["desk", "pen"]
+    assert sorted(item.name for item in await Priced.find(models).all()) == ["desk"]
 
 
 async def test_view_models_read_what_their_pipeline_returns(models: bsonic.Client) -> None:

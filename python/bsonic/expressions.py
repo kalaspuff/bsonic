@@ -24,6 +24,7 @@ import math
 import re
 import uuid as _uuid
 from collections.abc import Callable, Iterable, Mapping, MutableSequence, MutableSet, Sequence
+from collections.abc import Set as AbstractSet
 from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
@@ -39,6 +40,7 @@ from typing import (
     override,
 )
 
+from bsonic import _core
 from bsonic._core import EncodedValue, Ref, ValueKind
 from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of
 from bsonic.errors import FieldError, validation_error
@@ -618,6 +620,24 @@ def _values(path: Path[Any], values: Iterable[Any], what: str) -> list[Any]:
     return list(values)
 
 
+def _listed(path: Path[Any], values: Iterable[Any], what: str) -> tuple[list[Any], bool]:
+    """The values of a condition's array (``$in``, ``$nin``, ``$all``), and whether they are a set's.
+
+    A set's order changes from one process to the next (the hashes of strings do): the condition
+    sorts its encoded values (:func:`_in_order`), so that a view's pipeline and an index's partial
+    filter are the same wherever they are declared.
+    """
+    kind = type(values)
+    if kind is list or kind is tuple:  # the most common: no check of a set
+        return list(values), False
+    return _values(path, values, what), isinstance(values, AbstractSet)
+
+
+def _in_order(encoded: list[Any]) -> list[Any]:
+    """Encoded values in an order of their own (that of their BSON), whatever the order given."""
+    return sorted(encoded, key=lambda value: _core.encode({"": value}))
+
+
 def _index(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"expected an int, got {type(value).__name__}")
@@ -951,8 +971,8 @@ class Path[T](_Operand[T]):
             if not elements:
                 return _Field(self, (("$size", 0),))
             # $size counts what the field stores: every element, though several NaNs, which MongoDB
-            # compares equal, are one element of $all.
-            return _Field(self, (("$size", len(elements)), ("$all", list(dict.fromkeys(elements)))))
+            # compares equal, are one element of $all (in an order of their own, as a set has none).
+            return _Field(self, (("$size", len(elements)), ("$all", _in_order(list(dict.fromkeys(elements))))))
         typed = self._unique_type()
         if typed is not None and (base is None or base.form not in _ARRAYS):
             # So that the query planner can use the field's partial unique index (of an array, its
@@ -1060,7 +1080,8 @@ class Path[T](_Operand[T]):
     def is_in(self, values: Iterable[Any]) -> Condition:
         """``{path: {"$in": [...]}}``: equals one of ``values``.
 
-        No values match nothing; ``None`` matches null and missing.
+        No values match nothing; ``None`` matches null and missing. A list keeps its order, and a
+        set's values are sorted, so that the condition is the same in every process.
         """
         return _Field(self, (("$in", self._candidates(values, "is_in")),))
 
@@ -1082,10 +1103,11 @@ class Path[T](_Operand[T]):
                 "compare with ==, contains_all() or contains_any()"
             )
         spec = _unwrap(self._type())
-        return [
-            None if value is None else _no_encoded_pattern(self, value, self._encode(value), spec)
-            for value in _values(self, values, what)
+        given, unordered = _listed(self, values, what)
+        encoded = [
+            None if value is None else _no_encoded_pattern(self, value, self._encode(value), spec) for value in given
         ]
+        return _in_order(encoded) if unordered else encoded
 
     def exists(self) -> Condition:
         """``{path: {"$exists": true}}``: the document has the field (even null)."""
@@ -1162,10 +1184,13 @@ class Path[T](_Operand[T]):
     def contains_all[E](self: _Elements[E], values: Iterable[E]) -> Condition:
         """``{path: {"$all": [...]}}``: the array has every one of ``values``."""
         path = _path(self)
+        given, unordered = _listed(path, values, "contains_all")
         items = [
             _no_encoded_pattern(path, value, path._encode_element(value, "contains_all"), path._element_type())
-            for value in _values(path, values, "contains_all")
+            for value in given
         ]
+        if unordered:
+            items = _in_order(items)
         if not items:
             raise ValueError(
                 f"{path!r}.contains_all() needs at least one value (MongoDB's $all of none matches nothing)"
@@ -1175,10 +1200,13 @@ class Path[T](_Operand[T]):
     def contains_any[E](self: _Elements[E], values: Iterable[E]) -> Condition:
         """``{path: {"$in": [...]}}`` on an array: some element equals one of ``values``."""
         path = _path(self)
+        given, unordered = _listed(path, values, "contains_any")
         items = [
             _no_encoded_pattern(path, value, path._encode_element(value, "contains_any"), path._element_type())
-            for value in _values(path, values, "contains_any")
+            for value in given
         ]
+        if unordered:
+            items = _in_order(items)
         return _Field(path, (("$in", items),))
 
     def size(self: _Elements[Any]) -> Size:
