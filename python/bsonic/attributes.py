@@ -198,6 +198,7 @@ class FieldInfo:
         "max_length",
         "min_length",
         "on_delete",
+        "on_delete_hooks",
         "owns_files",
         "pattern",
         "read_names",
@@ -239,9 +240,12 @@ class FieldInfo:
         role: Role | None = None,
         init: bool = True,
         on_delete: OnDeleteRule = "ignore",
+        hooks: bool = False,
         owns_files: str | None = None,
         store_none: bool | None = None,
     ) -> None:
+        if not isinstance(hooks, bool):
+            raise TypeError(f"hooks must be a bool, got {hooks!r}")
         if store_none is not None and not isinstance(store_none, bool):
             raise TypeError(f"store_none must be a bool, got {store_none!r}")
         if default is not MISSING and default_factory is not None:
@@ -289,6 +293,8 @@ class FieldInfo:
         self.role: Role | None = role
         self.init = init
         self.on_delete: OnDeleteRule = check_on_delete(on_delete, "on_delete=")
+        #: The rule runs the hooks of the documents it deletes or changes (``hooks=True``, ADR 0059).
+        self.on_delete_hooks = hooks
         #: The GridFS bucket (its logical name) of the files whose ids the field holds, which a
         #: delete of the document deletes once it is applied (``None``: no files).
         self.owns_files = check_owns_files(owns_files, "owns_files=")
@@ -334,6 +340,7 @@ def field(
     description: str | None = None,
     repr: bool = True,
     on_delete: OnDeleteRule = "ignore",
+    hooks: bool = False,
     owns_files: str | None = None,
     store_none: bool | None = None,
 ) -> Any:
@@ -399,6 +406,11 @@ def field(
             reference); ``"pull"`` removes the reference from the list; ``"deny"`` refuses the
             delete while one holds it (:class:`bsonic.ReferencedError`). Deletes apply the rules in
             a transaction with the delete (see the modeling guide).
+        hooks: With ``on_delete="cascade"``, ``"nullify"`` or ``"pull"``: the rule runs the hooks of
+            the documents it deletes (``before_delete``, ``after_delete``) or changes
+            (``before_update``, ``after_update``), the model's and the client's. It reads those
+            documents whole, in the delete's transaction, rather than their ids (see the modeling
+            guide for what that costs).
         owns_files: For a model's field of GridFS file ids (``ObjectId``, ``str``, ``int`` or
             ``uuid.UUID``, optional, or a list, tuple or set of them): the logical name of their
             bucket (``client.gridfs(name)``'s, in the model's database). The document owns the
@@ -438,6 +450,7 @@ def field(
         description=description,
         repr=repr,
         on_delete=on_delete,
+        hooks=hooks,
         owns_files=owns_files,
         store_none=store_none,
     )
@@ -843,15 +856,20 @@ class OnDelete:
         class Book(bsonic.PydanticModel, collection="books"):
             author: Annotated[bsonic.Ref[Author], bsonic.OnDelete("cascade")]
             editor: Annotated[bsonic.Ref[Author] | None, bsonic.OnDelete("nullify")] = None
+            notes: Annotated[list[bsonic.Ref[Note]], bsonic.OnDelete("cascade", hooks=True)] = []
 
     Attributes:
         rule: ``"cascade"``, ``"nullify"``, ``"deny"``, ``"pull"`` or ``"ignore"``.
+        hooks: The rule runs the hooks of the documents it deletes or changes (``field(hooks=True)``).
     """
 
     rule: OnDeleteRule
+    hooks: bool = False
 
     def __post_init__(self) -> None:
         check_on_delete(self.rule, "bsonic.OnDelete()")
+        if not isinstance(self.hooks, bool):
+            raise TypeError(f"bsonic.OnDelete(hooks=...) must be a bool, got {self.hooks!r}")
 
 
 @dataclass(frozen=True, slots=True)
