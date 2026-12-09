@@ -2597,9 +2597,18 @@ def compile_filter(condition: Condition | None, model: type | None = None) -> di
     """
     if condition is None:
         return {}
+    return compile_searched(condition, model)[0]
+
+
+def compile_searched(condition: Condition, model: type | None = None) -> tuple[dict[str, Any], bool, bool]:
+    """:func:`compile_filter` of a condition, and whether it holds a ``text_search()`` and a ``near()``.
+
+    Raises:
+        TypeError: As :func:`compile_filter`.
+    """
     checked = _condition(condition)
-    searches((checked,))
-    return _compile(checked, _Context(model))
+    text, near = searches((checked,))
+    return _compile(checked, _Context(model)), text, near
 
 
 class _Field(Condition):
@@ -2741,12 +2750,20 @@ def searches(conditions: Iterable[Condition]) -> tuple[bool, bool]:
         TypeError: Two text searches, two ``near()``, or one of each: MongoDB takes one of them per query.
     """
     texts = nears = 0
-    for condition in conditions:
-        for part in _parts(condition):
-            if isinstance(part, _TextSearch):
-                texts += 1
-            elif isinstance(part, _Near):
-                nears += 1
+    # A loop rather than `_parts()`'s generators: every query and match() walks its conditions here.
+    pending = list(conditions)
+    while pending:
+        part = pending.pop()
+        if type(part) is _Field:  # the most common, and never a search
+            continue
+        if isinstance(part, _TextSearch):
+            texts += 1
+        elif isinstance(part, _Near):
+            nears += 1
+        elif isinstance(part, (_And, _Or, _ElemMatch)):
+            pending.extend(part.parts)
+        elif isinstance(part, _Not):
+            pending.append(part.inner)
     if texts > 1:
         raise TypeError("a query has one bsonic.text_search(): search for all the words in one (text_search('a b'))")
     if nears > 1:

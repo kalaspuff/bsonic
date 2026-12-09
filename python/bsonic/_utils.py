@@ -165,6 +165,34 @@ def count(value: int | None, name: str, *, minimum: int = 1, maximum: int = MAX_
     return value
 
 
+def slot_copier[T](cls: type[T]) -> Callable[[T], T]:
+    """A function that copies an instance of ``cls`` (or of a subclass): ``cls``'s own slots, bound to the same objects.
+
+    Generated code (``copy.name = self.name`` for each slot) rather than a loop of ``getattr()``
+    and ``object.__setattr__()``: the builders of queries and aggregations copy themselves at
+    every call, and with 20-odd slots the loop took about 1.9 µs a copy and this 0.35 µs.
+
+    Raises:
+        TypeError: ``cls`` sets its attributes through a ``__setattr__`` of its own, or a slot
+            is not a plain name.
+    """
+    if cls.__setattr__ is not object.__setattr__:
+        raise TypeError(f"slot_copier({cls.__name__}): the class has a __setattr__ of its own")
+    slots = type.__getattribute__(cls, "__dict__")["__slots__"]
+    if isinstance(slots, str) or not all(name.isidentifier() and not name.startswith("__") for name in slots):
+        raise TypeError(f"slot_copier({cls.__name__}): slots must be plain names, got {slots!r}")
+    lines = ["def copy(self):", "    copy = _new(type(self))"]
+    lines += [f"    copy.{name} = self.{name}" for name in slots]
+    lines.append("    return copy")
+    names: dict[str, Any] = {"_new": object.__new__}
+    code = compile("\n".join(lines) + "\n", f"<bsonic copy of {cls.__qualname__}>", "exec")
+    exec(code, names)  # noqa: S102 - the slot names are checked above
+    copy = names["copy"]
+    copy.__qualname__ = f"{cls.__qualname__}.<copy>"
+    copy.__module__ = cls.__module__
+    return copy
+
+
 class FetchLostError(RuntimeError):
     """The fetch a cancelled read left for the next one was cancelled itself: its answer is lost."""
 

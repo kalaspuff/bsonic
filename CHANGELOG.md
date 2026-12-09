@@ -182,6 +182,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Performance
 
+- **Queries and aggregations are quicker to build**: each call of a query's or an aggregation's
+  builders (`filter()`, `sort()`, `limit()`, `fetch()`, `match()`, `lookup()`, ...) copied it slot
+  by slot through `getattr()`, about 1.9 µs a call with their 21 to 24 slots, and a query walked its
+  conditions for `text_search()` and `near()` twice through generators. The copies are now generated
+  code (0.35 µs) and the walk is a loop made once: `Model.find(client, condition)` takes 2.0 µs of
+  client CPU to build rather than 3.9 µs (0.4.0: 3.2), `.sort()` 1.6 µs rather than 3.2 (0.4.0:
+  3.0), and an aggregation of `match()`, `sort()`, `limit()` and `lookup()` 11.4 µs rather than 18.8
+  µs (0.4.0: 17.0). `scripts/benchmark_references.py`'s `lookup()` of one house takes 136 µs rather
+  than 144 µs (0.4.0: 138).
 - **Batches of documents that refer to stored instances no longer look each one up among their
   writes**: since 0.5.0's `unsaved_refs`, each write of a document with a fetched reference asked
   whether the batch or transaction also writes the referenced instance before looking whether it is
