@@ -3396,8 +3396,9 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
     """The guards that keep a union and the field that chooses its member (``chosen_by=``) in agreement.
 
     Setting both checks that the field's value chooses the union's member; setting one alone
-    guards it with the document's stored field (the stored member stays the one it chooses): a
-    document that disagrees is not changed, and an update of one document raises ``ValidationError``.
+    guards it with the document's stored field (the stored member stays the one it chooses), read
+    as reads take it (an old name of ``read_names`` too, or its default): a document that disagrees
+    is not changed, and an update of one document raises ``ValidationError``.
 
     Raises:
         ValueError: Both are set, to values that disagree; or one is changed otherwise than by
@@ -3470,23 +3471,29 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             )
         parent = path._stored[:-1]
         prefix = path._python.rpartition(".")[0]
-        sibling_path = Path._make(
-            path._model,
-            path._root,
-            f"{prefix}.{sibling.name}" if prefix else sibling.name,
-            (*parent, sibling.stored),
-            sibling,
-            sibling.type,
-            path._array,
-        )
+        # The field's key, then its old names (read_names), where reads take it from.
+        sibling_paths = [
+            Path._make(
+                path._model,
+                path._root,
+                f"{prefix}.{sibling.name}" if prefix else sibling.name,
+                (*parent, key),
+                sibling,
+                sibling.type,
+                path._array,
+            )
+            for key in (sibling.stored, *sibling.info.read_names)
+        ]
         if alone == "union":
             member = getattr(action, "_given", None)
             if action.operator == "$unset" or member is None:
                 continue  # None: any value of the field takes it
             values = chosen.values_of(type(member))
-            condition: Condition = sibling_path.is_in(values)
-            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is type(member):
-                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
+            condition: Condition = _read_as(
+                sibling_paths,
+                lambda stored, values=values: stored.is_in(values),
+                sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is type(member),
+            )
             error = FieldError(
                 path._python,
                 f"the document's {sibling.name} chooses another member than {type(member).__name__}: set "
@@ -3498,20 +3505,30 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             member = chosen.member(value)
             assert member is not None
             values = chosen.values_of(member)
-            condition = sibling_path.is_in(values)
-            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member:
-                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
+            condition = _read_as(
+                sibling_paths,
+                lambda stored, values=values: stored.is_in(values),
+                sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member,
+            )
             if union.type.nullable:
-                union_path = Path._make(
-                    path._model,
-                    path._root,
-                    f"{prefix}.{union.name}" if prefix else union.name,
-                    (*parent, union.stored),
-                    union,
-                    union.type,
-                    path._array,
-                )
-                condition = condition | (union_path == None)  # noqa: E711 - a condition, not a comparison
+                union_paths = [
+                    Path._make(
+                        path._model,
+                        path._root,
+                        f"{prefix}.{union.name}" if prefix else union.name,
+                        (*parent, key),
+                        union,
+                        union.type,
+                        path._array,
+                    )
+                    for key in (union.stored, *union.info.read_names)
+                ]
+                missing = union.missing == ("value", None)  # not a default factory's member
+                if len(union_paths) == 1 and missing:
+                    none = union_paths[0] == None  # noqa: E711 - a condition, not a comparison
+                else:
+                    none = _read_as(union_paths, lambda stored: (stored == None) & stored.exists(), missing)  # noqa: E711
+                condition = condition | none
             error = FieldError(
                 path._python,
                 f"the document's {union.name} is a member that {value!r} does not choose ({member.__name__}): set "
@@ -3520,6 +3537,29 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             )
         guards.append((condition, error))
     return guards
+
+
+def _read_as(paths: Sequence[Path[Any]], holds: Callable[[Path[Any]], Condition], missing: bool) -> Condition:
+    """Where a document's field reads as a value that ``holds`` matches, read as reads do.
+
+    ``paths`` are the field's key, then its old names (``read_names``): a document without the key
+    reads the field from an old name it has, else as its default, which ``missing`` says ``holds``
+    matches. ``holds`` matches a key that exists. Where a document has several old names, each of
+    them must hold such a value, whichever a read takes.
+    """
+    current, *old = paths
+    condition = holds(current)
+    if not old:
+        return condition | current.not_exists() if missing else condition
+    rest = current.not_exists()
+    for path in old:
+        rest = rest & (holds(path) | path.not_exists())
+    if not missing:
+        found = holds(old[0])
+        for path in old[1:]:
+            found = found | holds(path)
+        rest = rest & found
+    return condition | rest
 
 
 def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:
