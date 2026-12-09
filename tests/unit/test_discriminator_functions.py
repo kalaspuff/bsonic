@@ -52,6 +52,23 @@ async def test_a_union_told_apart_by_a_function_round_trips() -> None:
         await client.collection("fn_pages").update_one({"_id": page.id}, {"$set": {"content": {"other": 1}}})
         with pytest.raises(bsonic.DocumentDecodeError, match=r"content: .*discriminator function gave None"):
             await client.model(Page).get(page.id)
+        # A function that raises (a KeyError of a key the document lacks) refuses the document the same
+        # way, which on_decode_error() decides about.
+        await Strict.create(client, content=Grid())
+        await client.collection("fn_strict").insert_one({"content": {"other": 1}})
+        with pytest.raises(bsonic.DocumentDecodeError, match=r"content: .*discriminator function .*KeyError"):
+            await Strict.find(client).all()
+        assert len(await Strict.find(client).on_decode_error("skip").all()) == 1
+
+
+def strict_shape(value: Any) -> str:
+    if isinstance(value, dict):
+        return {"columns": "grid", "rows": "rows"}[next(iter(value))]
+    return "grid" if isinstance(value, Grid) else "rows"
+
+
+class Strict(bsonic.PydanticModel, collection="fn_strict"):
+    content: Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")], Discriminator(strict_shape)]
 
 
 def test_schema_of_shows_the_union_as_tagged() -> None:
