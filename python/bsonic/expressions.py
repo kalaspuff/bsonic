@@ -2664,8 +2664,9 @@ class _TextSearch(Condition):
         return {"$text": dict(self.operand)}
 
 
-#: The comparisons of ``$expr`` that MongoDB answers from an index where they compare a field with a constant.
-_INDEXED_COMPARISONS: Final = frozenset({"$eq", "$ne", "$lt", "$lte", "$gt", "$gte"})
+#: The comparisons of ``$expr`` that MongoDB answers from an index where they compare a field with a constant
+#: (never ``$ne``: 7.0 and 9.0 find no plan for it beside ``$text``).
+_INDEXED_COMPARISONS: Final = frozenset({"$eq", "$lt", "$lte", "$gt", "$gte"})
 
 
 def _never_indexed(document: Mapping[str, Any]) -> bool:
@@ -2674,7 +2675,10 @@ def _never_indexed(document: Mapping[str, Any]) -> bool:
     MongoDB refuses ``$text`` under ``$or`` unless an index answers every other clause
     (``NoQueryExecutionPlans``). An ``$and`` needs one of its parts answered, an ``$or`` all of
     them; an ``$expr`` is answered where it compares a field with a constant (MongoDB rewrites
-    those into index bounds), and ``$size`` never is. Anything else may be: ``False`` when unsure.
+    those into index bounds; ``$ne`` never is), and ``$size`` never is. A ``$nor`` is answered
+    only where it negates one condition, and never one that holds a ``$size`` or an ``$expr``
+    other than an equality (7.0 answers none, 9.0 an equality). Anything else may be: ``False``
+    when unsure.
     """
     entries = [(key, value) for key, value in document.items() if key != "$comment"]
     if not entries:
@@ -2683,8 +2687,12 @@ def _never_indexed(document: Mapping[str, Any]) -> bool:
 
 
 def _never_indexed_entry(key: str, value: Any) -> bool:
-    if key in ("$and", "$nor"):  # a $nor is an $and of negations, and an index may answer a negation
+    if key == "$and":
         return isinstance(value, list) and bool(value) and all(_never_indexed(part) for part in value)
+    if key == "$nor":  # an index answers the negation of one condition at most
+        if not isinstance(value, list) or not value:
+            return False
+        return len(value) > 1 or any(_never_indexed(part) or _never_negated(part) for part in value)
     if key == "$or":
         return isinstance(value, list) and any(_never_indexed(part) for part in value)
     if key == "$expr":
@@ -2697,6 +2705,26 @@ def _never_indexed_entry(key: str, value: Any) -> bool:
             for operator, operand in value.items()
         )
     return False
+
+
+def _never_negated(document: Any) -> bool:
+    """Whether no index answers the negation of a compiled filter (a part of a ``$nor``), whatever the indexes.
+
+    MongoDB 7.0 and 9.0 find no plan for a ``$nor`` beside ``$text`` where its part holds an
+    ``$expr`` other than an equality of a field and a constant, or a ``$size``, at any depth.
+    """
+    return isinstance(document, Mapping) and any(_never_negated_entry(key, value) for key, value in document.items())
+
+
+def _never_negated_entry(key: str, value: Any) -> bool:
+    if key == "$expr":
+        return not (isinstance(value, Mapping) and set(value) == {"$eq"} and _expression_indexed(value))
+    if key in ("$and", "$or", "$nor"):
+        return isinstance(value, list) and any(_never_negated(part) for part in value)
+    if key.startswith("$") or not isinstance(value, Mapping) or not value or not _is_operators(value):
+        return False
+    negated = value.get("$not")
+    return "$size" in value or (isinstance(negated, Mapping) and "$size" in negated)
 
 
 def _expression_indexed(expression: Any) -> bool:
@@ -2853,9 +2881,10 @@ class _Or(Condition):
                 if not _has(part, (_TextSearch, _Raw)) and _never_indexed(compiled):
                     raise TypeError(
                         "MongoDB takes bsonic.text_search() under | only where an index answers each other condition, "
-                        f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr) "
-                        "and an array's size never are. Combine it with & instead, or find the documents of each "
-                        "side in a query of its own"
+                        f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr), "
+                        "!= of an expression, an array's size, and ~ of several conditions or of such a comparison "
+                        "never are. Combine it with & instead, or find the documents of each side in a query of its "
+                        "own"
                     )
         return {"$or": parts}
 
