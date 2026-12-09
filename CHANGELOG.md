@@ -43,6 +43,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`bsonic.strawberry` says what to do with a native model**: `refs={"customer": CustomerType}`
+  whose target is a native `bsonic.Model` advised `@bsonic.strawberry.type(model=Customer)`, which
+  refuses native models, so the two messages sent the reader in a circle. Both now say that
+  `bsonic.strawberry` takes `PydanticModel`s, and give the two ways on: declare the target a
+  `PydanticModel`, or keep the reference a `strawberry.Private` field and resolve it with
+  `ref_loader(convert)` ([#368](https://github.com/kalaspuff/bsonic/issues/368)).
+
 - **`text_score()` after `group()` is refused when the aggregation is built**: `sort(bsonic.text_score())`
   and `project(Hit, score=bsonic.text_score())` checked only that the aggregation started with a text
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
