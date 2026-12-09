@@ -4177,10 +4177,12 @@ def _check_chosen_inserts(
     """Refuses an upsert whose insert would store a union and the field that chooses its member in disagreement.
 
     The update's actions set both or neither (the instance's values or the defaults then give both,
-    checked here), or set the field that chooses alone (from ``update``), whose value the union's,
-    as the instance or its default has it, is checked against here; the union alone would be
-    inserted beside the field's value as the instance or the default has it, which nothing checks
-    against the stored form of the union.
+    checked here), or ``set_on_insert()`` the field that chooses alone (from ``update``), whose
+    value the union's, as the instance or its default has it, is checked against here. ``set()`` of
+    that field alone is refused: its guard joins the filter, so a document that the filter matches
+    and whose member the value does not choose would be skipped and another inserted. The union
+    alone would be inserted beside the field's value as the instance or the default has it, which
+    nothing checks against the stored form of the union.
 
     Raises:
         ValueError: One is set alone, or the values inserted disagree.
@@ -4193,8 +4195,8 @@ def _check_chosen_inserts(
         union_set, sibling_set = spec.stored in touched, sibling.stored in touched
         if sibling_set and not union_set and spec.name in known:
             value = known[spec.name]
-            chooser = _set_value(update, sibling.stored)
-            if value is None or (chooser is not MISSING and chosen.member(chooser) is type(value)):
+            chooser = _set_on_insert(update, sibling.stored)
+            if chooser is not MISSING and (value is None or chosen.member(chooser) is type(value)):
                 continue  # None, which any value of the field takes, or the member the value set chooses
         if union_set != sibling_set:
             given, other = (spec.name, sibling.name) if union_set else (sibling.name, spec.name)
@@ -4215,14 +4217,13 @@ def _check_chosen_inserts(
             )
 
 
-def _set_value(update: Mapping[str, Any], key: str) -> Any:
-    """The value that a ``$set`` or ``$setOnInsert`` of ``update`` gives the top-level field ``key``, or ``MISSING``."""
-    for operator in ("$set", "$setOnInsert"):
-        fields = update.get(operator)
-        if fields is not None and key in fields:
-            value = fields[key]
-            return value.decode() if isinstance(value, _core.EncodedValue) else value
-    return MISSING
+def _set_on_insert(update: Mapping[str, Any], key: str) -> Any:
+    """The value that a ``$setOnInsert`` of ``update`` gives the top-level field ``key``, or ``MISSING``."""
+    fields = update.get("$setOnInsert")
+    if fields is None or key not in fields:
+        return MISSING
+    value = fields[key]
+    return value.decode() if isinstance(value, _core.EncodedValue) else value
 
 
 def _stored_bytes(instance: Any) -> bytes | None:
