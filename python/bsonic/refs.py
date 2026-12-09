@@ -135,7 +135,7 @@ def _repository[M: _Persistence](
 async def _fetch(ref: Ref[Any], client: Client | Session | None) -> Any:
     """``ref.fetch(client)``: reads the referenced document, and keeps it as the reference's value."""
     repository = _repository(ref.model, client, ref._source, "Ref.fetch()")
-    found = await repository.get(ref.id)
+    found = await repository.get(ref.key)
     ref._set_value(found)
     return found
 
@@ -176,7 +176,7 @@ def _pydantic_schema(source: Any, handler: Any) -> Any:
 
 
 def _id_of(ref: Any) -> Any:
-    return ref.id if isinstance(ref, Ref) else ref
+    return ref.key if isinstance(ref, Ref) else ref
 
 
 def _id_annotation(target: Any) -> Any:
@@ -364,7 +364,7 @@ async def _load(refs: list[Ref[Any]], repositories: Mapping[type, Repository[Any
     for model, group in by_model.items():
         repository = repositories[model]
         key = id_key(repository)
-        keys = [key(ref.id) for ref in group]
+        keys = [key(ref.key) for ref in group]
         unique = list(dict.fromkeys(keys))
         encode = repository._id_path._encode
         name = repository._id_name

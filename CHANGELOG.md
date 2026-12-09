@@ -16,9 +16,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
   (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
   `Moment | None` (`HttpUrl | None`).
+- **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
+  `id`** ([#317](https://github.com/kalaspuff/bsonic/issues/317)): read `ref.key` for the stored
+  `_id`, or `ref.value.id` for the field once fetched.
 
 ### Features
 
+- **`ref.key`**: the stored `_id` of the document a `bsonic.Ref` refers to, whatever its model names
+  its id field; code that handles references to any model reads it
+  ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
   bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
   compared and planned by `ensure_indexes()`, `plan_indexes()` and `bsonic ensure-indexes` like other
@@ -79,6 +85,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   NoneType`). Such a class is now refused when it is created, with a message that says to declare
   `X | None`, which stores `None` as `null`
   ([#319](https://github.com/kalaspuff/bsonic/issues/319)).
+- **`ref.id` on a target with a field named `id` raises `AttributeError`**: a model that keeps its
+  `_id` in a field of another name (`pk: Attr[ObjectId] = bsonic.id_field(...)`) and declares a field
+  named `id` (the id its API shows) gave its `_id` as `ref.id` of a reference to it, so code that read
+  it as the application's id ran on with the wrong value. It now raises `AttributeError` naming
+  `ref.key` (the stored `_id`) and `ref.value.id` (the field, once fetched); other targets keep
+  `ref.id` ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
 
 ### Bug fixes
 
