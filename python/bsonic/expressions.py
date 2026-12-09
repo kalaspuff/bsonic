@@ -821,6 +821,14 @@ class Path[T](_Operand[T]):
             target = _ref_target(base)
             if target is not None:
                 raise AttributeError(_through_reference(self, spec.name, target, name, base.form in _ARRAYS))
+            element = _unwrap(base.element) if base.form in _ARRAYS else base
+            if element is not None and element.form == "refs":
+                raise AttributeError(
+                    f"{self!r} is {spec.name}, which has no fields: {self!r}.refers_to(Model) keeps the documents "
+                    f"whose references point to a model, {self!r} == document (or is_in()) compares the model and "
+                    "the id, "
+                    "and fetch() loads what they point to"
+                )
             raise AttributeError(f"{self!r} is {spec.name}, which has no fields{hint}")
         found = []
         for cls in classes:
@@ -1086,6 +1094,57 @@ class Path[T](_Operand[T]):
     def not_exists(self) -> Condition:
         """``{path: {"$exists": false}}``: the document has no such field."""
         return _Field(self, (("$exists", False),))
+
+    def refers_to(self, *models: type) -> Condition:
+        """``{path.model: {"$in": [...]}}``: the reference points to a document of one of ``models``.
+
+        For a field of references to one of several models (``Ref[Post] | Ref[Photo]``, optional, or
+        a list, tuple or set of them: any of its references), by the names they store
+        (``Comment.target.refers_to(Post)``). Compare the references themselves (``==``,
+        ``is_in()``) for the model and the id at once.
+
+        Raises:
+            TypeError: The path does not hold references to one of several models, or a model is
+                not one of its union's.
+        """
+        from bsonic._schema import _literal_spec
+
+        spec = _unwrap(self._type())
+        many = spec is not None and spec.form in _ARRAYS
+        if many:
+            assert spec is not None
+            spec = _unwrap(spec.element)
+        if spec is None or spec.form != "refs":
+            shown = "an untyped value" if spec is None else spec.name
+            raise TypeError(
+                f"{self!r}.refers_to() is for references to one of several models (Attr[Ref[Post] | Ref[Photo]]), and "
+                f"{self!r} holds {shown}"
+            )
+        if not models:
+            raise TypeError(f"{self!r}.refers_to() takes the models to keep the references of ({spec.name})")
+        names: dict[type, str] = {cast("type", model): cast("str", stored) for stored, _, model in spec.kind[2]}
+        wanted: list[str] = []
+        for model in models:
+            stored = names.get(model) if isinstance(model, type) else None
+            if stored is None:
+                shown = model.__name__ if isinstance(model, type) else repr(model)
+                raise TypeError(
+                    f"{self!r}.refers_to({shown}): {self!r} holds {spec.name}, whose references point to "
+                    f"{' or '.join(model.__name__ for model in names)}"
+                )
+            if stored not in wanted:
+                wanted.append(stored)
+        kind = _literal_spec(tuple(wanted), f"{self!r}.refers_to()")
+        model_path = Path._make(
+            self._model,
+            self._root,
+            f"{self._python}.model",
+            (*self._stored, "model"),
+            None,
+            kind,
+            self._array or many,
+        )
+        return model_path == wanted[0] if len(wanted) == 1 else model_path.is_in(wanted)
 
     def contains[E](self: _Elements[E], value: E) -> Condition:
         """``{path: {"$eq": value}}`` on an array: an element equals ``value``."""

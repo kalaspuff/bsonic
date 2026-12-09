@@ -184,6 +184,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
 | `bsonic.Ref[Customer]` (lists, `\| None`) | the referenced document's id, in the type of its id (see References) |
+| `bsonic.Ref[Post] \| bsonic.Ref[Photo]` (lists, `\| None`) | `{"model": "Post", "id": ...}`: a reference to one of several models; `refers_to(Post)` filters by model |
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called by bsonic with each stored document as a dict, and with what a write of an instance or an update action stores, which is refused when it would read back as another member, and by pydantic with a member's instance (or a dict of input) when a model is built: the function handles both) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |

@@ -146,6 +146,16 @@ def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> No
     )
 
 
+def _holds_ref_union(annotation: Any) -> bool:
+    """Whether an annotation holds a union of references (``Ref[Post] | Ref[Photo]``, marked ``RefUnion``)."""
+    from bsonic.refs import RefUnion
+
+    arguments = typing.get_args(annotation)
+    if typing.get_origin(annotation) is typing.Annotated and any(isinstance(item, RefUnion) for item in arguments[1:]):
+        return True
+    return any(_holds_ref_union(argument) for argument in arguments)
+
+
 class _Missing:
     def __repr__(self) -> str:
         return "MISSING"
@@ -254,6 +264,12 @@ def _decorate(
                 shown = info.alias if info.alias is not None and options.get("use_pydantic_alias", True) else None
                 setattr(cls, name, strawberry.field(resolver=resolver, name=shown, description=info.description))
                 continue
+            if _holds_ref_union(info.annotation):
+                raise TypeError(
+                    f"bsonic.strawberry: {model.__qualname__}.{name} holds references to one of several models, which "
+                    "strawberry.auto gives no GraphQL type: declare it in the Strawberry type with a resolver of its "
+                    "own (ref.model and ref.key name the document), or leave it out"
+                )
             replaced = _graphql(info.annotation)
             if replaced is _MISSING:
                 _refuse_literal(model, name, info.annotation)

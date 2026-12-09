@@ -498,6 +498,28 @@ impl<'py> Decoder<'py> {
     }
 
     /// A value of a field of kind `kind`, checked against it.
+    /// A `bsonic.Ref` of the stored id `value` (of BSON type `tag`) of a document of `reference.model`.
+    fn reference(
+        &mut self,
+        reference: &crate::plan::Reference,
+        tag: u8,
+        value: &[u8],
+        depth: usize,
+    ) -> Decoded<Bound<'py, PyAny>> {
+        let py = self.py;
+        let id = match (&reference.inner, tag) {
+            // The bytes, without an ObjectId object (built when `ref.id` is read).
+            (Kind::ObjectId, reader::OBJECT_ID) => {
+                let mut bytes = [0u8; 12];
+                bytes.copy_from_slice(&value[..12]);
+                Id::ObjectId(bytes)
+            }
+            (inner, _) => Id::of(self.value(inner, tag, value, depth)?),
+        };
+        let source = self.source.as_ref().map(|source| source.clone().unbind());
+        Ok(Bound::new(py, PyReference::read(reference.model.clone_ref(py), id, source))?.into_any())
+    }
+
     pub fn value(&mut self, kind: &Kind, tag: u8, value: &[u8], depth: usize) -> Decoded<Bound<'py, PyAny>> {
         let py = self.py;
         match kind {
@@ -747,18 +769,46 @@ impl<'py> Decoder<'py> {
                     None => problem(format!("a discriminator value that {} does not declare", tagged.name)),
                 }
             }
-            Kind::Ref(reference) => {
-                let id = match (&reference.inner, tag) {
-                    // The bytes, without an ObjectId object (built when `ref.id` is read).
-                    (Kind::ObjectId, reader::OBJECT_ID) => {
-                        let mut bytes = [0u8; 12];
-                        bytes.copy_from_slice(&value[..12]);
-                        Id::ObjectId(bytes)
-                    }
-                    (inner, _) => Id::of(self.value(inner, tag, value, depth)?),
+            Kind::Ref(reference) => self.reference(reference, tag, value, depth),
+            Kind::Refs(references) => {
+                if tag != reader::DOCUMENT {
+                    return mismatch(kind, tag);
+                }
+                // Exactly `{"model": name, "id": id}`, in that order: what conditions compare.
+                let mut elements = reader::Elements::new(value);
+                let first = elements.next()?;
+                let second = elements.next()?;
+                let (Some(model), Some(id), None) = (first, second, elements.next()?) else {
+                    return problem(format!(
+                        "{} is stored as {{\"model\": name, \"id\": id}}, got a document of other keys",
+                        references.name
+                    ));
                 };
-                let source = self.source.as_ref().map(|source| source.clone().unbind());
-                Ok(Bound::new(py, PyReference::read(reference.model.clone_ref(py), id, source))?.into_any())
+                if model.key != b"model" || id.key != b"id" {
+                    return problem(format!(
+                        "{} is stored as {{\"model\": name, \"id\": id}}, in that order, got a document of the keys {:?} \
+                         and {:?}",
+                        references.name,
+                        String::from_utf8_lossy(model.key),
+                        String::from_utf8_lossy(id.key)
+                    ));
+                }
+                if model.tag != reader::STRING {
+                    return problem(format!(
+                        "{} names its model with a string, got {}",
+                        references.name,
+                        reader::type_name(model.tag)
+                    ));
+                }
+                let name = reader::string_value(model.value);
+                match references.members.iter().find(|(stored, _)| **stored == *name) {
+                    Some((_, reference)) => self.reference(reference, id.tag, id.value, depth),
+                    None => problem(format!(
+                        "a reference to {:?}, a model that {} does not declare",
+                        String::from_utf8_lossy(name),
+                        references.name
+                    )),
+                }
             }
             Kind::Codec(codec) => {
                 let stored = self.value(&codec.inner, tag, value, depth)?;

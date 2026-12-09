@@ -20,11 +20,13 @@ queries and transactions call. A model that no rule refers to pays one compariso
 from __future__ import annotations
 
 import asyncio
+import typing
 import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from bsonic import _core
+from bsonic._core import Ref
 from bsonic.errors import ReferencedError, UnsupportedTopologyError, WriteConcernError, WriteOutcomeUnknownError
 
 if TYPE_CHECKING:
@@ -73,11 +75,12 @@ def model_created(cls: type | None = None) -> None:
 # ---- declarations ------------------------------------------------------------------------------
 
 
-def reference(spec: TypeSpec) -> tuple[type, bool] | None:
-    """The model a field of references refers to, and whether it holds several; ``None`` for other fields.
+def reference(spec: TypeSpec) -> tuple[tuple[type, ...], bool] | None:
+    """The models a field of references refers to, and whether it holds several; ``None`` for other fields.
 
     ``Ref[M]`` and ``Ref[M] | None`` hold one; a list, tuple, set or frozenset of them (optional
-    too, with optional elements) several.
+    too, with optional elements) several. A union of references (``Ref[Post] | Ref[Photo]``,
+    ADR 0056) refers to each of its models.
     """
     base = spec.inner if spec.form == "optional" and spec.inner is not None else spec
     many = False
@@ -86,11 +89,15 @@ def reference(spec: TypeSpec) -> tuple[type, bool] | None:
         base = base.element
         if base.form == "optional" and base.inner is not None:
             base = base.inner
+    if base.form == "refs":
+        return tuple(
+            typing.cast("type", model) for _, _, model in base.kind[2]
+        ), many  # ("refs", name, [(name, id kind, model), ...])
     if base.form != "ref":
         return None
     target = base.kind[3]  # ("ref", name, id kind, the model class)
     assert isinstance(target, type)
-    return target, many
+    return (target,), many
 
 
 def check_fields(
@@ -121,8 +128,8 @@ def check_fields(
         found = reference(spec.type)
         if found is None:
             raise TypeError(
-                f"{where}: {option} is for a field of references (Ref[Author], Ref[Author] | None, or a list, tuple or "
-                f"set of them), and {spec.name} is {spec.type.name}"
+                f"{where}: {option} is for a field of references (Ref[Author], Ref[Author] | None, Ref[Post] | "
+                f"Ref[Photo], or a list, tuple or set of them), and {spec.name} is {spec.type.name}"
             )
         many = found[1]
         if rule == "nullify" and many:
@@ -205,7 +212,7 @@ class Rule:
         field: The field's name.
         stored: Its stored name.
         action: ``"cascade"``, ``"nullify"``, ``"deny"`` or ``"pull"``.
-        target: The model the field refers to.
+        targets: The models the field refers to (several: a union of references, ``Ref[Post] | Ref[Photo]``).
         many: The field holds several references (a list, tuple or set).
     """
 
@@ -213,8 +220,21 @@ class Rule:
     field: str
     stored: str
     action: OnDeleteRule
-    target: weakref.ref[type]
+    targets: tuple[weakref.ref[type], ...]
     many: bool
+
+    def target(self, model: type) -> type | None:
+        """The model the field refers to whose documents may be of ``model`` (a base or a subclass of it)."""
+        for held in self.targets:
+            target = held()
+            if target is not None and (issubclass(model, target) or issubclass(target, model)):
+                return target
+        return None
+
+    @property
+    def union(self) -> bool:
+        """The field holds references to one of several models, stored with the model's name."""
+        return len(self.targets) > 1
 
     @property
     def where(self) -> str:
@@ -266,11 +286,17 @@ def _find() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
             declared = schema_of(holder).fields[spec.name]
             found = reference(declared.type)
             assert found is not None  # checked when the schema was built
-            target, many = found
+            targets, many = found
             rule = Rule(
-                weakref.ref(holder), spec.name, declared.stored, declared.info.on_delete, weakref.ref(target), many
+                weakref.ref(holder),
+                spec.name,
+                declared.stored,
+                declared.info.on_delete,
+                tuple(weakref.ref(target) for target in targets),
+                many,
             )
-            by_root.setdefault(collection_root(target), []).append(rule)
+            for root in dict.fromkeys(collection_root(target) for target in targets):
+                by_root.setdefault(root, []).append(rule)
     return weakref.WeakKeyDictionary({root: tuple(rules) for root, rules in by_root.items()})
 
 
@@ -333,8 +359,7 @@ def _holder(cls: type, spec: FieldSpec) -> type:
 
 def related(rule: Rule, model: type) -> bool:
     """Whether documents of ``model`` may be what the rule's field refers to (its target, a base or a subclass)."""
-    target = rule.target()
-    return target is not None and (issubclass(model, target) or issubclass(target, model))
+    return rule.target(model) is not None
 
 
 def rules_for(model: type) -> tuple[Rule, ...]:
@@ -651,15 +676,21 @@ class Applying:
         path = _path(holder, rule.field)
         if rule.action == "cascade":
             self._check_cascade(holder, rule)
+        target = rule.target(deleted) if rule.union else None
+
+        def values(part: Sequence[Any]) -> Sequence[Any]:
+            # A union stores the model's name with the id: the conditions compare references to it.
+            return part if target is None else [Ref(target, value) for value in part]
 
         def referring(part: Sequence[Any]) -> Condition:
-            return path.contains_any(part) if rule.many else path.is_in(part)
+            return path.contains_any(values(part)) if rule.many else path.is_in(values(part))
 
         def nullify(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
             return self._update(repository, referring(part), path.set(None))
 
         def pull(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
-            return self._update(repository, referring(part), path.pull(lambda element: element.is_in(part)))
+            held = values(part)
+            return self._update(repository, referring(part), path.pull(lambda element: element.is_in(held)))
 
         def delete(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
             return self._delete(repository, referring(part))

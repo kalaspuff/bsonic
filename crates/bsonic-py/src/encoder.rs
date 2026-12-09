@@ -538,13 +538,9 @@ impl<'py> Encoder<'py> {
                 self.typed(&codec.inner, &stored, depth)
             }
             Kind::Ref(reference) => match value.cast::<crate::reference::PyReference>() {
-                Ok(found) if refers_to(found.get(), reference, py).map_err(python)? => match &found.get().id {
-                    crate::reference::Id::ObjectId(bytes) if matches!(reference.inner, Kind::ObjectId) => {
-                        self.buffer.extend_from_slice(bytes);
-                        Ok(reader::OBJECT_ID)
-                    }
-                    id => self.typed(&reference.inner, &id.object(py).map_err(python)?, depth),
-                },
+                Ok(found) if refers_to(found.get(), reference, py).map_err(python)? => {
+                    self.reference_id(reference, found.get(), depth)
+                }
                 Ok(found) => {
                     let model =
                         found.get().model.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string());
@@ -552,7 +548,55 @@ impl<'py> Encoder<'py> {
                 }
                 Err(_) => Err(expected(kind, value)),
             },
+            Kind::Refs(references) => {
+                let Ok(found) = value.cast::<crate::reference::PyReference>() else {
+                    return Err(expected(kind, value));
+                };
+                let mut chosen = None;
+                for (name, reference) in &references.members {
+                    if refers_to(found.get(), reference, py).map_err(python)? {
+                        chosen = Some((name, reference));
+                        break;
+                    }
+                }
+                let Some((name, reference)) = chosen else {
+                    let model =
+                        found.get().model.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string());
+                    return Err(refuse(format!("expected {}, got Ref[{model}]", kind.describe())));
+                };
+                // `{"model": name, "id": id}`, in that order.
+                let start = self.buffer.len();
+                self.buffer.extend_from_slice(&[0; 4]);
+                self.buffer.push(reader::STRING);
+                self.buffer.extend_from_slice(b"model\0");
+                self.buffer.extend_from_slice(&(name.len() as i32 + 1).to_le_bytes());
+                self.buffer.extend_from_slice(name);
+                self.buffer.push(0);
+                let tag_at = self.buffer.len();
+                self.buffer.push(0);
+                self.buffer.extend_from_slice(b"id\0");
+                self.buffer[tag_at] = self.reference_id(reference, found.get(), depth)?;
+                self.buffer.push(0);
+                self.patch_length(start)?;
+                Ok(reader::DOCUMENT)
+            }
             _ => Err(expected(kind, value)),
+        }
+    }
+
+    /// Writes the id of `found`, a reference to a document of `reference.model`, and returns its BSON type.
+    fn reference_id(
+        &mut self,
+        reference: &crate::plan::Reference,
+        found: &crate::reference::PyReference,
+        depth: usize,
+    ) -> Encoded<u8> {
+        match &found.id {
+            crate::reference::Id::ObjectId(bytes) if matches!(reference.inner, Kind::ObjectId) => {
+                self.buffer.extend_from_slice(bytes);
+                Ok(reader::OBJECT_ID)
+            }
+            id => self.typed(&reference.inner, &id.object(self.py).map_err(python)?, depth),
         }
     }
 }
@@ -752,6 +796,19 @@ fn accepts(py: Python<'_>, kind: &Kind, value: &Bound<'_, PyAny>, strict: bool) 
         Kind::Codec(_) => false,
         Kind::Ref(reference) => match value.cast::<crate::reference::PyReference>() {
             Ok(found) => refers_to(found.get(), reference, py)?,
+            Err(_) => false,
+        },
+        Kind::Refs(references) => match value.cast::<crate::reference::PyReference>() {
+            Ok(found) => {
+                let mut any = false;
+                for (_, reference) in &references.members {
+                    if refers_to(found.get(), reference, py)? {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            }
             Err(_) => false,
         },
     })

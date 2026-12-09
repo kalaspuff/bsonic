@@ -1238,6 +1238,99 @@ def _ref_spec(annotation: Any, where: str) -> TypeSpec:
     )
 
 
+def ref_name(model: type) -> str:
+    """The name that a union of references (``Ref[Post] | Ref[Photo]``) stores for ``model``.
+
+    The model's entity when it declares one (a polymorphic model's subclass), else its class name.
+    """
+    entity = type.__getattribute__(model, "__bsonic_options__").entity
+    return entity if entity is not None else model.__name__
+
+
+def _refs_spec(members: list[TypeSpec], where: str) -> TypeSpec:
+    """The type of a reference to a document of one of several models (``Ref[Post] | Ref[Photo]``, ADR 0056).
+
+    Stored as ``{"model": name, "id": id}``: the name of the model (:func:`ref_name`), and the id
+    as that model's id is stored.
+
+    Raises:
+        TypeError: A member is not a reference, two members store the same name, or one member's
+            model is a subclass of another's (a reference to it would be both).
+    """
+    name = " | ".join(member.name for member in members)
+    odd = next((member for member in members if member.form != "ref"), None)
+    if odd is not None:
+        raise TypeError(
+            f"{where}: {name}: a union of references holds references alone, and {odd.name} is not one: declare "
+            "the other value in a field of its own"
+        )
+    targets: list[type] = [
+        typing.cast("type", member.kind[3]) for member in members
+    ]  # ("ref", name, the id's kind, the model)
+    by_name: dict[str, tuple[type, TypeSpec]] = {}
+    for target, member in zip(targets, members, strict=True):
+        for other in targets:
+            if other is not target and issubclass(target, other):
+                raise TypeError(
+                    f"{where}: {name}: {target.__name__} is a subclass of {other.__name__}, so a reference to one "
+                    f"would be a reference to both: Ref[{other.__name__}] refers to its subclasses' documents too"
+                )
+        stored = ref_name(target)
+        if stored in by_name:
+            raise TypeError(
+                f"{where}: {name}: Ref[{by_name[stored][0].__qualname__}] and Ref[{target.__qualname__}] would both "
+                f"store the model's name {stored!r}, so a stored reference could not tell them apart: rename one of "
+                "the classes"
+            )
+        by_name[stored] = (target, member)
+    shown = " or ".join(target.__name__ for target in targets)
+
+    def member_of(model: Any) -> TypeSpec | None:
+        for target, member in zip(targets, members, strict=True):
+            if model is target or (isinstance(model, type) and issubclass(model, target)):
+                return member
+        return None
+
+    def check(value: Any) -> Any:
+        if type(value) is Ref:
+            member = member_of(value.model)
+            if member is None:
+                raise ValueError(f"expected {name}, got a reference to {value.model.__name__}")
+            return member.check(value)
+        from bsonic.models import _Persistence
+
+        if isinstance(value, _Persistence):
+            member = member_of(type(value))
+            if member is None:
+                raise ValueError(f"expected {name} (a {shown}), got {_got(value)}")
+            return member.check(value)
+        if isinstance(value, Mapping):
+            keys = set(value)
+            if keys != {"model", "id"}:
+                raise ValueError(
+                    f'expected {name}: a reference, a {shown}, or {{"model": name, "id": id}}, got a document of the '
+                    f"keys {', '.join(sorted(map(repr, keys))) or 'none'}"
+                )
+            model = value["model"]
+            found = by_name.get(model) if isinstance(model, str) else None
+            if found is None:
+                names = ", ".join(repr(stored) for stored in by_name)
+                raise ValueError(f"expected {name}: the model is one of {names}, got {_got(model)}")
+            return found[1].check(value["id"])
+        raise ValueError(
+            f"expected {name}: a reference (bsonic.Ref({targets[0].__name__}, id)), a {shown}, or "
+            f'{{"model": name, "id": id}}, got {_got(value)}: an id alone does not say which model it is of'
+        )
+
+    return TypeSpec(
+        name,
+        ("refs", name, [(stored, member.kind[2], target) for stored, (target, member) in by_name.items()]),
+        check,
+        lambda value: type(value) is Ref and any(value.model is target for target in targets),
+        frozenset({"object"}),
+    )
+
+
 def target_id(target: type) -> tuple[str, TypeSpec]:
     """The name and the type of the id of the model ``target``, for references to it.
 
@@ -1397,11 +1490,11 @@ def resolve_type(
         elif len(members) == 1:
             inner = resolve_type(members[0], where, discriminator=discriminator, fallback=fallback)
         else:
-            inner = _union_spec(
-                [resolve_type(member, where, fallback=fallback) for member in members],
-                where,
-                pydantic=fallback is not None,
-            )
+            resolved = [resolve_type(member, where, fallback=fallback) for member in members]
+            if any(member.form == "ref" for member in resolved):
+                inner = _refs_spec(resolved, where)
+            else:
+                inner = _union_spec(resolved, where, pydantic=fallback is not None)
         return _optional_spec(inner) if nullable else inner
     if codec is not None:
         return _codec_spec(codec, where)
@@ -2088,7 +2181,7 @@ class Schema:
 def _kind_holds_ref(kind: Any) -> bool:
     if not isinstance(kind, tuple):
         return False
-    return kind[:1] == ("ref",) or any(_kind_holds_ref(part) for part in kind)
+    return kind[:1] in (("ref",), ("refs",)) or any(_kind_holds_ref(part) for part in kind)
 
 
 def _may_hold_refs(spec: TypeSpec, seen: set[type]) -> bool:

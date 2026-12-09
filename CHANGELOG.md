@@ -17,6 +17,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **A reference to one of several models** (#156): `target: Attr[bsonic.Ref[Post] |
+  bsonic.Ref[Photo]]` (pydantic: `bsonic.Ref[Post] | bsonic.Ref[Photo]`), alone, optional or in
+  lists, stores `{"model": "Post", "id": ...}` and reads back the `Ref` of its model. Conditions and
+  updates compare the model and the id at once, `Comment.target.refers_to(Photo)` filters by model,
+  `fetch()`, `fetch_refs()` and `Query.fetch()` read one query per model, delete rules apply to
+  every model of the union, and `schema_of()` shows the kind `"refs"` with its `models`. An id alone
+  is refused (it does not say which model), and so are `join()` and `lookup()` of such a path, which
+  read one collection ([ADR 0056](docs/adr/0056-a-reference-to-one-of-several-models.md)).
 - **A union of documents whose member another field chooses**: `content: Attr[Grid | Stack] =
   field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))` (pydantic: `Annotated[Grid | Stack,
   bsonic.ChosenBy("layout", {...})]`) reads a stored document as the member that the `layout`

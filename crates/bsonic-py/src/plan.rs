@@ -171,6 +171,15 @@ pub struct Reference {
     pub name: String,
 }
 
+/// A reference to a document of one of several models (`bsonic.Ref[Post] | bsonic.Ref[Photo]`),
+/// stored as `{"model": name, "id": id}`.
+pub struct References {
+    /// Each member: the name its references store, and the model and its id's kind.
+    pub members: Vec<(Box<[u8]>, Reference)>,
+    /// How messages name the type (`Ref[Post] | Ref[Photo]`).
+    pub name: String,
+}
+
 /// What a field accepts, and what Python value it becomes.
 pub enum Kind {
     /// Any BSON value, decoded as bsonic decodes documents (dicts, lists, ...).
@@ -225,6 +234,8 @@ pub enum Kind {
     Codec(Box<Codec>),
     /// A reference to a document of another model, stored as its id.
     Ref(Box<Reference>),
+    /// A reference to a document of one of several models, stored with the model's name.
+    Refs(Box<References>),
 }
 
 impl Kind {
@@ -336,6 +347,18 @@ impl Kind {
                 let model = item(3)?.cast_into::<PyType>()?.unbind();
                 Self::Ref(Box::new(Reference { inner, model, name }))
             }
+            "refs" => {
+                let name: String = item(1)?.extract()?;
+                let mut members = Vec::new();
+                for member in item(2)?.try_iter()? {
+                    let (stored, id, model): (String, Bound<'_, PyAny>, Bound<'_, PyAny>) = member?.extract()?;
+                    let model = model.cast_into::<PyType>()?.unbind();
+                    let shown = format!("Ref[{}]", model.bind(spec.py()).name()?);
+                    let reference = Reference { inner: Kind::parse(&id)?, model, name: shown };
+                    members.push((stored.into_bytes().into_boxed_slice(), reference));
+                }
+                Self::Refs(Box::new(References { members, name }))
+            }
             other => return Err(PyValueError::new_err(format!("unknown kind {other:?}"))),
         })
     }
@@ -370,6 +393,7 @@ impl Kind {
             Self::Union(union) => union.members.iter().flat_map(Kind::bson_types).collect(),
             Self::Codec(codec) => codec.inner.bson_types(),
             Self::Ref(reference) => reference.inner.bson_types(),
+            Self::Refs(_) => vec![DOCUMENT],
         }
     }
 
@@ -401,6 +425,7 @@ impl Kind {
             Self::Tagged(tagged) => tagged.name.clone(),
             Self::Codec(codec) => codec.name.clone(),
             Self::Ref(reference) => reference.name.clone(),
+            Self::Refs(references) => references.name.clone(),
         }
     }
 }
@@ -604,6 +629,10 @@ impl Kind {
                 visit.call(&reference.model)?;
                 reference.inner.traverse(visit)
             }
+            Self::Refs(references) => references.members.iter().try_for_each(|(_, reference)| {
+                visit.call(&reference.model)?;
+                reference.inner.traverse(visit)
+            }),
         }
     }
 }
