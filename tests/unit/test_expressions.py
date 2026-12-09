@@ -219,7 +219,9 @@ def test_conditions_of_a_set_of_values_are_the_same_in_every_process() -> None:
     for condition in conditions:
         assert where(condition(one)) == where(condition(two))
         assert where(condition(frozenset(one))) == where(condition(two))
-    assert where(User.age.is_in(one | {None})) == where(User.age.is_in(two | {None}))
+    assert where(User.age.is_in(one | {None})) == where(User.age.is_in(two | {None}))  # by their BSON
+    # Values that Python orders sort as they compare, without encoding them again.
+    assert where(User.age.is_in(two)) == {"age": {"$in": [1, 9]}}
     # A list keeps its order, as given.
     assert where(User.age.is_in([9, 1])) == {"age": {"$in": [9, 1]}}
     assert where(User.scores.contains_any((9, 1))) == {"scores": {"$in": [9, 1]}}

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime as _datetime
 import difflib
+import itertools
 import math
 import re
 import uuid as _uuid
@@ -623,14 +624,25 @@ def _values(path: Path[Any], values: Iterable[Any], what: str) -> list[Any]:
 def _listed(path: Path[Any], values: Iterable[Any], what: str) -> tuple[list[Any], bool]:
     """The values of a condition's array (``$in``, ``$nin``, ``$all``), and whether they are a set's.
 
-    A set's order changes from one process to the next (the hashes of strings do): the condition
-    sorts its encoded values (:func:`_in_order`), so that a view's pipeline and an index's partial
-    filter are the same wherever they are declared.
+    A set's order changes from one process to the next (the hashes of strings do), so that a
+    view's pipeline and an index's partial filter are the same wherever they are declared, a set's
+    values are sorted: as they compare where Python orders them strictly (strings, numbers, ids,
+    dates of one kind), which costs no encoding, else by their encoded BSON (:func:`_in_order`,
+    for which this returns ``True``).
     """
     kind = type(values)
     if kind is list or kind is tuple:  # the most common: no check of a set
         return list(values), False
-    return _values(path, values, what), isinstance(values, AbstractSet)
+    listed = _values(path, values, what)
+    if not isinstance(values, AbstractSet):
+        return listed, False
+    try:
+        ordered = sorted(listed)
+    except TypeError:  # documents, or values of several types
+        return listed, True
+    if all(before < after for before, after in itertools.pairwise(ordered)):  # (NaN compares unordered)
+        return ordered, False
+    return listed, True
 
 
 def _in_order(encoded: list[Any]) -> list[Any]:
