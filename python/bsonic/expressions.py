@@ -2698,8 +2698,9 @@ class _TextSearch(Condition):
         return {"$text": dict(self.operand)}
 
 
-#: The comparisons of ``$expr`` that MongoDB answers from an index where they compare a field with a constant.
-_INDEXED_COMPARISONS: Final = frozenset({"$eq", "$ne", "$lt", "$lte", "$gt", "$gte"})
+#: The comparisons of ``$expr`` that MongoDB answers from an index where they compare a field with a constant
+#: (never ``$ne``: 7.0 and 9.0 find no plan for it beside ``$text``).
+_INDEXED_COMPARISONS: Final = frozenset({"$eq", "$lt", "$lte", "$gt", "$gte"})
 
 
 def _never_indexed(document: Mapping[str, Any]) -> bool:
@@ -2708,7 +2709,10 @@ def _never_indexed(document: Mapping[str, Any]) -> bool:
     MongoDB refuses ``$text`` under ``$or`` unless an index answers every other clause
     (``NoQueryExecutionPlans``). An ``$and`` needs one of its parts answered, an ``$or`` all of
     them; an ``$expr`` is answered where it compares a field with a constant (MongoDB rewrites
-    those into index bounds), and ``$size`` never is. Anything else may be: ``False`` when unsure.
+    those into index bounds; ``$ne`` never is), and ``$size`` never is. A ``$nor`` is answered
+    only where it negates one condition, and never one that holds a ``$size`` or an ``$expr``
+    other than an equality (7.0 answers none, 9.0 an equality). Anything else may be: ``False``
+    when unsure.
     """
     entries = [(key, value) for key, value in document.items() if key != "$comment"]
     if not entries:
@@ -2717,8 +2721,12 @@ def _never_indexed(document: Mapping[str, Any]) -> bool:
 
 
 def _never_indexed_entry(key: str, value: Any) -> bool:
-    if key in ("$and", "$nor"):  # a $nor is an $and of negations, and an index may answer a negation
+    if key == "$and":
         return isinstance(value, list) and bool(value) and all(_never_indexed(part) for part in value)
+    if key == "$nor":  # an index answers the negation of one condition at most
+        if not isinstance(value, list) or not value:
+            return False
+        return len(value) > 1 or any(_never_indexed(part) or _never_negated(part) for part in value)
     if key == "$or":
         return isinstance(value, list) and any(_never_indexed(part) for part in value)
     if key == "$expr":
@@ -2731,6 +2739,26 @@ def _never_indexed_entry(key: str, value: Any) -> bool:
             for operator, operand in value.items()
         )
     return False
+
+
+def _never_negated(document: Any) -> bool:
+    """Whether no index answers the negation of a compiled filter (a part of a ``$nor``), whatever the indexes.
+
+    MongoDB 7.0 and 9.0 find no plan for a ``$nor`` beside ``$text`` where its part holds an
+    ``$expr`` other than an equality of a field and a constant, or a ``$size``, at any depth.
+    """
+    return isinstance(document, Mapping) and any(_never_negated_entry(key, value) for key, value in document.items())
+
+
+def _never_negated_entry(key: str, value: Any) -> bool:
+    if key == "$expr":
+        return not (isinstance(value, Mapping) and set(value) == {"$eq"} and _expression_indexed(value))
+    if key in ("$and", "$or", "$nor"):
+        return isinstance(value, list) and any(_never_negated(part) for part in value)
+    if key.startswith("$") or not isinstance(value, Mapping) or not value or not _is_operators(value):
+        return False
+    negated = value.get("$not")
+    return "$size" in value or (isinstance(negated, Mapping) and "$size" in negated)
 
 
 def _expression_indexed(expression: Any) -> bool:
@@ -2887,9 +2915,10 @@ class _Or(Condition):
                 if not _has(part, (_TextSearch, _Raw)) and _never_indexed(compiled):
                     raise TypeError(
                         "MongoDB takes bsonic.text_search() under | only where an index answers each other condition, "
-                        f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr) "
-                        "and an array's size never are. Combine it with & instead, or find the documents of each "
-                        "side in a query of its own"
+                        f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr), "
+                        "!= of an expression, an array's size, and ~ of an | of several conditions or of such a "
+                        "comparison never are. Combine it with & instead, or find the documents of each side in a "
+                        "query of its own"
                     )
         return {"$or": parts}
 
@@ -3043,8 +3072,9 @@ def text_search(
     A query has one text search, never under ``~``, inside ``elem_match()``, beside ``near()``
     or with ``hint()``; in an aggregation, its ``match()`` is the first stage. Under ``|``, an
     index must answer each other condition (``_id``, or a field with an index of its own), else
-    MongoDB refuses the query when it is sent; a comparison of two fields or of a computed value
-    and an array's size, which no index answers, are refused when the query is built.
+    MongoDB refuses the query when it is sent; a comparison of two fields or of a computed value,
+    ``!=`` of an expression, an array's size, and ``~`` of an ``|`` of several conditions or of
+    such a comparison, which no index answers, are refused when the query is built.
 
     Args:
         text: What to search for.
@@ -3515,8 +3545,9 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
     """The guards that keep a union and the field that chooses its member (``chosen_by=``) in agreement.
 
     Setting both checks that the field's value chooses the union's member; setting one alone
-    guards it with the document's stored field (the stored member stays the one it chooses): a
-    document that disagrees is not changed, and an update of one document raises ``ValidationError``.
+    guards it with the document's stored field (the stored member stays the one it chooses), read
+    as reads take it (an old name of ``read_names`` too, or its default): a document that disagrees
+    is not changed, and an update of one document raises ``ValidationError``.
 
     Raises:
         ValueError: Both are set, to values that disagree; or one is changed otherwise than by
@@ -3598,23 +3629,29 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             )
         parent = path._stored[:-1]
         prefix = path._python.rpartition(".")[0]
-        sibling_path = Path._make(
-            path._model,
-            path._root,
-            f"{prefix}.{sibling.name}" if prefix else sibling.name,
-            (*parent, sibling.stored),
-            sibling,
-            sibling.type,
-            path._array,
-        )
+        # The field's key, then its old names (read_names), where reads take it from.
+        sibling_paths = [
+            Path._make(
+                path._model,
+                path._root,
+                f"{prefix}.{sibling.name}" if prefix else sibling.name,
+                (*parent, key),
+                sibling,
+                sibling.type,
+                path._array,
+            )
+            for key in (sibling.stored, *sibling.info.read_names)
+        ]
         if alone == "union":
             member = getattr(action, "_given", None)
             if action.operator == "$unset" or member is None:
                 continue  # None: any value of the field takes it
             values = chosen.values_of(type(member))
-            condition: Condition = sibling_path.is_in(values)
-            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is type(member):
-                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
+            condition: Condition = _read_as(
+                sibling_paths,
+                lambda stored, values=values: stored.is_in(values),
+                sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is type(member),
+            )
             error = FieldError(
                 path._python,
                 f"the document's {sibling.name} chooses another member than {type(member).__name__}: set "
@@ -3626,20 +3663,30 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
             member = chosen.member(value)
             assert member is not None
             values = chosen.values_of(member)
-            condition = sibling_path.is_in(values)
-            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member:
-                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
+            condition = _read_as(
+                sibling_paths,
+                lambda stored, values=values: stored.is_in(values),
+                sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member,
+            )
             if union.type.nullable:
-                union_path = Path._make(
-                    path._model,
-                    path._root,
-                    f"{prefix}.{union.name}" if prefix else union.name,
-                    (*parent, union.stored),
-                    union,
-                    union.type,
-                    path._array,
-                )
-                condition = condition | (union_path == None)  # noqa: E711 - a condition, not a comparison
+                union_paths = [
+                    Path._make(
+                        path._model,
+                        path._root,
+                        f"{prefix}.{union.name}" if prefix else union.name,
+                        (*parent, key),
+                        union,
+                        union.type,
+                        path._array,
+                    )
+                    for key in (union.stored, *union.info.read_names)
+                ]
+                missing = union.missing == ("value", None)  # not a default factory's member
+                if len(union_paths) == 1 and missing:
+                    none = union_paths[0] == None  # noqa: E711 - a condition, not a comparison
+                else:
+                    none = _read_as(union_paths, lambda stored: (stored == None) & stored.exists(), missing)  # noqa: E711
+                condition = condition | none
             error = FieldError(
                 path._python,
                 f"the document's {union.name} is a member that {value!r} does not choose ({member.__name__}): set "
@@ -3661,6 +3708,29 @@ def _named(action: UpdateAction) -> str:
     """
     method = _ACTION_METHODS.get(action.operator)
     return f"{action.path!r}.{method}()" if method is not None else f"{action.operator} of {action.path!r}"
+
+
+def _read_as(paths: Sequence[Path[Any]], holds: Callable[[Path[Any]], Condition], missing: bool) -> Condition:
+    """Where a document's field reads as a value that ``holds`` matches, read as reads do.
+
+    ``paths`` are the field's key, then its old names (``read_names``): a document without the key
+    reads the field from an old name it has, else as its default, which ``missing`` says ``holds``
+    matches. ``holds`` matches a key that exists. Where a document has several old names, each of
+    them must hold such a value, whichever a read takes.
+    """
+    current, *old = paths
+    condition = holds(current)
+    if not old:
+        return condition | current.not_exists() if missing else condition
+    rest = current.not_exists()
+    for path in old:
+        rest = rest & (holds(path) | path.not_exists())
+    if not missing:
+        found = holds(old[0])
+        for path in old[1:]:
+            found = found | holds(path)
+        rest = rest & found
+    return condition | rest
 
 
 def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:

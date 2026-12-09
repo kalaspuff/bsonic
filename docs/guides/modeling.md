@@ -672,14 +672,15 @@ asyncio.run(main())
   (`Board.main.set(Panel(...))`) refuse a member that the field's value does not choose, with a
   `ValidationError` that says what to set.
 - **Update actions** set the two with `set()` (or both with `set_on_insert()`): together, their
-  values must agree; alone, the update's filter guards it with the stored field, so a document
-  whose stored member would no longer be the one it chooses is not changed (`ValidationError` from
-  an update of one document). Other actions on either, a computed value, `set_on_insert()` of the
-  union alone and one alone through `each()` are refused, and so is an upsert that would insert the
-  union beside the field as the instance or its default has it. An upsert that sets the field
-  alone with `set_on_insert()` inserts the union as the instance or its default has it (`None`
-  takes any value), checked against the field's value; one that sets it alone with `set()` is
-  refused, since a document that its guard skips would be inserted again.
+  values must agree; alone, the update's filter guards it with the stored field (read as reads
+  read it: under an old name of `read_names` too, or as its default), so a document whose stored
+  member would no longer be the one it chooses is not changed (`ValidationError` from an update of
+  one document). Other actions on either, a computed value, `set_on_insert()` of the union alone
+  and one alone through `each()` are refused, and so is an upsert that would insert the union
+  beside the field as the instance or its default has it. An upsert that sets the field alone with
+  `set_on_insert()` inserts the union as the instance or its default has it (`None` takes any
+  value), checked against the field's value; one that sets it alone with `set()` is refused, since
+  a document that its guard skips would be inserted again.
 - **Partial reads** read both or neither: `only(Page.content)` reads `layout` with it and
   `only(Page.layout)` reads `content`, and the unions that `layout` also chooses (so that a `save()`
   checks them together), and `exclude()` of
@@ -1495,7 +1496,8 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
 - Writes through a view's model raise `TypeError` before any request, the writes of batches and
   transactions too, and so does `watch()`: write through the source model, and the view shows the
   documents. A view declares no indexes, shard key or delete rules (the class is refused): its
-  source's indexes answer its reads.
+  source's indexes answer its reads, and its queries take their hints
+  (`ActiveProduct.find().hint(Product.by_name)`).
 - `ensure_indexes()` (and the `bsonic ensure-indexes` command) creates the view where it is
   missing, and refuses one that exists with another pipeline or source, or a collection of the
   same name, with `CollectionMismatchError`; `ensure_indexes(modify=True)` changes the pipeline in
@@ -1504,7 +1506,11 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
   `verify_indexes()` raises when a view is missing or differs.
 - The pipeline function receives `client.model(Source).aggregate()`, and what it returns is the
   view's pipeline: stages that write (`$out`, `$merge`) and options of a request (`let()`, `hint()`,
-  `collation()`) are refused. A view may read another view, of the same database.
+  `collation()`) are refused. A view may read another view, of the same database. pyright (and
+  Pylance) check `view_on=` and `pipeline=` and type the function's parameter as a
+  `bsonic.Aggregation[dict[str, Any]]`; mypy and pyrefly check no class keywords of a model, so for
+  them give a function of your own with that annotation (`def active(products:
+  bsonic.Aggregation[dict[str, Any]]) -> bsonic.Aggregation[Any]`).
 - The in-memory MongoDB of `bsonic.testing` answers views as a server does.
 
 ## Time series collections
