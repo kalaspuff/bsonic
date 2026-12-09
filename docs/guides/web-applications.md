@@ -493,8 +493,8 @@ assert len(calls.records) == 2  # the comments, and their authors with one query
 ```
 
 `bsonic.strawberry.type()` and `input()` take `PydanticModel`s, and so `refs=` takes the types of
-targets that are: a reference to a native model (`bsonic.Model`) is resolved as in the example
-before this one, a `strawberry.Private` reference and a resolver that loads it through
+targets that are: a reference to a native model (`bsonic.Model`) is resolved as in the `CommentType`
+example above, a `strawberry.Private` reference and a resolver that loads it through
 `ref_loader(convert)`, with a Strawberry type of the native model written by hand and a `convert`
 that builds it from the document ([the usage guide's GraphQL
 recipe](../../python/bsonic/AGENT_GUIDE.md#graphql-tasks-with-their-projects-one-query-for-all-of-the-projects)
