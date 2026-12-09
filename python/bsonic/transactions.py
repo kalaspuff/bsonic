@@ -36,7 +36,7 @@ import asyncio
 import contextlib
 import dataclasses
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Self, override
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, override
 
 from bsonic import _core
 from bsonic import _delete_rules as _rules
@@ -146,6 +146,9 @@ class _Step:
             repository._check_unwritten(self.plan, queued)
         return self.plan  # a check and a write by filter run no hooks
 
+
+#: The writes that store an instance as it is: a reference to it counts as written (``_prepare``).
+_STORES: Final = frozenset({"create", "put", "save"})
 
 #: A prepared write of a transaction: its position among the writes registered, the write as
 #: registered, and its request.
@@ -597,9 +600,8 @@ async def _prepare(steps: Sequence[_Step]) -> list[_Planned]:
         Exception: What the first write that cannot be prepared raised, with a note of its place.
     """
     planned: list[_Planned] = []
-    queued = _WrittenIds(
-        lambda: (step.target for step in steps if step.kind not in ("check", "update_many", "delete_many"))
-    )
+    # Only a write that stores the instance writes its changes: a delete or an update (its actions) does not.
+    queued = _WrittenIds(lambda: (step.target for step in steps if step.kind in _STORES))
     for position, step in enumerate(steps):
         try:
             write = await step.prepared(queued)

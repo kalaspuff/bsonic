@@ -41,6 +41,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
   docstring, the configuration reference and the guide say the same
   ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
+- **`unsaved_refs` counts only a write that stores the referenced instance**: in a
+  `client.transaction()` or a batch, any write of the referenced instance counted it as saved, so
+  a `delete()` of it let the holder's write through though nothing stored its changes (an
+  `update()` of it was refused anyway, as an update of an instance with unsaved changes). Only a
+  `create()`, `put()` or `save()` of it counts now. The
+  `Client` docstring said the option checks every write of an instance; it checks those that
+  store one (`create()`, `put()`, `save()`), and says so, as do the configuration reference and the
+  guide: `update()` writes its actions' values, not the instance, and is not checked
+  ([#350](https://github.com/kalaspuff/bsonic/issues/350)).
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
   `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
   field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of

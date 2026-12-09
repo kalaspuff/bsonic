@@ -157,13 +157,16 @@ class Client:
             :meth:`collection` (``"dev_"``), to keep environments that share a deployment apart.
         collection_names: Physical names of logical collection names (``{"users": "users_v2"}``);
             they take no prefix.
-        unsaved_refs: Check that a write of an instance leaves no fetched reference it holds with
-            unsaved changes (``bsonic.changed(ref.value)`` not empty; saving the holder writes it
-            alone): ``"raise"`` refuses the write with a :class:`~bsonic.ValidationError` that names
-            the field, ``"warn"`` gives a :class:`~bsonic.UnsavedRefWarning` and writes; ``None``
-            (the default) checks nothing, at no cost. An instance written in the same batch or
-            :meth:`transaction` counts as saved, whatever the order of the writes, and so does
-            the instance being written (a reference to itself). A session's transaction
+        unsaved_refs: Check that a write that stores an instance (``create()``, ``put()`` and
+            ``save()``, of repositories, instances, batches and transactions) leaves no fetched
+            reference it holds with unsaved changes (``bsonic.changed(ref.value)`` not empty;
+            saving the holder writes it alone): ``"raise"`` refuses the write with a
+            :class:`~bsonic.ValidationError` that names the field, ``"warn"`` gives a
+            :class:`~bsonic.UnsavedRefWarning` and writes; ``None`` (the default) checks nothing,
+            at no cost. ``update()`` is not checked: it writes its actions' values, not the
+            instance. An instance that the same batch or :meth:`transaction` stores (creates,
+            puts or saves; not a delete or an update of it) counts as saved, whatever the order of
+            the writes, and so does the instance being written (a reference to itself). A session's transaction
             (:meth:`start_session`, :meth:`run_transaction`) sends each write as it is made, so
             there the referenced instance is saved first. For moving from an ODM that saved
             references in cascade.
