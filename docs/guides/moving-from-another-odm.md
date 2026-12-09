@@ -690,7 +690,7 @@ async def client():
             yield client
 ```
 
-What it refuses it refuses by name (`UnsupportedFeatureError`: change streams, collations, some
+What it refuses it refuses by name (`UnsupportedFeatureError`: collations, text searches, some
 aggregation stages): run those tests against a server of your version, with the harness of your
 CI, and keep the rest fast ([Testing](testing.md) lists both sides). Faults (a failover, a lost
 answer, a timeout) are injected with `bsonic.testing.inject_fault()`, which a container cannot do.

@@ -99,8 +99,6 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
 OWN_CLIENT = {"observability"}
 #: Examples that make an in-memory MongoDB of their own, whatever the tests run on.
 OWN_MEMORY = {"testing"}
-#: Examples that need what the in-memory MongoDB does not implement (they name a server in their docstring).
-SERVER_ONLY = {"change_streams": "change streams"}
 #: What an example returns on a standalone server, where it differs (no transactions).
 STANDALONE: dict[str, Callable[[Any], bool]] = {
     "transactions": lambda balances: balances is None,
@@ -123,8 +121,6 @@ async def test_example_runs(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if backend == "memory" and name in SERVER_ONLY:
-        pytest.skip(f"in-memory MongoDB: {SERVER_ONLY[name]}")
     module = importlib.import_module(f"examples.{name}")
     if name in OWN_CLIENT:
         if backend == "memory":
@@ -142,7 +138,7 @@ async def test_example_runs(
     assert expected(result), result
 
 
-@pytest.mark.parametrize("name", [name for name in EXAMPLES if name not in SERVER_ONLY])
+@pytest.mark.parametrize("name", EXAMPLES)
 def test_example_runs_as_a_script_without_a_server(name: str, tmp_path: Path) -> None:
     """``python examples/<name>.py`` works on a machine without MongoDB: it uses the in-memory one."""
     environment = {key: value for key, value in os.environ.items() if not key.startswith("BSONIC_TEST_")}
@@ -152,15 +148,6 @@ def test_example_runs_as_a_script_without_a_server(name: str, tmp_path: Path) ->
         [sys.executable, str(script)], capture_output=True, text=True, env=environment, cwd=tmp_path, timeout=120
     )
     assert done.returncode == 0, done.stderr
-
-
-@pytest.mark.parametrize("name", sorted(SERVER_ONLY))
-async def test_a_server_example_without_a_server_says_so(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An example that needs a server stops at once, with the way to run it, instead of waiting 30 s."""
-    monkeypatch.delenv("BSONIC_TEST_URI", raising=False)
-    module = importlib.import_module(f"examples.{name}")
-    with pytest.raises(RuntimeError, match=r"needs a server.*BSONIC_TEST_URI.*scripts/mongodb\.py"):
-        await module.main()
 
 
 def _guide_program() -> str:

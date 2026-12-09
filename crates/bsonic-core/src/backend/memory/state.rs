@@ -588,7 +588,11 @@ impl State {
             Writer::Transaction { id: transaction, .. } => {
                 if let Some(transaction) = self.transactions.get_mut(&transaction) {
                     transaction.writes.push((namespace.clone(), id));
-                    if let Some(Some(change)) = change {
+                    // A transaction that began before the oplog recorded writes reports its
+                    // documents' changes from their versions at its commit ([`Self::commit`]).
+                    if transaction.logged
+                        && let Some(Some(change)) = change
+                    {
                         transaction.changes.push((namespace.clone(), change));
                     }
                 }
