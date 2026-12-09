@@ -349,9 +349,9 @@ expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
 | `Order.shipped_at - Order.paid_at` | `$subtract` | `timedelta` (MongoDB's milliseconds, as a `timedelta` field stores them) |
 | `Order.discount.if_null(0)` | `$ifNull` | the default takes `None` out of the type |
 | `expr.cond(condition, then=..., otherwise=...)` | `$cond` | the branches' type |
-| `expr.year(d)`, `month()`, `day()`, `hour()`, `minute()`, `second()`, `millisecond()`, `day_of_week()`, `day_of_year()`, `week()`, each with `timezone=` | `$year`, `$month`, `$dayOfMonth`, ... | `int` |
+| `expr.year(d)`, `month()`, `day()`, `hour()`, `minute()`, `second()`, `millisecond()`, `day_of_week()`, `day_of_year()`, `week()`, each with `timezone=` (of a `datetime`: a `date` is stored as midnight UTC, so it takes none) | `$year`, `$month`, `$dayOfMonth`, ... | `int` |
 | `expr.date_add(d, 30, "day")`, `expr.date_trunc(d, "week", start_of_week="monday")` | `$dateAdd`, `$dateTrunc` | `datetime` |
-| `expr.date_diff(start, end, "day")` | `$dateDiff`: the unit boundaries between them | `int` |
+| `expr.date_diff(start, end, "day")` | `$dateDiff`: the unit boundaries between them (`timezone=` of datetimes only) | `int` |
 | `expr.now()` | `$$NOW` | `datetime` |
 | `expr.lower(s)`, `expr.upper(s)` | `$toLower`, `$toUpper`: `""` for null | `str` |
 | `expr.trim(s)`, `expr.concat(*parts)`, `expr.substr(s, start, length)`, `expr.str_len(s)` | `$trim`, `$concat`, `$substrCP`, `$strLenCP` | `str`, `int` |

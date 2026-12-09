@@ -10,6 +10,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
+  `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
+  field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of
+  UTC read every date as the day before (`expr.day(Order.day, timezone="America/New_York")` gave 28
+  for March 1), and `date_diff()` counted weeks and months across the wrong boundaries. They now raise
+  `TypeError` when the expression is built: leave out `timezone=`, whose parts in UTC are the date's
+  own, or store a `datetime` to compute in a time zone ([#359](https://github.com/kalaspuff/bsonic/pull/359)).
 - **`text_search()` under `|` is refused when the query is built beside a condition that no index
   answers**: MongoDB takes `$text` under `$or` only where an index answers each other condition, and
   refused `bsonic.text_search("cake") | (Cafe.rating * 2 > 9)` when it was sent, whatever the
