@@ -298,9 +298,10 @@ User.aggregate(client).project(Badge, label=expr.upper(User.name), next_age=User
 Expressions read the fields of the documents at their stage, as paths do: a path through an array
 needs `unwind()` first, and a field that `unwind(preserve_empty=True)` left out of a document reads
 as missing there, which comparisons and projections take into account (a comparison holds only
-where both sides have a value, as in a filter). A `push()` or `add_to_set()` of an expression adds
-its value where it is `None` too, where a path adds nothing for a missing field: the list field of
-`into()` then needs elements that hold `None`, or the expression a default (`if_null()`).
+where both sides have a value, as in a filter). A `push()` or `add_to_set()` adds nothing for a
+missing field, but adds `None` where an expression is `None`, and where a field that may be `None`
+holds it (stored as null; with `store_none=False` too, whose documents written before may hold one): the list
+field of `into()` then needs elements that hold `None`, or the value a default (`if_null()`).
 `upper()`, `lower()` and `substr()` of a missing string give `""`, never `None`.
 
 ## Lookups

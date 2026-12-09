@@ -198,6 +198,12 @@ are listed first.
 
 ### Bug fixes
 
+- **`push()` and `add_to_set()` of a nullable field are refused into a list of non-null values**:
+  `group()` took a path's `$push` to add nothing where the field is `None`, but a field that may be
+  `None` stores it as null, which `$push` and `$addToSet` add, so `into()` accepted a result model
+  whose `list[str]` field then failed the read with `DocumentDecodeError`. `into()` now raises the
+  `TypeError` that a `push()` of an expression that may be `None` gets: declare the elements as
+  `str | None`, or give the value a default with `if_null()`.
 - **`ensure_indexes()`, `plan_indexes()` and `verify_indexes()` take every model of a collection**:
   given two unrelated models stored in one collection, they skipped the second, whose indexes were
   neither created nor reported. The indexes of all of them are now ensured together: an index both

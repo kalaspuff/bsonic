@@ -313,8 +313,9 @@ def push[D](document: type[D], /) -> Accumulator[list[D]]: ...
 def push(value: Any, /) -> Accumulator[Any]:
     """The path's values in the group, in the documents' order (``$push``), or the whole documents: ``push(Order)``.
 
-    Documents without the path add nothing; an expression adds its value, ``None`` too. MongoDB keeps the list
-    within 100 MB of memory.
+    Documents without the path add nothing, and a ``None`` it holds adds ``None`` (a field that may be ``None`` may
+    hold null, even with ``store_none=False``, which leaves out only the ``None`` values it writes); an expression adds
+    its value, ``None`` too. MongoDB keeps the list within 100 MB of memory.
     """
     return Accumulator("$push", _value_or_document(value, "push"), _ARRAY_FORMS)
 
@@ -1064,8 +1065,13 @@ class Aggregation[R]:
             document[_name(name, what)] = accumulator._compile(context, f"group(): {name}=")
             names[name] = accumulator
             operand = accumulator._operand
-            if isinstance(operand, Expression) and accumulator._operator in ("$push", "$addToSet"):
-                # $push adds the null of an expression, where a path's missing value adds nothing
+            if isinstance(operand, Path) and accumulator._operator in ("$push", "$addToSet"):
+                # $push adds the null that a path holds, and nothing where it is missing
+                null = _optional_on(operand, context, self._preserved)
+                if null is not None and null[1]:
+                    element_nulls[name] = f"{accumulator!r} adds None for the documents where {null[0]}"
+            elif isinstance(operand, Expression) and accumulator._operator in ("$push", "$addToSet"):
+                # $push adds the null of an expression, whether a path's is missing or null
                 info = _info(operand)
                 if info is not None and info.nullable:
                     element_nulls[name] = f"{accumulator!r} adds None where the expression is"
