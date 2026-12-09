@@ -193,6 +193,15 @@ are listed first.
   declare alike is one index, and one name declared with other keys or options, a second text index, a
   second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
   refused before anything is created ([#313](https://github.com/kalaspuff/bsonic/pull/313)).
+- **`to_pydantic()` of a stored instance's `bsonic.strawberry` type refuses changes to frozen
+  fields, as assignment does**: it validated the changes as a new instance, which pydantic's
+  `Field(frozen=True)` and `frozen=True` of a model's `model_config` leave alone, and stored them
+  in the instance, which `save()` refused only later with the instance already changed. A change
+  to a frozen field, or to any field of a frozen model, now raises the `ValidationError` assignment
+  gives (`frozen_field`, `frozen_instance`) before anything is stored. A reference shown as an `ID`
+  that still holds the stored reference's id is no change (it ran the model's validation on every
+  call), and keywords that name no field go to the model's validation, as Strawberry's own
+  `to_pydantic()` hands them to the model, where they raised `AttributeError`.
 
 ## [0.4.0] - 2026-12-08
 

@@ -496,7 +496,8 @@ into references.
 
 `to_pydantic()` of an object made by `from_pydantic()` of an instance that was read or written
 returns that instance, with the object's values that differ assigned to it (checked as the model
-checks them; a value it refuses changes nothing), so a mutation that edits the object saves the
+checks them; a value it refuses changes nothing, and a change to a frozen field, or to any field of
+a frozen model, is refused as assignment refuses it), so a mutation that edits the object saves the
 document it came from, and `save()` writes the changed fields alone. A new instance is made only
 for an instance that was never stored, as Strawberry makes it:
 
