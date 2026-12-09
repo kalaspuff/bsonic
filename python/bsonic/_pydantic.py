@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     from bsonic._core import DocumentPlan
     from bsonic.aggregation import Aggregation
     from bsonic.expressions import RawPipeline
+    from bsonic.indexes import TimeSeries
     from bsonic.query import DecodeErrorPolicy
     from bsonic.repository import Repository
 
@@ -1771,6 +1772,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         store_none: bool | None = None,
         view_on: type[_Persistence] | None = None,
         pipeline: RawPipeline | Callable[[Aggregation[dict[str, Any]]], Aggregation[Any]] | None = None,
+        timeseries: TimeSeries | None = None,
         **kwargs: Any,
     ) -> None:
         # The class keywords that are not pydantic's configuration (ConfigDict) come here.
@@ -1792,6 +1794,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             store_none=store_none,
             view_on=view_on,
             pipeline=pipeline,
+            timeseries=timeseries,
         )
         check_concrete_bases(cls.__name__, bases)
         if repository is not None:

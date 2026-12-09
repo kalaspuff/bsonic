@@ -78,7 +78,7 @@ from bsonic.expressions import (
     raw_filter,
 )
 from bsonic.hooks import HookContext
-from bsonic.indexes import index_named, model_indexes, shard_key_fields
+from bsonic.indexes import collection_root, index_named, model_indexes, shard_key_fields
 from bsonic.models import (
     _PARTIAL,
     _READ_ONLY,
@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from bsonic.collection import Collection
     from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
     from bsonic.hooks import HookOperation, _Hook
+    from bsonic.indexes import TimeSeries
     from bsonic.results import BatchWriteResult, UpdateResult
     from bsonic.types import Timestamp
 
@@ -717,6 +718,8 @@ class Repository[M: _Persistence]:
                 f"{resolved.__name__} is a view of {source}'s collection (view_on={source}), which MongoDB keeps "
                 f"read-only: write the documents through {source} (client.model({source})), and the view shows them"
             )
+        # The time series collection the model's is (``timeseries=``), whose writes MongoDB limits.
+        self._timeseries: TimeSeries | None = options.timeseries
 
     @override
     def __repr__(self) -> str:
@@ -940,6 +943,59 @@ class Repository[M: _Persistence]:
     def _refuse_write(self, method: str) -> NoReturn:
         """Refuses a write through a read-only model (a view's), before any hook runs or anything is sent."""
         raise TypeError(f"{self.model_class.__name__}.{method}(): {self._read_only}")
+
+    def _refuse_timeseries(self, method: str, why: str) -> NoReturn:
+        """Refuses a write that MongoDB refuses on a time series collection, before any hook runs or any request."""
+        name = self.model_class.__name__
+        raise TypeError(f"{name}.{method}(): {name}'s collection is a time series collection, {why}")
+
+    def _check_timeseries_update(
+        self, method: str, query: Mapping[str, Any], update: Mapping[str, Any] | list[Any], upsert: bool
+    ) -> None:
+        """Refuses an update of many documents of a time series collection that MongoDB refuses (72).
+
+        MongoDB takes one whose filter reads the meta field alone (no ``$expr``) and whose
+        operators change the meta field alone, without an upsert or a pipeline.
+        """
+        from bsonic.indexes import timeseries_fields
+
+        _, meta = timeseries_fields(collection_root(self.model_class))
+        if upsert:
+            self._refuse_timeseries(method, "and MongoDB upserts no document of one (72)")
+        if isinstance(update, list):
+            self._refuse_timeseries(
+                method, "and MongoDB takes no pipeline update of one (72): change the meta field with actions"
+            )
+        about = f"its meta field {meta!r}" if meta is not None else "the meta field, and the model declares none"
+        read = _filter_fields(query)
+        other = next((name for name in read if not _under(name, meta)), None)
+        if other is not None:
+            what = "$expr" if other == "$expr" else repr(other)
+            self._refuse_timeseries(
+                method,
+                f"and MongoDB updates its documents by a filter on {about} alone, and this one reads {what} (72): "
+                "delete the documents and create them again to change them",
+            )
+        for operator, changes in update.items():
+            paths = list(changes) if isinstance(changes, Mapping) else []
+            if operator == "$rename":
+                paths += [value for value in changes.values() if isinstance(value, str)]
+            other = next((path for path in paths if not _under(path, meta)), None)
+            if other is not None:
+                self._refuse_timeseries(
+                    method,
+                    f"and MongoDB updates {about} alone of its documents, and this update changes {other!r} (72): "
+                    "delete the documents and create them again to change them",
+                )
+
+    def _refuse_timeseries_transaction(self, method: str) -> None:
+        """Refuses a write of a time series model in a transaction that MongoDB refuses there (263)."""
+        if self._timeseries is not None and self._in_transaction():
+            self._refuse_timeseries(
+                method,
+                "and MongoDB takes no write of one in a transaction but the delete of one document (263): write it "
+                "outside the transaction",
+            )
 
     def _namespace(self) -> tuple[str, str]:
         """The names of the database and of the collection that the repository writes to."""
@@ -1457,6 +1513,12 @@ class Repository[M: _Persistence]:
             ValueError: An unknown operation, or more than one of ``resume_after``,
                 ``start_after`` and ``start_at``.
         """
+        if self._timeseries is not None:
+            name = self.model_class.__name__
+            raise TypeError(
+                f"watch() of {name}: its collection is a time series collection, and MongoDB has no change streams "
+                "of them (166 on 7.0 and 8.0, 115 on 9.0)"
+            )
         view_on = _options(self.model_class).view_on
         if view_on is not None:
             raise TypeError(
@@ -1539,6 +1601,7 @@ class Repository[M: _Persistence]:
     async def _prepare_create(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
         if self._read_only is not None:
             self._refuse_write(method)
+        self._refuse_timeseries_transaction(method)
         cls = self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
@@ -1612,6 +1675,8 @@ class Repository[M: _Persistence]:
     async def _prepare_put(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
         if self._read_only is not None:
             self._refuse_write(method)
+        if self._timeseries is not None:
+            self._refuse_timeseries(method, _TIMESERIES_REPLACE)
         cls = self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
@@ -1716,6 +1781,8 @@ class Repository[M: _Persistence]:
             _refuse_read_only(instance, method)
             self._check_save(instance, condition, method)
             return await self._prepare_create(instance, method, queued)
+        if self._timeseries is not None:
+            self._refuse_timeseries(method, _TIMESERIES_UPDATE)
         kind = self._kind(cls)
         schema = kind.schema
         if "before_save" in schema.hooks or (
@@ -2199,6 +2266,8 @@ class Repository[M: _Persistence]:
         """
         if self._read_only is not None:
             self._refuse_write(method)
+        if self._timeseries is not None:
+            self._refuse_timeseries(method, _TIMESERIES_UPDATE)
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
@@ -2581,6 +2650,8 @@ class Repository[M: _Persistence]:
         """
         if self._read_only is not None:
             self._refuse_write("get_or_create")
+        if self._timeseries is not None:
+            self._refuse_timeseries("get_or_create", _TIMESERIES_FIND_AND_MODIFY)
         with self.client._model_span(self.model_class, "get_or_create"):
             model = self.model_class
             name = model.__name__
@@ -2773,6 +2844,12 @@ class Repository[M: _Persistence]:
         """
         if max_cascade is not _rules.MAX_CASCADE:
             _rules.check_max_cascade(max_cascade, "delete")
+        if returning and self._timeseries is not None:
+            self._refuse_timeseries(
+                "delete",
+                "and MongoDB refuses findAndModify on one, which returns the document (7.0: 166; 8.0 and later as a "
+                "retryable write): delete(returning=False) sends deleteOne",
+            )
         with self.client._model_span(self.model_class, "delete"):
             planned = self._plan_delete(target, condition, shard_key, "delete")
             instance = planned.instance
@@ -2884,6 +2961,8 @@ class Repository[M: _Persistence]:
         """
         if self._read_only is not None:
             self._refuse_write(method)
+        if self._timeseries is not None:
+            self._refuse_timeseries(method, _TIMESERIES_UPDATE)
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
@@ -2990,6 +3069,8 @@ class Repository[M: _Persistence]:
         """
         if self._read_only is not None:
             self._refuse_write("find_one_and_update")
+        if self._timeseries is not None:
+            self._refuse_timeseries("find_one_and_update", _TIMESERIES_UPDATE)
         with self.client._model_span(self.model_class, "find_one_and_update"):
             if return_document not in ("before", "after"):
                 raise ValueError(f'return_document is "before" or "after", got {return_document!r}')
@@ -3051,6 +3132,8 @@ class Repository[M: _Persistence]:
         """
         if self._read_only is not None:
             self._refuse_write("find_one_and_delete")
+        if self._timeseries is not None:
+            self._refuse_timeseries("find_one_and_delete", _TIMESERIES_FIND_AND_MODIFY)
         if max_cascade is not _rules.MAX_CASCADE:
             _rules.check_max_cascade(max_cascade, "find_one_and_delete")
         with self.client._model_span(self.model_class, "find_one_and_delete"):
@@ -3117,6 +3200,7 @@ class Repository[M: _Persistence]:
         """
         if self._read_only is not None:
             self._refuse_write(method)
+        self._refuse_timeseries_transaction(method)
         model = self.model_class
         kind = self._kind(model)
         _refuse_stored(kind, model, f"{method}()")
@@ -3124,6 +3208,8 @@ class Repository[M: _Persistence]:
         document = compile_filter(_condition(filter), model)
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
+        if self._timeseries is not None:
+            self._check_timeseries_update(method, query, update, upsert)
         if upsert:
             given, partial, nulls = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial, nulls)
@@ -3207,6 +3293,7 @@ class Repository[M: _Persistence]:
         """The delete of every document that meets ``filter``, checked (it runs no hooks)."""
         if self._read_only is not None:
             self._refuse_write("delete_many")
+        self._refuse_timeseries_transaction("delete_many")
         model = self.model_class
         query = self._scoped(compile_filter(_condition(filter), model))
         return _Prepared("delete", self, model, self._kind(model), None, id_value=MISSING, filter=query, multi=True)
@@ -4127,6 +4214,40 @@ def _was_read(instance: Any) -> bool:
     """Whether a repository read or wrote the instance (``read_only()`` ones too, which keep no bytes)."""
     raw = _get(instance, "_bsonic_raw")
     return (raw is not MISSING and raw is not None) or bool(_read_as(instance) & _READ_ONLY)
+
+
+#: Why the writes that MongoDB refuses on a time series collection are refused.
+_TIMESERIES_REPLACE: Final = (
+    "and MongoDB replaces no document of one (72): create() new documents, and delete() the ones they replace"
+)
+_TIMESERIES_UPDATE: Final = (
+    "and MongoDB updates no single document of one, only the meta field of many (update_many(), 72): delete the "
+    "document and create it again to change it"
+)
+_TIMESERIES_FIND_AND_MODIFY: Final = (
+    "and MongoDB refuses findAndModify on one (7.0: 166; 8.0 and later as a retryable write): find() the "
+    "document, then create() or delete(returning=False) it"
+)
+
+
+def _filter_fields(query: Mapping[str, Any]) -> list[str]:
+    """The fields that a filter reads (``"$expr"`` for an expression), through ``$and``, ``$or`` and ``$nor``."""
+    found: list[str] = []
+    for key, value in query.items():
+        if key in ("$and", "$or", "$nor") and isinstance(value, list):
+            for part in value:
+                if isinstance(part, Mapping):
+                    found.extend(_filter_fields(part))
+        elif key == "$comment":
+            continue
+        else:
+            found.append(key)
+    return found
+
+
+def _under(path: str, field: str | None) -> bool:
+    """Whether ``path`` is ``field`` or inside it."""
+    return field is not None and (path == field or path.startswith(f"{field}."))
 
 
 def _refuse_read_only(instance: Any, method: str) -> None:
