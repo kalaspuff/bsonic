@@ -16,7 +16,11 @@ until now such a union was declared as one member, or rewritten with a tag field
 
 * **Declaration.** `field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))` on the union's
   field, `Annotated[Grid | Stack, bsonic.ChosenBy("layout", {...})]` in a pydantic model. The union
-  is of embedded document classes, alone or `| None`, not in a list or a dict. `layout` is a field
+  is of embedded document classes, alone or `| None`, not in a list or a dict. The pydantic marker
+  is at the top of the field's annotation, or of a type alias that the field names, so that it
+  marks the field's whole union: `| None` goes inside it (`Annotated[Grid | Stack | None,
+  bsonic.ChosenBy(...)]`), and a marker anywhere else (`Annotated[...] | None`, in a list) is
+  refused when the class is created, saying where it goes. `layout` is a field
   of the same document, declared before the union (so that pydantic's validation has its value when
   it reaches the union), whose type is a `Literal` or an enum, not optional. Each of its values
   names a member, and each member is named by one value at least. Anything else is refused when
@@ -46,7 +50,9 @@ until now such a union was declared as one member, or rewritten with a tag field
   chosen member from a dict of input (`info.data` holds the field declared before), where
   pydantic's own union would take the first member that validates. An instance of a member is kept
   as it is, and a write checks it: checking it at construction, with `validate_assignment`, would
-  refuse changing the two one at a time.
+  refuse changing the two one at a time. An update action `set()` of a dict to the union builds it
+  the same way, when the update is compiled, as the member that the update's `set()` of the field
+  chooses; without one, the update is refused and asks for an instance of a member.
 * **Partial reads** read both or neither: `only()` of either reads the other with it (and every
   union the field chooses), and
   `exclude()` of one alone is refused, so that a `save()` of a partial instance never writes one

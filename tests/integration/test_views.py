@@ -289,6 +289,17 @@ async def test_a_collection_where_a_view_is_declared_is_refused(models: bsonic.C
     assert [item.name for item in await SameName.find(models).all()] == ["kept"]
 
 
+async def test_a_plain_model_of_a_view_is_refused(models: bsonic.Client) -> None:
+    await models.ensure_indexes(ActiveProduct)
+    for check in (models.ensure_indexes, models.verify_indexes, models.plan_indexes):
+        with pytest.raises(
+            bsonic.CollectionMismatchError,
+            match=r"active_products is a view of .*\.products, and SameName declares a collection: .*view_on=",
+        ) as raised:
+            await check(SameName)
+        assert raised.value.options == ("type",)
+
+
 async def test_the_command_line_creates_and_verifies_views(
     models: bsonic.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
