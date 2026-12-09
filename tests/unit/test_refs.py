@@ -989,7 +989,7 @@ async def test_unsaved_refs_counts_only_a_write_that_stores_the_referenced_insta
         ticket, member = await _changed_member(strict)
         ticket.note = "changed"
 
-        async def in_transaction(also: Callable[[bsonic.Transaction], None]) -> None:
+        async def in_transaction(also: Callable[[bsonic.Transaction], object]) -> None:
             async with strict.transaction() as tx:
                 tx.save(ticket)
                 also(tx)
