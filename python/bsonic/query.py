@@ -1290,6 +1290,9 @@ class Query[M: _Persistence]:
             ReferencedError: A reference to a document says ``on_delete="deny"``, or the cascades
                 would delete more than ``max_cascade`` documents (nothing is deleted).
             UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
+            TypeError: The model's collection is a time series collection, rules apply, and
+                ``atomic=False`` or ``rules=False`` is not said: MongoDB deletes many of its
+                documents outside transactions only (also in the application's transaction).
         """
         if max_cascade is not MAX_CASCADE:
             check_max_cascade(max_cascade, "delete")
