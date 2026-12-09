@@ -68,6 +68,8 @@ class OtherTime(bsonic.Model, collection="readings", timeseries=bsonic.TimeSerie
 class Plain(bsonic.Model, collection="readings"):
     taken_at: Attr[datetime]
 
+    by_time = bsonic.Index("taken_at")
+
 
 class Event(bsonic.Model, collection="events", timeseries=bsonic.TimeSeries("at", meta_field="source")):
     at: Attr[datetime]
@@ -178,6 +180,32 @@ async def test_a_plain_collection_under_the_name_is_refused(models: bsonic.Clien
     with pytest.raises(bsonic.CollectionMismatchError, match="cannot turn it into one") as raised:
         await models.ensure_indexes(Reading, modify=True)
     assert raised.value.options == ("type",)
+
+
+async def test_a_view_under_the_name_is_refused(models: bsonic.Client) -> None:
+    database = models.model(Reading).collection.database
+    await database.command({"create": "sources"})
+    await database.command({"create": "readings", "viewOn": "sources", "pipeline": []})
+    for check in (models.ensure_indexes, models.verify_indexes, models.plan_indexes):
+        with pytest.raises(bsonic.CollectionMismatchError, match="and a view of that name exists") as raised:
+            await check(Reading)
+        assert raised.value.options == ("type",)
+    assert (await listed(models, "readings"))["type"] == "view"
+
+
+async def test_a_plain_model_of_a_time_series_collection_is_refused(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Reading)
+    indexes = await models.model(Reading).collection.list_indexes()
+    for check in (models.ensure_indexes, models.verify_indexes, models.plan_indexes):
+        with pytest.raises(
+            bsonic.CollectionMismatchError,
+            match=r"readings is a time series collection, and Plain declares a plain collection: .*declare "
+            r"timeseries=bsonic.TimeSeries\(...\) on the model \(its time field stored as 'taken_at' and its meta "
+            r"field as 'sensor'\)",
+        ) as raised:
+            await check(Plain)
+        assert raised.value.options == ("type",)
+    assert await models.model(Reading).collection.list_indexes() == indexes  # nothing was created
 
 
 async def test_a_missing_time_series_collection_fails_verify_indexes(models: bsonic.Client) -> None:

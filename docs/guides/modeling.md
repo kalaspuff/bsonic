@@ -1492,7 +1492,8 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
 - `ensure_indexes()` (and the `bsonic ensure-indexes` command) creates the view where it is
   missing, and refuses one that exists with another pipeline or source, or a collection of the
   same name, with `CollectionMismatchError`; `ensure_indexes(modify=True)` changes the pipeline in
-  place (`collMod`). `plan_indexes()` reports what it would create in `created_collections`, and
+  place (`collMod`). A model that declares a plain collection of a view's name is refused the same
+  way. `plan_indexes()` reports what it would create in `created_collections`, and
   `verify_indexes()` raises when a view is missing or differs.
 - The pipeline function receives `client.model(Source).aggregate()`, and what it returns is the
   view's pipeline: stages that write (`$out`, `$merge`) and options of a request (`let()`, `hint()`,
@@ -1575,8 +1576,9 @@ await readings.delete(latest, returning=False)  # deleteOne
 - **Changes**: `ensure_indexes(modify=True)` changes the expiry, a coarser granularity or a longer
   bucket span in place (`collMod`), which raise `CollectionMismatchError` without it. MongoDB
   changes nothing else: other time or meta fields, a finer granularity, a shorter span or a plain
-  collection under the name raise `CollectionMismatchError` even with `modify=True` (copy the
-  documents into a new collection). MongoDB creates an index of the meta and time fields itself,
+  collection or a view under the name raise `CollectionMismatchError` even with `modify=True` (copy
+  the documents into a new collection). So does a model without `timeseries=` whose name holds a
+  time series collection, before any index is created on it. MongoDB creates an index of the meta and time fields itself,
   which reports list as undeclared.
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
