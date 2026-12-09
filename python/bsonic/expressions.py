@@ -3487,6 +3487,9 @@ def compile_update(
     guards: list[tuple[Condition, FieldError]] = []
     # The fields written so far, with what writes them (described only for an error).
     written: list[tuple[tuple[str, ...], str, Path[Any] | str]] = []
+    # Whether an action changes a union whose member a field chooses, or that field (or one whose
+    # field is not resolved yet): only then are the pairs looked for.
+    paired = False
 
     def describe(operator: str, target: Path[Any] | str) -> str:
         return f"{operator} of {target!r}" if isinstance(target, Path) else f"{operator} of {target!r} (raw_update)"
@@ -3512,6 +3515,9 @@ def compile_update(
             continue
         path = action.path
         assert path is not None
+        field = path._field
+        if field is not None and (field is _UNRESOLVED or field.paired):
+            paired = True
         key = context.key(path)
         claim(key, action.operator, path)
         value = action._value
@@ -3533,7 +3539,7 @@ def compile_update(
             guards.append((action._guard.condition, action._guard.error))
     if not update:
         raise ValueError("an update needs at least one action")
-    if not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
+    if paired and not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
         guards.extend(_chosen_guards(actions, pinned))
     array_filters = [compiled for _, compiled in filters.values()]
     return CompiledUpdate(update, array_filters, guards)
