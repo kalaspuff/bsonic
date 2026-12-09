@@ -118,6 +118,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **The in-memory MongoDB undoes the collections an aborted transaction created**: a write in a
+  transaction that created its collection left the collection behind when the transaction
+  aborted, listed by `list_collection_names()`. It is now gone with the transaction, as on a
+  server, and the next write creates it again (with a new UUID, and a `create` event for streams
+  that show expanded events). A collection that another write stored a document in meanwhile stays.
 - **A native `bsonic.Document` or `Attr[...]` in a pydantic model is refused with what to write**:
   `lines: list[Line]` of a native document in a `PydanticModel` (or a plain pydantic model), and
   `qty: Attr[int]` in a pydantic model, failed with pydantic's `PydanticSchemaGenerationError`, which

@@ -129,6 +129,8 @@ pub(super) struct Transaction {
     logged: bool,
     /// Its changes, in the order of its writes, for the oplog.
     changes: Vec<Logged>,
+    /// The collections its writes created (with their UUIDs), which an abort undoes.
+    created: Vec<(Namespace, Uuid)>,
 }
 
 /// A record: the versions of one document.
@@ -561,10 +563,18 @@ impl State {
         delta: Option<bson::RawDocumentBuf>,
     ) -> Result<u64, Failure> {
         self.check_writer(writer)?;
-        if self.oplog.recording() && self.collection(namespace).is_none() {
-            // A write creates its collection, in its transaction if it runs in one.
+        // A write creates its collection, in its transaction if it runs in one: an abort undoes
+        // it. A direct write looks only while the oplog records, to record the creation.
+        let transaction = match writer {
+            Writer::Transaction { id, .. } => Some(id),
+            Writer::Direct => None,
+        };
+        if (transaction.is_some() || self.oplog.recording()) && self.collection(namespace).is_none() {
             let collection = Collection::new();
             self.log_creation(namespace, &collection, writer);
+            if let Some(transaction) = transaction.and_then(|id| self.transactions.get_mut(&id)) {
+                transaction.created.push((namespace.clone(), collection.uuid));
+            }
             self.databases
                 .entry(namespace.database.clone())
                 .or_default()
@@ -662,6 +672,7 @@ impl State {
             txn: Arc::new(txn),
             logged: self.oplog.recording(),
             changes: Vec::new(),
+            created: Vec::new(),
         };
         self.transactions.insert(id, transaction);
         (id, snapshot)
@@ -823,6 +834,7 @@ impl State {
         }
         transaction.aborted = Some(why);
         let writes = std::mem::take(&mut transaction.writes);
+        let created = std::mem::take(&mut transaction.created);
         let snapshot = transaction.snapshot;
         self.release(snapshot);
         for (namespace, record_id) in dedup(writes) {
@@ -837,6 +849,20 @@ impl State {
                 collection.records.remove(&record_id);
             }
             collection.reindex(record_id, &before);
+        }
+        // The collections it created are gone with it, as on a server, whose next write creates
+        // one again (a new UUID, and a `create` event). One that others wrote to or indexed since
+        // stays.
+        for (namespace, uuid) in created {
+            let Some(database) = self.databases.get_mut(&namespace.database) else { continue };
+            if database.collections.get(&namespace.collection).is_some_and(|collection| {
+                collection.uuid == uuid && collection.records.is_empty() && collection.indexes.len() <= 1
+            }) {
+                database.collections.remove(&namespace.collection);
+                if database.collections.is_empty() {
+                    self.databases.remove(&namespace.database);
+                }
+            }
         }
         self.prune();
     }

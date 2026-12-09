@@ -65,8 +65,9 @@ tests that never watch anything, and how close to the server's events the report
   write.
 * **Expanded events.** Collections get a UUID when they are created. A stream with
   `showExpandedEvents=True` also reports what the server reports to one: the creation of a
-  collection (by `create`, or by the first write or `createIndexes`, in the write's transaction),
-  of a view and of a time series collection (described as the view of its buckets, without a
+  collection (by `create`, or by the first write or `createIndexes`, in the write's transaction,
+  whose abort undoes the creation, so that the next write creates the collection again, with a
+  new UUID), of a view and of a time series collection (described as the view of its buckets, without a
   UUID), each index created and dropped (its specification as the server's catalog keeps it,
   `unique` and `hidden` before `key`), `collMod` of a collection, an index (its TTL whenever set,
   `hidden` when it changes, with `stateBeforeChange`) or a view, and the drops of views and time

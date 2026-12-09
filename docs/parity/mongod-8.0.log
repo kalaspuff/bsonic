@@ -11213,6 +11213,16 @@ event: { txnNumber: Long(1), lsid: { id: BinData(4, '010101010101010101010101010
 event: { txnNumber: Long(1), lsid: { id: BinData(4, '01010101010101010101010101010101'), uid: BinData(0, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') }, _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '02020202020202020202020202020202'), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "n" }, documentKey: { _id: 1 } }
 event: { txnNumber: Long(1), lsid: { id: BinData(4, '01010101010101010101010101010101'), uid: BinData(0, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') }, _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '02020202020202020202020202020202'), wallTime: Date(0), fullDocument: { _id: 2 }, ns: { db: "bsonic_mql_stream", coll: "n" }, documentKey: { _id: 2 } }
 
+### stream/expanded/an aborted transaction's creation is undone, and the next write creates the collection
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "other" }
+step: aborted transaction [{ insert: "n", documents: [ { _id: 1 } ] }]
+step: { insert: "n", documents: [ { _id: 2 } ] }
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), collectionUUID: BinData(4, '01010101010101010101010101010101'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "other" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } }, nsType: "collection" }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(2, 0), collectionUUID: BinData(4, '02020202020202020202020202020202'), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "n" }, operationDescription: { idIndex: { v: 2, key: { _id: 1 }, name: "_id_" } }, nsType: "collection" }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(3, 0), collectionUUID: BinData(4, '02020202020202020202020202020202'), wallTime: Date(0), fullDocument: { _id: 2 }, ns: { db: "bsonic_mql_stream", coll: "n" }, documentKey: { _id: 2 } }
+
 ### stream/expanded/a stream resumes after a creation
 watch: database [ { $changeStream: { showExpandedEvents: true } } ]
 step: { create: "c" }

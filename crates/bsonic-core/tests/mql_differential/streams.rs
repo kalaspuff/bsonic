@@ -1609,6 +1609,14 @@ fn expanded_cases() -> Vec<StreamCase> {
             ],
         ),
         expanded(
+            "an aborted transaction's creation is undone, and the next write creates the collection",
+            vec![
+                command(doc! {"create": "other"}),
+                Step::Aborted(vec![doc! {"insert": "n", "documents": [{"_id": 1}]}]),
+                command(doc! {"insert": "n", "documents": [{"_id": 2}]}),
+            ],
+        ),
+        expanded(
             "a stream resumes after a creation",
             vec![command(doc! {"create": "c"}), create_indexes(vec![doc! {"key": {"x": 1}, "name": "x_1"}])],
         )
