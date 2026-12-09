@@ -83,6 +83,21 @@ def test_a_query_refuses_what_mongodb_refuses_with_searches(client: bsonic.Clien
     assert joined._joins
 
 
+def test_searches_are_counted_inside_other_conditions_and_across_filters(client: bsonic.Client) -> None:
+    text = bsonic.text_search("coffee")
+    nested = (Cafe.rating > 1) & ((Cafe.name == "a") & text)
+    query = Cafe.find(client, nested)
+    assert "$text" in str(query._filter())
+    with pytest.raises(TypeError, match=re.escape("a query has one bsonic.text_search()")):
+        query.filter((Cafe.rating < 5) & bsonic.text_search("tea"))
+    with pytest.raises(TypeError, match=re.escape("no text_search() and near() in one query")):
+        query.filter(Cafe.tags.contains("x"), (Cafe.rating < 5) & Cafe.location.near(CENTER))
+    with pytest.raises(TypeError, match=re.escape("a query has one bsonic.text_search()")):
+        Cafe.find(client, text, (Cafe.rating < 5) & bsonic.text_search("tea"))
+    with pytest.raises(TypeError, match=re.escape("join() reads through an aggregation, where MongoDB refuses near()")):
+        Cafe.find(client, Cafe.rating > 1).filter((Cafe.rating < 5) & Cafe.location.near(CENTER)).join(Cafe.owner)
+
+
 def test_pages_refuse_the_order_of_near(client: bsonic.Client) -> None:
     query = Cafe.find(client, Cafe.location.near(CENTER, max_distance=500)).page_size(2)
     message = "pages follow the order of fields, and near() orders by distance"
