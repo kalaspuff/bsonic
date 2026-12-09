@@ -29,7 +29,7 @@ import types
 import typing
 from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, overload, override
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Self, overload, override
 
 from bsonic import _core
 from bsonic import _delete_rules as _rules
@@ -709,6 +709,14 @@ class Repository[M: _Persistence]:
         # to the model found then (`field(on_delete=...)`): one reference, replaced whole, so that a thread
         # never pairs one generation with the rules of another.
         self._rules: tuple[object, tuple[_rules.Rule, ...]] = (None, ())
+        # Why its writes are refused before anything is sent: the model is a view's (``view_on=``).
+        self._read_only: str | None = None
+        if options.view_on is not None:
+            source = options.view_on.__name__
+            self._read_only = (
+                f"{resolved.__name__} is a view of {source}'s collection (view_on={source}), which MongoDB keeps "
+                f"read-only: write the documents through {source} (client.model({source})), and the view shows them"
+            )
 
     @override
     def __repr__(self) -> str:
@@ -928,6 +936,10 @@ class Repository[M: _Persistence]:
         if found and cls is not self.model_class:
             found = tuple(rule for rule in found if _rules.related(rule, cls))
         return found
+
+    def _refuse_write(self, method: str) -> NoReturn:
+        """Refuses a write through a read-only model (a view's), before any hook runs or anything is sent."""
+        raise TypeError(f"{self.model_class.__name__}.{method}(): {self._read_only}")
 
     def _namespace(self) -> tuple[str, str]:
         """The names of the database and of the collection that the repository writes to."""
@@ -1445,6 +1457,13 @@ class Repository[M: _Persistence]:
             ValueError: An unknown operation, or more than one of ``resume_after``,
                 ``start_after`` and ``start_at``.
         """
+        view_on = _options(self.model_class).view_on
+        if view_on is not None:
+            raise TypeError(
+                f"watch() of {self.model_class.__name__}: it is a view of {view_on.__name__}'s collection, and "
+                f"MongoDB has no change streams of views (166): watch {view_on.__name__} "
+                f"(client.model({view_on.__name__}).watch())"
+            )
         if self.session is not None:
             raise ValueError(
                 f"watch() of {self.model_class.__name__}: change streams do not run in a session; use "
@@ -1518,6 +1537,8 @@ class Repository[M: _Persistence]:
         )
 
     async def _prepare_create(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
+        if self._read_only is not None:
+            self._refuse_write(method)
         cls = self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
@@ -1589,6 +1610,8 @@ class Repository[M: _Persistence]:
             return instance
 
     async def _prepare_put(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
+        if self._read_only is not None:
+            self._refuse_write(method)
         cls = self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
@@ -1685,6 +1708,8 @@ class Repository[M: _Persistence]:
         self, instance: Any, condition: Condition | bool | None, method: str, queued: Container[int] | None = None
     ) -> _Prepared | None:
         """The write of what changed, the creation of a new instance, or ``None`` when nothing changed."""
+        if self._read_only is not None:
+            self._refuse_write(method)
         cls = self._own(instance, method)
         raw = _get(instance, "_bsonic_raw")
         if raw is MISSING or raw is None:
@@ -2172,6 +2197,8 @@ class Repository[M: _Persistence]:
 
         :meth:`_prepare_update` completes it.
         """
+        if self._read_only is not None:
+            self._refuse_write(method)
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
@@ -2552,6 +2579,8 @@ class Repository[M: _Persistence]:
                 filter, or the filter compares a field with ``None``.
             UniqueConstraintError: Another unique index refused the new document.
         """
+        if self._read_only is not None:
+            self._refuse_write("get_or_create")
         with self.client._model_span(self.model_class, "get_or_create"):
             model = self.model_class
             name = model.__name__
@@ -2824,6 +2853,8 @@ class Repository[M: _Persistence]:
         self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str
     ) -> _Prepared:
         """The delete of ``target``, checked; :meth:`_prepare_delete` completes it."""
+        if self._read_only is not None:
+            self._refuse_write(method)
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
@@ -2849,8 +2880,10 @@ class Repository[M: _Persistence]:
 
         Raises:
             TypeError: The model has no version (``bsonic.version()``), or ``target`` is an
-                instance of another model.
+                instance of another model, or the model is a view's.
         """
+        if self._read_only is not None:
+            self._refuse_write(method)
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
@@ -2955,6 +2988,8 @@ class Repository[M: _Persistence]:
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key.
         """
+        if self._read_only is not None:
+            self._refuse_write("find_one_and_update")
         with self.client._model_span(self.model_class, "find_one_and_update"):
             if return_document not in ("before", "after"):
                 raise ValueError(f'return_document is "before" or "after", got {return_document!r}')
@@ -3014,6 +3049,8 @@ class Repository[M: _Persistence]:
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key.
         """
+        if self._read_only is not None:
+            self._refuse_write("find_one_and_delete")
         if max_cascade is not _rules.MAX_CASCADE:
             _rules.check_max_cascade(max_cascade, "find_one_and_delete")
         with self.client._model_span(self.model_class, "find_one_and_delete"):
@@ -3078,6 +3115,8 @@ class Repository[M: _Persistence]:
         ``unwritten`` (a list) takes the references that the actions hold to instances never
         written, for the caller to refuse when it sends the write; without it they are refused.
         """
+        if self._read_only is not None:
+            self._refuse_write(method)
         model = self.model_class
         kind = self._kind(model)
         _refuse_stored(kind, model, f"{method}()")
@@ -3166,6 +3205,8 @@ class Repository[M: _Persistence]:
 
     def _plan_delete_many(self, filter: Condition | bool) -> _Prepared:
         """The delete of every document that meets ``filter``, checked (it runs no hooks)."""
+        if self._read_only is not None:
+            self._refuse_write("delete_many")
         model = self.model_class
         query = self._scoped(compile_filter(_condition(filter), model))
         return _Prepared("delete", self, model, self._kind(model), None, id_value=MISSING, filter=query, multi=True)

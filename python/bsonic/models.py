@@ -133,6 +133,9 @@ class ModelOptions:
             classmethods build (``None``: ``Repository``).
         store_none: ``False`` leaves a ``None`` out of the stored document (an optional field's key
             is not written); ``True`` (the default) stores it as a null.
+        view_on: The model whose collection the collection is a view of (``None``: no view).
+        pipeline: The view's pipeline: a :func:`~bsonic.raw_pipeline`, or a function of the
+            source model's aggregation that returns the view's (``None``: every document as stored).
     """
 
     is_model: bool
@@ -147,6 +150,8 @@ class ModelOptions:
     change_stream_images: bool = False
     repository: Any = None
     store_none: bool = True
+    view_on: Any = None
+    pipeline: Any = None
 
 
 def check_repository_model(cls: type, repository: type) -> None:
@@ -178,6 +183,8 @@ def resolve_options(
     change_stream_images: bool | None = None,
     repository: Any = None,
     store_none: bool | None = None,
+    view_on: Any = None,
+    pipeline: Any = None,
 ) -> ModelOptions:
     """A class's options: its class keywords, checked, with what its bases declare (``inherited``).
 
@@ -246,6 +253,24 @@ def resolve_options(
                 f"{where}: repository must be a subclass of bsonic.Repository (class {where}(..., "
                 f"repository=MyRepository), with class MyRepository(bsonic.Repository[...])), got {repository!r}"
             )
+    base_view = next((options for options in inherited if options.view_on is not None), None)
+    if view_on is not None or pipeline is not None:
+        if is_model and base_collection is not None:
+            raise TypeError(f"{where}: view_on= and pipeline= are declared where the collection is")
+        _check_view(where, view_on, pipeline, is_model=is_model, declares=collection is not None, abstract=abstract)
+        if change_stream_images:
+            raise TypeError(
+                f"{where}: a view has no change streams (MongoDB refuses them on views, 166), so no "
+                "change_stream_images=; watch the collection of its source"
+            )
+        source = type.__getattribute__(view_on, "__bsonic_options__")
+        if (database or base_database) != source.database:
+            hint = f"declare database={source.database!r}" if source.database is not None else "leave out database="
+            where_stored = "the client's default database" if source.database is None else repr(source.database)
+            raise TypeError(
+                f"{where}: a view reads a collection of its own database, and {view_on.__name__} is stored in "
+                f"{where_stored}: {hint}"
+            )
     options = ModelOptions(
         is_model=is_model,
         abstract=abstract,
@@ -265,10 +290,40 @@ def resolve_options(
         if repository is not None
         else next((options.repository for options in inherited if options.repository is not None), None),
         store_none=store_none if store_none is not None else all(options.store_none for options in inherited),
+        view_on=view_on if view_on is not None else base_view.view_on if base_view is not None else None,
+        pipeline=pipeline if view_on is not None else base_view.pipeline if base_view is not None else None,
     )
     if is_model and not abstract and not library and options.collection is None:
         raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
     return options
+
+
+def _check_view(where: str, view_on: Any, pipeline: Any, *, is_model: bool, declares: bool, abstract: bool) -> None:
+    """Refuses ``view_on=`` and ``pipeline=`` out of place, or what they do not take."""
+    if not is_model:
+        raise TypeError(f"{where}: view_on= and pipeline= are for models")
+    if view_on is None:
+        raise TypeError(
+            f"{where}: pipeline= is the pipeline of a view, and a view names its source: "
+            f'class {where}(bsonic.Model, collection="...", view_on=Source, pipeline=...)'
+        )
+    if abstract or not declares:
+        raise TypeError(
+            f"{where}: view_on= is declared on the model of the view, with its name "
+            f'(class {where}(bsonic.Model, collection="...", view_on=...))'
+        )
+    options = getattr(view_on, "__dict__", {}).get("__bsonic_options__") if isinstance(view_on, type) else None
+    if options is None or not options.is_model or options.collection is None:
+        raise TypeError(
+            f"{where}: view_on takes the model whose documents the view reads (a model class that declares or "
+            f"inherits a collection), got {view_on!r}"
+        )
+    if pipeline is not None and not isinstance(pipeline, RawPipeline) and not callable(pipeline):
+        raise TypeError(
+            f"{where}: pipeline takes a function of the source's aggregation that returns the view's "
+            "(pipeline=lambda products: products.match(...)) or a bsonic.raw_pipeline([...]), got "
+            f"{type(pipeline).__name__}"
+        )
 
 
 def check_concrete_bases(name: str, bases: Sequence[type]) -> None:
@@ -693,6 +748,8 @@ class ModelMeta(type):
         change_stream_images: bool | None = None,
         repository: type[Repository[Any]] | None = None,
         store_none: bool | None = None,
+        view_on: type | None = None,
+        pipeline: Any = None,
         **kwargs: Any,
     ) -> ModelMeta:
         library = bool(namespace.pop("__bsonic_library__", False))
@@ -717,6 +774,8 @@ class ModelMeta(type):
             change_stream_images=change_stream_images,
             repository=repository,
             store_none=store_none,
+            view_on=view_on,
+            pipeline=pipeline,
         )
         check_concrete_bases(where, model_bases)
         # The fields: the bases', then the class body's.
@@ -2428,6 +2487,17 @@ class Model(Document, _Persistence, abstract=True):
             overrides it for one field. A field with a default other than ``None`` is refused
             under ``store_none=False`` (reading would give the default for the missing key), and
             embedded documents declare their own.
+        view_on: The model whose collection this model's collection is a view of: MongoDB keeps
+            no documents of its own for it, and answers its reads by running ``pipeline`` over the
+            source's documents. ``client.ensure_indexes()`` creates the view (and changes its
+            pipeline with ``modify=True``); its documents are read like any model's, and writes are
+            refused before any request (MongoDB keeps views read-only). Declared with
+            ``collection=`` (the view's name), in the source's database.
+        pipeline: The view's pipeline: a function that takes the source model's aggregation
+            (``client.model(Source).aggregate()``) and returns the view's, built with
+            :class:`~bsonic.Aggregation`'s stages (``pipeline=lambda products:
+            products.match(Product.active == True)``), or a :func:`~bsonic.raw_pipeline`. Without
+            it, the view shows the source's documents as stored.
 
     Instances that a repository read or wrote are bound to it and write themselves through it:
     ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
@@ -2473,6 +2543,8 @@ class Model(Document, _Persistence, abstract=True):
             change_stream_images: bool = ...,
             repository: type[Repository[Any]] | None = None,
             store_none: bool = ...,
+            view_on: type[_Persistence] | None = None,
+            pipeline: RawPipeline | Callable[[Aggregation[dict[str, Any]]], Aggregation[Any]] | None = None,
         ) -> None:
             """The class keywords (see the class's documentation)."""
 
