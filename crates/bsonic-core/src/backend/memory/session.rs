@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use super::oplog::{Txn, random_uuid};
 use super::state::{Aborted, Reader, State, Writer, no_such_transaction};
 use super::{Shared, Topology};
 use crate::backend::{SessionOptions, SessionPort, TransactionOptions};
@@ -41,6 +42,9 @@ pub(super) struct MemorySession {
     transaction: Transaction,
     /// The number of the session's latest transaction (`txnNumber`).
     number: u64,
+    /// The session's id (`lsid`), which the change events of its transactions carry: made at its
+    /// first transaction.
+    id: Option<[u8; 16]>,
     /// The time a snapshot session reads at, from its first read on.
     snapshot: Option<u64>,
     /// The client's backend, for the faults and retries of commits.
@@ -57,6 +61,7 @@ impl MemorySession {
             options,
             transaction: Transaction::None,
             number: 0,
+            id: None,
             snapshot: None,
             backend: Some(backend),
             write_concern: None,
@@ -73,12 +78,19 @@ impl MemorySession {
         matches!(self.transaction, Transaction::Starting | Transaction::InProgress { .. })
     }
 
+    /// The session and number of its transaction, as its change events carry them.
+    fn txn(&mut self) -> Txn {
+        let id = *self.id.get_or_insert_with(random_uuid);
+        Txn::new(id, self.number)
+    }
+
     /// The deployment's transaction the session runs, starting it at its first operation; refuses
     /// one the deployment aborted.
     fn running(&mut self, state: &mut State) -> Result<Option<(u64, u64)>> {
         match self.transaction {
             Transaction::Starting => {
-                let (id, snapshot) = state.begin();
+                let txn = self.txn();
+                let (id, snapshot) = state.begin(txn);
                 self.transaction = Transaction::InProgress { id };
                 Ok(Some((id, snapshot)))
             }
@@ -133,7 +145,8 @@ impl MemorySession {
         let id = match self.transaction {
             Transaction::InProgress { id } => id,
             Transaction::Starting => {
-                let (id, _) = state.begin();
+                let txn = self.txn();
+                let (id, _) = state.begin(txn);
                 self.transaction = Transaction::InProgress { id };
                 id
             }

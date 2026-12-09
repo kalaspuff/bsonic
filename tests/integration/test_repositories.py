@@ -1972,21 +1972,21 @@ async def test_add_to_set_set_now_and_rename_through_update_of_ids_and_instances
 async def test_update_many_upserts_with_the_defaults_of_an_insert(models: bsonic.Client) -> None:
     users = models.model(User)
     result = await users.update_many(
-        User.email == "ada@example.com", User.name.set("Ada"), User.visits.increment(), upsert=True
+        User.email == "ada@example.com", User.name.set("Ada"), User.age.increment(), upsert=True
     )
     assert (result.matched_count, result.modified_count) == (0, 0)
     assert result.upserted_id is not None
     ada = await users.get_or_raise(result.upserted_id)
-    assert (ada.email, ada.name, ada.visits, ada.country, ada.tags) == ("ada@example.com", "Ada", 1, "SE", [])
+    assert (ada.email, ada.name, ada.age, ada.country, ada.tags) == ("ada@example.com", "Ada", 1, "SE", [])
     assert abs(ada.created_at - ada.updated_at).total_seconds() < 5  # both stamped by the upsert
     assert len(ada.version) == 16
     # The next call finds it, and updates it: created_at stays.
     result = await users.update_many(
-        User.email == "ada@example.com", User.name.set("Ada L"), User.visits.increment(), upsert=True
+        User.email == "ada@example.com", User.name.set("Ada L"), User.age.increment(), upsert=True
     )
     assert (result.matched_count, result.modified_count, result.upserted_id) == (1, 1, None)
     again = await users.get_or_raise(ada.id)
-    assert (again.name, again.visits, again.created_at) == ("Ada L", 2, ada.created_at)
+    assert (again.name, again.age, again.created_at) == ("Ada L", 2, ada.created_at)
     assert await users.find().count() == 1
     # Without upsert, nothing is inserted.
     result = await users.update_many(User.email == "none@example.com", User.name.set("X"))

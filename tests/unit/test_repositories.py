@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import copy
 import pickle
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any, Literal
 
 import pytest
@@ -687,6 +688,151 @@ async def test_upserts_refuse_pipeline_updates(client: bsonic.Client) -> None:
         await users.update_many(User.age == 1, computed, upsert=True)
     with pytest.raises(TypeError, match="not a pipeline"):
         await users.find_one_and_update(User.age == 1, computed, upsert=True)
+
+
+class Stock(bsonic.Model, collection="stocks"):
+    sku: Attr[str]
+    count: Attr[int] = field(default=0, ge=0)
+    least: Attr[int] = field(default=5, ge=3)
+    most: Attr[int] = field(default=0, le=10)
+    counts: Attr[dict[str, int]] = field(default_factory=dict)
+    bins: Attr[list[str]] = field(default_factory=list, max_length=2)
+    rate: Attr[float] = field(default=1.0, gt=0)
+
+
+async def test_upserts_by_filter_refuse_guards_that_would_insert_beside_what_they_skip(client: bsonic.Client) -> None:
+    # A bound or max_length is checked in the update's filter: a document that the filter finds
+    # and the check skips would not match, and the upsert would insert another beside it.
+    stocks = client.model(Stock)
+    for action, problem in (
+        (Stock.most.increment(1), "most: would be above its bound le=10"),
+        (Stock.bins.append(["a"]), "bins: would have more elements than max_length=2"),
+        # A document stored before counts was declared has none, which the key's guard skips.
+        (Stock.counts["de"].set(1), r"counts\['de'\]: the document that holds the field is missing or null"),
+    ):
+        with pytest.raises(ValueError, match=rf"update_many\(upsert=True\) of Stock: {problem}, which the update"):
+            await stocks.update_many(Stock.sku == "a", action, upsert=True)
+        with pytest.raises(ValueError, match=rf"find_one_and_update\(upsert=True\) of Stock: {problem}, which"):
+            await stocks.find_one_and_update(Stock.sku == "a", action, upsert=True)
+
+
+async def test_upserts_check_the_amount_that_an_insert_gets_from_an_increment(client: bsonic.Client) -> None:
+    # $inc of a field that a new document does not have stores the amount: least=1 is below ge=3,
+    # and count=-1 below ge=0.
+    stocks = client.model(Stock)
+    for action, name, bound in (
+        (Stock.least.increment(1), "least", ">= 3"),
+        (Stock.count.decrement(1), "count", ">= 0"),
+    ):
+        refused = rf"upsert of Stock: an insert would store {name} as the amount of its increment: .*{bound}"
+        with pytest.raises(ValueError, match=refused):
+            await stocks.update_many(Stock.sku == "a", action, upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await stocks.find_one_and_update(Stock.sku == "a", action, upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await stocks.update(ObjectId(), Stock.sku.set("a"), action, upsert=True)
+
+
+class Quota(bsonic.Model, collection="quotas"):
+    key: Attr[str] = field(unique=True)
+    used: Attr[int] = field(default=0, le=2)
+
+
+async def test_upserts_by_a_unique_key_take_guards_whose_insert_the_index_refuses() -> None:
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Quota)
+        quotas = client.model(Quota)
+        for _ in range(2):
+            await quotas.update_many(Quota.key == "a", Quota.used.increment(1), upsert=True)
+        # The check skips the document, and the unique index refuses a second one.
+        with pytest.raises(bsonic.UniqueConstraintError):
+            await quotas.update_many(Quota.key == "a", Quota.used.increment(1), upsert=True)
+        with pytest.raises(bsonic.UniqueConstraintError):
+            await quotas.find_one_and_update(Quota.key == "a", Quota.used.increment(1), upsert=True)
+        assert [(quota.key, quota.used) for quota in await Quota.find(client).all()] == [("a", 2)]
+
+
+class Bag(bsonic.Model, collection="bags"):
+    key: Attr[str] = field(default="")
+    pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
+    items: Attr[list[str]]
+    roles: Attr[set[str]]
+    label: Attr[str | None] = field(default="x")
+
+
+async def test_upserts_refuse_inserts_that_the_model_cannot_read_or_refuses(client: bsonic.Client) -> None:
+    bags = client.model(Bag)
+    # $pull, $pop and a set's discard() store nothing in a new document: a required field would be missing.
+    for actions, what in (
+        ((Bag.items.pop_first(), Bag.roles.set(set())), r"pop_first\(\) or pop_last\(\) of items"),
+        ((Bag.items.pull("a"), Bag.roles.set(set())), r"pull\(\) or discard\(\) of items"),
+        ((Bag.roles.discard(["a"]), Bag.items.set([])), r"pull\(\) or discard\(\) of roles"),
+    ):
+        refused = rf"upsert of Bag: {what} leaves a new document without it, and it is required"
+        with pytest.raises(ValueError, match=refused):
+            await bags.update_many(Bag.key == "a", *actions, upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await bags.update(ObjectId(), *actions, upsert=True)
+    # $push and $addToSet store the elements they add, which min_length= counts.
+    required = (Bag.items.set([]), Bag.roles.set(set()))
+    for action in (
+        Bag.pair.append(["z"]),
+        Bag.pair.add_to_set(["z"]),
+        Bag.pair.add_to_set(["z", "z"]),  # (a set adds each distinct value once)
+        Bag.pair.push("z", sort=1),
+    ):
+        with pytest.raises(ValueError, match=r"upsert of Bag: an insert would store 1 element of pair, .*min_length=2"):
+            await bags.find_one_and_update(Bag.key == "a", action, *required, upsert=True)
+
+
+class Job(bsonic.Model, collection="jobs"):
+    key: Attr[str]
+    spent: Attr[timedelta] = field(default=timedelta(0))
+    least: Attr[timedelta] = field(default=timedelta(minutes=1), ge=timedelta(seconds=10))
+    cost: Attr[Decimal] = field(default=Decimal(0))
+    fee: Attr[Decimal] = field(default=Decimal(5), ge=3)
+    ratio: Attr[float | None] = field(default=None)
+
+
+async def test_upserts_check_the_amounts_of_timedeltas_and_decimals_as_the_field_reads_them() -> None:
+    async with bsonic.testing.memory_client() as client:
+        jobs = client.model(Job)
+        actions = (
+            Job.spent.increment(timedelta(seconds=5)),
+            Job.cost.increment(Decimal("1.5")),
+            Job.ratio.increment(0.5),
+        )
+        await jobs.update_many(Job.key == "a", *actions, upsert=True)
+        found = await jobs.find_one_and_update(Job.key == "b", *actions, upsert=True)
+        assert found is not None
+        assert (found.spent, found.cost, found.ratio) == (timedelta(seconds=5), Decimal("1.5"), 0.5)
+        for action, refused in (
+            (Job.least.increment(timedelta(seconds=5)), "least"),
+            (Job.fee.increment(Decimal(1)), "fee"),
+        ):
+            with pytest.raises(ValueError, match=rf"an insert would store {refused} as the amount of its increment"):
+                await jobs.update_many(Job.key == "c", action, upsert=True)
+        assert await Job.find(client).count() == 2
+
+
+async def test_upserts_of_unguarded_amounts_insert_once() -> None:
+    async with bsonic.testing.memory_client() as client:
+        stocks = client.model(Stock)
+        await stocks.create(Stock(sku="a", bins=["x", "y"]))
+        for _ in range(2):
+            await stocks.update_many(Stock.sku == "a", Stock.count.increment(2), upsert=True)
+            await stocks.update_many(Stock.sku == "b", Stock.count.increment(2), upsert=True)
+        found = {stock.sku: stock.count for stock in await Stock.find(client).all()}
+        assert found == {"a": 4, "b": 4}
+        # A field that the filter gives starts the insert, which the amount is added to.
+        await stocks.update_many((Stock.sku == "c") & (Stock.least == 5), Stock.least.increment(1), upsert=True)
+        assert (await Stock.find(client, Stock.sku == "c").one()).least == 6
+        # An update by id inserts nothing beside a document that the guard skips: it is refused.
+        stored = await stocks.update(await Stock.find(client, Stock.sku == "a").one(), Stock.most.set(8))
+        assert stored is not None
+        with pytest.raises(bsonic.ValidationError, match="would be above its bound le=10"):
+            await stocks.update(stored, Stock.most.increment(5), upsert=True)
+        assert await Stock.find(client).count() == 3
 
 
 # ---- writes whose outcome is unknown (design section 6.7) ----------------------------------------

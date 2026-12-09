@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import assert_type
+from typing import Any, assert_type
 
 import bsonic
 from bsonic import Attr, Expression, expr, field
@@ -123,7 +123,13 @@ def sums_of_elements() -> None:
     assert_type(expr.sum_of(Order.scores), Expression[int])
     assert_type(expr.sum_of(Order.weights), Expression[float])
     assert_type(expr.sum_of(Order.amounts), Expression[Decimal])
-    expr.sum_of(Order.scores, lambda score: score * 2)  # Expression[int] to pyright; Any to mypy and pyrefly
+    # A function's element has fields that type checkers cannot see (line.unit_price is Path[Any]):
+    # its sum is Expression[Any], whose type set() and comparisons check only when it is built.
+    assert_type(expr.sum_of(Order.lines, lambda line: line.unit_price), Expression[Any])
+    assert_type(expr.sum_of(Order.lines, lambda line: line.qty * line.unit_price), Expression[Any])
+    assert_type(expr.sum_of(Order.lines, lambda line: line.cost), Expression[Any])
+    assert_type(expr.sum_of(Order.scores, lambda score: score * 2), Expression[Any])
+    Order.qty.set(expr.sum_of(Order.lines, lambda line: line.unit_price))  # refused when it is built, not here
     assert_type(Order.total.set(expr.sum_of(Order.lines, Line.qty * Line.unit_price) + 1.5), bsonic.UpdateAction)
     assert_type(expr.sum_of(Order.lines, Line.qty) > 10, bsonic.Condition)
     expr.sum_of(Order.tags)  # type: ignore[arg-type]

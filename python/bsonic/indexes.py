@@ -1318,12 +1318,37 @@ def unique_types(cls: type) -> Mapping[str, Any] | None:
 
 
 def declared_index(cls: type, index: Index) -> DeclaredIndex | None:
-    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one."""
-    try:
-        indexes = model_indexes(cls)
-    except TypeError:
-        return None
-    return next((declared for declared in indexes if declared.source is index), None)
+    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one.
+
+    A view's model declares no indexes: its reads use its source's (MongoDB takes their hints on a
+    view), so an index of its source, or of the source's source, is one of the view's.
+    """
+    model: type | None = cls
+    while model is not None:
+        try:
+            indexes = model_indexes(model)
+        except TypeError:
+            return None
+        found = next((declared for declared in indexes if declared.source is index), None)
+        if found is not None:
+            return found
+        model = type.__getattribute__(model, "__bsonic_options__").view_on
+    return None
+
+
+def undeclared_hint(cls: type) -> str:
+    """The refusal of ``hint()`` of an :class:`~bsonic.Index` that :func:`declared_index` does not find on ``cls``."""
+    sources: list[str] = []
+    source = type.__getattribute__(cls, "__bsonic_options__").view_on
+    while source is not None:
+        sources.append(source.__name__)
+        source = type.__getattribute__(source, "__bsonic_options__").view_on
+    if not sources:
+        return f"hint() takes an index declared on {cls.__name__} (or a base), its name, or its keys"
+    return (
+        f"hint() of the view {cls.__name__} takes an index declared on {' or '.join(sources)} (or a base), "
+        "whose indexes its reads use, its name, or its keys"
+    )
 
 
 # ---- comparing with the collections ---------------------------------------------------------
@@ -1348,9 +1373,39 @@ def _same_keys(declared: Sequence[tuple[str, int | str]], existing: Mapping[str,
 
 
 def _same_document(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
+    """Whether a declared partial filter is the one that ``listIndexes`` lists.
+
+    Both are compared as read back (:func:`_as_listed`), and the values of each ``$in`` in any
+    order: the server takes ``{"$in": ["a", "b"]}`` and ``{"$in": ["b", "a"]}`` for the same
+    filter (85 IndexOptionsConflict, "Index already exists with a different name").
+    """
     if declared is None or existing is None:
         return declared is None and existing is None
-    return _core.encode(declared) == _core.encode(existing)
+    return _core.encode(_unordered_in(_as_listed(declared))) == _core.encode(_unordered_in(_as_listed(existing)))
+
+
+def _as_listed(document: Mapping[str, Any]) -> dict[str, Any]:
+    """``document`` as the server lists it back: decoded the way bsonic decodes its replies.
+
+    Decoding is not the identity: a ``bsonic.Int64`` that fits in 32 bits is read back as an
+    ``int``, which encodes as a 32-bit int. A declaration and what the server stores of it compare
+    equal only in that one form.
+    """
+    return _core.decode(_core.encode(document))
+
+
+def _unordered_in(value: Any) -> Any:
+    """A filter with the values of each ``$in`` in an order of their own (that of their BSON)."""
+    if isinstance(value, Mapping):
+        return {
+            key: sorted(item, key=lambda one: _core.encode({"": one}))
+            if key == "$in" and isinstance(item, list)
+            else _unordered_in(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_unordered_in(item) for item in value]
+    return value
 
 
 def _same_collation(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
@@ -1949,8 +2004,9 @@ def _plan_view(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, modify:
     differ = []
     if options.get("viewOn") != view["viewOn"]:
         differ.append("viewOn")
-    if _core.encode({"pipeline": list(options.get("pipeline") or [])}) != _core.encode(
-        {"pipeline": list(view["pipeline"])}
+    # Compared as read back: the declared pipeline as the server would list it (a small Int64 is an int).
+    if _core.encode(_as_listed({"pipeline": list(options.get("pipeline") or [])})) != _core.encode(
+        _as_listed({"pipeline": list(view["pipeline"])})
     ):
         differ.append("pipeline")
     if differ and not modify:
