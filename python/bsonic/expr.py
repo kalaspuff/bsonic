@@ -999,6 +999,16 @@ def _timezone(timezone: object, what: str) -> _Literal | None:
     return _Literal(_ANY.encode(timezone, what))  # a $literal: a time zone from a request is never a field path
 
 
+def _refuse_zoned_date(operand: object, info: _Info, what: str) -> None:
+    """Refuses ``timezone=`` of a ``date``: stored as midnight UTC, it is the day before west of UTC."""
+    if info.form == "date":
+        raise TypeError(
+            f"{what}: timezone= does not apply to {operand!r}, a date: bsonic stores a date as midnight UTC, so a "
+            "time zone west of UTC would read every date as the day before. Leave out timezone= (a date's year, "
+            "month and day in UTC are its own), or store a datetime to compute in a time zone"
+        )
+
+
 def _choice(value: object, choices: frozenset[str], name: str, what: str) -> str:
     if not isinstance(value, str) or value not in choices:
         raise ValueError(f"{what}: {name}= takes one of {', '.join(sorted(choices))}, got {value!r}")
@@ -1024,6 +1034,7 @@ def _date_part(operator: str, name: str) -> Any:
         zone = _timezone(timezone, what)
         if zone is None:
             return Expression(operator, (operand,), spec, "one")
+        _refuse_zoned_date(operand, info, what)
         return Expression(operator, {"date": operand, "timezone": zone}, spec, "fields")
 
     part.__name__ = part.__qualname__ = name
@@ -1035,7 +1046,15 @@ def year(value: _Of[date], /, *, timezone: str | None = None) -> Expression[int]
 @overload
 def year(value: _Value[date], /, *, timezone: str | None = None) -> Expression[int | None]: ...
 def year(value: Any, /, *, timezone: str | None = None) -> Expression[Any]:
-    """The year of a datetime (``$year``), in UTC or in ``timezone`` (``"Europe/Oslo"``, ``"+02:00"``)."""
+    """The year of a datetime (``$year``), in UTC or in ``timezone`` (``"Europe/Oslo"``, ``"+02:00"``).
+
+    The other date parts (:func:`month`, :func:`day`, ...) work alike. They take a ``date`` too,
+    but without ``timezone``: bsonic stores a date as midnight UTC, whose parts in UTC are the
+    date's own, and which a time zone west of UTC would read as the day before.
+
+    Raises:
+        TypeError: The value is no date or datetime, or ``timezone`` is given for a ``date``.
+    """
     return cast("Expression[Any]", _year(value, timezone=timezone))
 
 
@@ -1204,7 +1223,13 @@ def date_diff(
     """How many unit boundaries lie between two datetimes (``$dateDiff``), negative when ``end`` comes first.
 
     It counts boundaries, not whole units: from 23:00 to 01:00 the next day is 1 day. Weeks begin
-    on ``start_of_week`` (Sunday by default).
+    on ``start_of_week`` (Sunday by default). ``timezone`` decides where days, weeks, months and
+    years begin, and applies to datetimes only: bsonic stores a ``date`` as midnight UTC, which a
+    time zone west of UTC would read as the day before.
+
+    Raises:
+        TypeError: A value is no date or datetime, or ``timezone`` is given with a ``date``.
+        ValueError: An unknown unit, or ``start_of_week`` with a unit other than ``"week"``.
     """
     what = "expr.date_diff()"
     first, info = _dated(start, what)
@@ -1212,6 +1237,8 @@ def date_diff(
     fields: dict[str, Any] = {"startDate": first, "endDate": last, "unit": _choice(unit, _UNITS, "unit", what)}
     zone = _timezone(timezone, what)
     if zone is not None:
+        _refuse_zoned_date(first, info, what)
+        _refuse_zoned_date(last, other, what)
         fields["timezone"] = zone
     if start_of_week is not None:
         if unit != "week":
