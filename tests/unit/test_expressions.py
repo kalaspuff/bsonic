@@ -12,7 +12,7 @@ from typing import Any, Literal
 import pytest
 
 import bsonic
-from bsonic import Attr, F, InvalidDocumentError, ObjectId, ValidationError, field
+from bsonic import Attr, F, InvalidDocumentError, ObjectId, ValidationError, expr, field
 from bsonic.expressions import SortKey, compile_filter, compile_sort, compile_update
 
 
@@ -1028,6 +1028,9 @@ class Venue(bsonic.Model, collection="venues"):
     area: Attr[bsonic.geo.Geometry | None] = field(default=None)
     stops: Attr[list[Stop]] = field(default_factory=list)
     rating: Attr[float] = field(default=0.0)
+    floor: Attr[float] = field(default=0.0)
+    limit: Attr[float | None] = field(default=None)
+    opened: Attr[datetime] = field(default_factory=lambda: datetime.now(UTC))
 
     search = bsonic.Index(bsonic.text("name"))
     nearby = bsonic.Index(bsonic.geosphere("location"))
@@ -1093,10 +1096,52 @@ def test_searches_are_refused_where_mongodb_refuses_them(make: Any, message: str
 
 
 def test_text_search_in_or_is_left_to_mongodb() -> None:
-    # MongoDB takes $text under $or when every clause can use an index.
+    # MongoDB takes $text under $or when an index answers every other clause, which depends on the deployment.
     assert (bsonic.text_search("a") | (Venue.id == ObjectId("0" * 24))).to_filter() == {
         "$or": [{"$text": {"$search": "a"}}, {"_id": {"$eq": ObjectId("0" * 24)}}]
     }
+    for other in (
+        Venue.rating > 1,
+        Venue.name != "x",
+        Venue.stops.size() > 0,
+        (Venue.rating > 1) & (Venue.rating * 2 > 5),  # an index of rating answers the & of both
+        ~(Venue.rating > 1),
+        Venue.limit < Venue.rating,  # the limit may be None: a guard compares it with null, which an index answers
+        Venue.opened < expr.now(),
+    ):
+        compile_filter(bsonic.text_search("a") | other, Venue)
+    compile_filter((bsonic.text_search("a") & (Venue.rating * 2 > 5)) | (Venue.rating > 1), Venue)
+    # a raw_filter() is sent as given, whatever its operators
+    raw = bsonic.raw_filter({"$expr": {"$gt": ["$rating", "$floor"]}})
+    for other in (raw, raw & (Venue.rating * 2 > 5), ~raw):
+        compile_filter(bsonic.text_search("a") | other, Venue)
+    # without a text search, | takes what no index answers
+    compile_filter((Venue.rating * 2 > 5) | (Venue.stops.size() >= 2), Venue)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        lambda: Venue.rating * 2 > 5,
+        lambda: expr.str_len(Venue.name) == 3,
+        lambda: Venue.rating == Venue.limit,
+        lambda: Venue.rating > Venue.floor,
+        lambda: Venue.stops.size() >= 2,
+        lambda: Venue.stops.size() == 0,
+        lambda: ~(Venue.rating * 2 > 5),
+        lambda: (Venue.rating * 2 > 5) & (Venue.stops.size() == 0),
+        lambda: (Venue.rating > 1) | (Venue.rating * 2 > 5),
+    ],
+)
+def test_text_search_in_or_is_refused_beside_what_no_index_answers(other: Any) -> None:
+    # MongoDB refuses these with NoQueryExecutionPlans (291) whatever the indexes (checked on 7.0 and 9.0)
+    message = "MongoDB takes bsonic.text_search() under | only where an index answers each other condition"
+    with pytest.raises(TypeError, match=re.escape(message)):
+        compile_filter(bsonic.text_search("a") | other(), Venue)
+    with pytest.raises(TypeError, match=re.escape(message)):
+        compile_filter(((bsonic.text_search("a") | other()) & (Venue.rating > 1)) | (Venue.rating > 2), Venue)
+    with pytest.raises(TypeError, match=re.escape(message)):
+        compile_filter(((bsonic.text_search("a") & (Venue.rating > 1)) | other()), Venue)
 
 
 def test_geo_conditions_compile_to_geojson_operands() -> None:

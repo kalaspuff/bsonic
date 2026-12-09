@@ -1347,17 +1347,25 @@ def is_time(spec: TypeSpec) -> bool:
     return spec.name in ("datetime", "datetime | None") or epoch_millis(spec)
 
 
-def refuse_none_default(where: str, spec: TypeSpec, default: Any, annotation: Any, spelled: str) -> None:
-    """Refuses a field stored by a codec whose default is ``None`` while its type does not allow ``None``.
+def refuse_none_default(
+    where: str, spec: TypeSpec, default: Any, annotation: Any, spelled: str, *, unchecked: bool = False
+) -> None:
+    """Refuses a field whose default is ``None`` while its type does not allow ``None``.
 
     A codec whose ``validate()`` (or whose type's pydantic schema) takes ``None`` lets such a default
     through, and a write would then hand ``None`` to its ``encode()``, far from the declaration.
+    ``unchecked`` says that nothing checks the default (pydantic's, without ``validate_default``):
+    then a field of any type that does not allow ``None`` is refused, as a write of it would fail.
     ``spelled`` shows the annotation to write, as ``"Attr[{}]"`` or ``"{}"``.
 
     Raises:
         TypeError: The default is ``None`` and the field does not allow it.
     """
-    if default is None and spec.form == "codec" and _bare(annotation) not in (Any, object):
+    if (
+        default is None
+        and (spec.form == "codec" or (unchecked and not spec.nullable and spec.kind != "any"))
+        and _bare(annotation) not in (Any, object)
+    ):
         shown = _annotation_text(_bare(annotation))
         raise TypeError(
             f"{where}: the default is None, but the field does not allow None: declare it "

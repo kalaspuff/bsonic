@@ -335,7 +335,8 @@ def _refuse_unsaved(model: type, unsaved: list[tuple[str, Any, frozenset[str]]],
     def message(held: Any, fields: frozenset[str]) -> str:
         return (
             f"refers to an instance of {type(held).__name__} with unsaved changes ({', '.join(sorted(fields))}): "
-            "save it too (in a transaction when they must change together); saving this document writes it alone"
+            "save it first (in the same transaction when they must change together), or both in "
+            "client.transaction() or a batch; saving this document writes it alone"
         )
 
     if how == "raise":

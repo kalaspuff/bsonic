@@ -309,6 +309,42 @@ async def test_only_what_a_write_stores_is_checked() -> None:
         assert (await client.model(Sheet).get_or_raise(sheet.id)).body == Dense()
 
 
+class Holder(BaseModel):
+    a: Lenient = pydantic.Field(default_factory=Dense)
+    b: int = 0
+    named: dict[str, Lenient] = pydantic.Field(default_factory=dict)
+
+
+class Shelf(bsonic.PydanticModel, collection="fn_shelves"):
+    holder: Holder = pydantic.Field(default_factory=Holder)
+
+
+async def test_a_save_checks_only_the_unions_where_it_changes_a_path() -> None:
+    async with memory_client() as client:
+        # holder.a and holder.named.x were stored as {"columns": null}: read as Sparse, written as {}.
+        stored = {"a": {"columns": None}, "b": 0, "named": {"x": {"columns": None}, "y": {"rows": 1}}}
+        await client.collection("fn_shelves").insert_one({"_id": bsonic.ObjectId(), "holder": stored})
+        shelf = await Shelf.find(client).one()
+        shelf.holder.b = 1  # sets holder.b only
+        await shelf.save()
+        await shelf.refresh()
+        shelf.holder.named["y"] = Dense(rows=2)  # sets holder.named.y only
+        await shelf.save()
+        await shelf.refresh()
+        shelf.holder.named["y"] = Sparse()  # sets holder.named.y to {}: read back as Dense
+        with pytest.raises(bsonic.ValidationError, match=r"holder\.named.*: the discriminator function"):
+            await shelf.save()
+        await shelf.refresh()
+        shelf.holder.a = Sparse()  # as read: nothing changes, nothing is checked
+        await shelf.save()
+        shelf.holder.a = Dense(rows=5)
+        await shelf.save()
+        shelf.holder.a = Sparse()  # sets holder.a to {}
+        with pytest.raises(bsonic.ValidationError, match=r"holder\.a: the discriminator function"):
+            await shelf.save()
+        assert (await client.model(Shelf).get_or_raise(shelf.id)).holder.b == 1
+
+
 async def test_a_write_refuses_a_member_whose_document_the_function_cannot_tell() -> None:
     async with memory_client() as client:
         # A function as the guide's shape() gives None for {}: a tag that no member has.
