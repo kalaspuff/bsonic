@@ -1092,6 +1092,45 @@ async def test_unsaved_refs_does_not_refuse_a_write_of_an_instance_that_refers_t
                 await found.save()
 
 
+class _Asked:
+    """The ids of what a batch writes, counting the questions (a batch builds its set on the first)."""
+
+    def __init__(self, *instances: object) -> None:
+        self.ids = {id(instance) for instance in instances}
+        self.asked = 0
+
+    def __contains__(self, key: object) -> bool:
+        self.asked += 1
+        return key in self.ids
+
+
+async def test_written_references_never_ask_what_the_batch_writes() -> None:
+    # A reference to a stored instance is written whatever the batch holds: asking built the batch's set
+    # of ids, and cost each document of a batch_create() a lookup.
+    from bsonic.refs import check_written
+
+    async with memory_client() as client:
+        stored = await client.model(Customer).create(Customer(name="ada"))
+        schema = schema_of(Order)
+        queued = _Asked()
+        check_written(Order(customer=Ref(stored), lines=[]), schema, queued)
+        assert queued.asked == 0
+        # A reference to an instance never written still counts the batch's, and is refused without it.
+        fresh = Customer(name="new")
+        queued = _Asked(fresh)
+        check_written(Order(customer=Ref(fresh)), schema, queued)
+        assert queued.asked == 1
+        with pytest.raises(ValidationError, match="never written"):
+            check_written(Order(customer=Ref(fresh)), schema, _Asked())
+        # With unsaved_refs, a stored instance with changes asks whether the batch saves it.
+        stored.name = "changed"
+        queued = _Asked(stored)
+        check_written(Order(customer=Ref(stored)), schema, queued, "raise")
+        assert queued.asked == 1
+        with pytest.raises(ValidationError, match="unsaved changes"):
+            check_written(Order(customer=Ref(stored)), schema, _Asked(), "raise")
+
+
 def test_unsaved_refs_takes_raise_warn_or_none() -> None:
     with pytest.raises(ValueError, match=r"unsaved_refs must be 'raise', 'warn' or None, got 'yes'"):
         bsonic.Client(unsaved_refs="yes")  # type: ignore[arg-type]

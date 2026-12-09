@@ -1601,7 +1601,8 @@ class Repository[M: _Persistence]:
     async def _prepare_create(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
         if self._read_only is not None:
             self._refuse_write(method)
-        self._refuse_timeseries_transaction(method)
+        if self._timeseries is not None:  # (checked here: a call per write costs models of other collections)
+            self._refuse_timeseries_transaction(method)
         cls = self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
@@ -3200,7 +3201,8 @@ class Repository[M: _Persistence]:
         """
         if self._read_only is not None:
             self._refuse_write(method)
-        self._refuse_timeseries_transaction(method)
+        if self._timeseries is not None:  # (checked here: a call per write costs models of other collections)
+            self._refuse_timeseries_transaction(method)
         model = self.model_class
         kind = self._kind(model)
         _refuse_stored(kind, model, f"{method}()")
