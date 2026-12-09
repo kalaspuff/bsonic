@@ -540,9 +540,8 @@ def test_native_models_are_refused_with_the_way_to_a_type_of_them() -> None:
     message = str(refused.value)
     assert "refs={'venue': ...}: Venue is a native model (bsonic.Model)" in message
     assert "@bsonic.strawberry.type(model=Venue)" not in message
+    assert "refs={'venue': (VenueType, convert)}" in message
     assert "declare Venue a bsonic.PydanticModel" in message
-    assert "strawberry.Private[bsonic.Ref[Venue]]" in message
-    assert "bsonic.strawberry.ref_loader(convert)" in message
     assert "bsonic guide web-applications#with-references" in message
 
     with pytest.raises(TypeError) as refused:
@@ -558,6 +557,91 @@ def test_native_models_are_refused_with_the_way_to_a_type_of_them() -> None:
 
     with pytest.raises(TypeError, match=r"takes a bsonic\.PydanticModel, got <class 'int'>$"):
         bsonic_strawberry.input(model=int)(type("Plain", (), {}))
+
+
+@strawberry.type
+class VenueObject:
+    name: str
+
+
+def venue_object(venue: Venue) -> VenueObject:
+    return VenueObject(name=venue.name)
+
+
+class Tour(bsonic.PydanticModel, collection="gql_tours"):
+    title: str
+    venues: list[bsonic.Ref[Venue]]
+    home: bsonic.Ref[Venue] | None = None
+
+
+@bsonic_strawberry.type(model=Tour, refs={"venues": (VenueObject, venue_object), "home": (VenueObject, venue_object)})
+class TourType:
+    title: strawberry.auto
+    venues: strawberry.auto
+    home: strawberry.auto
+
+
+@strawberry.type
+class TourQuery:
+    @strawberry.field
+    async def tours(self) -> list[TourType]:
+        found = await Tour.find().sort(bsonic.attr(Tour.title)).all()
+        return [TourType.from_pydantic(tour) for tour in found]  # type: ignore[attr-defined]
+
+
+@in_memory_client
+async def test_refs_takes_a_type_and_a_converter_for_a_native_target(client: bsonic.Client) -> None:
+    # #370: a native model's documents become a Strawberry type written by hand, through the converter.
+    hall = await Venue.create(name="Hall")
+    club = await Venue.create(name="Club")
+    gone = await Venue.create(name="Gone")
+    await Tour.create(title="a", venues=[bsonic.Ref(hall), bsonic.Ref(gone), bsonic.Ref(club)], home=bsonic.Ref(club))
+    await Tour.create(title="b", venues=[bsonic.Ref(club)])
+    await gone.delete()
+    schema = strawberry.Schema(TourQuery)
+    assert "venues: [VenueObject!]!" in str(schema)
+    with bsonic.collect() as usage:
+        result = await schema.execute("{ tours { title venues { name } home { name } } }", context_value={})
+    assert result.errors is None
+    assert result.data == {
+        "tours": [
+            {"title": "a", "venues": [{"name": "Hall"}, {"name": "Club"}], "home": {"name": "Club"}},
+            {"title": "b", "venues": [{"name": "Club"}], "home": None},
+        ]
+    }
+    # The tours, and the venues of every field and tour in one query.
+    assert [record.collection for record in usage.records] == ["gql_tours", "gql_venues"]
+    # References fetch() loaded with the read need no further query.
+
+    @strawberry.type
+    class FetchedQuery:
+        @strawberry.field
+        async def tours(self) -> list[TourType]:
+            found = await Tour.find().sort(bsonic.attr(Tour.title)).fetch(bsonic.attr(Tour.venues)).all()
+            return [TourType.from_pydantic(tour) for tour in found]  # type: ignore[attr-defined]
+
+    with bsonic.collect() as usage:
+        result = await strawberry.Schema(FetchedQuery).execute("{ tours { venues { name } } }", context_value={})
+    assert result.errors is None
+    assert result.data == {"tours": [{"venues": [{"name": "Hall"}, {"name": "Club"}]}, {"venues": [{"name": "Club"}]}]}
+    assert [record.collection for record in usage.records] == ["gql_tours", "gql_venues"]  # with the read
+
+
+def test_refs_of_a_type_and_a_converter_refuses_what_is_no_strawberry_type_or_function() -> None:
+    with pytest.raises(TypeError, match=r"refs=\{'venue': \.\.\.\}: \(VenueObject, convert\) takes a function"):
+
+        @bsonic_strawberry.type(model=Gig, refs={"venue": (VenueObject, "venue_object")})  # type: ignore[dict-item]
+        class Bad:
+            venue: strawberry.auto
+
+    class Plain:
+        pass
+
+    with pytest.raises(TypeError, match=r"refs=\{'venue': \.\.\.\}: <class '.*Plain'> is not a Strawberry type"):
+
+        @bsonic_strawberry.type(model=Gig, refs={"venue": (Plain, venue_object)})
+        class Bad2:
+            venue: strawberry.auto
 
 
 def test_refs_refuses_what_is_not_a_reference_or_not_the_targets_type() -> None:

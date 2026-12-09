@@ -38,7 +38,8 @@ A reference is exposed as the id of what it refers to, as it is in JSON; the obj
 resolver that reads it in one query for all the references a request asks for
 (:func:`ref_loader`, over :func:`bsonic.fetch_refs`). ``type(model=Comment, refs={"author":
 AuthorType})`` writes that resolver: ``author: strawberry.auto`` is then the ``AuthorType``, read
-through a loader kept in the request's context.
+through a loader kept in the request's context. A native model's target takes a Strawberry type
+written by hand and the function that builds it: ``refs={"venue": (VenueType, venue_type)}``.
 """
 
 from __future__ import annotations
@@ -208,7 +209,7 @@ def _decorate(
     model: builtins.type[Any],
     all_fields: bool,
     options: dict[str, Any],
-    refs: Mapping[str, builtins.type[Any]] | None = None,
+    refs: Mapping[str, _Target] | None = None,
 ) -> Callable[[builtins.type[Any]], builtins.type[Any]]:
     from strawberry.types.auto import StrawberryAuto
 
@@ -245,8 +246,8 @@ def _decorate(
                     )
                 continue
             if name in objects:
-                target, many, optional = objects[name]
-                resolver = _ref_resolver(name, target, many=many, optional=optional)
+                target, convert, many, optional = objects[name]
+                resolver = _ref_resolver(name, target, convert, many=many, optional=optional)
                 annotations[name] = resolver.__annotations__["return"]  # declared: all_fields=True leaves it be
                 # The name and description Strawberry gives a field of the model: a field with a
                 # resolver is taken as it is, so it gets them here.
@@ -270,14 +271,24 @@ def _decorate(
     return decorate
 
 
+#: What ``refs=`` maps a field to: a Strawberry type of a ``PydanticModel`` target (made by
+#: :func:`type`), or a Strawberry type and the function that builds it from a target's document.
+type _Target = builtins.type[Any] | tuple[builtins.type[Any], Callable[[Any], Any]]
+
+
 def _check_refs(
-    model: builtins.type[Any], fields: Mapping[str, Any], refs: Mapping[str, builtins.type[Any]], is_input: bool
-) -> dict[str, tuple[builtins.type[Any], bool, bool]]:
-    """The fields ``refs=`` makes object types: ``{name: (Strawberry type, a list of them, may be None)}``.
+    model: builtins.type[Any], fields: Mapping[str, Any], refs: Mapping[str, _Target], is_input: bool
+) -> dict[str, tuple[builtins.type[Any], Callable[[Any], Any], bool, bool]]:
+    """The fields ``refs=`` makes object types: ``{name: (Strawberry type, convert, a list of them, may be None)}``.
+
+    ``convert`` builds the type from a target's document: the type's ``from_pydantic`` for a type
+    of :func:`type`, or the function given beside a type (``(VenueType, venue_type)``), which a
+    native target needs.
 
     Raises:
         TypeError: A name is not a field of references of the model, a type is not a Strawberry type
-            of the references' target (or of a class it derives from), or the type is an input.
+            of the references' target (or of a class it derives from), the type is an input, or a
+            native target has no function that builds its type.
     """
     if not refs:
         return {}
@@ -285,8 +296,8 @@ def _check_refs(
         raise TypeError(
             "bsonic.strawberry: refs= makes reference fields object types, and an input type takes ids: leave refs= out"
         )
-    found: dict[str, tuple[builtins.type[Any], bool, bool]] = {}
-    for name, target_type in refs.items():
+    found: dict[str, tuple[builtins.type[Any], Callable[[Any], Any], bool, bool]] = {}
+    for name, given in refs.items():
         shown = f"bsonic.strawberry: refs={{{name!r}: ...}}"
         info = fields.get(name)
         if info is None:
@@ -298,28 +309,53 @@ def _check_refs(
                 "reference (bsonic.Ref[Model], optional, or a list of them)"
             )
         target, many, optional = shape
+        if isinstance(given, tuple):
+            found[name] = (*_converted_target(given, shown), many, optional)
+            continue
+        target_type = given
         behind = getattr(target_type, "_pydantic_type", None)
         if _is_native(target):
             raise TypeError(
-                f"{shown}: {target.__name__} is a native model (bsonic.Model), and refs= takes the types of "
-                f"targets that are bsonic.PydanticModels (bsonic.strawberry.type() takes no other): declare "
-                f"{target.__name__} a bsonic.PydanticModel, or leave {name} out of refs=, declare it "
-                f"strawberry.Private[bsonic.Ref[{target.__name__}]] and give the type a resolver of another name "
-                "that loads it with bsonic.strawberry.ref_loader(convert) "
-                "(bsonic guide web-applications#with-references)"
+                f"{shown}: {target.__name__} is a native model (bsonic.Model), which has no type of "
+                f"bsonic.strawberry.type(): give refs= a Strawberry type of it written by hand and the function that "
+                f"builds one from a {target.__name__}, refs={{{name!r}: ({target.__name__}Type, convert)}}, or "
+                f"declare {target.__name__} a bsonic.PydanticModel (bsonic guide web-applications#with-references)"
             )
         if not isinstance(target_type, builtins.type) or not isinstance(behind, builtins.type):
             raise TypeError(
                 f"{shown}: {target_type!r} is not a Strawberry type of {target.__name__} "
-                f"(@bsonic.strawberry.type(model={target.__name__}))"
+                f"(@bsonic.strawberry.type(model={target.__name__}), or a type and the function that builds it: "
+                f"({getattr(target_type, '__name__', 'TargetType')}, convert))"
             )
         if not issubclass(target, behind):
             raise TypeError(
                 f"{shown}: {getattr(target_type, '__strawberry_definition__', target_type).name} is not a Strawberry "
                 f"type of {target.__name__}, which {model.__name__}.{name} refers to, but of {behind.__name__}"
             )
-        found[name] = (target_type, many, optional)
+        found[name] = (target_type, target_type.from_pydantic, many, optional)
     return found
+
+
+def _converted_target(given: tuple[Any, ...], shown: str) -> tuple[builtins.type[Any], Callable[[Any], Any]]:
+    """The Strawberry type and the function of ``refs={"venue": (VenueType, convert)}``, checked.
+
+    Raises:
+        TypeError: Not a pair of an object type (``@strawberry.type``) and a function.
+    """
+    if len(given) != 2:
+        raise TypeError(f"{shown}: a tuple of refs= is (StrawberryType, convert), got {len(given)} items")
+    target_type, convert = given
+    definition = getattr(target_type, "__strawberry_definition__", None)
+    if not isinstance(target_type, builtins.type) or definition is None:
+        raise TypeError(f"{shown}: {target_type!r} is not a Strawberry type (@strawberry.type)")
+    if getattr(definition, "is_input", False):
+        raise TypeError(f"{shown}: {target_type.__name__} is an input type: refs= makes fields object types")
+    if not callable(convert) or isinstance(convert, builtins.type):
+        raise TypeError(
+            f"{shown}: ({target_type.__name__}, convert) takes a function that builds a {target_type.__name__} from "
+            f"the referenced document, got {convert!r}"
+        )
+    return target_type, convert
 
 
 def _is_native(model: object) -> bool:
@@ -351,8 +387,8 @@ def _ref_shape(annotation: Any) -> tuple[Any, bool, bool] | None:
 _LOADERS = "bsonic.strawberry.ref_loaders"
 
 
-def _loader(context: Any, target_type: builtins.type[Any]) -> DataLoader[Ref[Any], Any]:
-    """The request's loader of the documents of ``target_type``: one per context and type, made when first needed.
+def _loader(context: Any, target_type: builtins.type[Any], convert: Callable[[Any], Any]) -> DataLoader[Ref[Any], Any]:
+    """The request's loader of the documents of ``target_type``: one per context, type and converter, made on first use.
 
     Raises:
         TypeError: There is no context (``schema.execute(..., context_value={})``), or it keeps no attributes.
@@ -383,14 +419,17 @@ def _loader(context: Any, target_type: builtins.type[Any]) -> DataLoader[Ref[Any
                     f"{builtins.type(context).__name__} takes no attributes: use a dict or an object that does"
                 ) from None
         client = getattr(context, "client", None)
-    loader = loaders.get(target_type)
+    key = (target_type, convert)
+    loader = loaders.get(key)
     if loader is None:
         given = client if isinstance(client, (Client, Session)) else None
-        loader = loaders[target_type] = ref_loader(target_type.from_pydantic, client=given)
+        loader = loaders[key] = ref_loader(convert, client=given)
     return loader
 
 
-def _ref_resolver(name: str, target_type: builtins.type[Any], *, many: bool, optional: bool) -> Callable[..., Any]:
+def _ref_resolver(
+    name: str, target_type: builtins.type[Any], convert: Callable[[Any], Any], *, many: bool, optional: bool
+) -> Callable[..., Any]:
     """The resolver of a field of ``refs=``: the documents its references point to, as ``target_type``."""
 
     async def resolve(self: Any, info: strawberry.Info) -> Any:
@@ -403,16 +442,15 @@ def _ref_resolver(name: str, target_type: builtins.type[Any], *, many: bool, opt
             )
         if held is None:
             return None
-        convert = target_type.from_pydantic
         if many:
             refs = list(held)
             if all(ref.fetched for ref in refs):  # loaded with the read (fetch()): no further query
                 return [convert(ref.value) for ref in refs if ref.value is not None]
-            found = await _loader(info.context, target_type).load_many(refs)
+            found = await _loader(info.context, target_type, convert).load_many(refs)
             return [item for item in found if item is not None]
         if held.fetched:
             return None if held.value is None else convert(held.value)
-        return await _loader(info.context, target_type).load(held)
+        return await _loader(info.context, target_type, convert).load(held)
 
     shown = list[target_type] if many else target_type | None  # type: ignore[valid-type]
     resolve.__annotations__ = {"self": Any, "info": strawberry.Info, "return": shown | None if optional else shown}
@@ -622,7 +660,7 @@ def type[M: PydanticModel](
     all_fields: bool = False,
     include_computed: bool = False,
     use_pydantic_alias: bool = True,
-    refs: Mapping[str, builtins.type[Any]] | None = None,
+    refs: Mapping[str, builtins.type[Any] | tuple[builtins.type[Any], Callable[[Any], Any]]] | None = None,
 ) -> Callable[..., builtins.type[StrawberryTypeFromPydantic[M]]]:
     """``strawberry.experimental.pydantic.type`` of a :class:`bsonic.PydanticModel`, with ``ID`` for ids and references.
 
@@ -641,6 +679,9 @@ def type[M: PydanticModel](
     ``CustomerType`` (``null`` when the customer was deleted), a list of references a list
     without the deleted ones. The field keeps the GraphQL name and description Strawberry gives it
     without ``refs``: its pydantic alias (unless ``use_pydantic_alias=False``) and its description.
+    A target that is a native model (``bsonic.Model``), which has no type of this decorator, takes
+    a Strawberry type written by hand and the function that builds it from a document:
+    ``refs={"venue": (VenueType, venue_type)}`` (the function may be given for any target).
 
     Example::
 
@@ -652,7 +693,8 @@ def type[M: PydanticModel](
     Raises:
         TypeError: ``model`` is not a :class:`bsonic.PydanticModel`; or a name of ``refs`` is not
             a field of references of the model that the class declares ``strawberry.auto``, its type
-            is not a Strawberry type of the references' target, or the type is an input.
+            is not a Strawberry type of the references' target (a native target's is a pair of a
+            Strawberry type and a function), or the type is an input.
     """
     return _decorate(
         _strawberry_type,

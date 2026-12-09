@@ -492,13 +492,57 @@ assert [c["author"]["name"] for c in result.data["comments"]] == ["Writer of com
 assert len(calls.records) == 2  # the comments, and their authors with one query
 ```
 
-`bsonic.strawberry.type()` and `input()` take `PydanticModel`s, and so `refs=` takes the types of
-targets that are: a reference to a native model (`bsonic.Model`) is resolved as in the `CommentType`
-example above, a `strawberry.Private` reference and a resolver that loads it through
-`ref_loader(convert)`, with a Strawberry type of the native model written by hand and a `convert`
-that builds it from the document ([the usage guide's GraphQL
-recipe](../../python/bsonic/AGENT_GUIDE.md#graphql-tasks-with-their-projects-one-query-for-all-of-the-projects)
-shows one); or declare the target a `PydanticModel`.
+A target that is a native model (`bsonic.Model`) has no type of `bsonic.strawberry.type()`, which
+takes `PydanticModel`s: give `refs=` a Strawberry type of it written by hand and the function that
+builds one from its document, `refs={"editor": (EditorType, EditorType.of)}`. The field reads its
+documents through the request's loaders as for a pydantic target, and the function builds what it
+returns:
+
+<!-- check -->
+```python
+class Editor(bsonic.Model, collection="editors"):  # a native model
+    name: Attr[str]
+
+
+class Review(bsonic.PydanticModel, collection="reviews"):
+    text: str
+    editor: bsonic.Ref[Editor]
+
+
+@strawberry.type
+class EditorType:  # written by hand
+    name: str
+
+    @staticmethod
+    def of(editor: Editor) -> "EditorType":  # what refs= builds from each document
+        return EditorType(name=editor.name)
+
+
+@bsonic_strawberry.type(model=Review, refs={"editor": (EditorType, EditorType.of)})
+class ReviewType:
+    text: strawberry.auto
+    editor: strawberry.auto  # EditorType, read by the request's loader and built by EditorType.of
+
+
+@strawberry.type
+class ReviewQuery:
+    @strawberry.field
+    async def reviews(self) -> list[ReviewType]:
+        found = await Review.find().all()
+        return [ReviewType.from_pydantic(review) for review in found]  # type: ignore[attr-defined]
+
+
+ed = await Editor.create(client, name="Ed")
+await Review.create(client, text="Fine", editor=bsonic.Ref(ed))
+result = await strawberry.Schema(ReviewQuery).execute("{ reviews { text editor { name } } }", context_value={})
+assert result.errors is None
+assert result.data == {"reviews": [{"text": "Fine", "editor": {"name": "Ed"}}]}
+```
+
+The function takes the target's document and may build any object type; a type of
+`bsonic.strawberry.type()` and its own function (`(AuthorType, author_type)`) work too. A reference
+can also stay a `strawberry.Private` field with a resolver of its own, as in the `CommentType`
+example above.
 
 The type of a target must be declared before the type that refers to it. `refs=` is for object
 types: an input type (`bsonic_strawberry.input()`) takes the ids, which `to_pydantic()` turns
