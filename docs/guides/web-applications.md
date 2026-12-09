@@ -454,6 +454,46 @@ Name the resolver differently from the private field and give it the GraphQL nam
 fails with `PrivateStrawberryFieldError: Field author on type CommentType cannot be both private and
 a strawberry.field`.
 
+`refs=` writes that resolver for you: it maps reference fields declared `strawberry.auto` to the
+Strawberry types of their targets, and each becomes the object, read through the request's
+`ref_loader()`. The loaders are made when a field first needs one and kept in the request's
+context (a dict, as Strawberry's FastAPI router gives, or an object that takes attributes; a
+`client` in it reads, else the client that read the instance), so a request reads each model's
+documents with one query whatever the number of fields and objects. A `Ref[Author]` is
+`AuthorType` (`null` when the author was deleted), an optional one the same, and a list of
+references a list without the deleted ones; references that `fetch()` loaded with the read
+need no query at all. Without `refs=`, a reference stays its `ID`:
+
+<!-- check -->
+```python
+@bsonic_strawberry.type(model=Comment, name="CommentWithAuthor", refs={"author": AuthorType})
+class CommentWithAuthorType:
+    text: strawberry.auto
+    author: strawberry.auto  # AuthorType, read by the request's loader
+
+
+@strawberry.type
+class CommentObjectsQuery:
+    @strawberry.field
+    async def comments(self, limit: int = 20) -> list[CommentWithAuthorType]:
+        found = await Comment.find().limit(min(limit, 100)).all()
+        return [CommentWithAuthorType.from_pydantic(comment) for comment in found]  # type: ignore[attr-defined]
+
+
+objects_schema = strawberry.Schema(CommentObjectsQuery)
+assert "author: AuthorType\n" in str(objects_schema)
+with bsonic.collect() as calls:
+    result = await objects_schema.execute("{ comments { text author { name } } }", context_value={})
+assert result.errors is None
+assert result.data is not None
+assert [c["author"]["name"] for c in result.data["comments"]] == ["Writer of comments"] * 3
+assert len(calls.records) == 2  # the comments, and their authors with one query
+```
+
+The type of a target must be declared before the type that refers to it. `refs=` is for object
+types: an input type (`bsonic_strawberry.input()`) takes the ids, which `to_pydantic()` turns
+into references.
+
 Without the object, a `strawberry.auto` field of the reference is the id alone (`author:
 strawberry.auto` is `author: ID!`), and an input type (`bsonic_strawberry.input(model=Comment)`)
 takes the id from a client, which `to_pydantic()` validates as it validates one in a request body.

@@ -85,6 +85,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   level, with one `find` per model and level (never a `$lookup`); `order.customer.value.region.value`
   is then the `Region`, typed. A path of a model that no level loads, and paths that lead back to
   their own model, are refused when the query is built. See [References loaded with the read](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md#references-loaded-with-the-read).
+- **Reference fields as GraphQL object types** ([#320](https://github.com/kalaspuff/bsonic/issues/320)):
+  `bsonic.strawberry.type(model=Order, refs={"customer": CustomerType})` makes `customer:
+  strawberry.auto` of a `Ref[Customer]` the `CustomerType` (and a list of references a list of
+  them), resolved through the request's `ref_loader()`, which the field makes when first needed and
+  keeps in the request's context: one query per model for every reference a request asks for, and
+  none for references `fetch()` loaded. Without `refs=`, a reference stays its `ID`. See [With
+  references](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
 
 ### Changes in behaviour
 
