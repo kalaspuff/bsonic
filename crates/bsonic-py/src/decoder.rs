@@ -622,6 +622,23 @@ impl<'py> Decoder<'py> {
                 if tag != reader::DOCUMENT {
                     return mismatch(kind, tag);
                 }
+                if let Some(choose) = &tagged.choose {
+                    let stored = self.dict(value, depth + 1, None)?;
+                    let chosen = choose.bind(py).call1((stored,))?;
+                    return match Tag::of(&chosen)?.and_then(|found| tagged.plans.get(&found)) {
+                        Some(plan) => {
+                            if depth > MAX_DEPTH {
+                                return Err(Invalid("documents and arrays nest too deep").into());
+                            }
+                            self.instance(plan.bind(py), value, None, depth + 1, false)
+                        }
+                        None => problem(format!(
+                            "a document whose discriminator function gave {}, a tag that {} does not declare",
+                            chosen.repr().map_or_else(|_| "?".to_owned(), |shown| shown.to_string()),
+                            tagged.name
+                        )),
+                    };
+                }
                 let Some(element) = reader::find(value, &tagged.key)? else {
                     return problem(format!(
                         "a document without the discriminator {:?} that {} needs",

@@ -85,6 +85,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   level, with one `find` per model and level (never a `$lookup`); `order.customer.value.region.value`
   is then the `Region`, typed. A path of a model that no level loads, and paths that lead back to
   their own model, are refused when the query is built. See [References loaded with the read](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md#references-loaded-with-the-read).
+- **Unions of embedded models told apart by a function** ([#325](https://github.com/kalaspuff/bsonic/issues/325)):
+  a pydantic field `Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")],
+  Discriminator(shape)]` was refused when the class was created; bsonic now calls the function
+  with each stored document as a dict and reads the member whose tag it returns, storing nothing
+  more. See [Pydantic models](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md).
 
 ### Changes in behaviour
 

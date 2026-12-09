@@ -509,7 +509,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
     elif kind in ("document", "tagged"):
         classes = tuple(spec.documents)
         if kind == "tagged":
-            discriminator = kind_tuple[2]
+            discriminator = kind_tuple[2] or None  # None: a function tells the classes apart
     elif kind == "ref":
         model = kind_tuple[3]
     elif kind == "enum":

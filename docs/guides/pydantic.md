@@ -139,8 +139,55 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   own `kind: Literal[...]`); `Field(discriminator="kind")` (or `Annotated[Card | Invoice,
   Field(discriminator="kind")]` in a list) names it, and must when several fields would do. A union
   whose members a stored value cannot tell apart is refused when the class is created (models
-  without such a field, `str | IPv4Address`), and so is a discriminator that is a function: reads
-  must find the member from the stored document alone.
+  without such a field, `str | IPv4Address`).
+- **A discriminator that is a function** (pydantic's `Discriminator(function)`, each member
+  `Annotated[Grid, Tag("grid")]`) tells the members apart without a tag field: bsonic calls the
+  function with each stored document as a dict of its stored keys, as pydantic calls it with a
+  dict of input, and reads the document as the member whose tag it returns. Nothing more is
+  stored; a document the function gives no member's tag of fails the read, naming the field. The
+  function sees the embedded document alone: a member that another field of the holder chooses
+  (`layout`) needs a tag field in the members, or a function that tells them apart by their own
+  keys:
+
+<!-- check: script -->
+```python
+import asyncio
+from typing import Annotated, Any
+
+from pydantic import BaseModel, Discriminator, Tag
+
+import bsonic
+from bsonic.testing import memory_client
+
+
+class Grid(BaseModel):
+    columns: int = 3
+
+
+class Rows(BaseModel):
+    rows: int = 1
+
+
+def shape(value: Any) -> str | None:  # a stored document (a dict), or an instance
+    if isinstance(value, dict):
+        return "grid" if "columns" in value else "rows" if "rows" in value else None
+    return "grid" if isinstance(value, Grid) else "rows" if isinstance(value, Rows) else None
+
+
+class Page(bsonic.PydanticModel, collection="pages"):
+    content: Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")], Discriminator(shape)]
+
+
+async def main() -> None:
+    async with memory_client() as client:
+        page = await Page.create(client, content=Rows(rows=2))
+        read = await client.model(Page).get_or_raise(page.id)
+        assert isinstance(read.content, Rows)  # stored as {"rows": 2}, read through shape()
+
+
+asyncio.run(main())
+```
+
 - **References to other models** (`customer: bsonic.Ref[Customer]`, `tags: list[bsonic.Ref[Tag]]`)
   store the target's id, as in native models ([references](modeling.md#references-between-models)).
   Validation takes a reference, an instance of the model or its id (in JSON, the id's JSON form);

@@ -491,6 +491,13 @@ read = await client.model(Bill).get_or_raise(bill.id)
 assert isinstance(read.paid_with, BankTransfer)
 ```
 
+A union that pydantic tells apart with a function (`Annotated[Annotated[Grid, Tag("grid")] |
+Annotated[Rows, Tag("rows")], Discriminator(shape)]`) works as it is: bsonic calls the function
+with each stored document as a dict ([Pydantic models](pydantic.md)). The function sees the
+embedded document alone, so a member that a before-validator chose from another field of the
+document (a `layout` beside it) needs the tag field above, or a function that tells the members
+apart by their own keys.
+
 ## References that loaded themselves
 
 ODMs that load references eagerly read the referenced document of every reference on every read

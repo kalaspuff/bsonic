@@ -29,7 +29,6 @@ from pydantic import (
     NaiveDatetime,
     RootModel,
     SecretStr,
-    Tag,
     field_validator,
     model_validator,
 )
@@ -307,13 +306,6 @@ def test_unions_that_reads_cannot_tell_apart_are_refused() -> None:
 
         class Bad(bsonic.PydanticModel, collection="bad"):
             payment: Card | Untagged
-
-    with pytest.raises(TypeError, match="give the discriminator as a field name"):
-
-        class Bad2(bsonic.PydanticModel, collection="bad"):
-            payment: Annotated[Card, Tag("card")] | Annotated[Invoice, Tag("invoice")] = Field(
-                discriminator=pydantic.Discriminator(lambda value: "card")
-            )
 
     with pytest.raises(TypeError, match="NaiveDatetime would not read back as it was"):
 
