@@ -377,11 +377,6 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
     discriminator: Any = field.discriminator
     if isinstance(discriminator, Discriminator):
         discriminator = discriminator.discriminator
-    if discriminator is not None and not isinstance(discriminator, str):
-        raise TypeError(
-            f"{where}: bsonic reads a union of documents by the stored value of a field: give the discriminator as "
-            "a field name (Field(discriminator='kind')), not a function"
-        )
     # A factory that takes the validated data (which a read has not) makes the field required.
     factory = cast("Callable[[], Any] | None", None if _takes_data(field) else field.default_factory)
     return FieldInfo(

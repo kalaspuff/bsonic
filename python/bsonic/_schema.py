@@ -751,6 +751,52 @@ def _tagged_spec(classes: list[type], discriminator: str, where: str) -> TypeSpe
     )
 
 
+def _chosen_spec(members: list[Any], choose: Callable[[Any], Any], where: str) -> TypeSpec:
+    """A union of documents told apart by a function (pydantic's ``Discriminator(function)``).
+
+    Each member is ``Annotated[Cls, Tag("tag")]``. A stored document is read as the member whose
+    tag the function returns when called with the document as a dict of its stored names (as
+    pydantic calls it with a dict of input); nothing of the member is stored besides its fields.
+
+    Raises:
+        TypeError: A member is not a document class with a ``Tag``, or two members share a tag.
+    """
+    plans: dict[Any, DocumentPlan] = {}
+    classes: list[type] = []
+    for member in members:
+        tag: Any = None
+        cls = member
+        if typing.get_origin(member) is typing.Annotated:
+            cls, *metadata = typing.get_args(member)
+            tag = next((item.tag for item in metadata if type(item).__name__ == "Tag"), None)
+        cls = _document_class(cls, where)
+        if not isinstance(tag, str):
+            raise TypeError(
+                f"{where}: a union told apart by a function (Discriminator(function)) names the tag of each member "
+                f"that the function returns: Annotated[{cls.__name__}, pydantic.Tag(...)]"
+            )
+        if tag in plans:
+            raise TypeError(f"{where}: two members of the union have the tag {tag!r}")
+        plans[tag] = plan_of(cls)
+        classes.append(cls)
+    name = " | ".join(cls.__name__ for cls in classes)
+    accepted = tuple(classes)
+
+    def check(value: Any) -> Any:
+        if isinstance(value, accepted):
+            return value
+        raise ValueError(f"expected {name}, got {_got(value)}")
+
+    return TypeSpec(
+        name,
+        ("tagged", name, "", plans, choose),
+        check,
+        lambda value: isinstance(value, accepted),
+        frozenset({"object"}),
+        documents=accepted,
+    )
+
+
 def _inferred_discriminator(classes: list[type], where: str) -> str | None:
     """The field that tells a union of documents apart without ``discriminator=``, or ``None``.
 
@@ -1014,7 +1060,7 @@ def resolve_type(
     where: str,
     info: FieldInfo | None = None,
     *,
-    discriminator: str | None = None,
+    discriminator: str | Callable[[Any], Any] | None = None,
     fallback: Fallback | None = None,
 ) -> TypeSpec:
     """The :class:`TypeSpec` of a field's annotation (the ``X`` of ``Attr[X]``).
@@ -1038,12 +1084,14 @@ def resolve_type(
             annotation = annotation.__value__
         elif typing.get_origin(annotation) is typing.Annotated:
             if fallback is not None and discriminator is None:
-                # pydantic: `Annotated[Card | Invoice, Field(discriminator="kind")]` in a list
+                # pydantic: `Annotated[Card | Invoice, Field(discriminator="kind")]` in a list, or
+                # `Annotated[Annotated[Grid, Tag("grid")] | ..., Discriminator(function)]`
                 discriminator = next(
                     (
                         found
                         for item in typing.get_args(annotation)[1:]
                         if isinstance(found := getattr(item, "discriminator", None), str)
+                        or (callable(found) and type(item).__name__ == "Discriminator")
                     ),
                     None,
                 )
@@ -1062,6 +1110,8 @@ def resolve_type(
                 spelled = "bsonic.UseCodec(...)" if fallback is not None else "codec="
                 raise TypeError(f"{where}: a field with {spelled} is one type, or one type | None")
             inner = _codec_spec(codec, where)
+        elif callable(discriminator):
+            inner = _chosen_spec(members, discriminator, where)
         elif discriminator is not None:
             classes = [_document_class(member, where) for member in members]
             inner = _tagged_spec(classes, discriminator, where)

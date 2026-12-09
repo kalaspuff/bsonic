@@ -143,7 +143,8 @@ class FieldSchema:
         secret: The value is kept out of reprs.
         repr: Whether ``repr()`` of an instance shows it.
         read_names: Keys it was stored under before a rename.
-        discriminator: The stored key that tells the documents of a union apart, when declared.
+        discriminator: The stored key that tells the documents of a union apart, when declared
+            (``None`` when a function does: pydantic's ``Discriminator(function)``).
         on_delete: What a delete of a referenced document does to this field's documents (``"ignore"``
             unless declared).
         store_none: ``False`` when a ``None`` leaves the key out of the stored document (``store_none=False``
@@ -458,7 +459,8 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
         secret=info.secret,
         repr=info.repr,
         read_names=tuple(info.read_names),
-        discriminator=info.discriminator,
+        # A field name; None when a function tells the documents apart (pydantic's Discriminator(function)).
+        discriminator=info.discriminator if isinstance(info.discriminator, str) else None,
         on_delete=info.on_delete,
         store_none=not spec.omit_none,
         description=info.description,
@@ -509,7 +511,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
     elif kind in ("document", "tagged"):
         classes = tuple(spec.documents)
         if kind == "tagged":
-            discriminator = kind_tuple[2]
+            discriminator = kind_tuple[2] or None  # None: a function tells the classes apart
     elif kind == "ref":
         model = kind_tuple[3]
     elif kind == "enum":

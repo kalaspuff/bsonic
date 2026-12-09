@@ -123,6 +123,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `ValidationError` that names the field; `"warn"` gives a `bsonic.UnsavedRefWarning` and writes.
   It finds the saves that an ODM which saved references in cascade made; off by default, at no
   cost. See [Moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md#cascading-saves-become-explicit-saves-and-saving-the-holder-loses-the-changes-of-what-it-refers-to).
+- **Unions of embedded models told apart by a function** ([#325](https://github.com/kalaspuff/bsonic/issues/325)):
+  a pydantic field `Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")],
+  Discriminator(shape)]` was refused when the class was created; bsonic now calls the function
+  with each stored document as a dict and reads the member whose tag it returns, storing nothing
+  more. See [Pydantic models](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md).
 
 ### Changes in behaviour
 
