@@ -30,8 +30,11 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   creation, `collMod` changes `expireAfterSeconds` (or `"off"`), coarsens the granularity
   (seconds to minutes to hours, never back: 72) and lengthens the bucket span (never shortens it);
   the time and meta fields never change. There is no unique index on `_id` (a second document with
-  an `_id` is stored), and unique and text indexes are refused (72), TTL indexes too unless
-  filtered on the meta field. Change streams are refused (166 on 7.0 and 8.0, 115 on 9.0).
+  an `_id` is stored), and unique and text indexes are refused (72), sparse indexes of
+  measurement fields (72), keys of the time field other than ascending and descending ones (67),
+  keys of measurement fields (all but the time and meta fields) other than those and `2dsphere`
+  (67), and TTL indexes but those of the time field whose partial filter reads only the meta field,
+  through `$and` and `$or` too (72). Change streams are refused (166 on 7.0 and 8.0, 115 on 9.0).
 * **Writes to time series collections** are the same on all three releases: inserts and deletes of
   any filter work; an update works only as a multi-update (`updateMany`) whose filter reads only
   the meta field (no `$expr`) and whose operators change only the meta field, without upsert or a
@@ -81,8 +84,10 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   missing time series collection would create a plain one.
 * **What MongoDB refuses, refused before any I/O.** When the class is created: indexes, a shard
   key and delete rules on a view's model (it has none, and nothing can write its documents),
-  `change_stream_images=` on either; on a time series model, unique, text and TTL indexes
-  (`expire_after=` of the collection expires documents), `version()` and `updated_at()` (they need
+  `change_stream_images=` on either; on a time series model, unique and text indexes, hashed
+  keys of its time and measurement fields (a hashed key of the meta field is taken), TTL indexes
+  but those of the time field filtered on the meta field alone (`expire_after=` of the collection
+  expires documents), `version()` and `updated_at()` (they need
   updates of one document), a time field that is not a required `datetime` field, a meta field
   that is the id or the time field, a shard key (sharding time series collections is left out
   for now), and delete rules other than `"deny"` on a time series model's fields: a cascade or a
