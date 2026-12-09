@@ -443,9 +443,8 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
     """
     import dataclasses
 
-    from strawberry.experimental.pydantic.conversion import convert_strawberry_class_to_pydantic_model
-
     import pydantic
+    from strawberry.experimental.pydantic.conversion import convert_strawberry_class_to_pydantic_model
 
     from bsonic._pydantic import _ASSIGNING
     from bsonic.refs import is_bound
