@@ -208,14 +208,17 @@ async def _answered(task: asyncio.Future[Any], client: bsonic.Client | None, tim
         if task.done() or time.monotonic() > deadline:
             raise AssertionError(f"the call did not end on the core within {timeout:g} s (task: {task!r})")
         time.sleep(0.005)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
-    time.sleep(0.05)  # noqa: ASYNC251 - and while the core hands the outcome to the bridge
+    # And while the core hands the outcome to the bridge (microseconds, with nothing left to await):
+    # should a loaded machine take longer, the cancellation reaches the call before the loop hands
+    # the outcome over, which the core reports too (as cancel_once_answered does).
+    time.sleep(0.05)  # noqa: ASYNC251
 
 
 def _calls_ended(client: bsonic.Client | None) -> int:
     """How many calls the client's core has ended (successful or not)."""
     if client is None:
         return 0
-    return sum(operation.calls for operation in client.metrics().operations.values())
+    return client.metrics().calls
 
 
 async def cancel_once_held(call: Awaitable[Any], fail_points: FailPoints, *, commands: int = 1) -> None:
