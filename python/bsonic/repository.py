@@ -3123,9 +3123,9 @@ class Repository[M: _Persistence]:
                 the model (it runs no rules across fields); the message says so.
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key; or an upsert's action has a bound or
-                ``max_length=`` (or the dict that holds a key it changes) checked in the filter and
-                no unique index holds the filter's equalities, or its insert would store what a field refuses or leave a required
-                field out.
+                ``max_length=`` (or the dict that holds a key it changes) checked in the filter
+                and no unique index holds the filter's equalities, or its insert would store what
+                a field refuses or leave a required field out.
         """
         if self._read_only is not None:
             self._refuse_write("find_one_and_update")
@@ -3242,9 +3242,10 @@ class Repository[M: _Persistence]:
             ValueError: An upsert would leave a field without a value, or an action or the filter
                 changes part of a field that an insert would create with that part only, or an
                 action's bound or ``max_length=`` (or the dict that holds a key it changes) is
-                checked in the filter and no unique index holds the filter's equalities (a document that the check skips would get another
-                beside it), or the insert would store what a field refuses (an increment's amount,
-                too few elements for ``min_length=``) or leave a required field out (``pull()``).
+                checked in the filter and no unique index holds the filter's equalities (a
+                document that the check skips would get another beside it), or the insert would
+                store what a field refuses (an increment's amount, too few elements for
+                ``min_length=``) or leave a required field out (``pull()``).
             TypeError: An upsert takes a ``raw_pipeline()``.
         """
         write = self._plan_update_many(filter, actions, upsert, "update_many")
