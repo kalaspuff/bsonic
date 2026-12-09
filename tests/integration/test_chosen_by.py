@@ -142,11 +142,12 @@ async def test_an_upsert_whose_filter_gives_the_field_that_chooses(models: bsoni
     )
     assert board is not None
     assert (board.content, board.views) == (Stack(size=4), 1)
-    # The filter's equality on content: layout chooses its member, and the guard still checks documents that exist.
+    # The filter's equality on content: layout chooses its member, and the guard still checks documents that exist,
+    # so a document that the filter finds and the guard skips would be inserted again beside it: refused.
     await models.collection("chosen_boards").insert_one({"layout": "grid", "content": {"size": 7}})
-    result = await repository.update_many(Board.content == Stack(size=7), Board.layout.set("stack"), upsert=True)
-    assert (result.modified_count, result.upserted_id is not None) == (0, True)
-    assert (await repository.get_or_raise(result.upserted_id)).content == Stack(size=7)
+    with pytest.raises(ValueError, match=r"update_many\(upsert=True\) of Board: layout: .* would insert another"):
+        await repository.update_many(Board.content == Stack(size=7), Board.layout.set("stack"), upsert=True)
+    assert await repository.find(Board.content == Stack(size=7)).count() == 1  # the grid board alone
     with pytest.raises(ValueError, match=r"gives Board.content a Stack, and Board.layout is set to 'grid'"):
         await repository.update_many(Board.content == Stack(size=7), Board.layout.set("grid"), upsert=True)
 

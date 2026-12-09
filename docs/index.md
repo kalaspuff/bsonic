@@ -57,7 +57,7 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
   `ConfigurationError`, which says what to use instead
   ([configuration](reference/configuration.md)).
 - No client-side field level encryption or queryable encryption.
-- The in-memory MongoDB refuses by name what it does not implement: change streams, collations
+- The in-memory MongoDB refuses by name what it does not implement: collations
   other than the simple one ([ADR 0025](adr/0025-in-memory-collations.md) says why),
   text search, `$near` and geospatial queries of lines and polygons, wildcard indexes, and many aggregation stages and
   expression operators ([Testing](guides/testing.md) lists them).

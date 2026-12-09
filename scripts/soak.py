@@ -17,9 +17,13 @@ count must fall back within the bound of the fewest threads of any checkpoint (w
 seconds): a thread that leaked never ends. (The baseline itself may count pool threads, which would
 hide as many leaked ones.)
 
-    # On the in-memory MongoDB (no change streams there):
+On the in-memory MongoDB, the first change stream starts the store's record of changes, which grows
+to 64 MiB (about 80 MiB of resident memory) and then holds: a full run reaches it in the warm-up,
+while a short run counts what it records against the RSS bound (about 45 MiB of 64 in CI's run).
+
+    # On the in-memory MongoDB:
     uv run python scripts/soak.py
-    # On a replica set (change streams and transactions too):
+    # On a replica set:
     python scripts/mongodb.py run --topology replset -- uv run python scripts/soak.py
     # Short runs, as CI does (on the in-memory MongoDB, and on a replica set):
     uv run python scripts/soak.py --operations 50000 --checkpoints 10
@@ -413,7 +417,7 @@ async def run(arguments: argparse.Namespace) -> int:
     async with client:
         topology = os.environ.get("BSONIC_TEST_TOPOLOGY", "memory" if not uri else "unknown")
         transactions = not uri or topology in ("replset", "sharded", "unknown")
-        change_streams = bool(uri) and topology in ("replset", "sharded", "unknown")
+        change_streams = topology in ("memory", "replset", "sharded", "unknown")
         if uri and topology == "unknown":
             hello = await client.database("admin").command({"hello": 1})
             transactions = change_streams = "setName" in hello or hello.get("msg") == "isdbgrid"
