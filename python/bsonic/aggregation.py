@@ -1250,7 +1250,9 @@ class Aggregation[R]:
         Raises:
             TypeError: ``model`` is not a model or a path of references, ``local=`` and
                 ``foreign=`` are missing with a model or given with a path, the model's collection
-                is in another database, or a path does not name a field of its documents.
+                is in another database, a path does not name a field of its documents, or
+                ``local=`` or ``foreign=`` is a path of references to one of several models
+                (whose stored ``{"model", "id"}`` never equals an id).
             ValueError: ``into`` is a name MongoDB would read as an operator or a path.
         """
         repository = self._repository
@@ -1276,9 +1278,12 @@ class Aggregation[R]:
                 f"lookup(): {model.__name__} is stored in the database {other.collection.database.name!r}, and "
                 f"$lookup reads collections of {repository.collection.database.name!r} only"
             )
+        from bsonic.refs import refuse_union
+
         for name, path in (("local", local), ("foreign", foreign)):
             if not isinstance(path, Path):
                 raise TypeError(f"lookup(): {name}= takes a path, got {type(path).__name__}")
+            refuse_union(path, "lookup()", name)
         name = _name(into, "lookup(into=...)")
         stage = {
             "from": other.collection.name,

@@ -83,7 +83,7 @@ def test_the_name_of_a_polymorphic_subclass_is_its_entity() -> None:
         ({"model": "Photo", "id": 1, "x": 2}, r"got a document of the keys 'id', 'model', 'x'"),
         ({"model": "Photo", "id": "seven"}, r"Ref\[Photo\]"),
         (Ref(Animal, ObjectId()), r"expected Ref\[Post\] \| Ref\[Photo\], got a reference to Animal"),
-        (Animal(), r"expected Ref\[Post\] \| Ref\[Photo\] \(a Post or Photo\), got"),
+        (Animal(), r"expected Ref\[Post\] \| Ref\[Photo\] \(an instance of Post or Photo\), got"),
     ],
 )
 def test_what_a_field_refuses(value: object, message: str) -> None:
@@ -212,8 +212,17 @@ async def test_fetch_and_fetch_refs_read_one_query_per_model(client: bsonic.Clie
 async def test_lookups_of_a_union_are_refused(client: bsonic.Client) -> None:
     with pytest.raises(TypeError, match=r"its references point to one of several models \(Post or Photo\)"):
         Comment.find(client).join(Comment.target, Post.title == "x")
-    with pytest.raises(TypeError, match=r"lookup\(\) reads one collection"):
+    with pytest.raises(TypeError, match=r"lookup\(\) reads one collection: filter by model and ids .* fetch\(\)"):
         client.model(Comment).aggregate().lookup(Comment.target, into="target")
+    # Filtered by model first, the path still holds {model, id} documents: refused all the same.
+    with pytest.raises(TypeError, match=r"lookup\(\) reads one collection"):
+        client.model(Comment).aggregate().match(Comment.target.refers_to(Post)).lookup(Comment.target, into="t")
+    # Named as the paths to compare, it would compare those documents with ids: nothing would match.
+    for local in (Comment.target, Comment.seen, Comment.pinned):
+        with pytest.raises(TypeError, match=r"local=Comment\.\w+ holds references to one of several models"):
+            client.model(Comment).aggregate().lookup(Post, local=local, foreign=Post.id, into="t")
+    with pytest.raises(TypeError, match=r"foreign=Comment\.target holds references to one of several models"):
+        client.model(Post).aggregate().lookup(Comment, local=Post.id, foreign=Comment.target, into="comments")
 
 
 def test_schema_of() -> None:

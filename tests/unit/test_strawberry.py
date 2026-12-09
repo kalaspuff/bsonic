@@ -961,3 +961,38 @@ async def test_to_pydantic_ignores_unknown_keywords_as_strawberry_does(client: b
     # As the type of an instance never stored does: the model's extra="ignore" leaves it out.
     made = NoteType.from_pydantic(Note(text="new", writer=bsonic.Ref(ada))).to_pydantic(unknown=1)
     assert not hasattr(made, "unknown")
+
+
+class Pinboard(bsonic.PydanticModel, collection="gql_pinboards"):
+    title: str = ""
+    pinned: bsonic.Ref[Writer] | bsonic.Ref[Note]
+
+
+def test_a_union_of_references_is_refused_with_what_to_write_instead() -> None:
+    resolver = (
+        r"declare it in the Strawberry type with a resolver of its own \(ref\.model and ref\.key name the document\)"
+    )
+    with pytest.raises(
+        TypeError, match=rf"Pinboard\.pinned holds references to one of several models.*{resolver}, or leave it out$"
+    ):
+
+        @bsonic_strawberry.type(model=Pinboard, name="PinboardAuto")
+        class Auto:
+            pinned: strawberry.auto
+
+    # all_fields=True takes every field: leaving it out means declaring the fields one by one.
+    with pytest.raises(TypeError, match=rf"{resolver}, or declare the type's fields one by one \(all_fields=True"):
+
+        @bsonic_strawberry.type(model=Pinboard, all_fields=True, name="PinboardAll")
+        class All:
+            pass
+
+    with pytest.raises(
+        TypeError,
+        match=rf"refs={{'pinned': \.\.\.}}: Pinboard\.pinned holds references to one of several models, for which "
+        rf"refs= gives no GraphQL type: {resolver}",
+    ):
+
+        @bsonic_strawberry.type(model=Pinboard, refs={"pinned": WriterType}, name="PinboardRefs")
+        class Refs:
+            pinned: strawberry.auto
