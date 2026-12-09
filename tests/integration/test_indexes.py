@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Literal, override
 
@@ -776,16 +777,59 @@ async def test_a_text_index_with_other_weights_is_a_conflict(models: bsonic.Clie
     await collection.create_indexes(
         [bsonic.Index(bsonic.text("title"), bsonic.text("body"), default_language="none")]
     )  # every weight 1
-    with pytest.raises(bsonic.IndexConflictError, match=r"the index title_text_body_text \(Note.search\) exists with"):
+    message = r"the text index title_text_body_text \(Note.search\) exists with other weights; a collection has one"
+    with pytest.raises(bsonic.IndexConflictError, match=message) as raised:
         await models.ensure_indexes(Note)
+    assert "drop title_text_body_text first" in str(raised.value)
 
 
-async def test_a_second_text_index_is_refused_as_mongodb_refuses_it(models: bsonic.Client) -> None:
+async def test_a_second_text_index_is_refused_before_anything_is_created(models: bsonic.Client) -> None:
+    # MongoDB would refuse it (85 with the same key pattern, 67 with other keys): planning does first.
     collection = models.model(Note).collection
     await collection.create_indexes([bsonic.Index(bsonic.text("body"), name="other")])
-    with pytest.raises(bsonic.IndexConflictError, match="MongoDB refused an index beside one that exists") as raised:
-        await models.ensure_indexes(Note)
-    assert raised.value.code == 85
+    message = (
+        "the text index title_text_body_text (Note.search) differs from the text index other that exists (other "
+        "weights, default_language); a collection has one text index: drop other first"
+    )
+    for check in (models.plan_indexes, models.verify_indexes, models.ensure_indexes):
+        with pytest.raises(bsonic.IndexConflictError, match=re.escape(message)):
+            await check(Note)
+    assert set(await indexes(models, Note)) == {"_id_", "other"}  # not even the 2dsphere indexes
+
+
+class Tagged(bsonic.Model, collection="tagged"):
+    tag: Attr[str]
+    by_tag = bsonic.Index("tag")
+
+
+async def test_a_text_index_changed_to_another_name_is_refused_until_the_old_one_is_dropped(
+    models: bsonic.Client,
+) -> None:
+    class Post(bsonic.Model, collection="posts"):
+        title: Attr[str]
+        kind: Attr[str]
+        search = bsonic.Index(bsonic.text("title"))
+
+    class KindPost(bsonic.Model, collection="posts"):
+        title: Attr[str]
+        kind: Attr[str]
+        search = bsonic.Index("kind", bsonic.text("title"))  # its name is kind_1_title_text
+
+    await models.ensure_indexes(Post)
+    message = (
+        "the text index kind_1_title_text (KindPost.search) differs from the text index title_text that exists "
+        "(other key); a collection has one text index: drop title_text first"
+    )
+    for check in (models.plan_indexes, models.verify_indexes, models.ensure_indexes):
+        with pytest.raises(bsonic.IndexConflictError, match=re.escape(message)):
+            await check(Tagged, KindPost)
+    assert set(await indexes(models, KindPost)) == {"_id_", "title_text"}
+    assert set(await indexes(models, Tagged)) <= {"_id_"}  # a collection planned before it is left alone
+
+    await models.model(Post).collection.drop_index("title_text")
+    report = await models.ensure_indexes(Tagged, KindPost)
+    assert names(report.created) == {"tag_1", "kind_1_title_text"}
+    assert set(await indexes(models, KindPost)) == {"_id_", "kind_1_title_text"}
 
 
 async def test_a_second_text_index_on_other_keys_is_refused(collection: bsonic.Collection) -> None:

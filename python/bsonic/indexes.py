@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from bsonic._core import IndexDict
     from bsonic.client import Client
     from bsonic.collection import Collection
+    from bsonic.errors import IndexConflictError
     from bsonic.models import _Persistence
 
 __all__ = [
@@ -1300,7 +1301,8 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
     """What ``ensure_indexes`` does for each collection of ``models``.
 
     Raises:
-        IndexConflictError: An index exists with other keys or options than declared, before
+        IndexConflictError: An index exists with other keys or options than declared, or a
+            declared text index differs from the collection's text index of another name, before
             anything is changed.
     """
     from bsonic.errors import IndexConflictError
@@ -1338,6 +1340,8 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
                     plan.unchanged.append(_entry(collection, index.name, index.keys))
                     continue
                 fixed = [option for option in differ if option not in _MODIFIABLE]
+                if index.text and fixed and _is_text(found):
+                    raise _text_conflict(collection, index, f"exists with other {', '.join(differ)}", index.name)
                 if fixed or not modify:
                     how = (
                         "declare it under another name, build it, then drop the old one"
@@ -1364,13 +1368,43 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
             if same is not None:
                 claimed.add(same)
                 plan.adopted.append(_entry(collection, same, index.keys))
-            else:
-                plan.create.append(index)
+                continue
+            if index.text:
+                # MongoDB refuses a second text index (67), or one with the same key pattern (85).
+                old = next((name for name, other in existing.items() if _is_text(other)), None)
+                if old is not None:
+                    differ = ", ".join(differences(index, existing[old]))
+                    raise _text_conflict(
+                        collection, index, f"differs from the text index {old} that exists (other {differ})", old
+                    )
+            plan.create.append(index)
         for name, other in existing.items():
             if name not in claimed:
                 plan.undeclared.append(_entry(collection, name, other.get("key") or {}))
         plans.append(plan)
     return plans
+
+
+def _is_text(existing: Mapping[str, Any]) -> bool:
+    """Whether an index that ``listIndexes`` lists is a text index."""
+    return (existing.get("key") or {}).get("_fts") == "text"
+
+
+def _text_conflict(collection: Collection, index: DeclaredIndex, what: str, old: str) -> IndexConflictError:
+    """The refusal of a declared text index that differs from the collection's text index ``old``.
+
+    A collection has one text index, so it cannot be built beside the old one under another name:
+    the old one is dropped first.
+    """
+    from bsonic.errors import IndexConflictError
+
+    return IndexConflictError(
+        f"{collection.full_name}: the text index {index.name} ({index.declared_by}) {what}; a collection has one "
+        f"text index: drop {old} first (`Collection.drop_index({old!r})`; text searches fail until the new one "
+        "is built), then ensure_indexes() builds the declared one",
+        collection=collection.full_name,
+        index=index.name,
+    )
 
 
 def _merged(collection: str, models: Sequence[type]) -> tuple[DeclaredIndex, ...]:
