@@ -893,6 +893,7 @@ since `and` or `if` with a condition is always a mistake.
 | `User.age == None` | `{"age": {"$eq": null}}`: null or missing |
 | `User.tags.contains("admin")` | `{"tags": {"$eq": "admin"}}`: an element equals it |
 | `User.tags.contains_all([...])`, `.contains_any([...])` | `$all`, `$in` |
+| `Comment.target.refers_to(Post, ...)` (a union of references, `Ref[Post] \| Ref[Photo]`) | `$eq`/`$in` of `target.model` |
 | `User.roles == {"a", "b"}` (a set field) | `{"roles": {"$size": 2, "$all": ["a", "b"]}}`: in any order |
 | `User.tags.size() == 2` | `{"tags": {"$size": 2}}` |
 | `User.tags.size() > 2` | `{"tags.2": {"$exists": true}}`: an element at index 2 exists (elements that may be documents: below) |

@@ -261,6 +261,11 @@ asyncio.run(main())
   A model whose fields are references stays exact: reads build the references without
   validation. [Strawberry](web-applications.md#graphql-with-strawberry) reads them as an `ID`
   through `bsonic.strawberry`.
+- **A reference to one of several models** (`target: bsonic.Ref[Post] | bsonic.Ref[Photo]`) is
+  validated and dumped as one value: a reference, an instance of one of the models, or
+  `{"model": "Post", "id": ...}` (in JSON the id as its model's id has it), never an id alone; the
+  JSON schema is that object ([a reference to one of several models](modeling.md#a-reference-to-one-of-several-models)).
+  A plain pydantic model that a model embeds refuses such a union.
 - **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
   `dict[int, str]`, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON
   (`TypeAdapter(T).dump_python(value, mode="json")`), and validated back when read. Conditions on

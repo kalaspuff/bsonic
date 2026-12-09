@@ -60,6 +60,7 @@ type TypeKind = Literal[
     "union",
     "tagged",
     "ref",
+    "refs",
     "codec",
 ]
 
@@ -87,6 +88,8 @@ class TypeSchema:
             of documents (its members, told apart by ``discriminator``).
         discriminator: For ``"tagged"``: the stored key whose value tells the classes apart.
         model: For ``"ref"``: the model that the reference points to.
+        models: For ``"refs"`` (a reference to one of several models, ``Ref[Post] | Ref[Photo]``):
+            each model, by the name its references store (``{"Post": Post, "Photo": Photo}``).
         enum: For ``"enum"``: the enum class.
         values: For ``"enum"`` and ``"literal"``: the stored values, in order.
         codec: For ``"codec"``: the :class:`~bsonic.Codec` that stores the values (``None`` when
@@ -102,6 +105,7 @@ class TypeSchema:
     classes: tuple[type, ...] = ()
     discriminator: str | None = None
     model: type | None = None
+    models: Mapping[str, type] | None = None
     enum: type | None = None
     values: tuple[Any, ...] = ()
     codec: Codec[Any] | None = None
@@ -510,6 +514,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
             classes=inner.classes,
             discriminator=inner.discriminator,
             model=inner.model,
+            models=inner.models,
             enum=inner.enum,
             values=inner.values,
             codec=inner.codec,
@@ -522,6 +527,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
     classes: tuple[type, ...] = ()
     discriminator: str | None = None
     model: type | None = None
+    models: Mapping[str, type] | None = None
     enum: type | None = None
     values: tuple[Any, ...] = ()
     codec: Codec[Any] | None = None
@@ -533,6 +539,8 @@ def _type(spec: TypeSpec) -> TypeSchema:
             discriminator = kind_tuple[2] or None  # None: a function tells the classes apart
     elif kind == "ref":
         model = kind_tuple[3]
+    elif kind == "refs":
+        models = MappingProxyType({stored: target for stored, _, target in kind_tuple[2]})
     elif kind == "enum":
         enum = kind_tuple[2]
         values = tuple(kind_tuple[3])
@@ -552,6 +560,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
         classes=classes,
         discriminator=discriminator,
         model=model,
+        models=models,
         enum=enum,
         values=values,
         codec=codec,

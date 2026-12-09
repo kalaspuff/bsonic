@@ -704,6 +704,13 @@ class Query[M: _Persistence]:
                 f"join({found.path!r}) is given twice: give the conditions in one call "
                 f"(join({found.path!r}, first, second)), which one document must meet together"
             )
+        if len(found.targets) > 1:
+            shown = " or ".join(target.__name__ for target in found.targets)
+            raise TypeError(
+                f"join({found.path!r}): its references point to one of several models ({shown}), and a join reads "
+                f"one collection: filter by model and ids ({found.path!r}.is_in(...), refers_to()) and load them "
+                "with fetch()"
+            )
         if not _joins.joinable(self, (found,)):
             database = self._repository.collection.database.name
             raise TypeError(

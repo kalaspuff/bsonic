@@ -1,0 +1,281 @@
+"""References to one of several models (``Ref[Post] | Ref[Photo]``, ADR 0056): storage, checks and refusals."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Annotated
+
+import pydantic
+import pytest
+
+import bsonic
+from bsonic import Attr, ObjectId, Ref, ValidationError, field
+from bsonic.expressions import _plain, compile_filter, compile_update
+from bsonic.testing import memory_client
+
+
+class Post(bsonic.Model, collection="union_posts"):
+    title: Attr[str] = field(default="")
+
+
+class Photo(bsonic.Model, collection="union_photos"):
+    id: Attr[int] = bsonic.id_field()
+    url: Attr[str] = field(default="")
+
+
+class Animal(bsonic.Model, collection="union_animals"):
+    name: Attr[str] = field(default="")
+
+
+class Dog(Animal, entity="dog"):
+    pass
+
+
+class Comment(bsonic.Model, collection="union_comments"):
+    target: Attr[Ref[Post] | Ref[Photo]]
+    seen: Attr[list[Ref[Post] | Ref[Photo]]] = field(default_factory=list)
+    pinned: Attr[Ref[Post] | Ref[Photo] | None] = field(default=None)
+
+
+class Sighting(bsonic.Model, collection="union_sightings"):
+    of: Attr[Ref[Dog] | Ref[Post]]
+
+
+@pytest.fixture
+async def client() -> AsyncIterator[bsonic.Client]:
+    async with memory_client() as made:
+        yield made
+
+
+def test_stored_as_the_models_name_and_the_id() -> None:
+    post = Post()
+    # At run time a field also takes an instance and the stored form; type checkers take a Ref.
+    comment = Comment(target=post, seen=[Ref(Photo, 7), Ref(post)], pinned={"model": "Photo", "id": 8})  # type: ignore[arg-type]
+    stored = comment.to_document()
+    assert list(stored["target"].items()) == [("model", "Post"), ("id", post.id)]
+    assert stored["seen"] == [{"model": "Photo", "id": 7}, {"model": "Post", "id": post.id}]
+    assert stored["pinned"] == {"model": "Photo", "id": 8}
+    read = Comment.from_document(stored)
+    assert read.target == Ref(post)
+    assert type(read.target) is Ref
+    assert read.target.model is Post
+    assert read.seen == [Ref(Photo, 7), Ref(post)]
+    assert read.pinned == Ref(Photo, 8)
+    assert read == comment
+
+
+def test_the_name_of_a_polymorphic_subclass_is_its_entity() -> None:
+    dog = Dog(name="Rex")
+    stored = Sighting(of=Ref(dog)).to_document()
+    assert stored["of"] == {"model": "dog", "id": dog.id}
+    assert Sighting.from_document(stored).of == Ref(dog)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (ObjectId(), r"an id alone does not say which model it is of"),
+        (3, r"an id alone does not say which model it is of"),
+        ({"model": "Video", "id": 1}, r"the model is one of 'Post', 'Photo', got str"),
+        ({"model": "Photo"}, r"got a document of the keys 'model'"),
+        ({"model": "Photo", "id": 1, "x": 2}, r"got a document of the keys 'id', 'model', 'x'"),
+        ({"model": "Photo", "id": "seven"}, r"Ref\[Photo\]"),
+        (Ref(Animal, ObjectId()), r"expected Ref\[Post\] \| Ref\[Photo\], got a reference to Animal"),
+        (Animal(), r"expected Ref\[Post\] \| Ref\[Photo\] \(a Post or Photo\), got"),
+    ],
+)
+def test_what_a_field_refuses(value: object, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        Comment(target=value)  # type: ignore[arg-type]
+
+
+def test_the_stored_form_must_be_exact() -> None:
+    post_id = ObjectId()
+    for stored, message in [
+        ({"id": post_id, "model": "Post"}, r"in that order, got a document of the keys \"id\" and \"model\""),
+        ({"model": "Post"}, r"stored as \{\"model\": name, \"id\": id\}, got a document of other keys"),
+        ({"model": "Video", "id": post_id}, r"a reference to \"Video\", a model that Ref\[Post\] \| Ref\[Photo\]"),
+        ({"model": 1, "id": post_id}, r"names its model with a string, got int"),
+        ({"model": "Photo", "id": "x"}, r"target"),
+        (post_id, r"target"),
+    ]:
+        with pytest.raises(bsonic.DocumentDecodeError, match=message):
+            Comment.from_document({"_id": ObjectId(), "target": stored})
+
+
+def test_conditions_compare_the_model_and_the_id() -> None:
+    post = Post()
+    assert _plain(compile_filter(Comment.target == Ref(post), Comment)) == {
+        "target": {"$eq": {"model": "Post", "id": post.id}}
+    }
+    assert _plain(compile_filter(Comment.target.is_in([Ref(Photo, 1), Ref(post)]), Comment)) == {
+        "target": {"$in": [{"model": "Photo", "id": 1}, {"model": "Post", "id": post.id}]}
+    }
+    assert _plain(compile_filter(Comment.seen.contains(Ref(Photo, 2)), Comment)) == {
+        "seen": {"$eq": {"model": "Photo", "id": 2}}
+    }
+    assert _plain(compile_filter(Comment.target.refers_to(Post), Comment)) == {"target.model": {"$eq": "Post"}}
+    assert _plain(compile_filter(Comment.seen.refers_to(Post, Photo, Post), Comment)) == {
+        "seen.model": {"$in": ["Post", "Photo"]}
+    }
+    assert _plain(compile_filter(Sighting.of.refers_to(Dog), Sighting)) == {"of.model": {"$eq": "dog"}}
+    update = compile_update([Comment.pinned.set(Ref(Photo, 3)), Comment.seen.push(Ref(post))], Comment)
+    assert _plain(update.update) == {
+        "$set": {"pinned": {"model": "Photo", "id": 3}},
+        "$push": {"seen": {"$each": [{"model": "Post", "id": post.id}]}},
+    }
+    with pytest.raises(ValidationError, match=r"an id alone does not say which model"):
+        _ = Comment.target == post.id
+    with pytest.raises(ValidationError, match=r"the model is one of"):
+        Comment.target.is_in([{"model": {"$ne": "Post"}, "id": 1}])  # type: ignore[list-item]
+
+
+def test_refers_to_refusals() -> None:
+    with pytest.raises(TypeError, match=r"Comment.target holds Ref\[Post\] \| Ref\[Photo\], whose references point"):
+        Comment.target.refers_to(Animal)
+    with pytest.raises(TypeError, match=r"Sighting.of holds Ref\[Dog\] \| Ref\[Post\]"):
+        Sighting.of.refers_to(Animal)  # the name it stores is Dog's: a base would mean other entities
+    with pytest.raises(TypeError, match=r"refers_to\(\) is for references to one of several models"):
+        Comment.id.refers_to(Post)
+    with pytest.raises(TypeError, match=r"takes the models"):
+        Comment.target.refers_to()
+    with pytest.raises(AttributeError, match=r"Comment.target.refers_to\(Model\) keeps the documents"):
+        _ = Comment.target.title  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "message"),
+    [
+        (Ref[Post] | str, r"a union of references holds references alone, and str is not one"),
+        (Ref[Animal] | Ref[Dog], r"Dog is a subclass of Animal, so a reference to one would be a reference to both"),
+    ],
+)
+def test_unions_refused_when_the_class_is_created(annotation: object, message: str) -> None:
+    with pytest.raises(TypeError, match=message):
+
+        class Broken(bsonic.Model, collection="union_broken"):
+            on: Attr[annotation]  # type: ignore[valid-type]
+
+
+def test_the_id_cannot_be_a_union_of_references() -> None:
+    with pytest.raises(TypeError, match=r"the id cannot be a reference"):
+
+        class Broken(bsonic.Model, collection="union_broken"):
+            id: Attr[Ref[Post] | Ref[Photo]] = bsonic.id_field()
+
+    with pytest.raises(TypeError, match=r"the id cannot be a reference"):
+
+        class BrokenPydantic(bsonic.PydanticModel, collection="union_broken"):
+            id: Annotated[Ref[Article] | Ref[Video], bsonic.Id()]
+
+
+def test_two_models_of_one_name_are_refused() -> None:
+    def make() -> type[bsonic.Model]:
+        class Post(bsonic.Model, collection="union_other_posts"):
+            pass
+
+        return Post
+
+    other = make()
+    with pytest.raises(TypeError, match=r"would both store the model's name 'Post'"):
+
+        class Broken(bsonic.Model, collection="union_broken"):
+            on: Attr[Ref[Post] | Ref[other]]  # type: ignore[valid-type]
+
+
+async def test_fetch_and_fetch_refs_read_one_query_per_model(client: bsonic.Client) -> None:
+    post = await Post.create(client, title="hello")
+    photo = await Photo.create(client, id=1, url="u")
+    twin = await Photo.create(client, id=2)
+    await Comment.create(client, target=Ref(post), seen=[Ref(photo), Ref(twin), Ref(post)])
+    await Comment.create(client, target=Ref(photo), pinned=Ref(Photo, 99))
+    comments = await Comment.find(client).all()
+    assert await comments[0].target.fetch() == post
+    found = await bsonic.fetch_refs(comments, Comment.seen)
+    assert found == {Ref(photo): photo, Ref(twin): twin, Ref(post): post}
+    client.reset_metrics()
+    read = await Comment.find(client).fetch(Comment.target, Comment.seen, Comment.pinned).all()
+    assert [comment.target.value for comment in read] == [post, photo]
+    assert [ref.value for ref in read[0].seen] == [photo, twin, post]
+    assert read[1].pinned is not None
+    assert read[1].pinned.value is None  # a dangling reference
+    assert client.metrics().operations["find"].calls == 3  # the comments, then the posts and the photos
+    first = await Comment.find(client, Comment.target.refers_to(Photo)).fetch(Comment.target).first()
+    assert first is not None
+    assert first.target.value == photo
+    assert await Comment.find(client, Comment.target == photo).count() == 1
+    assert await Comment.find(client, Comment.seen.contains(Ref(twin))).count() == 1
+
+
+async def test_lookups_of_a_union_are_refused(client: bsonic.Client) -> None:
+    with pytest.raises(TypeError, match=r"its references point to one of several models \(Post or Photo\)"):
+        Comment.find(client).join(Comment.target, Post.title == "x")
+    with pytest.raises(TypeError, match=r"lookup\(\) reads one collection"):
+        client.model(Comment).aggregate().lookup(Comment.target, into="target")
+
+
+def test_schema_of() -> None:
+    schema = bsonic.schema_of(Comment)
+    target = schema.fields["target"].type
+    assert target.kind == "refs"
+    assert target.bson == ("object",)
+    assert dict(target.models or {}) == {"Post": Post, "Photo": Photo}
+    assert schema.fields["seen"].type.element is not None
+    assert schema.fields["seen"].type.element.kind == "refs"
+    assert schema.fields["pinned"].type.nullable
+    assert dict(schema.fields["pinned"].type.models or {}) == {"Post": Post, "Photo": Photo}
+
+
+class Article(bsonic.PydanticModel, collection="union_articles"):
+    title: str = ""
+
+
+class Video(bsonic.PydanticModel, collection="union_videos"):
+    id: Annotated[int, bsonic.Id()]
+
+
+class Reaction(bsonic.PydanticModel, collection="union_reactions"):
+    on: Ref[Article] | Ref[Video]
+    also: list[Ref[Article] | Ref[Video]] = pydantic.Field(default_factory=list)
+    maybe: Ref[Article] | Ref[Video] | None = None
+
+
+def test_pydantic_models_validate_and_dump_the_union() -> None:
+    article = Article(title="a")
+    reaction = Reaction(on=Ref(Video, 4), also=[article], maybe={"model": "Article", "id": str(article.id)})
+    assert reaction.on == Ref(Video, 4)
+    assert reaction.also == [Ref(article)]
+    assert reaction.maybe == Ref(article)
+    dumped = reaction.model_dump()
+    assert dumped["on"] == {"model": "Video", "id": 4}
+    assert dumped["also"] == [{"model": "Article", "id": article.id}]
+    data = json.loads(reaction.model_dump_json())
+    assert data["maybe"] == {"model": "Article", "id": str(article.id)}
+    assert Reaction.model_validate_json(reaction.model_dump_json()) == reaction
+    stored = reaction.to_document()
+    assert stored["on"] == {"model": "Video", "id": 4}
+    assert Reaction.from_document(stored) == reaction
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Reaction(on=article.id)  # type: ignore[arg-type]
+    with pytest.raises(pydantic.ValidationError):
+        Reaction.model_validate_json('{"on": {"model": "Post", "id": 1}}')
+    on = Reaction.model_json_schema()["properties"]["on"]
+    assert on["type"] == "object"
+    assert on["properties"]["model"]["enum"] == ["Article", "Video"]
+    assert on["required"] == ["model", "id"]
+
+
+class Embedded(pydantic.BaseModel):
+    on: Ref[Article] | Ref[Video]
+
+
+def test_a_plain_pydantic_model_refuses_a_union_of_references() -> None:
+    def holder() -> type:
+        class Holder(bsonic.PydanticModel, collection="union_holders"):
+            inner: Embedded
+
+        return Holder
+
+    with pytest.raises(TypeError, match=r"Embedded.on: a union of references .* in a plain pydantic model"):
+        holder()

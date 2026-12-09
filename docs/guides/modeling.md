@@ -823,6 +823,65 @@ Pydantic models declare `customer: bsonic.Ref[Customer]` ([Pydantic models](pyda
 hexadecimal digits), and JSON schemas describe it so; validation takes a reference, an instance or
 the id. [ADR 0034](../adr/0034-references-between-models.md) has the reasons.
 
+### A reference to one of several models
+
+A comment on a post or a photo, a notification about anything: annotate the field with the union of
+the references, `Attr[bsonic.Ref[Post] | bsonic.Ref[Photo]]` (`bsonic.Ref[Post] | bsonic.Ref[Photo]`
+in a pydantic model), alone, optional, in lists, tuples and sets, or in embedded documents. Each
+value is a `bsonic.Ref` of one of the models (`comment.target.model` says which), stored as a small
+document that names the model and holds the id, `{"model": "Post", "id": ...}`: the name is the
+model's `entity=` when it declares one (a polymorphic model's subclass), else its class name.
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
+```python
+class Post(bsonic.Model, collection="posts"):
+    title: Attr[str]
+
+
+class Photo(bsonic.Model, collection="photos"):
+    url: Attr[str]
+
+
+class Comment(bsonic.Model, collection="comments"):
+    target: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo]] = field(index=True, on_delete="cascade")
+    text: Attr[str] = field(default="")
+
+
+post = await Post.create(client, title="Hello")
+photo = await Photo.create(client, url="https://example.com/a.png")
+await Comment.create(client, target=bsonic.Ref(post), text="Nice")
+await Comment.create(client, target=bsonic.Ref(photo), text="Wow")
+
+on_post = await Comment.find(client, Comment.target == bsonic.Ref(post)).all()  # the model and the id
+on_photos = await Comment.find(client, Comment.target.refers_to(Photo)).count()  # by model
+comments = await Comment.find(client).fetch(Comment.target).all()  # one read per model
+targets = [comment.target.value for comment in comments]  # Post | Photo | None
+assert (len(on_post), on_photos, targets) == (1, 1, [post, photo])
+```
+
+A field takes a reference or an instance of one of the models, or the stored form as a mapping
+(`{"model": "Photo", "id": ...}`, what a JSON body holds); an id alone is refused, since it does not
+say which model it is of: build `bsonic.Ref(Photo, photo_id)`. Conditions (`==`, `is_in()`, a
+list's `contains()`) and updates compare and store the whole stored form, so they match the model
+and the id at once, and `refers_to(Photo)` keeps the documents whose references point to a model.
+`fetch()`, `bsonic.fetch_refs()` and `Query.fetch()` read the references of each model with one
+query, and delete rules apply to the deletes of every model of the union.
+
+A `$lookup` reads one collection, so `join()` and an aggregation's `lookup()` of such a path are
+refused: filter by model and ids, and load the targets with `fetch()`. `bsonic.strawberry` refuses
+the field as `strawberry.auto` (declare it with a resolver of its own). Refused when the class is
+created: a union that mixes references with other types, two models stored under one name, and a
+member that is a subclass of another. Reads refuse a stored value that is not exactly
+`{"model": name, "id": id}` in that order, since conditions would never find another form; a field
+of one model's references that becomes a union needs an upgrade of its stored ids. Pydantic models
+dump `{"model": ..., "id": ...}` (in JSON the id as its model's id has it), and their JSON schema
+says so; a plain pydantic model that a model embeds refuses the union, since pydantic would
+validate it member by member. [ADR 0056](../adr/0056-a-reference-to-one-of-several-models.md) has
+the reasons.
+
 ### Delete rules
 
 A field of references may say what a delete of the document it refers to does to the documents that
@@ -1876,7 +1935,7 @@ print(schema)  # a table of the fields, the indexes, the shard key and the entit
 | --- | --- |
 | `ModelSchema` | `model`, `kind` (`"model"` or `"document"`), `collection`, `database`, `id`, `fields`, `properties` (stored properties), `indexes`, `shard_key`, `entity`, `type_attribute`, `entities` and the class options |
 | `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory` / `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `store_none`, `reference`, `description` |
-| `TypeSchema` | `kind` (`"str"`, `"list"`, `"document"`, `"union"`, `"enum"`, `"ref"`, `"codec"`, ...), `name`, `nullable`, `bson` (the BSON types it is stored as), and by kind `element`, `members`, `classes`, `model`, `enum`, `values`, `codec` |
+| `TypeSchema` | `kind` (`"str"`, `"list"`, `"document"`, `"union"`, `"enum"`, `"ref"`, `"refs"`, `"codec"`, ...), `name`, `nullable`, `bson` (the BSON types it is stored as), and by kind `element`, `members`, `classes`, `model`, `models` (of `"refs"`: each model by the name its references store), `enum`, `values`, `codec` |
 | `IndexSchema`, `ShardKeySchema` | The indexes `ensure_indexes()` creates (stored keys, unique, TTL, partial filter, who declares them) and the shard key |
 
 The result is a snapshot built on each call (keep it when you call often); it cannot change the

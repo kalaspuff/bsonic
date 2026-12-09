@@ -180,3 +180,39 @@ def referenced(error: bsonic.ReferencedError) -> bsonic.ConditionalCheckFailedEr
     assert_type(error.field, str | None)
     assert_type(error.target, type | None)
     return error
+
+
+# ---- a reference to one of several models (Ref[A] | Ref[B], ADR 0056) -----------------------------
+
+
+class Note(bsonic.Model, collection="notes"):
+    about: Attr[bsonic.Ref[Customer] | bsonic.Ref[Product]] = field(on_delete="cascade")
+    seen: Attr[list[bsonic.Ref[Customer] | bsonic.Ref[Product]]] = field(default_factory=list, on_delete="pull")
+
+
+class Mention(bsonic.PydanticModel, collection="mentions"):
+    of: bsonic.Ref[Person] | bsonic.Ref[Customer]
+
+
+async def unions(client: bsonic.Client, notes: list[Note], ada: Customer, product: Product) -> None:
+    note = Note(about=bsonic.Ref(ada), seen=[bsonic.Ref(product), bsonic.Ref(ada)])
+    assert_type(note.about, bsonic.Ref[Customer] | bsonic.Ref[Product])
+    assert_type(note.about.value, Customer | Product | None)
+    assert_type(await note.about.fetch(), Customer | Product | None)
+    assert_type(note.about.model, type[Customer] | type[Product])
+    assert_type(Mention(of=bsonic.Ref(ada)).of, bsonic.Ref[Person] | bsonic.Ref[Customer])
+    assert_type(Note.about == bsonic.Ref(ada), bsonic.Condition)
+    assert_type(Note.about.is_in([bsonic.Ref(ada), bsonic.Ref(product)]), bsonic.Condition)
+    assert_type(Note.about.refers_to(Customer), bsonic.Condition)
+    assert_type(Note.seen.refers_to(Customer, Product), bsonic.Condition)
+    assert_type(Note.seen.contains(bsonic.Ref(product)), bsonic.Condition)
+    assert_type(Note.about.set(bsonic.Ref(product)), bsonic.UpdateAction)
+    # Typed by the union (mypy, which cannot match a union against a union, types the documents Any).
+    found: dict[bsonic.Ref[Customer] | bsonic.Ref[Product], Customer | Product] = await bsonic.fetch_refs(
+        notes, Note.about
+    )
+    assert_type(await Note.find(client).fetch(Note.about, Note.seen).all(), list[Note])
+    seen: dict[bsonic.Ref[Customer] | bsonic.Ref[Product], Customer | Product] = await bsonic.fetch_refs(
+        notes, Note.seen
+    )
+    assert_type(min(found.keys() | seen.keys(), key=id), bsonic.Ref[Customer] | bsonic.Ref[Product])
