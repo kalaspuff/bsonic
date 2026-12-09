@@ -546,7 +546,11 @@ In GraphQL (Strawberry), a reference is its target's `ID` and the object a resol
 `bsonic.strawberry.type(model=Comment)` reads `author: strawberry.auto` of a `Ref[Author]` as an
 `ID` (Strawberry's own decorator fails on it), and `bsonic.strawberry.ref_loader()` is the
 DataLoader that reads the objects of a request with one query per model
-([Web applications](web-applications.md#with-references)). A document of the target in place of
+([Web applications](web-applications.md#with-references)). A schema that showed the reference as
+the nested object (`comment { author { name } }`) keeps it with `refs=`:
+`bsonic.strawberry.type(model=Comment, refs={"author": AuthorType})` makes `author:
+strawberry.auto` the `AuthorType`, read through the request's `ref_loader()`, with no resolver
+to write; without it the field quietly becomes an `ID`, which changes the public schema. A document of the target in place of
 an id (an export that embedded it) is refused by validation, with a message that says to take its
 `_id` first.
 

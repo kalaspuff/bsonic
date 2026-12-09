@@ -36,12 +36,15 @@ or an enum in the model), rather than failing when the schema is built.
 
 A reference is exposed as the id of what it refers to, as it is in JSON; the object itself is a
 resolver that reads it in one query for all the references a request asks for
-(:func:`ref_loader`, over :func:`bsonic.fetch_refs`).
+(:func:`ref_loader`, over :func:`bsonic.fetch_refs`). ``type(model=Comment, refs={"author":
+AuthorType})`` writes that resolver: ``author: strawberry.auto`` is then the ``AuthorType``, read
+through a loader kept in the request's context.
 """
 
 from __future__ import annotations
 
 import ast
+import builtins
 import collections.abc
 import functools
 import operator
@@ -62,8 +65,7 @@ from bsonic.refs import Ref, fetch_refs
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
-    import builtins
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from strawberry.experimental.pydantic.conversion_types import StrawberryTypeFromPydantic
 
@@ -205,6 +207,7 @@ def _decorate(
     model: builtins.type[Any],
     all_fields: bool,
     options: dict[str, Any],
+    refs: Mapping[str, builtins.type[Any]] | None = None,
 ) -> Callable[[builtins.type[Any]], builtins.type[Any]]:
     from strawberry.types.auto import StrawberryAuto
 
@@ -214,13 +217,30 @@ def _decorate(
         fields = getattr(model, "model_fields", None)
         if fields is None:
             raise TypeError(f"bsonic.strawberry takes a bsonic.PydanticModel, got {model!r}")
+        objects = _check_refs(model, fields, refs or {}, options.get("is_input", False))
         changed: dict[str, Any] = {}
         for name, info in fields.items():
             current = annotations.get(name, _MISSING)
             if current is _MISSING:
                 if not all_fields:
+                    if name in objects:
+                        raise TypeError(
+                            f"bsonic.strawberry: refs={{{name!r}: ...}}: {cls.__qualname__} does not declare {name}: "
+                            f"declare it `{name}: strawberry.auto` (or pass all_fields=True)"
+                        )
                     continue
             elif not isinstance(current, StrawberryAuto):
+                if name in objects:
+                    raise TypeError(
+                        f"bsonic.strawberry: refs={{{name!r}: ...}}: {model.__name__}.{name} is declared by hand in "
+                        f"{cls.__qualname__}: declare it `{name}: strawberry.auto`, which refs= makes the object type"
+                    )
+                continue
+            if name in objects:
+                target, many, optional = objects[name]
+                resolver = _ref_resolver(name, target, many=many, optional=optional)
+                annotations[name] = resolver.__annotations__["return"]  # declared: all_fields=True leaves it be
+                setattr(cls, name, strawberry.field(resolver=resolver))
                 continue
             replaced = _graphql(info.annotation)
             if replaced is _MISSING:
@@ -229,16 +249,156 @@ def _decorate(
             annotations[name] = replaced
             changed[name] = info.annotation
         built = wrap(model=model, all_fields=all_fields, **options)(cls)
+        if changed or objects:
+            _convert_references(built, list(changed), list(objects))
         if changed:
-            _convert_references(built, list(changed))
             _convert_ids(built, changed)
         return built
 
     return decorate
 
 
-def _convert_references(cls: builtins.type[Any], names: list[str]) -> None:
-    """Has ``cls.from_pydantic`` give the ids of the references, which a GraphQL ``ID`` serializes as text."""
+def _check_refs(
+    model: builtins.type[Any], fields: Mapping[str, Any], refs: Mapping[str, builtins.type[Any]], is_input: bool
+) -> dict[str, tuple[builtins.type[Any], bool, bool]]:
+    """The fields ``refs=`` makes object types: ``{name: (Strawberry type, a list of them, may be None)}``.
+
+    Raises:
+        TypeError: A name is not a field of references of the model, a type is not a Strawberry type
+            of the references' target (or of a class it derives from), or the type is an input.
+    """
+    if not refs:
+        return {}
+    if is_input:
+        raise TypeError(
+            "bsonic.strawberry: refs= makes reference fields object types, and an input type takes ids: leave refs= out"
+        )
+    found: dict[str, tuple[builtins.type[Any], bool, bool]] = {}
+    for name, target_type in refs.items():
+        shown = f"bsonic.strawberry: refs={{{name!r}: ...}}"
+        info = fields.get(name)
+        if info is None:
+            raise TypeError(f"{shown}: {model.__name__} has no field {name}")
+        shape = _ref_shape(info.annotation)
+        if shape is None:
+            raise TypeError(
+                f"{shown}: {model.__name__}.{name} is {getattr(info.annotation, '__name__', info.annotation)}, not a "
+                "reference (bsonic.Ref[Model], optional, or a list of them)"
+            )
+        target, many, optional = shape
+        behind = getattr(target_type, "_pydantic_type", None)
+        if not isinstance(target_type, builtins.type) or not isinstance(behind, builtins.type):
+            raise TypeError(
+                f"{shown}: {target_type!r} is not a Strawberry type of {target.__name__} "
+                f"(@bsonic.strawberry.type(model={target.__name__}))"
+            )
+        if not issubclass(target, behind):
+            raise TypeError(
+                f"{shown}: {getattr(target_type, '__strawberry_definition__', target_type).name} is not a Strawberry "
+                f"type of {target.__name__}, which {model.__name__}.{name} refers to, but of {behind.__name__}"
+            )
+        found[name] = (target_type, many, optional)
+    return found
+
+
+def _ref_shape(annotation: Any) -> tuple[Any, bool, bool] | None:
+    """``(target model, a list of references, may be None)`` of a field of references, else ``None``."""
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is Ref:
+        return arguments[0], False, False
+    if origin is typing.Annotated:
+        return _ref_shape(arguments[0])
+    if origin is Union or origin is types.UnionType:
+        kept = [argument for argument in arguments if argument is not types.NoneType]
+        if len(kept) == 1 and len(kept) < len(arguments):
+            inner = _ref_shape(kept[0])
+            return None if inner is None else (inner[0], inner[1], True)
+        return None
+    if origin in _SEQUENCES or (origin is tuple and len(arguments) == 2 and arguments[1] is Ellipsis):
+        item = typing.get_args(arguments[0]) if typing.get_origin(arguments[0]) is Ref else None
+        return (item[0], True, False) if item else None
+    return None
+
+
+#: Where a context that is a mapping keeps the loaders of reference fields (a context object: an attribute).
+_LOADERS = "bsonic.strawberry.ref_loaders"
+
+
+def _loader(context: Any, target_type: builtins.type[Any]) -> DataLoader[Ref[Any], Any]:
+    """The request's loader of the documents of ``target_type``: one per context and type, made when first needed.
+
+    Raises:
+        TypeError: There is no context (``schema.execute(..., context_value={})``), or it keeps no attributes.
+    """
+    from bsonic.client import Client
+    from bsonic.session import Session
+
+    if context is None:
+        raise TypeError(
+            "bsonic.strawberry: a field of refs= needs a context, where it keeps the request's loaders: "
+            "schema.execute(..., context_value={}) (Strawberry's FastAPI router gives one)"
+        )
+    if isinstance(context, collections.abc.MutableMapping):
+        mapping = typing.cast("collections.abc.MutableMapping[str, Any]", context)
+        loaders = mapping.get(_LOADERS)
+        if loaders is None:
+            loaders = mapping[_LOADERS] = {}
+        client = mapping.get("client")
+    else:
+        loaders = getattr(context, "_bsonic_ref_loaders", None)
+        if loaders is None:
+            loaders = {}
+            try:
+                context._bsonic_ref_loaders = loaders
+            except AttributeError:
+                raise TypeError(
+                    f"bsonic.strawberry: a field of refs= keeps the request's loaders in its context, and "
+                    f"{type(context).__name__} takes no attributes: use a dict or an object that does"
+                ) from None
+        client = getattr(context, "client", None)
+    loader = loaders.get(target_type)
+    if loader is None:
+        given = client if isinstance(client, (Client, Session)) else None
+        loader = loaders[target_type] = ref_loader(target_type.from_pydantic, client=given)
+    return loader
+
+
+def _ref_resolver(name: str, target_type: builtins.type[Any], *, many: bool, optional: bool) -> Callable[..., Any]:
+    """The resolver of a field of ``refs=``: the documents its references point to, as ``target_type``."""
+
+    async def resolve(self: Any, info: strawberry.Info) -> Any:
+        held = getattr(self, "_bsonic_refs", {}).get(name, _MISSING)
+        if held is _MISSING:
+            raise TypeError(
+                f"bsonic.strawberry: {type(self).__name__}.{name} resolves the references from_pydantic() kept, and "
+                f"this instance was made otherwise: make it with {type(self).__name__}.from_pydantic(instance)"
+            )
+        if held is None:
+            return None
+        convert = target_type.from_pydantic
+        if many:
+            refs = list(held)
+            if all(ref.fetched for ref in refs):  # loaded with the read (fetch()): no further query
+                return [convert(ref.value) for ref in refs if ref.value is not None]
+            found = await _loader(info.context, target_type).load_many(refs)
+            return [item for item in found if item is not None]
+        if held.fetched:
+            return None if held.value is None else convert(held.value)
+        return await _loader(info.context, target_type).load(held)
+
+    shown = list[target_type] if many else target_type | None  # type: ignore[valid-type]
+    resolve.__annotations__ = {"self": Any, "info": strawberry.Info, "return": shown | None if optional else shown}
+    resolve.__name__ = name
+    return resolve
+
+
+def _convert_references(cls: builtins.type[Any], names: list[str], objects: list[str]) -> None:
+    """Has ``cls.from_pydantic`` give the ids of the references, which a GraphQL ``ID`` serializes as text.
+
+    The references of the fields of ``refs=`` (``objects``) are kept on the instance for their
+    resolvers, and ``to_pydantic()`` gives them back to the model.
+    """
     original = cls.from_pydantic
 
     def from_pydantic(instance: Any, extra: dict[str, Any] | None = None) -> Any:
@@ -248,9 +408,20 @@ def _convert_references(cls: builtins.type[Any], names: list[str]) -> None:
             converted = _ids(value)
             if converted is not value:
                 setattr(built, name, converted)
+        if objects:
+            built._bsonic_refs = {name: getattr(instance, name) for name in objects}
         return built
 
     cls.from_pydantic = staticmethod(from_pydantic)
+    if objects and hasattr(cls, "to_pydantic"):
+        to_original = cls.to_pydantic
+
+        def to_pydantic(self: Any, **kwargs: Any) -> Any:
+            for name, value in getattr(self, "_bsonic_refs", {}).items():
+                kwargs.setdefault(name, value)
+            return to_original(self, **kwargs)
+
+        cls.to_pydantic = to_pydantic
 
 
 def _from_id(annotation: Any, value: Any) -> Any:
@@ -310,17 +481,36 @@ def type[M: PydanticModel](
     all_fields: bool = False,
     include_computed: bool = False,
     use_pydantic_alias: bool = True,
+    refs: Mapping[str, builtins.type[Any]] | None = None,
 ) -> Callable[..., builtins.type[StrawberryTypeFromPydantic[M]]]:
     """``strawberry.experimental.pydantic.type`` of a :class:`bsonic.PydanticModel`, with ``ID`` for ids and references.
 
-    The arguments are Strawberry's. A field declared ``strawberry.auto`` (or every field of the
-    model with ``all_fields=True``) whose type is a :class:`bsonic.ObjectId` or a
+    The arguments are Strawberry's, and ``refs``. A field declared ``strawberry.auto`` (or every
+    field of the model with ``all_fields=True``) whose type is a :class:`bsonic.ObjectId` or a
     :class:`bsonic.Ref`, alone or in an optional, a union or a list, becomes a GraphQL ``ID``, and
     ``from_pydantic()`` gives the id a reference holds. A field you annotate yourself is left as you
     declared it.
 
+    ``refs`` makes reference fields the object types of their targets instead
+    (``refs={"customer": CustomerType}``): the field is then a resolver that reads the documents
+    through the request's :func:`ref_loader` (one query per model for every reference the
+    request asks for, made when first needed and kept in the request's context: a dict, or an
+    object that takes attributes; its ``client``, when it has one, reads), or none when the
+    instance's references were loaded with its read (``Query.fetch()``). A ``Ref[Customer]`` is
+    ``CustomerType`` (``null`` when the customer was deleted), a list of references a list
+    without the deleted ones.
+
+    Example::
+
+        @bsonic.strawberry.type(model=Order, refs={"customer": CustomerType})
+        class OrderType:
+            number: strawberry.auto
+            customer: strawberry.auto  # CustomerType, read by the request's loader
+
     Raises:
-        TypeError: ``model`` is not a :class:`bsonic.PydanticModel`.
+        TypeError: ``model`` is not a :class:`bsonic.PydanticModel`; or a name of ``refs`` is not
+            a field of references of the model that the class declares ``strawberry.auto``, its type
+            is not a Strawberry type of the references' target, or the type is an input.
     """
     return _decorate(
         _strawberry_type,
@@ -335,6 +525,7 @@ def type[M: PydanticModel](
             "include_computed": include_computed,
             "use_pydantic_alias": use_pydantic_alias,
         },
+        refs,
     )
 
 

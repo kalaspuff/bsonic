@@ -73,6 +73,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `project(Model, field=expression)`, `group(expression)` and the accumulators
   (`bsonic.sum(Order.price * Order.qty)`) take typed expressions; a projected field's type must hold
   the expression's values. See [Computed values](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/aggregation.md#computed-values).
+- **Reference fields as GraphQL object types** ([#320](https://github.com/kalaspuff/bsonic/issues/320)):
+  `bsonic.strawberry.type(model=Order, refs={"customer": CustomerType})` makes `customer:
+  strawberry.auto` of a `Ref[Customer]` the `CustomerType` (and a list of references a list of
+  them), resolved through the request's `ref_loader()`, which the field makes when first needed and
+  keeps in the request's context: one query per model for every reference a request asks for, and
+  none for references `fetch()` loaded. Without `refs=`, a reference stays its `ID`. See [With
+  references](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
 
 ### Changes in behaviour
 
