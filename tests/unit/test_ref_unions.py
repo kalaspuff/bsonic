@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import sys
+import types
 from collections.abc import AsyncIterator
 from typing import Annotated
 
@@ -264,6 +267,70 @@ def test_pydantic_models_validate_and_dump_the_union() -> None:
     assert on["type"] == "object"
     assert on["properties"]["model"]["enum"] == ["Article", "Video"]
     assert on["required"] == ["model", "id"]
+
+
+def test_a_union_of_models_declared_later_validates_as_one_from_the_first_instance() -> None:
+    # The class is incomplete when it is created: pydantic completes it on its first use.
+    class Pin(bsonic.PydanticModel, collection="union_pins"):
+        on: Ref[Song] | Ref[Album]
+        many: list[Ref[Song] | Ref[Album]] = pydantic.Field(default_factory=list)
+
+    class Song(bsonic.PydanticModel, collection="union_songs"):
+        title: str = ""
+
+    class Album(bsonic.PydanticModel, collection="union_albums"):
+        title: str = ""
+
+    song, album = Song(), Album()
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Pin(on=album.id)  # type: ignore[arg-type]
+    pin = Pin.model_validate(
+        {"on": {"model": "Album", "id": str(album.id)}, "many": [{"model": "Song", "id": song.id}]}
+    )
+    assert pin.on == Ref(album)
+    assert pin.many == [Ref(song)]
+    assert pin.model_dump(mode="json")["on"] == {"model": "Album", "id": str(album.id)}
+
+
+def _module(source: str) -> types.ModuleType:
+    """A new module of ``source`` (with ``from __future__ import annotations``), which no other test has used."""
+    module = types.ModuleType(f"tests_ref_unions_{next(_modules)}")
+    sys.modules[module.__name__] = module
+    exec("from __future__ import annotations\nimport bsonic\nfrom bsonic import Ref\n" + source, module.__dict__)
+    return module
+
+
+_modules = itertools.count()
+
+_DECLARED_LATER = """
+class Later(bsonic.PydanticModel, collection="union_laters"):
+    on: Ref[Track] | Ref[Record]
+
+class Track(bsonic.PydanticModel, collection="union_tracks"):
+    title: str = ""
+
+class Record(bsonic.PydanticModel, collection="union_records"):
+    title: str = ""
+"""
+
+
+def test_the_json_schema_of_a_union_of_models_declared_later() -> None:
+    module = _module(_DECLARED_LATER)
+    on = module.Later.model_json_schema()["properties"]["on"]  # the first use of the class
+    assert on["properties"]["model"]["enum"] == ["Track", "Record"]
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        module.Later.model_validate({"on": str(module.Track().id)})
+
+
+def test_a_type_adapter_of_a_union_of_models_declared_later() -> None:
+    # FastAPI builds one for a request body: pydantic builds an incomplete class's schema in it.
+    module = _module(_DECLARED_LATER)
+    adapter = pydantic.TypeAdapter(list[module.Later])
+    record = module.Record()
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        adapter.validate_python([{"on": str(record.id)}])
+    [read] = adapter.validate_python([{"on": {"model": "Record", "id": str(record.id)}}])
+    assert read.on == Ref(record)
 
 
 class Embedded(pydantic.BaseModel):

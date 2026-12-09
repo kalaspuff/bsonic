@@ -47,6 +47,7 @@ from __future__ import annotations
 import ast
 import builtins
 import collections.abc
+import contextlib
 import functools
 import operator
 import sys
@@ -214,6 +215,19 @@ def _resolve_strings(cls: builtins.type[Any], annotations: dict[str, Any], scope
                 ) from error
 
 
+def _complete(model: Any) -> None:
+    """Has pydantic complete a ``PydanticModel`` whose annotations name classes defined after it.
+
+    Its fields are then as bsonic declares them (``Ref[A] | Ref[B]`` validated as one). Names
+    that do not resolve yet stay so: Strawberry says which when it builds the schema.
+    """
+    from bsonic._pydantic import PydanticModel, _resolve_annotations
+
+    if isinstance(model, builtins.type) and issubclass(model, PydanticModel):
+        with contextlib.suppress(NameError):
+            _resolve_annotations(model)
+
+
 def _decorate(
     wrap: Callable[..., Any],
     model: builtins.type[Any],
@@ -226,6 +240,7 @@ def _decorate(
     def decorate(cls: builtins.type[Any]) -> builtins.type[Any]:
         annotations = cls.__annotations__  # the dict Strawberry reads: edited in place
         _resolve_strings(cls, annotations, sys._getframe(1).f_locals)  # the scope of the class statement
+        _complete(model)
         fields = getattr(model, "model_fields", None)
         if fields is None:
             native = ""

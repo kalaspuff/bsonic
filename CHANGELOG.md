@@ -126,6 +126,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
   projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
   project the score into a field before it and group by or accumulate that field ([#365](https://github.com/kalaspuff/bsonic/pull/365)).
+- **A `PydanticModel` whose annotations name a class defined later refuses naive datetimes from its
+  first instance**: in such a class (`stop: tuple[datetime, Stop] | None` with `Stop` declared
+  below it, often under `from __future__ import annotations`), the fields that named the later
+  class took naive datetimes until a repository first used the model, since bsonic declared them
+  `AwareDatetime` only then. They are now declared when pydantic completes the class: on its first
+  instance, `model_rebuild()`, its JSON schema, or a `TypeAdapter` or FastAPI body that holds it.
+- **A `PydanticModel` that refers to its own model dumps its references as JSON**: `parent:
+  bsonic.Ref[Folder] | None` in `Folder` had bsonic build the class again from within its own
+  build, until Python's recursion limit, and one of the class's references then had no schema for
+  its id: `model_dump_json()` failed with "Unable to serialize unknown type: <class
+  'bsonic.ObjectId'>". The build of the reference's schema now reads the class's fields as pydantic
+  has resolved them.
 - **A union of documents that reads cannot tell apart names both forms of the discriminator**: the
   refusal said only "give documents a discriminator (`field(discriminator=...)`)". It now names a
   `Literal` field that each member declares (`field(discriminator="kind")`, pydantic's
