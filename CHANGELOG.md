@@ -16,12 +16,33 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
   (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
   `Moment | None` (`HttpUrl | None`).
+- **`to_pydantic()` of a `bsonic.strawberry` type returns the stored instance it came from**
+  ([#324](https://github.com/kalaspuff/bsonic/issues/324)): code that used it to copy a stored
+  instance (and changed the copy without wanting the original changed) makes the copy itself,
+  `instance.model_copy()`.
 - **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
   `id`** ([#317](https://github.com/kalaspuff/bsonic/issues/317)): read `ref.key` for the stored
   `_id`, or `ref.value.id` for the field once fetched.
+- **Instance writes take a client or a session first**
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)): a model's own `delete()`, `save()`,
+  `update()` or `refresh()` that overrides the instance method adds `client: bsonic.Client |
+  bsonic.Session | None = None, /` before its other parameters (`async def delete(self, client=None,
+  /, *, soft=False, **options)`; an `update()` override takes the client as its first positional
+  argument, `async def update(self, *args, **options)`) and passes it on, or type checkers refuse the
+  override and `await order.save(session)` raises `TypeError` from it; and `put` is a name of the
+  model API, which a field cannot take (keep its stored name with `bsonic.StoredName("put")` on a
+  field of another name).
+- **`find_one` is a name of the model API** ([#323](https://github.com/kalaspuff/bsonic/issues/323)):
+  a field named `find_one` is refused when the class is created; keep its stored name with
+  `bsonic.StoredName("find_one")` on a field of another name.
 
 ### Features
 
+- **Instance writes in a session**: `await order.save(session)`, `put(session)` (new on instances),
+  `update(session, ...)`, `delete(session)` and `refresh(session)` take a client or a session first,
+  as the classmethods do, and write through `session.model(Order)`: in the session and its
+  transaction, binding the instance to it. Without it, an instance read outside a transaction wrote
+  outside it, with no error ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
 - **`ref.key`**: the stored `_id` of the document a `bsonic.Ref` refers to, whatever its model names
   its id field; code that handles references to any model reads it
   ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
@@ -85,6 +106,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   level, with one `find` per model and level (never a `$lookup`); `order.customer.value.region.value`
   is then the `Region`, typed. A path of a model that no level loads, and paths that lead back to
   their own model, are refused when the query is built. See [References loaded with the read](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md#references-loaded-with-the-read).
+- **Reference fields as GraphQL object types** ([#320](https://github.com/kalaspuff/bsonic/issues/320)):
+  `bsonic.strawberry.type(model=Order, refs={"customer": CustomerType})` makes `customer:
+  strawberry.auto` of a `Ref[Customer]` the `CustomerType` (and a list of references a list of
+  them), resolved through the request's `ref_loader()`, which the field makes when first needed and
+  keeps in the request's context: one query per model for every reference a request asks for, and
+  none for references `fetch()` loaded. Without `refs=`, a reference stays its `ID`. See [With
+  references](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
+- **`Model.find_one(client, *conditions)`** and `client.model(Model).find_one(*conditions)`: the
+  first document that meets the conditions, or `None`, in one call, as `find(...).first()` (and on
+  `PydanticModel`), through the repository's `find()`
+  ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
 - **A check for changes of fetched references left unsaved** ([#316](https://github.com/kalaspuff/bsonic/issues/316)):
   `bsonic.Client(..., unsaved_refs="raise")` refuses a write of an instance that holds a fetched
   reference whose instance has unsaved changes (`bsonic.changed(ref.value)`), with a
@@ -93,6 +125,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   cost. See [Moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md#cascading-saves-become-explicit-saves-and-saving-the-holder-loses-the-changes-of-what-it-refers-to).
 
 ### Changes in behaviour
+
+- **`to_pydantic()` of an object made by `from_pydantic()` of a stored instance returns that
+  instance** ([#324](https://github.com/kalaspuff/bsonic/issues/324)), with the object's values
+  that differ validated together with the instance's others, as the model validates a new instance
+  (a refused value changes nothing), and stored in it, so a mutation that edits a `bsonic.strawberry`
+  object type and saves the model behind it updates its document, and writes the changed fields
+  alone; before, it made a new instance, whose
+  `save()` wrote another document. An instance never stored still gives a new one. See [GraphQL
+  with Strawberry](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
 
 - **A codec field whose default is `None` must allow `None`**: a field stored by a codec (its own,
   or its type's) whose default was `None` while its type did not allow `None` was accepted when the
@@ -109,6 +150,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   it as the application's id ran on with the wrong value. It now raises `AttributeError` naming
   `ref.key` (the stored `_id`) and `ref.value.id` (the field, once fetched); other targets keep
   `ref.id` ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
+- **A model's override of an instance write keeps the client first, and `put` is reserved**: since
+  instance writes take a client or a session as their first argument, an override of `delete()`,
+  `save()`, `update()` or `refresh()` written without it no longer type-checks as an override (and a
+  call with a session raises `TypeError` from it), and a field named `put` is refused when the class
+  is created, as other names of the model API are
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
+- **`find_one` is reserved**: a field named `find_one` is refused when the class is created, as
+  other names of the model API are ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
 
 ### Bug fixes
 

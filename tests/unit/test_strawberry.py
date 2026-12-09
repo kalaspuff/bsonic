@@ -327,3 +327,275 @@ def test_all_fields_refuses_a_literal_field_too_and_a_field_declared_by_hand_is_
     assert "  status: String!\n" in printed
     task = Task(title="t", status="doing", options=["x"])
     assert ByHand.from_pydantic(task).status == "doing"
+
+
+@bsonic_strawberry.type(
+    model=Note, name="NoteObjects", refs={"writer": WriterType, "editors": WriterType, "reviewer": WriterType}
+)
+class NoteObjectsType:
+    text: strawberry.auto
+    writer: strawberry.auto  # WriterType, read by the request's loader
+    editors: strawberry.auto
+    reviewer: strawberry.auto
+
+
+@strawberry.type
+class ObjectsQuery:
+    @strawberry.field
+    async def notes(self) -> list[NoteObjectsType]:
+        return [NoteObjectsType.from_pydantic(note) for note in await Note.find().sort(bsonic.attr(Note.text)).all()]
+
+    @strawberry.field
+    async def fetched(self) -> list[NoteObjectsType]:
+        found = await Note.find().sort(bsonic.attr(Note.text)).fetch(bsonic.attr(Note.writer)).all()
+        return [NoteObjectsType.from_pydantic(note) for note in found]
+
+
+objects_schema = strawberry.Schema(ObjectsQuery)
+
+
+@bsonic_strawberry.type(model=Note, name="NoteEverything", all_fields=True, refs={"writer": WriterType})
+class NoteEverythingType:
+    pass
+
+
+def test_refs_makes_a_reference_field_the_object_type_of_its_target() -> None:
+    @strawberry.type
+    class Everything:
+        note: NoteEverythingType | None = None
+
+    assert "  writer: WriterType\n  editors: [ID!]!\n" in str(strawberry.Schema(Everything))
+    assert "  editors: [ID!]!\n" in str(strawberry.Schema(Everything))  # the others stay ids
+    printed = str(objects_schema)
+    assert "  writer: WriterType\n" in printed
+    assert "  editors: [WriterType!]!\n" in printed
+    assert "  reviewer: WriterType\n" in printed
+    assert "type NoteIds {\n  writer: ID!\n}" in str(schema)  # without refs=, the id as before
+
+
+@in_memory_client
+async def test_reference_objects_load_through_one_loader_per_request(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    grace = await Writer.create(name="Grace")
+    gone = await Writer.create(name="Gone")
+    for number, writer in enumerate([ada, grace, ada, gone]):
+        await Note.create(
+            text=f"n{number}",
+            writer=bsonic.Ref(writer),
+            editors=[bsonic.Ref(grace), bsonic.Ref(gone)],
+            reviewer=bsonic.Ref(ada) if number % 2 else None,
+        )
+    await gone.delete()
+    query = "{ notes { text writer { name } editors { name } reviewer { name } } }"
+    with bsonic.collect() as usage:
+        result = await objects_schema.execute(query, context_value={})
+    assert result.errors is None
+    assert result.data is not None
+    notes = result.data["notes"]
+    assert [note["writer"] for note in notes] == [{"name": "Ada"}, {"name": "Grace"}, {"name": "Ada"}, None]
+    assert all(note["editors"] == [{"name": "Grace"}] for note in notes)  # a deleted document is left out
+    assert [note["reviewer"] for note in notes] == [None, {"name": "Ada"}, None, {"name": "Ada"}]
+    # The notes, and the writers of every field and note in one query.
+    assert [record.collection for record in usage.records] == ["gql_notes", "gql_writers"]
+    # References fetch() loaded with the read need no further query.
+    with bsonic.collect() as usage:
+        result = await objects_schema.execute("{ fetched { writer { name } } }", context_value={})
+    assert result.errors is None
+    assert result.data is not None
+    assert [note["writer"] for note in result.data["fetched"]] == [
+        {"name": "Ada"},
+        {"name": "Grace"},
+        {"name": "Ada"},
+        None,
+    ]
+    assert [record.collection for record in usage.records] == ["gql_notes", "gql_writers"]  # fetch()'s own read
+    # A context object (Strawberry's FastAPI BaseContext, ...) keeps the loaders as an attribute.
+
+    class Context:
+        pass
+
+    result = await objects_schema.execute("{ notes { writer { name } } }", context_value=Context())
+    assert result.errors is None
+    result = await objects_schema.execute("{ notes { writer { name } } }")
+    assert result.errors is not None
+    assert "needs a context" in str(result.errors[0])
+
+    class Slotted:
+        __slots__ = ()
+
+    result = await objects_schema.execute("{ notes { writer { name } } }", context_value=Slotted())
+    assert result.errors is not None
+    assert "and Slotted takes no attributes" in str(result.errors[0])
+
+    @strawberry.type
+    class ByHandQuery:
+        @strawberry.field
+        def note(self) -> NoteObjectsType:
+            return NoteObjectsType(text="by hand")  # not from_pydantic(): no references kept
+
+    result = await strawberry.Schema(ByHandQuery).execute("{ note { writer { name } } }", context_value={})
+    assert result.errors is not None
+    assert "NoteObjectsType.writer resolves the references from_pydantic() kept" in str(result.errors[0])
+    assert "NoteObjectsType.from_pydantic(instance)" in str(result.errors[0])
+    # to_pydantic() gives the kept references back to the model (the resolver fields hold none).
+    note = await Note.find().sort(bsonic.attr(Note.text)).first()
+    assert note is not None
+    back = NoteObjectsType.from_pydantic(note).to_pydantic()
+    assert (back.writer, back.editors, back.reviewer) == (note.writer, note.editors, note.reviewer)
+
+
+def test_refs_refuses_what_is_not_a_reference_or_not_the_targets_type() -> None:
+    with pytest.raises(TypeError, match=r"refs=\{'text': \.\.\.\}: Note\.text is str, not a reference"):
+
+        @bsonic_strawberry.type(model=Note, refs={"text": WriterType})
+        class Bad:
+            text: strawberry.auto
+
+    with pytest.raises(TypeError, match=r"refs=\{'missing': \.\.\.\}: Note has no field missing"):
+
+        @bsonic_strawberry.type(model=Note, refs={"missing": WriterType})
+        class Missing:
+            text: strawberry.auto
+
+    with pytest.raises(TypeError, match=r"NoteIds is not a Strawberry type of Writer"):
+
+        @bsonic_strawberry.type(model=Note, refs={"writer": NoteIdsType})
+        class Other:
+            writer: strawberry.auto
+
+    with pytest.raises(TypeError, match=r"Note\.writer is declared by hand.*strawberry\.auto"):
+
+        @bsonic_strawberry.type(model=Note, refs={"writer": WriterType})
+        class ByHand:
+            writer: strawberry.ID
+
+    with pytest.raises(TypeError, match=r"an input type takes ids"):
+
+        @bsonic_strawberry.type(model=Note, is_input=True, refs={"writer": WriterType})
+        class Input:
+            writer: strawberry.auto
+
+
+@in_memory_client
+async def test_to_pydantic_of_a_stored_instance_returns_it_with_the_changes(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    grace = await Writer.create(name="Grace")
+    note = await Note.create(text="t", writer=bsonic.Ref(ada), editors=[bsonic.Ref(grace)], tags=[bsonic.ObjectId()])
+    shown = NoteType.from_pydantic(note)
+    shown.text = "changed"
+    shown.editors = [str(ada.id)]  # an ID from a client
+    back = shown.to_pydantic()
+    assert back is note  # the instance read, so that save() updates its document
+    assert note.text == "changed"
+    assert note.editors == [bsonic.Ref(ada)]
+    assert bsonic.changed(note) == {"text", "editors"}  # only what changed: the other fields are not written
+    await back.save()
+    stored = await Note.get(note.id)
+    assert stored is not None
+    assert (stored.text, stored.editors, stored.writer) == ("changed", [bsonic.Ref(ada)], bsonic.Ref(ada))
+    assert await Note.find().count() == 1
+    # A type of some of the fields keeps the others; refs= types give their references back.
+    assert NoteIdsType.from_pydantic(note).to_pydantic() is note
+    objects = NoteObjectsType.from_pydantic(note)
+    objects.text = "again"
+    assert objects.to_pydantic() is note
+    assert bsonic.changed(note) == {"text"}
+    # Keywords change fields too; a value the model refuses is refused, and the instance keeps its own.
+    assert NoteIdsType.from_pydantic(note).to_pydantic(text="kw") is note
+    assert note.text == "kw"
+    refused = NoteType.from_pydantic(note)
+    refused.editors = ["not an id"]
+    with pytest.raises(pydantic.ValidationError):
+        refused.to_pydantic()
+    assert note.editors == [bsonic.Ref(ada)]
+    # An instance never stored: a new one, as Strawberry makes it.
+    fresh = Note(text="new", writer=bsonic.Ref(ada))
+    made = NoteType.from_pydantic(fresh).to_pydantic()
+    assert made is not fresh
+    assert made.text == "new"
+
+
+class Span(bsonic.PydanticModel, collection="gql_spans"):
+    low: int
+    high: int
+    label: str = pydantic.Field(default="", max_length=5)
+
+    @pydantic.model_validator(mode="after")
+    def ordered(self) -> "Span":
+        if self.low > self.high:
+            raise ValueError("low must not exceed high")
+        return self
+
+
+@bsonic_strawberry.type(model=Span)
+class SpanType:
+    low: strawberry.auto
+    high: strawberry.auto
+    label: strawberry.auto
+
+
+@in_memory_client
+async def test_to_pydantic_validates_the_changes_together(client: bsonic.Client) -> None:
+    span = await Span.create(low=1, high=5)
+    shown = SpanType.from_pydantic(span)
+    shown.low = 10  # valid only with the new high
+    shown.high = 20
+    assert shown.to_pydantic() is span
+    assert (span.low, span.high) == (10, 20)
+    assert bsonic.changed(span) == {"low", "high"}
+    await span.save()
+    refused = SpanType.from_pydantic(span)
+    refused.low, refused.high, refused.label = 1, 2, "too long"
+    with pytest.raises(pydantic.ValidationError, match="label"):
+        refused.to_pydantic()
+    assert (span.low, span.high, span.label) == (10, 20, "")  # as it was
+    assert bsonic.changed(span) == frozenset()
+    with pytest.raises(pydantic.ValidationError, match="low must not exceed high"):
+        SpanType.from_pydantic(span).to_pydantic(low=30)
+    assert span.low == 10
+
+
+class Payment(bsonic.PydanticModel, collection="gql_payments"):
+    amount: int = 0
+
+
+class CardPayment(Payment, entity="card"):
+    last4: str
+
+
+@bsonic_strawberry.type(model=Payment)
+class PaymentType:
+    amount: strawberry.auto
+
+
+@in_memory_client
+async def test_to_pydantic_keeps_a_subclass_and_leaves_untouched_stored_values_alone(client: bsonic.Client) -> None:
+    card = await CardPayment.create(amount=5, last4="4242")
+    shown = PaymentType.from_pydantic(card)  # a base's type of a subclass's instance
+    shown.amount = 7
+    assert shown.to_pydantic() is card
+    assert (card.amount, card.last4) == (7, "4242")
+    await card.save()
+    # A stored code longer than the bound allows (reads of a model without validators do not check
+    # bounds): an edit of another field still goes through, as a plain assignment would.
+    await client.collection("gql_signs").insert_one({"code": "far too long", "text": "a"})
+    sign = await Sign.find().one()
+    edit = SignType.from_pydantic(sign)
+    edit.text = "b"
+    assert edit.to_pydantic() is sign
+    assert (sign.text, sign.code) == ("b", "far too long")
+    assert bsonic.changed(sign) == {"text"}
+    edit.code = "also too long"
+    with pytest.raises(pydantic.ValidationError, match="code"):
+        edit.to_pydantic()
+
+
+class Sign(bsonic.PydanticModel, collection="gql_signs"):
+    code: str = pydantic.Field(max_length=5)
+    text: str = ""
+
+
+@bsonic_strawberry.type(model=Sign)
+class SignType:
+    code: strawberry.auto
+    text: strawberry.auto

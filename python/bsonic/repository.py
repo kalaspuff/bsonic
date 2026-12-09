@@ -1330,6 +1330,22 @@ class Repository[M: _Persistence]:
         query: Query[M] = Query(self)
         return query.filter(*conditions) if conditions else query
 
+    async def find_one(self, *conditions: Condition | bool) -> M | None:
+        """The first document that meets every condition, or ``None``: ``find(*conditions).first()``.
+
+        It goes through :meth:`find`, so a repository of your own whose ``find()`` hides documents
+        hides them here too. Without a sort, which of several documents comes first is the server's
+        choice: ``find(...).sort(...).first()`` picks one, and ``find(...).one()`` refuses a second.
+
+        Example::
+
+            ada = await users.find_one(User.email == "ada@example.com")
+
+        Raises:
+            TypeError: A condition is not one, or uses a path of another model; before any I/O.
+        """
+        return await self.find(*conditions).first()
+
     def aggregate(self, pipeline: RawPipeline | None = None, /) -> Aggregation[dict[str, Any]]:
         """An aggregation of the model's documents, built with typed paths; nothing is read yet.
 

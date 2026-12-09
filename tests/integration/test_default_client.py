@@ -336,11 +336,13 @@ class Archived(bsonic.Model, collection="archived_players"):
     archived: Attr[bool] = field(default=False)
 
     @override
-    async def delete(self, *, hard: bool = False, **options: Any) -> Any:
+    async def delete(
+        self, client: bsonic.Client | bsonic.Session | None = None, /, *, hard: bool = False, **options: Any
+    ) -> Any:
         if hard:
-            return await super().delete(**options)
+            return await super().delete(client, **options)
         self.archived = True
-        return await self.save()
+        return await self.save(client)
 
 
 async def test_a_model_overrides_delete_and_reaches_the_instance_method_through_super(models: bsonic.Client) -> None:

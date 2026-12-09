@@ -38,12 +38,12 @@ adults = await users.find(User.age >= 18).sort(User.name).limit(50).all()
 | | |
 | --- | --- |
 | `client.model(User)` | The repository of `User` on the client, built on first use without I/O |
-| `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)`, `User.create(client, **values)` | `client.model(User).get(id)`, `.get_or_raise(id)`, `.find(...)`, `.create(User(**values))` (the repository's `create()` takes an instance): the client comes first, so a field can be named `client`. Every other operation is the repository's, deletes by id included (`client.model(User).delete(id)`) |
+| `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)`, `User.find_one(client, ...)`, `User.create(client, **values)` | `client.model(User).get(id)`, `.get_or_raise(id)`, `.find(...)`, `.find_one(...)`, `.create(User(**values))` (the repository's `create()` takes an instance): the client comes first, so a field can be named `client`. Every other operation is the repository's, deletes by id included (`client.model(User).delete(id)`) |
 | `instance.create(client)` | Inserts an instance built elsewhere and binds it |
 | `client.model(User).with_options(read_preference=..., ...)` | The repository with other settings for its collection |
 | `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)`, or for every call of the model with `repository=` ([a repository of your own](#a-repository-of-your-own)) |
 | `session.model(User)`, `User.get(session, id)` | The repository of `User` in a session, and in its transaction: a session goes wherever a client goes ([transactions of a function](transactions-and-sessions.md#transactions-of-a-function)) |
-| `User.get(id)`, `User.get_or_raise(id)`, `User.find(...)`, `User.aggregate()`, `User.create(**values)`, `instance.create()` | The same calls without the client: the current client, of the innermost `bsonic.use(client)` block, else `bsonic.set_default_client(client)` ([without passing the client](#without-passing-the-client)) |
+| `User.get(id)`, `User.get_or_raise(id)`, `User.find(...)`, `User.find_one(...)`, `User.aggregate()`, `User.create(**values)`, `instance.create()` | The same calls without the client: the current client, of the innermost `bsonic.use(client)` block, else `bsonic.set_default_client(client)` ([without passing the client](#without-passing-the-client)) |
 
 A model's collection is in the database its class names (`database="..."`), else in the client's
 default database: `Client(default_database="app")`, or the connection string's
@@ -104,7 +104,7 @@ assert type(client.model(Article)) is ArticleRepository
 
 ### Without passing the client
 
-The client of `User.get`, `User.find`, `User.aggregate`, `User.create` and `instance.create` is
+The client of `User.get`, `User.find`, `User.find_one`, `User.aggregate`, `User.create` and `instance.create` is
 optional. A call without one uses the innermost `bsonic.use(client)` block of the current
 context (a context variable: the block and the tasks created in it), else the process-wide
 `bsonic.set_default_client(client)`; with neither, it raises `TypeError` before any I/O. A
@@ -164,6 +164,10 @@ that the read goes to one shard: `orders.get(order_id, customer_id=customer_id)`
 
 `find(*conditions)` returns a `Query`: nothing is read until it is iterated or one of its reads is
 awaited. Queries are immutable, so they can be kept and extended; each builder returns a new one.
+`await users.find_one(*conditions)` (and `await User.find_one(client, *conditions)`) is the commonest
+read in one call, `find(*conditions).first()`: the first document that meets the conditions, or
+`None`, through the repository's `find()`, so a repository of your own that hides documents hides
+them here too.
 
 | Builder | |
 | --- | --- |
@@ -1023,6 +1027,17 @@ would, which binds them: `save()` creates, `delete()` deletes by id, `refresh()`
 Without a current client they raise `RuntimeError` before any I/O, naming the call to use.
 An instance that a session's repository read or wrote writes itself in that session (and its
 transaction) until the session ends, and through the client's repository of its model afterwards.
+
+Each write of an instance takes a client or a session first, as the classmethods do:
+`await user.save(session)`, `await user.put(session)`, `await user.update(session, User.visits.increment())`,
+`await user.delete(session)` and `await user.refresh(session)` go through `session.model(User)`,
+in the session and its transaction, and bind the instance to it, exactly as
+`session.model(User).save(user)` does. That is how an instance read before a transaction is
+written in it: without the session, its write runs outside the transaction, with no error. A
+model's own `delete()`, `save()` or `refresh()` that overrides the instance method keeps the client
+first, passes it on, and adds its own keywords after the `*`:
+`async def delete(self, client=None, /, *, soft=False, **options)`; an override of `update()` takes
+it as the first of its positional arguments (`async def update(self, *args, **options)`).
 
 ## Hooks
 

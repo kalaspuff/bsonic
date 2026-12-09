@@ -227,3 +227,7 @@ def stored_validation(info: ValidationInfo) -> None:
     # A validator tells bsonic's reads and revalidations from construction (#318).
     assert_type(bsonic.is_stored_validation(info), bool)
     bsonic.is_stored_validation({})  # type: ignore[arg-type]
+
+
+async def find_one_of_pydantic_models(client: bsonic.Client) -> None:
+    assert_type(await Customer.find_one(client, bsonic.attr(Customer.name) == "Ada"), Customer | None)
