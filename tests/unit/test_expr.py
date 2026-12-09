@@ -566,6 +566,19 @@ def test_set_of_an_expression_checks_the_field_holds_its_values() -> None:
     ]
 
 
+def test_set_of_an_expression_refuses_paths_of_its_value_that_a_pipeline_misreads_when_it_is_built() -> None:
+    # An update is never compiled in an aggregation, so set() checks the paths it reads at once,
+    # as it does its target, rather than when the update is sent.
+    with pytest.raises(TypeError, match="goes through the array 'lines'"):
+        Order.qty.set(Order.lines.qty * 2)
+    with pytest.raises(TypeError, match="by its position"):
+        Order.name.set(Order.tags[0])
+    with pytest.raises(TypeError, match="by its position"):
+        Order.name.set(expr.concat(Order.tags[0], "!"))
+    with pytest.raises(TypeError, match="names elements for updates"):
+        Order.qty.set(Order.lines.each().qty)
+
+
 def test_set_of_an_expression_guards_the_bounds() -> None:
     assert guards(Bounded.qty.set(Bounded.qty + 1)) == [
         {
