@@ -1400,6 +1400,18 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
         cls.model_rebuild(force=True)
 
 
+def _marks(where: str, annotation: Any) -> bool:
+    """Whether ``annotation`` holds a union of references (which :func:`~bsonic.refs.ref_union` marks).
+
+    Raises:
+        TypeError: A member of such a union has metadata of its own, named for the field ``where``.
+    """
+    try:
+        return ref_union(annotation) is not annotation
+    except TypeError as error:
+        raise TypeError(f"{where}: {error}") from None
+
+
 def _kind_holds(kind: Any, form: str) -> bool:
     """Whether a plan kind is of ``form``, or holds one (in ``| None``, lists, sets, tuples, dicts and unions)."""
     if not isinstance(kind, tuple):
@@ -1489,7 +1501,7 @@ def build_schema(cls: type) -> Schema:
         _check_role(cls, where, role, spec, info, field)
         if not issubclass(cls, PydanticModel) and (
             # (Sequence[...] and Mapping[...] are pydantic's to store: the annotation shows the union there)
-            _kind_holds(spec.kind, "refs") or ref_union(field.annotation) is not field.annotation
+            _kind_holds(spec.kind, "refs") or _marks(where, field.annotation)
         ):
             raise TypeError(
                 f"{where}: a union of references ({spec.name}) in a plain pydantic model, which pydantic validates "

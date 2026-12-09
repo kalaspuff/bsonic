@@ -25,8 +25,6 @@ Example::
 
 from __future__ import annotations
 
-import collections
-import collections.abc
 import decimal
 import functools
 import operator
@@ -268,30 +266,18 @@ def _same(value: Any) -> Any:
     return value
 
 
-#: The containers whose elements :func:`ref_union` marks: ``origin[elements]`` gives the container again.
-_CONTAINERS: Final = (
-    list,
-    set,
-    frozenset,
-    dict,
-    tuple,
-    collections.deque,
-    collections.abc.Sequence,
-    collections.abc.MutableSequence,
-    collections.abc.Set,
-    collections.abc.MutableSet,
-    collections.abc.Mapping,
-    collections.abc.MutableMapping,
-    collections.abc.Collection,
-)
+#: The modules whose generic classes :func:`ref_union` marks the elements of (``origin[elements]``
+#: gives the container again): lists, sets, tuples, dicts, ``OrderedDict``, ``deque``, ``Sequence``,
+#: ``Mapping``, ``Iterable``, ...
+_CONTAINER_MODULES: Final = ("builtins", "collections", "collections.abc")
 
 
 def ref_union(annotation: Any) -> Any:
     """``annotation`` with each union of references in it marked :class:`RefUnion`.
 
-    In ``| None``, ``Annotated`` (its metadata kept, after the mark), lists, sets, tuples, dicts and
-    their abstract forms (``Sequence``, ``Mapping``, ...) too; other annotations are returned as
-    they are.
+    In ``| None``, ``Annotated`` (its metadata kept, after the mark), and the generic classes of
+    ``builtins``, ``collections`` and ``collections.abc`` (lists, sets, tuples, dicts, ``OrderedDict``,
+    ``Sequence``, ``Mapping``, ``Iterable``, ...) too; other annotations are returned as they are.
     """
     origin = typing.get_origin(annotation)
     arguments = typing.get_args(annotation)
@@ -321,7 +307,7 @@ def ref_union(annotation: Any) -> Any:
         return annotation
     if origin is typing.Union or origin is types.UnionType:
         return functools.reduce(operator.or_, changed)
-    if origin in _CONTAINERS:
+    if isinstance(origin, type) and origin.__module__ in _CONTAINER_MODULES:
         return typing.cast("Any", origin)[changed]
     return annotation
 

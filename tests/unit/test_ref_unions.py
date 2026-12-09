@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from typing import Annotated
 
 import pydantic
@@ -348,3 +349,49 @@ def test_a_plain_pydantic_model_refuses_a_union_of_references_in_an_abstract_con
 
         class Holder(bsonic.PydanticModel, collection="union_abstract_holders"):
             inner: embedded  # type: ignore[valid-type]
+
+
+class Collected(bsonic.PydanticModel, collection="union_collected"):
+    ordered: collections.OrderedDict[str, Ref[Article] | Ref[Video]] = pydantic.Field(
+        default_factory=collections.OrderedDict
+    )
+    walked: Iterable[Ref[Article] | Ref[Video]] = ()
+
+
+def test_unions_in_other_containers_of_collections_validate_as_one() -> None:
+    # The containers of the collections modules too, not only lists, sets, tuples and dicts.
+    article = Article()
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Collected.model_validate({"ordered": {"a": article.id}})
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        list(Collected.model_validate({"walked": [article.id]}).walked)
+    stored = {"model": "Article", "id": str(article.id)}
+    read = Collected.model_validate_json(json.dumps({"ordered": {"a": stored}}))
+    assert dict(read.ordered) == {"a": Ref(article)}
+    assert read.model_dump(mode="json", exclude={"walked"})["ordered"] == {"a": stored}
+
+
+class EmbeddedOrdered(pydantic.BaseModel):
+    ordered: collections.OrderedDict[str, Ref[Article] | Ref[Video]] = pydantic.Field(
+        default_factory=collections.OrderedDict
+    )
+
+
+def test_a_plain_pydantic_model_refuses_a_union_of_references_in_any_container_of_collections() -> None:
+    with pytest.raises(TypeError, match=r"EmbeddedOrdered\.ordered: a union of references .* in a plain pydantic"):
+
+        class Holder(bsonic.PydanticModel, collection="union_ordered_holders"):
+            inner: EmbeddedOrdered
+
+
+class EmbeddedOdd(pydantic.BaseModel):
+    on: Sequence[Annotated[Ref[Article], pydantic.AfterValidator(_keep)] | Ref[Video]] = ()
+
+
+def test_a_member_with_metadata_in_a_plain_pydantic_model_names_its_field() -> None:
+    with pytest.raises(
+        TypeError, match=r"EmbeddedOdd\.on: Ref\[Article\] \| Ref\[Video\]: .* put it on the whole union"
+    ):
+
+        class Holder(bsonic.PydanticModel, collection="union_odd_holders"):
+            inner: EmbeddedOdd

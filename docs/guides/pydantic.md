@@ -277,7 +277,8 @@ asyncio.run(main())
   So it is in `| None`, lists, sets, tuples and dicts, and under `Annotated`
   (`list[Annotated[Ref[Post] | Ref[Photo], AfterValidator(check)]]`), whose metadata goes on the
   whole union, not on a member.
-  In `Sequence[...]` or `Mapping[...]`, types bsonic does not know, it is stored as pydantic dumps
+  In `Sequence[...]`, `Mapping[...]`, `OrderedDict[...]` or another container of `collections`, types
+  bsonic does not know, it is stored as pydantic dumps
   it to JSON (the id as text), as a single reference there is: declare a `list` or a `dict` to
   store the ids as they are. A plain pydantic model that a model embeds refuses such a union.
 - **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
