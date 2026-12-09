@@ -350,7 +350,8 @@ fetched and writes validate the instance again before they are sent, so `ref.val
 `RefNotFetchedError` there and the read fails with `DocumentDecodeError`, or the `save()` of an
 instance read without its references fails. Compute such a value only when the instance is built:
 when `bsonic.is_stored_validation(info)` is `False` (it is `True` for bsonic's reads and
-revalidations), or when the reference is fetched (`self.customer.fetched`), and only while the
+revalidations) and the reference is fetched (`self.customer.fetched`: an assignment to an instance
+read without its references runs the validators with the predicate `False`), and only while the
 field is not set yet (an assignment in the validator runs it again). Reads keep the stored value.
 [Validators that read referenced documents](pydantic.md#validators-that-read-referenced-documents)
 has the full example.

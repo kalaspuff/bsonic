@@ -284,9 +284,11 @@ assert read.label == "order of Ada"
 await read.save()  # the revalidation keeps it too
 ```
 
-Two guards keep such a validator working, and it takes both: `not self.label` because assigning a
-field runs the model validators again (`validate_assignment=True`), and the predicate or
-`self.customer.fetched` because a read or a write may hold references nothing fetched.
+Three guards keep such a validator working, and it takes all of them: `not self.label` because
+assigning a field runs the model validators again (`validate_assignment=True`); the predicate,
+because bsonic's reads and revalidations keep what was stored; and `self.customer.fetched`, because
+an assignment to an instance read without its references (`read.qty = 3` on a document stored
+before the label existed) runs the validators with the predicate `False`.
 `model_validate()` of a request body with ids builds references nothing fetched: compute the value
 where the documents are at hand (fetch them first), or let the guard leave it empty.
 

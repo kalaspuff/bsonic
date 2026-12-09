@@ -357,8 +357,10 @@ def is_stored_validation(info: ValidationInfo) -> bool:
     validators see changes made in place. Those validations pass a context of their own, which this
     tells from construction, ``model_validate()`` and assignments (with or without a context of the
     application's). A validator that derives a value from referenced documents, which only
-    construction holds, computes it when this is ``False``: a read fetches no reference before it
-    validates, and the value read is the one stored.
+    construction holds, computes it when this is ``False`` and the reference is fetched: a read
+    fetches no reference before it validates, and the value read is the one stored. Assignments
+    (``validate_assignment=True``) run the validators again with this ``False``, on instances read
+    without their references too, so the ``fetched`` guard is needed with it.
 
     Example::
 
@@ -368,7 +370,7 @@ def is_stored_validation(info: ValidationInfo) -> bool:
 
             @pydantic.model_validator(mode="after")
             def derive_label(self, info: pydantic.ValidationInfo) -> Self:
-                if not bsonic.is_stored_validation(info) and not self.label:
+                if not bsonic.is_stored_validation(info) and not self.label and self.customer.fetched:
                     self.label = self.customer.value.name  # built from an instance: Order(customer=ada)
                 return self
 

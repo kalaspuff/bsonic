@@ -414,7 +414,7 @@ class Purchase(bsonic.PydanticModel, collection="sv_purchases"):
 
     @model_validator(mode="after")
     def derive_label(self, info: ValidationInfo) -> Purchase:
-        if not bsonic.is_stored_validation(info) and not self.label:
+        if not bsonic.is_stored_validation(info) and not self.label and self.buyer.fetched:
             self.label = f"for {self.buyer.value.name}"  # type: ignore[union-attr]
         return self
 
@@ -433,3 +433,9 @@ async def test_validators_that_read_references_keep_reads_and_writes_working(mod
     assert rows[0].buyer.value == ada
     await models.model(Purchase).update(read, bsonic.attr(Purchase.qty).set(4))
     assert (await Purchase.get_or_raise(models, purchase.id)).qty == 4
+    # A document stored before the label existed: an assignment runs the validator on its unfetched reference.
+    await models.model(Purchase).collection.update_one({"_id": purchase.id}, {"$set": {"label": ""}})
+    old = await Purchase.get_or_raise(models, purchase.id)
+    old.qty = 5
+    await old.save()
+    assert old.label == ""

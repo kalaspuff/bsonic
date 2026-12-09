@@ -43,7 +43,7 @@ class Order(bsonic.PydanticModel, collection="sv_orders"):
         SEEN.append(("label", bsonic.is_stored_validation(info)))
         # Construction: the referenced documents are at hand. (Assigning runs the validator again, as
         # validate_assignment does: the label is set by then.)
-        if not bsonic.is_stored_validation(info) and not self.label:
+        if not bsonic.is_stored_validation(info) and not self.label and self.customer.fetched and self.article.fetched:
             self.label = f"{self.customer.value.name}/{self.article.value.title}"  # type: ignore[union-attr]
         return self
 
@@ -80,6 +80,21 @@ async def test_validators_tell_bsonics_reads_and_revalidations_from_construction
         Order.model_validate({"customer": ada, "article": lamp})
         Order.model_validate({"customer": ada, "article": lamp}, context={"request": 1})
         assert calls("label") == [False, False, False, False]  # input (and its label), with any other context
+
+
+async def test_an_assignment_to_an_instance_read_without_its_references_needs_the_fetched_guard() -> None:
+    # Assignments run the validators with the predicate False (validate_assignment=True).
+    async with memory_client() as client:
+        ada = await Customer.create(client, name="Ada")
+        lamp = await Article.create(client, title="Lamp")
+        order = await Order(customer=ada, article=lamp).create(client)  # pyright: ignore[reportArgumentType]
+        await client.model(Order).collection.update_one({"_id": order.id}, {"$set": {"label": ""}})  # stored before
+        read = await Order.get_or_raise(client, order.id)
+        SEEN.clear()
+        read.qty = 3  # no RefNotFetchedError: nothing fetched, so the label stays as stored
+        assert calls("label") == [False]
+        assert read.label == ""
+        await read.save()
 
 
 def test_the_predicate_is_false_without_a_context_or_with_another() -> None:
