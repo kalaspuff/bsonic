@@ -1111,6 +1111,10 @@ def test_text_search_in_or_is_left_to_mongodb() -> None:
     ):
         compile_filter(bsonic.text_search("a") | other, Venue)
     compile_filter((bsonic.text_search("a") & (Venue.rating * 2 > 5)) | (Venue.rating > 1), Venue)
+    # a raw_filter() is sent as given, whatever its operators
+    raw = bsonic.raw_filter({"$expr": {"$gt": ["$rating", "$floor"]}})
+    for other in (raw, raw & (Venue.rating * 2 > 5), ~raw):
+        compile_filter(bsonic.text_search("a") | other, Venue)
     # without a text search, | takes what no index answers
     compile_filter((Venue.rating * 2 > 5) | (Venue.stops.size() >= 2), Venue)
 
@@ -1127,7 +1131,6 @@ def test_text_search_in_or_is_left_to_mongodb() -> None:
         lambda: ~(Venue.rating * 2 > 5),
         lambda: (Venue.rating * 2 > 5) & (Venue.stops.size() == 0),
         lambda: (Venue.rating > 1) | (Venue.rating * 2 > 5),
-        lambda: bsonic.raw_filter({"$expr": {"$gt": ["$rating", "$floor"]}}),
     ],
 )
 def test_text_search_in_or_is_refused_beside_what_no_index_answers(other: Any) -> None:

@@ -2737,7 +2737,8 @@ class _Or(Condition):
             )
         if any(_has(part, _TextSearch) for part in self.parts):
             for part, compiled in zip(self.parts, parts, strict=True):
-                if not _has(part, _TextSearch) and _never_indexed(compiled):
+                # a raw_filter() is sent as given: none of bsonic's checks apply to it
+                if not _has(part, (_TextSearch, _Raw)) and _never_indexed(compiled):
                     raise TypeError(
                         "MongoDB takes bsonic.text_search() under | only where an index answers each other condition, "
                         f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr) "
@@ -2894,7 +2895,10 @@ def text_search(
     a query by :func:`text_score`.
 
     A query has one text search, never under ``~``, inside ``elem_match()``, beside ``near()``
-    or with ``hint()``; in an aggregation, its ``match()`` is the first stage.
+    or with ``hint()``; in an aggregation, its ``match()`` is the first stage. Under ``|``, an
+    index must answer each other condition (``_id``, or a field with an index of its own), else
+    MongoDB refuses the query when it is sent; a comparison of two fields or of a computed value
+    and an array's size, which no index answers, are refused when the query is built.
 
     Args:
         text: What to search for.
@@ -2905,7 +2909,8 @@ def text_search(
         diacritic_sensitive: Match diacritics too (``café`` is not ``cafe``).
 
     Raises:
-        TypeError: ``text`` is not a ``str``, or a flag not a ``bool``.
+        TypeError: ``text`` is not a ``str``, or a flag not a ``bool``. A query built of it raises
+            ``TypeError`` too where it breaks one of the rules above.
         ValueError: A ``language`` that MongoDB does not know, or ``text`` holds a NUL character.
     """
     from bsonic.collection import text_language
