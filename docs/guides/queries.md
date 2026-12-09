@@ -609,7 +609,10 @@ from its lines (`$sum` of a `$map`). The value reads the element's fields, with 
 element's document class (`CartLine.qty`, as `elem_match()` reads them) or of the element a
 function receives (`lambda line: line.qty * line.price`); MongoDB reads them from each element
 (`$$this`). `expr.sum_of(array)` sums a list of numbers. It is an expression like the others: it
-goes in `set()`, comparisons, `project()`, `group()` and the accumulators.
+goes in `set()`, comparisons, `project()`, `group()` and the accumulators. Type checkers know the
+sum of the class's paths (`Expression[float]` of `CartLine.qty * CartLine.price`) but not the
+fields of the element a function receives, so a function's sum is `Expression[Any]` to them:
+bsonic checks its type when the sum, the `set()` or the comparison is built.
 
 <!-- check -->
 ```python
@@ -638,13 +641,21 @@ assert await Cart.find(client, expr.sum_of(Cart.lines, lambda line: line.qty) > 
   refused inside it (`sum_of(Cart.lines, CartLine.qty * Cart.fee)`): compute with it outside
   (`expr.sum_of(Cart.lines, CartLine.qty) * Cart.fee`). So are paths of another class, through an
   array inside the element (sum it with a `sum_of()` of its own:
-  `expr.sum_of(Order.lines, expr.sum_of(Line.parts, Part.qty))`), and a field that two classes of a
-  union of documents declare with different types, since MongoDB reads it from every element.
+  `expr.sum_of(Order.lines, expr.sum_of(Line.parts, Part.qty))`), a field that two classes of a
+  union of documents declare with different types, since MongoDB reads it from every element, and
+  a field of a subclass of the elements' class that the class does not declare, which an element
+  of another subclass may store with another type.
 * **Numbers, never `None`.** The values are `int`, `float` or `Decimal`, and the sum is of their
   type. Elements whose value is null or missing count nothing, as `$sum` (and SQL's `SUM`) has it,
   and a null, missing or empty array sums to 0: the sum is never `None`, and a field that takes no
   `None` holds it without `if_null()`. A field's bounds are guards, as for any `set()` of an
   expression.
+* **What an element lacks is missing.** An element that is `None` (of a `list[CartLine | None]`),
+  or of a class of a union that does not declare the field, has no value there, and the value
+  reads it as a missing one at the top level: a comparison with `<` or `<=` holds for no missing
+  value (so `expr.cond(CartLine.price < 5, then=1, otherwise=0)` counts only the lines that have a
+  price below 5), `expr.size()` counts 0 of a missing array, and `expr.str_len()`, which MongoDB
+  fails on a missing string, asks for a default (`expr.str_len(CartLine.name.if_null(""))`).
 * **Constants stay values** (`{"$literal": ...}`), as everywhere in expressions.
 * **In aggregations**, an array that `unwind()` made one element in each document is refused: sum
   it before the `unwind()`, or accumulate its elements with `group()`.
