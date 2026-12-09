@@ -46,12 +46,28 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   one as a plain collection with its options and refuses what MongoDB refuses, with its codes
   ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
   [#155](https://github.com/kalaspuff/bsonic/issues/155)).
+- **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
+  (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
+  Strawberry type written by hand and the function that builds it from the document, read through
+  the request's loaders as pydantic targets are (one query per model for the request). The refusal
+  of a native target without a function says so ([#370](https://github.com/kalaspuff/bsonic/issues/370)).
 - **`field(discriminator=function)` on native models**: a union of embedded documents stored
   without a tag field is told apart by a function that returns the class of a stored document,
   given it as a dict of its stored names and values, as pydantic models do with
   `Discriminator(function)`. Nothing is stored to tell the members apart; a document the function
   gives no member of fails to read, and a write refuses an instance that would read back as another
   member, naming the field ([#325](https://github.com/kalaspuff/bsonic/issues/325)).
+
+- **`expr.sum_of()`: typed sums over the elements of an array**: `Order.total.set(expr.sum_of(Order.lines,
+  Line.qty * Line.unit_price) + Order.fee)` has MongoDB compute an order's total from its lines
+  (`$sum` of a `$map`), which needed a raw pipeline. The value reads each element's fields, by the
+  element class's paths or a function's element (`lambda line: ...`), its constants are
+  `$literal`s, and type checkers follow the types; `expr.sum_of(Order.scores)` sums a list of
+  numbers. Null values count nothing and a missing array sums to 0, so the sum is never `None`. It
+  goes in `set()` (whose field bounds are guards), comparisons, `project()`, `group()` and the
+  accumulators, and the in-memory MongoDB runs it. Building an expression also no longer compiles its
+  operands for error messages it does not raise: a `set()` of the sum of two fields builds in about
+  two thirds of the time ([#369](https://github.com/kalaspuff/bsonic/issues/369), [ADR 0054](docs/adr/0054-sums-over-the-elements-of-arrays.md)).
 
 ### Changes in behaviour
 
@@ -138,8 +154,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the function with the document it is about to store, as a read does (`create()` and `put()` the
   whole document, `save()` where it sets or unsets a path; in repositories, batches and
   transactions), and refuses such an instance with a `ValidationError` that names the field and the
-  member it would read back as. Values of update actions are not checked yet. Models without a
-  function discriminator do no more work ([#353](https://github.com/kalaspuff/bsonic/issues/353)).
+  member it would read back as. So does an update action that stores such a value, when it is built
+  (`set()`, `set_on_insert()`, `push()`, `append()`, `prepend()`, `add_to_set()`, `min()`,
+  `max()`, and the constants a pipeline `set()` stores: a branch of `expr.cond()`, the default of
+  `if_null()`), and so do an upsert's defaults and the stored properties an update computes. Conditions are not checked, so a filter still
+  finds the documents stored in a form to repair (`Sheet.body == Sparse()`), and `pull()` removes
+  them. Models without a function discriminator do no more work
+  ([#353](https://github.com/kalaspuff/bsonic/issues/353), [#364](https://github.com/kalaspuff/bsonic/issues/364)).
 
 ### Performance
 

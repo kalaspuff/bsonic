@@ -1007,6 +1007,7 @@ functions of `bsonic.expr` build the other operators ([expressions.md](expressio
 | `expr.year(d, timezone=...)`, ..., `expr.date_add()`, `expr.date_diff()`, `expr.date_trunc()`, `expr.now()` | `$year`, ..., `$dateAdd`, `$dateDiff`, `$dateTrunc`, `$$NOW` |
 | `expr.lower()`, `upper()`, `trim()`, `concat()`, `substr()`, `str_len()` | `$toLower`, `$toUpper`, `$trim`, `$concat`, `$substrCP`, `$strLenCP` |
 | `expr.abs()`, `floor()`, `ceil()`, `round()`, `mod()`, `size()` | `$abs`, `$floor`, `$ceil`, `$round`, `$mod`, `$size` |
+| `expr.sum_of(Order.lines, Line.qty * Line.price)`, `expr.sum_of(Order.scores)` | `$sum` of `$map` (each element as `$$this`), `$sum` of an array |
 
 - Every constant is a `$literal` of what the value beside it stores (rule 5 of section 4.2);
   field paths come from paths, and paths through arrays, positions and relative paths are refused.

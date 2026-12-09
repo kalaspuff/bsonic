@@ -144,6 +144,7 @@ class TypeSpec:
     """
 
     __slots__ = (
+        "_chooses",
         "_refs",
         "accepts",
         "bson",
@@ -192,6 +193,7 @@ class TypeSpec:
         self.members = members
         self.value_kind: ValueKind | None = None
         self._refs: bool | None = None
+        self._chooses: bool | None = None
 
     def holds_refs(self) -> bool:
         """Whether values of the type can hold a :class:`bsonic.Ref` (of a ``Ref`` type, or in an embedded document)."""
@@ -200,17 +202,35 @@ class TypeSpec:
             found = self._refs = _may_hold_refs(self, set())
         return found
 
-    def encode(self, value: Any, what: object) -> EncodedValue:
+    def holds_choices(self) -> bool:
+        """Whether values of the type can hold a union of documents told apart by a function, at any depth."""
+        found = self._chooses
+        if found is None:
+            found = self._chooses = _may_choose(self, frozenset())
+        return found
+
+    def encode(self, value: Any, what: object, checked: bool = False) -> EncodedValue:
         """``value`` (checked already) encoded as this type stores it, for a filter or an update.
 
+        ``checked`` is for a value that a write stores (an update action's, never a condition's):
+        the discriminator functions of the unions it holds are checked against what it is stored
+        as, as a write of an instance checks them.
+
         Raises:
-            InvalidDocumentError: The value is not of the type, or holds a key that MongoDB would
-                read as an operator or a path; ``what`` names it in the message (a ``str``, or an
+            InvalidDocumentError: The value is not of the type, holds a key that MongoDB would read
+                as an operator or a path, or (``checked``) would read back as another member of a
+                union told apart by a function; ``what`` names it in the message (a ``str``, or an
                 object whose ``repr()`` does, taken only then).
         """
         value_kind = self.value_kind
         if value_kind is None:
             value_kind = self.value_kind = ValueKind(self.kind)
+        if checked:
+            chooses = self._chooses
+            if chooses is None:
+                chooses = self.holds_choices()
+            if chooses:
+                return value_kind.encode_stored(value, what)
         return value_kind.encode(value, what)
 
     def __repr__(self) -> str:
@@ -1945,6 +1965,25 @@ def _may_hold_refs(spec: TypeSpec, seen: set[type]) -> bool:
             continue
         seen = {*seen, document}
         if any(_may_hold_refs(field.type, seen) for field in schema_of(document).fields.values()):
+            return True
+    return False
+
+
+def _kind_chooses(kind: Any) -> bool:
+    if not isinstance(kind, tuple):
+        return False
+    return (len(kind) > 4 and kind[0] == "tagged") or any(_kind_chooses(part) for part in kind)
+
+
+def _may_choose(spec: TypeSpec, seen: frozenset[type]) -> bool:
+    """Whether values of the type can hold a union told apart by a function: by its kind, or through a document."""
+    if _kind_chooses(spec.kind):
+        return True
+    for document in spec.documents:
+        if document in seen:
+            continue
+        inner = seen | {document}
+        if any(_may_choose(field.type, inner) for field in schema_of(document).fields.values()):
             return True
     return False
 

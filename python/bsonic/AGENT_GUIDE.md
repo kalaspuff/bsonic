@@ -184,7 +184,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
 | `bsonic.Ref[Customer]` (lists, `\| None`) | the referenced document's id, in the type of its id (see References) |
-| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called by bsonic with each stored document as a dict, and with what a write of an instance stores, which is refused when it would read back as another member, and by pydantic with a member's instance (or a dict of input) when a model is built: the function handles both) |
+| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called by bsonic with each stored document as a dict, and with what a write of an instance or an update action stores, which is refused when it would read back as another member, and by pydantic with a member's instance (or a dict of input) when a model is built: the function handles both) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
 | other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins). A codec never sees `None` but on a field of `Any` or `object`: a field that defaults to `None` is `Attr[X | None]` (pydantic: `X | None = None`), and `X = None` is refused when the class is created |
@@ -558,8 +558,10 @@ Update actions: `set(v)`, `remove()`, `increment(n)`, `decrement(n)`, `add(n)` (
 `pull(v or condition)`, `pop_first()`, `pop_last()`, `add({...})`/`discard({...})` (sets),
 `set_on_insert(v)`, elements by index (`User.lines[0].qty.set(3)`), every element
 (`User.lines.each().qty.increment()`) and matching ones
-(`User.lines.where(Line.sku == "x").qty.set(0)`); `bsonic.raw_update({...})` and
-`bsonic.raw_pipeline([...])` for the rest. An action whose result depends on the stored value
+(`User.lines.where(Line.sku == "x").qty.set(0)`); `set()` of a typed expression that MongoDB
+computes from the document (`Order.total.set(expr.sum_of(Order.lines, Line.qty * Line.price) +
+Order.fee)`, `from bsonic import expr`: a sum over the elements of an array needs no raw stage);
+`bsonic.raw_update({...})` and `bsonic.raw_pipeline([...])` for the rest. An action whose result depends on the stored value
 carries a guard (`increment(10)` of a field with `le=150` needs `{"$lte": 140}`): when it fails,
 nothing changes and `ValidationError` names the field. Actions that would change the id,
 `updated_at` or `version`, overlap, or go through an array without naming elements are refused
@@ -1608,12 +1610,12 @@ async def test_missing_task_is_404(api: httpx.AsyncClient) -> None:
 
 ### GraphQL: tasks with their projects, one query for all of the projects
 
-`bsonic.strawberry.type()` and `input()` take `PydanticModel`s only, and so do the targets of
-`refs=`, which writes the resolver of a reference field for you
-(`type(model=Task, refs={"project": ProjectType})` with `ProjectType` made by
-`type(model=Project)`; `bsonic guide web-applications#with-references`). The target here,
-`Project`, is a native model: its Strawberry type is written by hand, and so is the resolver, as
-below (or declare the target a `PydanticModel` and use `refs=`).
+`bsonic.strawberry.type()` and `input()` take `PydanticModel`s only. `refs=` writes the resolver
+of a reference field for you (`type(model=Task, refs={"project": ProjectType})` with `ProjectType`
+made by `type(model=Project)`; `bsonic guide web-applications#with-references`), and a native
+target takes a Strawberry type written by hand and the function that builds it from the document
+(`refs={"project": (ProjectType, project_type)}`). Below, the resolver is written by hand, which
+shows what `refs=` does.
 
 In Strawberry, give the type the reference as a private field and a resolver under another name
 (a resolver called like the private field fails with `PrivateStrawberryFieldError: Field project

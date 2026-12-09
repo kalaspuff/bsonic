@@ -150,6 +150,7 @@ Checked first on a prototype, now on the real classes, which pyright, mypy and p
 | | `expr.now()` | `$$NOW` |
 | Strings | `expr.lower()`, `upper()`, `trim()`, `concat(*parts)`, `substr(s, start, length)`, `str_len()` | `$toLower`, `$toUpper`, `$trim`, `$concat`, `$substrCP`, `$strLenCP` |
 | Arrays | `expr.size(Order.lines)` | `$size` (of a missing array: 0, by `$ifNull`) |
+| | `expr.sum_of(Order.lines, Line.qty * Line.price)` (added later: [ADR 0054](../adr/0054-sums-over-the-elements-of-arrays.md)) | `$sum` of `$map`, the element as `$$this` |
 | Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` of paths and expressions | `$eq`, ..., in `$expr` |
 | Conditions in expressions | `Order.qty >= 100`, `&`, `\|`, `~` inside `expr.cond()` | `$gte`, `$and`, `$or`, `$not` |
 
@@ -305,7 +306,8 @@ Code without expressions must not pay for them:
 
 * Array expressions (`$map`, `$filter`, `$reduce`, `$arrayElemAt`, `$in` of an array field), and
   pipeline forms of the array actions (`append()`, `pull()`): they need variables (`$$this`),
-  which want a typed lambda form of their own.
+  which want a typed lambda form of their own. (`expr.sum_of()`, a `$sum` of a `$map`, came
+  later: [ADR 0054](../adr/0054-sums-over-the-elements-of-arrays.md).)
 * `$switch`, `$let`, type conversions
   (`$convert`, `$toDouble`, `$toString`), regular expressions in expressions (`$regexMatch`), set operators,
   `$mergeObjects`, window functions (`$setWindowFields`).

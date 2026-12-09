@@ -28,6 +28,9 @@ from bsonic._schema import Invalid, resolve_type, schema_of
 from bsonic.errors import FieldError
 from bsonic.expressions import (
     _ANY,
+    _ARRAYS,
+    _ELEMENT,
+    _RELATIVE,
     _SECRET,
     Condition,
     Path,
@@ -36,6 +39,8 @@ from bsonic.expressions import (
     _Computed,
     _condition,
     _Context,
+    _documents_of,
+    _Elements,
     _Field,
     _Guard,
     _hides,
@@ -51,7 +56,7 @@ from bsonic.expressions import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import MutableSequence, MutableSet, Sequence
+    from collections.abc import Callable, Iterator, MutableSequence, MutableSet, Sequence
     from datetime import date, datetime, timedelta
 
     from bsonic._core import EncodedValue
@@ -82,6 +87,7 @@ __all__ = [
     "size",
     "str_len",
     "substr",
+    "sum_of",
     "trim",
     "upper",
     "week",
@@ -139,12 +145,18 @@ def _form_of_constant(value: object) -> str | None:
 
 
 class _Literal:
-    """A constant of an expression, encoded: compiled as ``{"$literal": value}``."""
+    """A constant of an expression, encoded: compiled as ``{"$literal": value}``.
 
-    __slots__ = ("value",)
+    ``given`` holds the value it was encoded from (``None`` for constants of bsonic's own: a
+    ``None`` branch, ``[]``, a time zone), which an update that stores the constant checks again
+    by the field it stores it in.
+    """
 
-    def __init__(self, value: EncodedValue) -> None:
+    __slots__ = ("given", "value")
+
+    def __init__(self, value: EncodedValue, given: tuple[object] | None = None) -> None:
         self.value = value
+        self.given = given
 
 
 class _Test:
@@ -235,28 +247,51 @@ def _shown(value: object) -> str:
     return repr(value) if isinstance(value, (Path, Expression)) else f"{type(value).__name__} {value!r}"
 
 
-def _constant(value: object, form: str, what: str) -> _Literal:
+class _Text:
+    """The text of a message, made when it is first shown: what an error names, never needed otherwise.
+
+    The ``what`` of checks and of ``TypeSpec.encode()`` (which takes an object whose ``repr()`` is
+    the text): an operand's ``repr()`` compiles it, which an expression built in a hot path must
+    not pay for unless it fails.
+    """
+
+    __slots__ = ("_make", "_text")
+
+    def __init__(self, make: Callable[[], str]) -> None:
+        self._make = make
+        self._text: str | None = None
+
+    @override
+    def __repr__(self) -> str:
+        if self._text is None:
+            self._text = self._make()
+        return self._text
+
+    __str__ = __repr__
+
+
+def _constant(value: object, form: str, what: str | _Text) -> _Literal:
     """A constant of form ``form``, checked and encoded by the type of that form."""
     spec = _spec(form, False)
     try:
         checked = spec.check(value)
     except (ValueError, Invalid) as error:
         raise ValueError(f"{what}: {error}") from None
-    return _Literal(spec.encode(checked, what))
+    return _Literal(spec.encode(checked, what), (value,))
 
 
-def _like(value: object, spec: TypeSpec | None, what: str) -> _Literal:
+def _like(value: object, spec: TypeSpec | None, what: str | _Text) -> _Literal:
     """A constant encoded as values of ``spec`` are stored (``None``: any value, keys checked)."""
     base = _unwrap(spec)
     if base is None or base.form == "any":
         if isinstance(value, (Path, Expression, Condition)):
             raise TypeError(f"{what}: expected a value, got {type(value).__name__}")
-        return _Literal(_ANY.encode(value, what))
+        return _Literal(_ANY.encode(value, what), (value,))
     try:
         checked = base.check(value)
     except (ValueError, Invalid) as error:
         raise TypeError(f"{what}: {base.name} does not take {_shown(value)}: {error}") from None
-    return _Literal(base.encode(checked, what))
+    return _Literal(base.encode(checked, what), (value,))
 
 
 def _operand(value: object, what: str) -> Path[Any] | Expression[Any]:
@@ -267,7 +302,7 @@ def _operand(value: object, what: str) -> Path[Any] | Expression[Any]:
     )
 
 
-def _refuse_forms(info: _Info, operand: object, what: str) -> None:
+def _refuse_forms(info: _Info, operand: object, what: str | _Text) -> None:
     if info.form == "codec":
         raise TypeError(
             f"{what}: {operand!r} has a codec, and bsonic knows its stored values only as BSON: compute with fields of "
@@ -526,7 +561,7 @@ def _arithmetic(symbol: str, self: object, other: object) -> Expression[Any]:
     reflected = symbol.startswith("r")
     symbol = symbol[-1]
     left, right = (other, self) if reflected else (self, other)
-    shown = f"{_shown(left)} {symbol} {_shown(right)}"
+    shown = _Text(lambda: f"{_shown(left)} {symbol} {_shown(right)}")  # made only for a message
     infos: list[_Info] = []
     for value in (left, right):
         info = _info(value)
@@ -590,7 +625,7 @@ def _if_null(self: object, default: object) -> Expression[Any]:
         fallback = default
         nullable = other.nullable
     elif isinstance(operand, Path) and base is not None:
-        fallback = _Literal(operand._encode(default, base))
+        fallback = _Literal(operand._encode(default, base), (default,))
         nullable = False
     else:
         fallback = _like(default, base, what)
@@ -611,7 +646,7 @@ def _spec_like(base: TypeSpec, form: str, nullable: bool) -> TypeSpec:
     return base  # a type of its own (an enum, a document): its optional form is not needed to encode
 
 
-def _check_alike(first: _Info, second: _Info, what: str) -> None:
+def _check_alike(first: _Info, second: _Info, what: str | _Text) -> None:
     """Refuses two operands whose values are of different types (numbers are alike)."""
     if {"any", "union"} & {first.form, second.form} or first.form == second.form:
         return  # values of a union are of several types, which MongoDB orders by type
@@ -688,7 +723,7 @@ class _Comparison(Condition):
 def _comparison(operator: str, left: object, right: object) -> Condition:
     """``left operator right`` where ``right`` (or both) is a path or an expression: the operators call it."""
     symbol = _SYMBOLS[operator]
-    shown = f"{_shown(left)} {symbol} {_shown(right)}"
+    shown = _Text(lambda: f"{_shown(left)} {symbol} {_shown(right)}")  # made only for a message
     info = _info(left)
     assert info is not None
     _refuse_forms(info, left, shown)
@@ -795,6 +830,14 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
         guard = _Guard(condition, error)
     else:
         guard = path._parent_guard()
+    target_type = path._type()
+    if target_type is not None and target_type.holds_choices():
+        # The constants it stores (a branch of cond(), the default of if_null()) were encoded as
+        # values to compare with: check what they are stored as by the field's union of documents
+        # told apart by a function, as set() of a value does.
+        for constant in _stored_constants(operand):
+            if constant.given is not None:
+                path._encode_stored(constant.given[0])
     stored: Path[Any] | Expression[Any] = operand
     if result.nullable:
         # None is stored as set(None) stores it: no key where the field leaves None out
@@ -805,6 +848,20 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
         else:
             stored = Expression("$ifNull", (operand, None), result.spec)
     return UpdateAction("$set", path, _Computed(stored), guard)
+
+
+def _stored_constants(operand: object) -> Iterator[_Literal]:
+    """The constants that ``operand``'s value may be: itself, a branch of ``cond()``, the default of ``if_null()``."""
+    if isinstance(operand, _Literal):
+        yield operand
+    elif isinstance(operand, Expression):
+        if operand._operator == "$cond":
+            arguments = cast("dict[str, Any]", operand._arguments)
+            yield from _stored_constants(arguments["then"])
+            yield from _stored_constants(arguments["else"])
+        elif operand._operator == "$ifNull":
+            for argument in cast("tuple[Any, ...]", operand._arguments):
+                yield from _stored_constants(argument)
 
 
 def _check_holds(field: str, target: _Info, result: _Info, what: str) -> None:
@@ -941,7 +998,7 @@ def cond(condition: Condition, /, then: Any, otherwise: Any) -> Expression[Any]:
             pattern, a size, a text or geospatial condition), or the branches are of different types.
     """
     test = _condition(condition)
-    _condition_expression(test, _Context(None))  # refuse what has no expression form now
+    _condition_expression(test, _Building())  # refuse what has no expression form now
     what = "expr.cond()"
     branches = (then, otherwise)
     infos = [_info(branch) for branch in branches]
@@ -1533,3 +1590,238 @@ def size(
     if info.nullable:
         counted = Expression("$ifNull", (operand, _Literal(_ANY.encode([], what))), None)
     return Expression("$size", (counted,), _spec("int", False), "one")
+
+
+# ---- the elements of arrays ---------------------------------------------------------------------
+
+
+class _Building(_Context):
+    """The context that checks an expression's parts as they are built, before it is known where it goes.
+
+    The paths of an array's elements (``Line.qty``, or the element a function of ``sum_of()``
+    receives) are read inside ``sum_of()``, which checks them when it is built; anywhere else, the
+    context the expression is compiled in refuses them.
+    """
+
+    __slots__ = ()
+
+    def __init__(self) -> None:
+        super().__init__(None)
+
+    @override
+    def operand(self, path: Path[Any], what: str) -> str:
+        if path._root in (_RELATIVE, _ELEMENT):
+            return "$$this"
+        return super().operand(path, what)
+
+
+class _ElementScope(_Context):
+    """The context of the value that ``sum_of()`` computes of each element of an array: ``$$this``.
+
+    Its paths are the element's own: those of the element's document classes (``Line.qty``) or
+    of the element a function receives, which ``$map`` reads from ``$$this``. A path of the
+    document that holds the array is refused, and so is one through an array inside the element
+    (read as the list of its elements' values), by position, or of another array's elements.
+    """
+
+    __slots__ = ("array", "python")
+
+    def __init__(self, outer: _Context, array: Path[Any], element: TypeSpec | None) -> None:
+        super().__init__(None, documents=_documents_of(element), lenient=outer.lenient)
+        self.element = element
+        self.array = array
+        #: How the elements' paths of a function's element start (``lines[*]``).
+        self.python = f"{array._python}[*]"
+
+    @override
+    def missing(self, operand: object) -> bool:
+        return False  # an element's fields are as their types say
+
+    @override
+    def operand(self, path: Path[Any], what: str) -> str:
+        if not self.lenient:
+            self._check_element_path(path, what)
+        key = ".".join(str(segment) for segment in path._stored)
+        return f"$$this.{key}" if key else "$$this"
+
+    def _check_element_path(self, path: Path[Any], what: str) -> None:
+        array = self.array
+        root = path._root
+        if path._positional():
+            raise TypeError(f"{what}: {path!r} names elements for updates (each(), where()), not a value")
+        if root == _ELEMENT:
+            python = path._python
+            if path._model is not array._model or not (
+                python == self.python or python.startswith((f"{self.python}.", f"{self.python}["))
+            ):
+                raise TypeError(
+                    f"{what}: {path!r} is an element of another array: the value of each element of {array!r} reads "
+                    "that element's fields"
+                )
+            spec = self.element
+            start = 0
+        elif root == _RELATIVE:
+            owner = path._model
+            assert owner is not None
+            classes = self.documents or ()
+            if not any(issubclass(owner, cls) or issubclass(cls, owner) for cls in classes):
+                names = " | ".join(cls.__name__ for cls in classes) or _element_name(self.element)
+                raise TypeError(f"{what}: {path!r} is not a field of the elements of {array!r} ({names})")
+            _refuse_other_members(path, classes, owner, what)
+            spec = _type_at(path, path._stored[:1])
+            start = 1
+        else:
+            raise TypeError(
+                f"{what}: {path!r} is not a field of the elements of {array!r}: the value of each element reads only "
+                f"the element's fields; compute with other fields outside it (expr.sum_of(...) * {path!r})"
+            )
+        stored = path._stored
+        for depth in range(start, len(stored)):
+            base = _unwrap(spec)
+            if base is None:
+                return
+            segment = stored[depth]
+            if base.form in _ARRAYS:
+                raise TypeError(
+                    f"{what}: {path!r} goes through an array of the element, which expressions read as the list of its "
+                    "elements' values: sum it with expr.sum_of() of that array"
+                )
+            if base.form == "dict":
+                spec = base.element
+                continue
+            following = None
+            for cls in _documents_of(base):
+                found = schema_of(cls).by_stored.get(segment) if isinstance(segment, str) else None
+                if found is not None:
+                    following = found.type
+                    break
+            spec = following
+
+
+def _element_name(spec: TypeSpec | None) -> str:
+    base = _unwrap(spec)
+    return base.name if base is not None else "values of any type"
+
+
+def _refuse_other_members(path: Path[Any], classes: tuple[type, ...], owner: type, what: str) -> None:
+    """Refuses a field of one member of a union that another member stores under its name with another type.
+
+    ``$$this.amount`` reads the field of every element, whichever member it is.
+    """
+    if len(classes) < 2:
+        return
+    segment = path._stored[0]
+    if not isinstance(segment, str):
+        return
+    mine = schema_of(owner).by_stored.get(segment)
+    if mine is None:
+        return
+    for cls in classes:
+        if issubclass(cls, owner) or issubclass(owner, cls):
+            continue
+        other = schema_of(cls).by_stored.get(segment)
+        if other is not None and other.type.name != mine.type.name:
+            raise TypeError(
+                f"{what}: {path!r} is {mine.type.name} in {owner.__name__} and {other.type.name} in {cls.__name__}, "
+                f"and the value reads it from every element, whichever class it is: give the field one type"
+            )
+
+
+class _Mapped(Expression[Any]):
+    """``{"$map": {"input": array, "in": value}}``: the value of each element of an array (inside ``sum_of()``).
+
+    Its only child is the array: the value's paths are the element's, which only its own scope
+    reads (the walkers of aggregations look at the paths of the documents).
+    """
+
+    __slots__ = ("_array", "_element", "_value")
+
+    _array: Path[Any]
+    _value: Path[Any] | Expression[Any]
+    _element: TypeSpec | None
+
+    def __init__(self, array: Path[Any], value: Path[Any] | Expression[Any], element: TypeSpec | None) -> None:
+        super().__init__("$map", (array,), None, "one")
+        self._array = array
+        self._value = value
+        self._element = element
+
+    @override
+    def _secret(self) -> bool:
+        return _hides(self._array)  # the value reads only the elements, which the array holds
+
+    @override
+    def _build(self, context: _Context, hide: bool) -> Any:
+        array = self._array
+        scope = _ElementScope(context, array, self._element)
+        return {"$map": {"input": context.elements(array, "an expression"), "in": _build(self._value, scope, hide)}}
+
+
+@overload
+def sum_of(array: _Elements[int] | _Elements[int | None], /) -> Expression[int]: ...
+@overload
+def sum_of(array: _Elements[float] | _Elements[float | None], /) -> Expression[float]: ...
+@overload
+def sum_of(array: _Elements[Decimal] | _Elements[Decimal | None], /) -> Expression[Decimal]: ...
+@overload
+def sum_of[E](array: _Elements[E], value: _Value[int] | Callable[[Path[E]], _Value[int]], /) -> Expression[int]: ...
+@overload
+def sum_of[E](
+    array: _Elements[E], value: _Value[float] | Callable[[Path[E]], _Value[float]], /
+) -> Expression[float]: ...
+@overload
+def sum_of[E](
+    array: _Elements[E], value: _Value[Decimal] | Callable[[Path[E]], _Value[Decimal]], /
+) -> Expression[Decimal]: ...
+def sum_of(array: Any, value: Any = None, /) -> Expression[Any]:
+    """The sum of the numbers of an array, or of a value computed from each of its elements (``$sum`` of ``$map``).
+
+    The value reads the element's fields: the paths of the element's document class
+    (``Line.qty``), or those of the element that a function receives (``lambda line: ...``),
+    which ``$map`` reads from ``$$this``. Elements whose value is null or missing count nothing,
+    as with ``$sum`` (and SQL's ``SUM``), and an array that is null, missing or empty sums to 0,
+    so the sum is never ``None``.
+
+    Example::
+
+        expr.sum_of(Order.lines, Line.qty * Line.unit_price) + Order.fee  # Expression[float]
+        expr.sum_of(Order.lines, lambda line: line.qty)  # the element a function receives
+        expr.sum_of(Order.scores)  # a list of numbers
+
+    Raises:
+        TypeError: The array is no path of a list or a set, the values are not numbers, or the
+            value reads what is not the element's (a field of the document that holds the
+            array, an array inside the element, another array's elements).
+    """
+    what = "expr.sum_of()"
+    if not isinstance(array, Path):
+        raise TypeError(f"{what} takes the path of a list or a set (Order.lines), got {_shown(array)}")
+    spec = _unwrap(array._type())
+    if spec is None or spec.form not in _ARRAYS:
+        shown = "of any type" if spec is None or spec.form == "any" else spec.name
+        raise TypeError(f"{what} takes the path of a list or a set (Order.lines); {array!r} is {shown}")
+    element = spec.element
+    if array._positional():
+        raise TypeError(f"{what}: {array!r} names elements for updates (each(), where()), not a value")
+    # A path through another array is checked where the expression is compiled, as other paths
+    # are: an aggregation reads it as one array after unwind() of the outer one.
+    if value is None:
+        info = _info_of_spec(element)
+        summed: Path[Any] | Expression[Any] = array
+        shown = f"the elements of {array!r} are"
+    else:
+        if callable(value) and not isinstance(value, (Path, Expression)):
+            value = value(array._element())
+        operand = _operand(value, what)
+        info = _info(operand)
+        assert info is not None
+        try:  # refuse what the value cannot read now
+            _build(operand, _ElementScope(_Context(None), array, element), False)
+        except TypeError as error:
+            raise TypeError(f"{what}: {str(error).removeprefix('an expression: ')}") from None
+        summed = _Mapped(array, operand, element)
+        shown = f"{operand!r} is" if info.form not in _NUMBERS else ""
+    if info.form not in _NUMBERS:
+        _refuse_forms(info, summed, what)
+        raise TypeError(f"{what} sums numbers (int, float, Decimal); {shown} {info.form}")
+    return Expression("$sum", (summed,), _spec(info.form, False), "one")

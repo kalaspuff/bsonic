@@ -747,6 +747,19 @@ fn pipeline_updates() -> Vec<Case> {
     let mut cases: Vec<Case> = cases.into_iter().map(Case::in_memory).collect();
     // The in-memory MongoDB's requests hold stages as documents: the engine alone.
     cases.extend(on("pipeline", document, vec![("a-stage-that-is-not-a-document", Bson::Array(vec![Bson::Int32(1)]))]));
+    // bsonic.expr.sum_of(): the sum of a value of each element of an array of documents.
+    let lines = doc! {"_id": 1, "a": 1.5, "l": [{"q": 2, "p": 2.5}, {"q": 1, "p": null}, {"p": 1}]};
+    cases.extend(on(
+        "pipeline",
+        lines,
+        vec![(
+            "set-of-a-sum-of-the-elements-of-an-array",
+            stages(vec![doc! {"$set": {"t": {"$add": [
+                {"$sum": {"$map": {"input": "$l", "in": {"$multiply": ["$$this.q", "$$this.p"]}}}},
+                "$a",
+            ]}}}]),
+        )],
+    ));
     cases
 }
 
