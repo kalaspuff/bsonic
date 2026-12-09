@@ -17,6 +17,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Views declared on models, created by `ensure_indexes()`**: `class ActiveProduct(bsonic.Model,
+  collection="active_products", view_on=Product, pipeline=lambda products:
+  products.match(Product.active == True))` declares a view, whose pipeline is built with the
+  source's typed aggregation (or given as `bsonic.raw_pipeline([...])`). `ensure_indexes()`,
+  `plan_indexes()`, `verify_indexes()` and `bsonic ensure-indexes` create it, report it
+  (`report.created_collections`, `report.modified_collections`, `bsonic.CollectionEntry`), change
+  its pipeline in place with `modify=True`, and raise the new `bsonic.CollectionMismatchError` for
+  a view that differs or is missing (`verify_indexes()`) or a collection of its name. The view's
+  model reads like any model, and its writes and change streams are refused with a `TypeError`
+  before any request, naming the model to write through; indexes, shard keys and delete rules on
+  it are refused when the class is created. The in-memory MongoDB answers views as a server does
+  ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
+  [#155](https://github.com/kalaspuff/bsonic/issues/155)).
 - **`field(discriminator=function)` on native models**: a union of embedded documents stored
   without a tag field is told apart by a function that returns the class of a stored document,
   given it as a dict of its stored names and values, as pydantic models do with

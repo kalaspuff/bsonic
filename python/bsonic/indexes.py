@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from bsonic.models import _Persistence
 
 __all__ = [
+    "CollectionEntry",
     "IndexEntry",
     "IndexLint",
     "IndexReport",
@@ -246,6 +247,22 @@ class IndexEntry:
     keys: Mapping[str, int | str]
 
 
+@dataclass(frozen=True, slots=True)
+class CollectionEntry:
+    """A collection that a model declares the kind of (a view), in an :class:`IndexReport`.
+
+    Attributes:
+        collection: The collection's full name (``"app.active_products"``).
+        kind: ``"view"``.
+        options: What changed (or would change) in place: ``"viewOn"``, ``"pipeline"``; empty for
+            a collection created.
+    """
+
+    collection: str
+    kind: Literal["view"]
+    options: tuple[str, ...] = ()
+
+
 class IndexWarning(UserWarning):
     """The category of the warnings that ``client.ensure_indexes()`` and ``plan_indexes()`` give about declared indexes.
 
@@ -299,6 +316,9 @@ class IndexReport:
         undeclared: Indexes of the collections that no model declares: left alone.
         change_stream_images: The collections (full names) that now keep pre- and post-images
             for change streams, as their models declare (``change_stream_images=True``).
+        created_collections: The views created (or to create), as their models declare them
+            (``view_on=``, ``pipeline=``).
+        modified_collections: The views whose source or pipeline changed in place (``modify=True``).
         warnings: What the lint of the declared indexes found (also given as
             :class:`IndexWarning` warnings): indexes that start with the id, and indexes that
             another one starts with. Silenced ones (``Index(allow=...)``) are not listed.
@@ -311,6 +331,8 @@ class IndexReport:
     undeclared: tuple[IndexEntry, ...] = ()
     change_stream_images: tuple[str, ...] = ()
     warnings: tuple[IndexLint, ...] = ()
+    created_collections: tuple[CollectionEntry, ...] = ()
+    modified_collections: tuple[CollectionEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -567,10 +589,41 @@ def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
             for attr, index in _own(owner, Index):
                 declared.append(_resolve(klass, index, f"{owner.__name__}.{attr}", scope, indexed))
     key = shard_key_of(root)
+    if type.__getattribute__(root, "__bsonic_options__").view_on is not None:
+        _check_view(root, classes, declared, key)
     if key is not None:
         declared.extend(_shard_key_index(root, key, declared))
     _check_collection(root, declared)
     return tuple(declared)
+
+
+def _check_view(root: type, classes: Sequence[type], declared: Sequence[DeclaredIndex], key: ShardKey | None) -> None:
+    """Refuses what a view's model declares that a view cannot have: indexes, a shard key, delete rules.
+
+    MongoDB keeps no documents of a view: its reads run the view's pipeline over the source's
+    documents, through the source's indexes, and it refuses every write (166).
+    """
+    from bsonic.models import schema_of
+
+    source = type.__getattribute__(root, "__bsonic_options__").view_on.__name__
+    if declared:
+        index = declared[0]
+        raise TypeError(
+            f"{index.declared_by}: {root.__name__} is a view of {source}'s collection, and MongoDB keeps no indexes "
+            f"of views (its reads use {source}'s): declare the index on {source}"
+        )
+    if key is not None:
+        raise TypeError(
+            f"{root.__name__}.shard_key: {root.__name__} is a view of {source}'s collection, which holds no "
+            f"documents to shard: declare the shard key on {source}"
+        )
+    for klass in classes:
+        for spec in schema_of(klass).delete_rules:
+            raise TypeError(
+                f"{klass.__name__}.{spec.name}: {root.__name__} is a view of {source}'s collection, which MongoDB "
+                f"keeps read-only, so no delete rule (on_delete=) can change its documents: declare the rule on "
+                f"{source}'s field"
+            )
 
 
 def _abstract(cls: type) -> bool:
@@ -1278,6 +1331,11 @@ class _CollectionPlan:
     #: Whether pre- and post-images are to be turned on, and whether the collection exists.
     images: bool = False
     exists: bool = True
+    #: The view the collection is declared to be (``create``'s ``viewOn`` and ``pipeline``), if any.
+    view: Mapping[str, Any] | None = None
+    #: Whether the view is to be created, and the options of it to change in place (``collMod``).
+    create_view: bool = False
+    modify_view: tuple[str, ...] = ()
 
 
 #: The collection option that keeps pre- and post-images for change streams.
@@ -1317,8 +1375,16 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
             group.append(model)
     # Every declaration is read and checked before anything is listed or created.
     declarations = [(collection, group, _merged(collection.full_name, group)) for collection, group in groups.values()]
+    views = {collection.full_name: _declared_view(client, collection, group) for collection, group, _ in declarations}
     plans: list[_CollectionPlan] = []
     for collection, group, declared in declarations:
+        view = views[collection.full_name]
+        if view is not None:
+            # A view has no indexes (listIndexes refuses it): its kind and its options are all there is.
+            plan = _CollectionPlan(collection, [], [], [], [], [], view=view)
+            await _plan_view(plan, modify=modify)
+            plans.append(plan)
+            continue
         existing = {index["name"]: index for index in await collection.list_indexes()}
         shard_keys = next((keys for model in group if (keys := _shard_keys(model))), ())
         lint = lint_indexes(collection.full_name, declared, shard_keys)
@@ -1383,6 +1449,106 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
                 plan.undeclared.append(_entry(collection, name, other.get("key") or {}))
         plans.append(plan)
     return plans
+
+
+def _declared_view(client: Client, collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:
+    """The view that the models of one collection declare (``create``'s ``viewOn`` and ``pipeline``), if any.
+
+    Raises:
+        TypeError: Models of the collection that do not all declare the view, a pipeline function
+            that does not return an aggregation of its source, or one with options a view cannot
+            keep.
+        ConfigurationError: The client maps the view and its source to different databases.
+    """
+    from bsonic.aggregation import Aggregation
+    from bsonic.errors import ConfigurationError
+    from bsonic.expressions import RawPipeline
+
+    roots = [collection_root(model) for model in group]
+    viewed = [root for root in roots if type.__getattribute__(root, "__bsonic_options__").view_on is not None]
+    if not viewed:
+        return None
+    root = viewed[0]
+    if len(roots) > 1:
+        other = next(item for item in roots if item is not root)
+        raise TypeError(
+            f"{root.__name__} declares {collection.full_name} a view, and {other.__name__} declares the same "
+            "collection: a view's documents are its source's; give one of them another collection="
+        )
+    options = type.__getattribute__(root, "__bsonic_options__")
+    source = client.model(options.view_on)
+    if source.collection.database.name != collection.database.name:
+        raise ConfigurationError(
+            f"{root.__name__} is a view of {options.view_on.__name__}'s collection, which this client stores in the "
+            f"database {source.collection.database.name!r}, and the view in {collection.database.name!r}: MongoDB "
+            "reads a view's source in the view's own database"
+        )
+    aggregation = source.aggregate()
+    declared = options.pipeline
+    if isinstance(declared, RawPipeline):
+        aggregation = aggregation.stage(declared)
+    elif declared is not None:
+        built = declared(aggregation)
+        if not isinstance(built, Aggregation) or built._repository.model_class is not options.view_on:
+            raise TypeError(
+                f"{root.__name__}'s pipeline= returned {type(built).__name__}: it takes the aggregation of "
+                f"{options.view_on.__name__} and returns it with the view's stages "
+                f"(pipeline=lambda {options.view_on.__name__.lower()}s: {options.view_on.__name__.lower()}s.match(...))"
+            )
+        kept = [
+            name
+            for name, value in (("let()", built._let), ("hint()", built._hint), ("collation()", built._collation))
+            if value is not None
+        ]
+        if kept:
+            raise TypeError(
+                f"{root.__name__}'s pipeline= sets {', '.join(kept)}, which a view does not keep (MongoDB stores "
+                "its stages only): give the values in the stages"
+            )
+        aggregation = built
+    return {"viewOn": source.collection.name, "pipeline": aggregation._pipeline()}
+
+
+async def _plan_view(plan: _CollectionPlan, *, modify: bool) -> None:
+    """Compares the view that ``plan`` declares with what exists of its collection.
+
+    Raises:
+        CollectionMismatchError: The name holds a collection that is not a view, or the view reads
+            another source or through another pipeline (without ``modify``).
+    """
+    from bsonic.errors import CollectionMismatchError
+
+    collection, view = plan.collection, plan.view
+    assert view is not None
+    info = await _collection_info(collection)
+    if info is None:
+        plan.exists = False
+        plan.create_view = True
+        return
+    if info.get("type") != "view":
+        raise CollectionMismatchError(
+            f"{collection.full_name} is declared a view of {collection.database.name}.{view['viewOn']}, and a "
+            f"{info.get('type', 'collection')} of that name exists: MongoDB cannot turn it into a view; rename or "
+            "drop it (its documents with it), or give the view another collection=",
+            collection=collection.full_name,
+            options=("type",),
+        )
+    options = info.get("options") or {}
+    differ = []
+    if options.get("viewOn") != view["viewOn"]:
+        differ.append("viewOn")
+    if _core.encode({"pipeline": list(options.get("pipeline") or [])}) != _core.encode(
+        {"pipeline": list(view["pipeline"])}
+    ):
+        differ.append("pipeline")
+    if differ and not modify:
+        raise CollectionMismatchError(
+            f"{collection.full_name}: the view exists with another {' and '.join(differ)} than its model declares; "
+            "ensure_indexes(modify=True) changes it in place (collMod)",
+            collection=collection.full_name,
+            options=differ,
+        )
+    plan.modify_view = tuple(differ)
 
 
 def _is_text(existing: Mapping[str, Any]) -> bool:
@@ -1497,6 +1663,12 @@ def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
         undeclared=tuple(entry for plan in plans for entry in plan.undeclared),
         change_stream_images=tuple(plan.collection.full_name for plan in plans if plan.images),
         warnings=tuple(lint for plan in plans for lint in plan.lint),
+        created_collections=tuple(
+            CollectionEntry(plan.collection.full_name, "view") for plan in plans if plan.create_view
+        ),
+        modified_collections=tuple(
+            CollectionEntry(plan.collection.full_name, "view", plan.modify_view) for plan in plans if plan.modify_view
+        ),
     )
 
 
@@ -1559,6 +1731,7 @@ async def verify_indexes(
         )
     with client._model_span(models[0] if len(models) == 1 else None, "verify_indexes"):
         plans = await _plans(client, models, modify=True)
+        _verify_collections(plans)
         problems: list[tuple[IndexEntry, str]] = []
         for plan in plans:
             for index in plan.create:
@@ -1597,6 +1770,31 @@ async def verify_indexes(
         return _report(plans)
 
 
+def _verify_collections(plans: Sequence[_CollectionPlan]) -> None:
+    """Refuses a declared view that is missing, or that reads another source or through another pipeline.
+
+    Raises:
+        CollectionMismatchError: For the first of them, naming every one.
+    """
+    from bsonic.errors import CollectionMismatchError
+
+    problems: list[tuple[str, tuple[str, ...], str]] = []
+    for plan in plans:
+        name = plan.collection.full_name
+        if plan.create_view:
+            problems.append((name, ("missing",), f"the view {name} does not exist"))
+        elif plan.modify_view:
+            what = " and ".join(plan.modify_view)
+            problems.append((name, plan.modify_view, f"the view {name} exists with another {what}"))
+    if problems:
+        raise CollectionMismatchError(
+            "; ".join(text for _, _, text in problems) + ". Run `await client.ensure_indexes()` (a deployment step; "
+            "`modify=True` changes a view's pipeline in place) to create them as their models declare",
+            collection=problems[0][0],
+            options=problems[0][1],
+        )
+
+
 async def ensure_indexes(
     client: Client, models: Sequence[type], *, modify: bool = False, module: str | Sequence[str] | None = None
 ) -> IndexReport:
@@ -1618,6 +1816,9 @@ async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> In
     _warn(plans, 4)  # _ensure <- ensure_indexes <- Client.ensure_indexes <- the caller
     for plan in plans:
         collection = plan.collection
+        if plan.view is not None:
+            await _ensure_view(plan, modify=modify)
+            continue
         if plan.images:
             await _keep_images(collection, exists=plan.exists)
         if plan.create:
@@ -1640,6 +1841,32 @@ async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> In
                 change["hidden"] = index.hidden
             await collection.database.command({"collMod": collection.name, "index": change})
     return _report(plans)
+
+
+async def _ensure_view(plan: _CollectionPlan, *, modify: bool) -> None:
+    """Creates the view of ``plan`` (``create``), or changes its source and pipeline in place (``collMod``).
+
+    A view that another caller created meanwhile is compared again, as ``modify`` says: without
+    it, one that differs is refused (``CollectionMismatchError``) rather than changed.
+    """
+    from bsonic.errors import CommandError
+
+    collection, view = plan.collection, plan.view
+    assert view is not None
+    if plan.create_view:
+        try:
+            await collection.database.command({"create": collection.name, **view})
+        except CommandError as error:
+            if error.code != 48:  # NamespaceExists: created meanwhile, compared again
+                raise
+            plan.create_view = False
+            await _plan_view(plan, modify=modify)
+            if not plan.modify_view:
+                return
+        else:
+            return
+    if plan.modify_view:
+        await collection.database.command({"collMod": collection.name, **view})
 
 
 async def _keep_images(collection: Collection, *, exists: bool) -> None:

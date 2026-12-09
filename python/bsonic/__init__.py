@@ -130,6 +130,7 @@ from bsonic.errors import (
     CancellationReason,
     ChangeDecodeError,
     ChangeStreamInvalidatedError,
+    CollectionMismatchError,
     CommandError,
     ConditionalCheckFailedError,
     ConfigurationError,
@@ -191,6 +192,7 @@ from bsonic.expressions import (
 from bsonic.gridfs import GridFSBucket, GridFSCursor, GridFSDownload, GridFSFile, GridFSUpload
 from bsonic.hooks import HookContext
 from bsonic.indexes import (
+    CollectionEntry,
     IndexEntry,
     IndexLint,
     IndexReport,
@@ -272,6 +274,8 @@ __all__ = [
     "Code",
     "Codec",
     "Collection",
+    "CollectionEntry",
+    "CollectionMismatchError",
     "Collector",
     "CommandError",
     "Compressor",
