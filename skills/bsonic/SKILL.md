@@ -40,7 +40,10 @@ ship in the package too: `bsonic guide patterns`, `bsonic guide errors`, and
    `bsonic.set_default_client(client)` where it is created (a web framework's lifespan; clear it
    with `None` before closing the client), and `with bsonic.use(client):` per test; then
    `await User.get(user_id)`. A client passed explicitly always wins; code with several clients
-   passes them, and `run_transaction` functions pass their session.
+   passes them, and `run_transaction` functions pass their session, also first to the writes of an
+   instance read outside it (`await user.save(session)`, `put`, `update(session, ...)`, `delete`,
+   `refresh`), which otherwise run outside the transaction. A model's own `delete()` (or `save()`,
+   `refresh()`) override keeps that client first: `async def delete(self, client=None, /, *, soft=False, **options)`.
 4. Pick the write that states the intent: `create` (new only), `save` (what changed, version
    checked), `update` with typed actions (`User.visits.increment()`), `put` (replace), `delete`;
    `get_or_create` for find-or-insert on a unique key. `condition=` for business rules (rules across

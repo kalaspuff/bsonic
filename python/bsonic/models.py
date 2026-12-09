@@ -515,6 +515,7 @@ _MODEL_API: Final = _DOCUMENT_API | frozenset(
         "find_one",
         "aggregate",
         "save",
+        "put",
         "delete",
         "update",
         "add",
@@ -1704,6 +1705,28 @@ def _repository_of(instance: _Persistence, method: str) -> Repository[Any]:
     return repository
 
 
+def _instance_repository(instance: _Persistence, client: object, method: str) -> Repository[Any]:
+    """Where an instance method writes: ``client.model(Model)`` of the client or session passed, else its own.
+
+    Without a client, that is :func:`_repository_of`.
+
+    Given a session, the write runs in it (and its transaction), and binds the instance to it, as
+    ``session.model(Model).save(instance)`` does.
+
+    Raises:
+        TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
+        RuntimeError: No client is passed, no repository read or wrote the instance, and no client is set.
+    """
+    if client is None:
+        return _repository_of(instance, method)
+    if not isinstance(client, (Client, Session)):
+        raise TypeError(
+            f"{type(instance).__name__}.{method}() of an instance takes a bsonic.Client or a bsonic.Session first, "
+            f"got {type(client).__name__}: `await instance.{method}(session)`, or `await instance.{method}()`"
+        )
+    return client.model(type(instance))
+
+
 def _path_of(instance: _Persistence, path: object, method: str) -> Path[Any]:
     if not isinstance(path, Path):
         raise TypeError(
@@ -1791,21 +1814,26 @@ def _delete_on_the_class(model: Any, /, *args: Any, **options: Any) -> Any:
 
 
 async def _delete_instance(instance: Any, /, *args: Any, **options: Any) -> Any:
-    """``instance.delete()``: deletes this instance's document (``repository.delete``).
+    """``instance.delete([client])``: deletes this instance's document (``repository.delete``).
 
     Raises:
-        TypeError: An argument is positional: the instance deletes itself, and takes no id.
+        TypeError: A positional argument is not a client or a session: the instance deletes
+            itself, and takes no id.
     """
+    client = None
+    if args and (args[0] is None or isinstance(args[0], (Client, Session))):
+        client, args = args[0], args[1:]
     if args:
         name = type(instance).__name__
         raise TypeError(
-            f"{name}.delete() of an instance deletes that instance and takes no id: `await instance.delete()`, or "
-            f"`await client.model({name}).delete(id)` to delete another document by its id"
+            f"{name}.delete() of an instance deletes that instance and takes no id: `await instance.delete()` (or "
+            f"`await instance.delete(session)`), or `await client.model({name}).delete(id)` to delete another "
+            "document by its id"
         )
     shard = set(options) - {"condition", "rules", "atomic", "returning", "max_cascade"}
     if shard:
         raise TypeError(f"delete() of an instance got unexpected keyword arguments: {', '.join(sorted(shard))}")
-    return await _repository_of(instance, "delete").delete(instance, **options)
+    return await _instance_repository(instance, client, "delete").delete(instance, **options)
 
 
 class _DeleteMethod:
@@ -2053,23 +2081,46 @@ class _Persistence:
         raw = _get(self, "_bsonic_raw")
         return raw is not MISSING and raw is not None
 
-    async def save(self, *, condition: Condition | bool | None = None) -> Self:
+    async def save(
+        self, client: Client | Session | None = None, /, *, condition: Condition | bool | None = None
+    ) -> Self:
         """Writes what changed since the instance was read (``repository.save``).
 
-        An instance no repository read or wrote goes through ``client.model(Model)`` of the current
-        client (:func:`bsonic.use`, else :func:`bsonic.set_default_client`), which creates and
-        binds it; the other instance methods do the same, by id.
+        Given a client or a session (``await order.save(session)``), it writes through
+        ``client.model(Model)``: in the session and its transaction, and the instance stays bound
+        to it, as ``session.model(Model).save(order)`` does. Without one, it writes through the
+        repository that last read or wrote the instance (its session until that ended). An instance
+        no repository read or wrote goes through ``client.model(Model)`` of the current client
+        (:func:`bsonic.use`, else :func:`bsonic.set_default_client`), which creates and binds it;
+        the other instance methods do the same, by id.
 
         Raises:
-            RuntimeError: No repository read or wrote the instance, and no client is set.
+            TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
+            RuntimeError: No client is passed, no repository read or wrote the instance, and no
+                client is set.
         """
-        return await _repository_of(self, "save").save(self, condition=condition)
+        return await _instance_repository(self, client, "save").save(self, condition=condition)
+
+    async def put(self, client: Client | Session | None = None, /) -> Self:
+        """Writes the instance whole: creates its document, or replaces the one with its id (``repository.put``).
+
+        Takes a client or a session first as ``save()`` does (``await order.put(session)``).
+
+        Raises:
+            TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
+            RuntimeError: No client is passed, no repository read or wrote the instance, and no
+                client is set.
+            UniqueConstraintError: Another document has the value of a unique field.
+        """
+        return await _instance_repository(self, client, "put").put(self)
 
     if TYPE_CHECKING:
 
         @overload
         async def delete(
             self,
+            client: Client | Session | None = None,
+            /,
             *,
             condition: Condition | bool | None = None,
             rules: bool = True,
@@ -2080,6 +2131,8 @@ class _Persistence:
         @overload
         async def delete(
             self,
+            client: Client | Session | None = None,
+            /,
             *,
             condition: Condition | bool | None = None,
             rules: bool = True,
@@ -2089,6 +2142,8 @@ class _Persistence:
         ) -> bool: ...
         async def delete(
             self,
+            client: Client | Session | None = None,
+            /,
             *,
             condition: Condition | bool | None = None,
             rules: bool = True,
@@ -2104,7 +2159,13 @@ class _Persistence:
             documents their cascades delete (10,000 by default; ``None`` for no bound).
             ``returning=False`` sends ``deleteOne``, which costs less, and returns whether it
             deleted the document. A delete by id is the repository's:
-            ``await client.model(Model).delete(id)``.
+            ``await client.model(Model).delete(id)``. Given a client or a session first
+            (``await order.delete(session)``), it deletes through ``client.model(Model)``, in the
+            session and its transaction.
+
+            A model's own ``delete()`` that overrides this one keeps the client first, and adds
+            what it takes after the ``*``: ``async def delete(self, client=None, /, *, soft=False,
+            **options)``.
 
             Raises:
                 RuntimeError: No repository read or wrote the instance, and no client is set.
@@ -2114,6 +2175,26 @@ class _Persistence:
     else:
         delete = _DeleteMethod()
 
+    @overload
+    async def update(
+        self,
+        client: Client | Session,
+        /,
+        *actions: UpdateAction | RawPipeline,
+        condition: Condition | bool | None = None,
+        upsert: bool = False,
+        returning: Literal[True] = True,
+    ) -> Self: ...
+    @overload
+    async def update(
+        self,
+        client: Client | Session,
+        /,
+        *actions: UpdateAction | RawPipeline,
+        condition: Condition | bool | None = None,
+        upsert: bool = False,
+        returning: Literal[False],
+    ) -> None: ...
     @overload
     async def update(
         self,
@@ -2132,7 +2213,7 @@ class _Persistence:
     ) -> None: ...
     async def update(
         self,
-        *actions: UpdateAction | RawPipeline,
+        *actions: Client | Session | UpdateAction | RawPipeline,
         condition: Condition | bool | None = None,
         upsert: bool = False,
         returning: bool = True,
@@ -2148,26 +2229,38 @@ class _Persistence:
             await user.update(User.visits.increment(), returning=False)  # nothing read back
 
         When every action sets or removes a field, the model's ``@bsonic.validator`` methods run
-        first, on the instance with those values applied, as before ``save()``.
+        first, on the instance with those values applied, as before ``save()``. A client or a
+        session first (``await order.update(session, Order.qty.set(2))``) writes through
+        ``client.model(Model)``, as ``save()`` does.
 
         Raises:
-            RuntimeError: No repository read or wrote the instance, and no client is set.
+            RuntimeError: No client is passed, no repository read or wrote the instance, and no
+                client is set.
             ValidationError: A rule across fields refused the instance as the update would leave
                 it (nothing is sent), or a guard failed.
         """
-        repository = _repository_of(self, "update")
+        client = None
+        if actions and isinstance(actions[0], (Client, Session)):
+            client, actions = actions[0], actions[1:]
+        repository = _instance_repository(self, client, "update")
+        updates = cast("tuple[UpdateAction | RawPipeline, ...]", actions)
         if returning:
-            return await repository.update(self, *actions, condition=condition, upsert=upsert)
-        return await repository.update(self, *actions, condition=condition, upsert=upsert, returning=False)
+            return await repository.update(self, *updates, condition=condition, upsert=upsert)
+        return await repository.update(self, *updates, condition=condition, upsert=upsert, returning=False)
 
-    async def refresh(self) -> Self:
+    async def refresh(self, client: Client | Session | None = None, /) -> Self:
         """Reads the document again, in place, from the primary (``repository.refresh``).
 
+        Given a client or a session first (``await order.refresh(session)``), it reads through
+        ``client.model(Model)``: in the session and its transaction, which then holds the instance.
+
         Raises:
-            RuntimeError: No repository read or wrote the instance, and no client is set.
+            TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
+            RuntimeError: No client is passed, no repository read or wrote the instance, and no
+                client is set.
             DocumentNotFoundError: The document is gone.
         """
-        return await _repository_of(self, "refresh").refresh(self)
+        return await _instance_repository(self, client, "refresh").refresh(self)
 
     @overload
     async def increment(self, path: _Value[int], amount: int = 1, /, *, condition: _Condition = None) -> Self: ...

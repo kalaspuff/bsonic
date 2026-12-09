@@ -1028,6 +1028,17 @@ Without a current client they raise `RuntimeError` before any I/O, naming the ca
 An instance that a session's repository read or wrote writes itself in that session (and its
 transaction) until the session ends, and through the client's repository of its model afterwards.
 
+Each write of an instance takes a client or a session first, as the classmethods do:
+`await user.save(session)`, `await user.put(session)`, `await user.update(session, User.visits.increment())`,
+`await user.delete(session)` and `await user.refresh(session)` go through `session.model(User)`,
+in the session and its transaction, and bind the instance to it, exactly as
+`session.model(User).save(user)` does. That is how an instance read before a transaction is
+written in it: without the session, its write runs outside the transaction, with no error. A
+model's own `delete()`, `save()` or `refresh()` that overrides the instance method keeps the client
+first, passes it on, and adds its own keywords after the `*`:
+`async def delete(self, client=None, /, *, soft=False, **options)`; an override of `update()` takes
+it as the first of its positional arguments (`async def update(self, *args, **options)`).
+
 ## Hooks
 
 Methods marked `@bsonic.before_save`, `after_save`, `before_update`, `after_update`,
