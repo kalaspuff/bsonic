@@ -207,7 +207,7 @@ async def test_a_view_cycle_through_a_lookup_is_refused(database: bsonic.Databas
 
 
 async def test_a_find_of_a_view_projects_as_a_project_stage_and_takes_its_sources_hints(
-    database: bsonic.Database,
+    client: bsonic.Client, database: bsonic.Database, backend: str
 ) -> None:
     # MongoDB runs a find of a view as an aggregation of its source: the projection is a $project,
     # which takes none of find's operators, and a hint names an index of the source.
@@ -241,6 +241,20 @@ async def test_a_find_of_a_view_projects_as_a_project_stage_and_takes_its_source
     with pytest.raises(bsonic.CommandError) as counted:
         await view.count_documents({}, hint="nope")
     assert counted.value.code == 2
+    with pytest.raises(bsonic.CommandError) as distinct:
+        await view.distinct("n", hint="nope")
+    if await client.server_version() >= (8, 0):
+        assert distinct.value.code == 2
+        assert await view.distinct("n", hint="n_1") == [1]
+    else:  # distinct takes no hint before 8.0
+        assert distinct.value.code == 40415
+    # A read of the source backwards: the in-memory MongoDB refuses it by name.
+    backwards = view.find({}, hint={"$natural": -1})
+    if backend == "memory":
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\{\$natural: -1\} in a read of a view"):
+            await backwards.to_list()
+    else:
+        assert [found["_id"] for found in await backwards.to_list()] == [1]
 
 
 async def test_a_view_with_another_pipeline_is_changed_only_with_modify(models: bsonic.Client) -> None:
