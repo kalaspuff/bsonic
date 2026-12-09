@@ -17,7 +17,10 @@ third what 0.3.0 adds: references loaded with the read (``fetch()``) and filtere
 client, ``schema_of()``, ``Binary`` fields, ``store_none=False``, ``Page.has_more`` and
 ``delete(returning=False)``; a fourth what 0.4.0 adds: the hooks of the client on a mixin,
 ``get_or_raise()`` on the class and the calls that now name the right one, ``max_cascade=``, and
-``bsonic ensure-indexes``; and that ``bsonic guide`` prints a shipped guide.
+``bsonic ensure-indexes``; a fifth what 0.5.0 adds: typed expressions (``bsonic.expr``, comparisons of
+fields, computed updates and groups), GeoJSON values and the geospatial and text conditions, text and
+2dsphere indexes, instance writes in a session, ``find_one()``, ``ref.key`` and
+``bsonic.is_stored_validation()``; and that ``bsonic guide`` prints a shipped guide.
 """
 
 from __future__ import annotations
