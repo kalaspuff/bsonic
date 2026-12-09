@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 import bsonic
@@ -271,6 +273,33 @@ async def test_a_view_cycle_through_a_lookup_is_refused(database: bsonic.Databas
     with pytest.raises(bsonic.CommandError, match=f": {name}.first => {name}.first => {name}.first$"):
         await database.command({"collMod": "first", "viewOn": "source", "pipeline": [itself]})
     assert await database.collection("first").count_documents({}) == 1
+
+
+async def test_what_bsonic_refuses_of_views_when_they_are_declared_mongodb_refuses(
+    database: bsonic.Database, backend: str
+) -> None:
+    # The checks of _check_view(), refuse_writing_stages() and view_refusal(), against the server.
+    await database.collection("source").insert_one({"name": "desk", "at": {"type": "Point", "coordinates": [0, 0]}})
+
+    async def refused(command: dict[str, Any]) -> int | None:
+        with pytest.raises(bsonic.CommandError) as raised:
+            await database.command(command)
+        return raised.value.code
+
+    assert await refused({"create": "source", "viewOn": "source", "pipeline": []}) == 48  # NamespaceExists
+    assert await refused({"create": "itself", "viewOn": "itself", "pipeline": []}) == 5  # GraphContainsCycle
+    for stage in ({"$out": "copies"}, {"$merge": {"into": "copies"}}):
+        assert await refused({"create": "writing", "viewOn": "source", "pipeline": [{"$match": {}}, stage]}) == 167
+    await database.command({"create": "view", "viewOn": "source", "pipeline": []})
+    if backend == "memory":
+        return  # it refuses collations, near() and text searches by name (UnsupportedFeatureError)
+    await database.command({"createIndexes": "source", "indexes": [{"key": {"at": "2dsphere"}, "name": "at"}]})
+    folded = {"locale": "en", "strength": 2}
+    assert await refused({"find": "view", "filter": {}, "collation": folded}) == 167
+    assert await refused({"aggregate": "view", "pipeline": [], "cursor": {}, "collation": folded}) == 167
+    near = {"at": {"$near": {"$geometry": {"type": "Point", "coordinates": [0, 0]}}}}
+    assert await refused({"find": "view", "filter": near}) == 5626500
+    assert await refused({"find": "view", "filter": {"$text": {"$search": "desk"}}}) == 27
 
 
 async def test_a_view_with_another_pipeline_is_changed_only_with_modify(models: bsonic.Client) -> None:

@@ -49,7 +49,15 @@ from bsonic.expressions import (
     compile_sort,
     searches,
 )
-from bsonic.indexes import Index, declared_index, undeclared_hint
+from bsonic.indexes import (
+    SIMPLE_COLLATION,
+    VIEW_COLLATION,
+    VIEW_TEXT_SEARCH,
+    Index,
+    declared_index,
+    undeclared_hint,
+    view_refusal,
+)
 from bsonic.models import _PARTIAL, _READ_ONLY, Document, _Persistence
 
 if TYPE_CHECKING:
@@ -84,6 +92,12 @@ _TOO_LARGE: Final = frozenset({10334, 4568})
 
 # What raw() reads into: the documents as RawDocuments, not decoded.
 _RAW: Final[Any] = object()
+
+#: What MongoDB does with a search of a view, by whether it is a text search (else ``near()``).
+_VIEW_SEARCHES: Final = {
+    True: VIEW_TEXT_SEARCH,
+    False: "refuses near() on a view (5626500), whose documents it cannot sort by distance",
+}
 
 #: Why a query with near() takes no join(): the join's read is an aggregate.
 _NEAR_JOINED: Final = (
@@ -253,6 +267,10 @@ class Query[M: _Persistence]:
             raise TypeError("MongoDB takes no hint() in a query with bsonic.text_search(), which uses the text index")
         if near and self._joins:
             raise TypeError(_NEAR_JOINED)
+        if text or near:
+            refused = view_refusal(self._repository.model_class, _VIEW_SEARCHES[text])
+            if refused is not None:
+                raise TypeError(refused)
         return self._replace(_conditions=(*self._conditions, compiled), _given=given)
 
     def sort(self, *keys: SortKey | Path[Any] | TextScore) -> Self:
@@ -376,6 +394,10 @@ class Query[M: _Persistence]:
             raise TypeError(
                 f"collation() needs the locale of the comparison ({{'locale': 'en'}}), got {dict(collation)!r}"
             )
+        if dict(collation) != SIMPLE_COLLATION:
+            refused = view_refusal(self._repository.model_class, VIEW_COLLATION)
+            if refused is not None:
+                raise TypeError(refused)
         query = self._replace(_collation=dict(collation))
         _joins.check_collation(query)
         return query
