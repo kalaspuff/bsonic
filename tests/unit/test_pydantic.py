@@ -252,6 +252,66 @@ def test_the_constructor_is_still_a_copy_of_pydantics() -> None:
     assert getattr(bsonic.PydanticModel.__init__, "__pydantic_base_init__", False)
 
 
+def test_native_documents_and_attr_in_a_pydantic_model_are_refused_with_what_to_write() -> None:
+    # Pydantic's own message pointed to arbitrary_types_allowed (#372).
+    class Line(bsonic.Document):
+        qty: bsonic.Attr[int]
+
+    class Customer(bsonic.Model, collection="customers"):
+        name: bsonic.Attr[str]
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"^Order\.lines: Line is a native bsonic\.Document, which a pydantic model cannot hold: embed a pydantic "
+            r"model \(class Line\(pydantic\.BaseModel\)\) with fields of plain types \(qty: int\), or declare the "
+            r"model that holds it a native bsonic\.Model with Attr\[\.\.\.\] fields throughout$"
+        ),
+    ):
+
+        class Order(bsonic.PydanticModel, collection="orders"):
+            lines: list[Line]
+
+    with pytest.raises(TypeError, match=r"^Invoice\.customer: Customer is a native bsonic\.Model, .*: refer to it"):
+
+        class Invoice(bsonic.PydanticModel, collection="invoices"):
+            customer: Customer
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"^PlainLine\.qty: Attr\[int\] declares a field of a native model \(bsonic\.Model, bsonic\.Document\); a "
+            r"pydantic model's field is the type alone \(qty: int\), with Annotated\[int, \.\.\.\] for constraints and "
+            r"bsonic's markers$"
+        ),
+    ):
+
+        class PlainLine(pydantic.BaseModel):
+            qty: bsonic.Attr[int]
+
+    with pytest.raises(TypeError, match=r"^Priced\.price: Attr\[float \| None\] declares a field of a native model"):
+
+        class Priced(bsonic.PydanticModel, collection="priced"):
+            price: bsonic.Attr[float | None] = None  # pyrefly: ignore[bad-assignment]
+
+    with pytest.raises(TypeError, match=r"^Line is a native bsonic\.Document, which a pydantic model cannot hold"):
+        pydantic.TypeAdapter(Line)
+
+
+def test_a_native_document_in_a_pydantic_model_that_allows_arbitrary_types_is_held_as_it_is() -> None:
+    class Line(bsonic.Document):
+        qty: bsonic.Attr[int]
+
+    class Order(bsonic.PydanticModel, collection="orders"):
+        model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+        lines: list[Line]
+
+    order = Order(lines=[Line(qty=2)])
+    assert order.lines[0].qty == 2
+    with pytest.raises(pydantic.ValidationError):
+        Order(lines=[{"qty": 2}])  # pyright: ignore[reportArgumentType]  # pyrefly: ignore[bad-argument-type]
+
+
 def test_the_model_api_and_misplaced_markers_are_refused() -> None:
     with pytest.raises(TypeError, match=r"Bad\.save: save is a name of the model API.*StoredName\('save'\)"):
 

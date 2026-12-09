@@ -1278,6 +1278,13 @@ class Document(metaclass=ModelMeta, abstract=True):
     __bsonic_options__: ClassVar[ModelOptions]
     __bsonic_schema__: ClassVar[Schema | None]
 
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any, /) -> Any:
+        """Refuses a native document in a pydantic model with what to write (see ``bsonic._pydantic.native_schema``)."""
+        from bsonic._pydantic import native_schema
+
+        return native_schema(source, handler)
+
     if TYPE_CHECKING:
 
         def __init_subclass__(
