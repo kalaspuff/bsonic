@@ -339,6 +339,13 @@ What bsonic sends, the way a server answers it:
   guessed. A polygon the server refuses (a ring that crosses itself or has a vertex twice, a hole
   outside its polygon) fails with the server's `CommandError` (code 2, the same message), and a
   vertex repeated in a row counts once, as on a server.
+- **Views and time series collections** that models declare (`view_on=`, `timeseries=`) and
+  `ensure_indexes()` creates: a view reads its source (a collection or another view) through its
+  pipeline for finds, counts, distincts, aggregations and `$lookup`, and refuses writes and
+  index commands with a server's codes; a time series collection keeps its options, lists them as
+  a server does, creates the index of its meta and time fields, and refuses the writes a server
+  refuses on one, in transactions too. `create` and `collMod` check their options as a server
+  does (a view's pipeline that writes or leads back to itself, a finer granularity).
 - **Sessions and transactions**: snapshot isolation, write conflicts (`WriteConflict`, labelled
   `TransientTransactionError`, which `run_transaction` retries), writes outside a transaction
   that wait for the transaction holding their document, as MongoDB's do, and transactions that
@@ -360,10 +367,12 @@ What bsonic sends, the way a server answers it:
   reported as `UnsatisfiableWriteConcern`; an unknown tag as `UnknownReplWriteConcern`), or as a
   standalone server refuses them.
 - **Commands** through `database.command()`: `ping`, `hello`, `buildInfo`, `count`, `distinct`, `create`
-  (of a collection that keeps change stream images, `changeStreamPreAndPostImages`, or of none),
-  `drop`, `dropDatabase`, `listCollections`, `listDatabases`, `listIndexes`, `collMod` (of
-  `changeStreamPreAndPostImages`, and of an index by `name` or `keyPattern`: its `hidden` and
-  `expireAfterSeconds`), `dbStats`, `killCursors`, `endSessions` and `configureFailPoint` with
+  (of a collection that keeps change stream images, `changeStreamPreAndPostImages`, of a view,
+  `viewOn` and `pipeline`, of a time series collection, `timeseries` and `expireAfterSeconds`, or
+  of none), `drop`, `dropDatabase`, `listCollections`, `listDatabases`, `listIndexes`, `collMod`
+  (of `changeStreamPreAndPostImages`, of a view's `viewOn` and `pipeline`, of a time series
+  collection's `expireAfterSeconds`, granularity and bucket span, and of an index by `name` or
+  `keyPattern`: its `hidden` and `expireAfterSeconds`), `dbStats`, `killCursors`, `endSessions` and `configureFailPoint` with
   MongoDB's `failCommand` fail point. An unknown command fails with `CommandNotFound` (59), as on
   a server.
 - **Telemetry**: events, spans, metrics, `bsonic.collect()` and middleware see its operations as
@@ -413,7 +422,7 @@ answers with a guess.
   the text matched as well as the pattern.
 - Through `database.command()`: the commands bsonic sends through its own methods (`find`,
   `insert`, `update`, `aggregate`, `createIndexes`, `dropIndexes`, ...), the options of `create`
-  and `collMod` other than those above (`validator`, `capped`, `timeseries`, `viewOn`, ...), and
+  and `collMod` other than those above (`validator`, `capped`, `clusteredIndex`, `collation`, ...), and
   other commands such as `mapReduce`, `explain`, `collStats`, `dataSize`, `validate`,
   `renameCollection`, `serverStatus`, `getParameter`, `replSetGetStatus`, `currentOp`, `profile`,
   and the commands of users and roles.
@@ -430,6 +439,8 @@ answers with a guess.
   fails on a document of a later batch (through `$expr`) fails the find rather than a `getMore`.
   An aggregation reports such an error in the batch a server reports it in.
 - **TTL indexes** delete documents only when `testing.purge_expired()` is called (below).
+- **Time series collections** are stored as plain collections that keep their options: their
+  documents are not bucketed (their fields keep their order) and never expire.
 - **Databases**: `list_database_names()` leaves out `admin`, `config` and `local`, which a
   server lists.
 - **Indexes with a collation**: `list_indexes()` shows the collation as it was given (a server
