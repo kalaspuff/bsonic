@@ -11,7 +11,17 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    HttpUrl,
+    Tag,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 import bsonic
 from bsonic import ObjectId
@@ -439,3 +449,35 @@ async def test_validators_that_read_references_keep_reads_and_writes_working(mod
     old.qty = 5
     await old.save()
     assert old.label == ""
+
+
+class Sparse(BaseModel):
+    columns: Annotated[int | None, bsonic.StoreNone(False)] = None  # Sparse() is stored as {}
+
+
+class Dense(BaseModel):
+    rows: int = 1
+
+
+def _lenient(value: Any) -> str:
+    """Reads a document without "columns" as a Dense one: {} too, which Sparse() is stored as."""
+    if isinstance(value, dict):
+        return "sparse" if "columns" in value else "dense"
+    return "sparse" if isinstance(value, Sparse) else "dense"
+
+
+class Sheet(bsonic.PydanticModel, collection="pydantic_sheets"):
+    body: Annotated[Annotated[Sparse, Tag("sparse")] | Annotated[Dense, Tag("dense")], Discriminator(_lenient)]
+
+
+async def test_a_write_refuses_a_member_that_its_discriminator_function_reads_back_as_another(
+    models: bsonic.Client,
+) -> None:
+    with pytest.raises(bsonic.ValidationError, match=r"Sheet\.body: .*would read back as Dense"):
+        await Sheet.create(models, body=Sparse())
+    assert await models.model(Sheet).collection.count_documents({}) == 0
+    sheet = await Sheet.create(models, body=Sparse(columns=2))
+    with pytest.raises(bsonic.ValidationError, match=r"Sheet\.body: .*would read back as Dense"):
+        await sheet.update(Sheet.body.set(Sparse()))  # type: ignore[attr-defined]
+    read = await models.model(Sheet).get_or_raise(sheet.id)
+    assert read.body == Sparse(columns=2)

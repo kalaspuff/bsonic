@@ -264,7 +264,7 @@ async def test_a_write_refuses_a_member_that_the_function_reads_back_as_another(
             r"this Sparse is stored as: it would read back as Dense",
         ):
             await Sheet.create(client, body=Sparse())
-        with pytest.raises(bsonic.ValidationError, match=r"pages\[1\]: the discriminator function .*read back as Dense"):
+        with pytest.raises(bsonic.ValidationError, match=r"pages\[1\]: the discriminator .*read back as Dense"):
             await Sheet.create(client, body=Dense(), pages=[Sparse(columns=2), Sparse()])
         sheet = await Sheet.create(client, body=Sparse(columns=2), pages=[Dense(rows=0)])
         sheet.body = Sparse()
@@ -304,4 +304,3 @@ async def test_a_write_refuses_a_member_whose_document_the_function_cannot_tell(
             await Sheet.create(client, body=Dense(), picked=Sparse())
         written = await Sheet.create(client, body=Dense(), told=Sparse(columns=0), picked=Sparse(columns=1))
         assert await client.model(Sheet).get_or_raise(written.id) == written
-

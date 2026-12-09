@@ -8,6 +8,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A write checks a union told apart by a function against what it stores**: with
+  `Discriminator(function)`, bsonic stored a member without asking the function how it would read
+  the document back, so an instance whose document the function reads as another member (or as
+  none) was written, and read back as that member, or not at all. A write now calls the function
+  with the document it is about to store, as a read does, and refuses such an instance with a
+  `ValidationError` that names the field and the member it would read back as; models without a
+  function discriminator do no more work ([#353](https://github.com/kalaspuff/bsonic/issues/353)).
+
 ## [0.5.0] - 2026-12-09
 
 bsonic 0.5.0 adds what an application needs from MongoDB beyond equality and ranges: text and 2dsphere
