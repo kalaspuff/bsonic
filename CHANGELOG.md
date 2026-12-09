@@ -19,9 +19,23 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
   `id`** ([#317](https://github.com/kalaspuff/bsonic/issues/317)): read `ref.key` for the stored
   `_id`, or `ref.value.id` for the field once fetched.
+- **Instance writes take a client or a session first**
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)): a model's own `delete()`, `save()`,
+  `update()` or `refresh()` that overrides the instance method adds `client: bsonic.Client |
+  bsonic.Session | None = None, /` before its other parameters (`async def delete(self, client=None,
+  /, *, soft=False, **options)`; an `update()` override takes the client as its first positional
+  argument, `async def update(self, *args, **options)`) and passes it on, or type checkers refuse the
+  override and `await order.save(session)` raises `TypeError` from it; and `put` is a name of the
+  model API, which a field cannot take (keep its stored name with `bsonic.StoredName("put")` on a
+  field of another name).
 
 ### Features
 
+- **Instance writes in a session**: `await order.save(session)`, `put(session)` (new on instances),
+  `update(session, ...)`, `delete(session)` and `refresh(session)` take a client or a session first,
+  as the classmethods do, and write through `session.model(Order)`: in the session and its
+  transaction, binding the instance to it. Without it, an instance read outside a transaction wrote
+  outside it, with no error ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
 - **`ref.key`**: the stored `_id` of the document a `bsonic.Ref` refers to, whatever its model names
   its id field; code that handles references to any model reads it
   ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
@@ -110,6 +124,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   it as the application's id ran on with the wrong value. It now raises `AttributeError` naming
   `ref.key` (the stored `_id`) and `ref.value.id` (the field, once fetched); other targets keep
   `ref.id` ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
+- **A model's override of an instance write keeps the client first, and `put` is reserved**: since
+  instance writes take a client or a session as their first argument, an override of `delete()`,
+  `save()`, `update()` or `refresh()` written without it no longer type-checks as an override (and a
+  call with a session raises `TypeError` from it), and a field named `put` is refused when the class
+  is created, as other names of the model API are
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
 
 ### Bug fixes
 
