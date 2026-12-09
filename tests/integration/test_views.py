@@ -206,6 +206,43 @@ async def test_a_view_cycle_through_a_lookup_is_refused(database: bsonic.Databas
     assert await database.collection("first").count_documents({}) == 1
 
 
+async def test_a_find_of_a_view_projects_as_a_project_stage_and_takes_its_sources_hints(
+    database: bsonic.Database,
+) -> None:
+    # MongoDB runs a find of a view as an aggregation of its source: the projection is a $project,
+    # which takes none of find's operators, and a hint names an index of the source.
+    source = database.collection("source")
+    await source.insert_many([{"_id": 1, "tags": ["x", "y"], "arr": [{"a": 1}, {"a": 2}], "n": 1}])
+    await source.create_index("n", name="n_1")
+    await database.command({"create": "viewed", "viewOn": "source", "pipeline": []})
+    await database.command({"create": "twice", "viewOn": "viewed", "pipeline": []})
+    view = database.collection("viewed")
+    refused = (
+        (
+            {"arr": {"$elemMatch": {"a": 2}}},
+            168,
+            "Invalid $project :: caused by :: Cannot use $elemMatch in this context",
+        ),
+        ({"tags": {"$slice": 1}}, 28667, "Invalid $project :: caused by :: Expression $slice takes at least 2"),
+        ({"tags": {"$slice": [1, 1]}}, 28724, "First argument to $slice must be an array, but is of type: int"),
+    )
+    for projection, code, message in refused:
+        with pytest.raises(bsonic.CommandError) as raised:
+            await view.find({"_id": 1}, projection=projection).to_list()
+        assert raised.value.code == code
+        assert message in raised.value.message
+    assert await view.find({"_id": 1}, projection={"n": 1}).to_list() == [{"_id": 1, "n": 1}]
+    assert [found["tags"] for found in await source.find({}, projection={"tags": {"$slice": 1}}).to_list()] == [["x"]]
+    for name in ("viewed", "twice"):
+        with pytest.raises(bsonic.CommandError, match="hint provided does not correspond to an existing index") as hint:
+            await database.collection(name).find({}, hint="nope").to_list()
+        assert hint.value.code == 2
+        assert [found["_id"] for found in await database.collection(name).find({"n": 1}, hint="n_1").to_list()] == [1]
+    with pytest.raises(bsonic.CommandError) as counted:
+        await view.count_documents({}, hint="nope")
+    assert counted.value.code == 2
+
+
 async def test_a_view_with_another_pipeline_is_changed_only_with_modify(models: bsonic.Client) -> None:
     await models.ensure_indexes(ActiveProduct)
     with pytest.raises(bsonic.CollectionMismatchError, match=r"exists with another pipeline .*modify=True") as raised:

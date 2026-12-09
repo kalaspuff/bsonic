@@ -769,6 +769,9 @@ impl MemoryBackend {
         if collection.view.is_some() {
             // A view: the find runs on what its pipeline returns (MongoDB makes it an aggregation
             // of the source), in that order, and a hint is the source's.
+            if let Some(hint) = hint {
+                view_hint(state, namespace, hint)?;
+            }
             let documents = views::documents(state, namespace, reader, self.engine()).map_err(engine_error)?;
             let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
             let positions =
@@ -919,6 +922,26 @@ fn hinted(collection: &Collection, namespace: &Namespace, hint: &Hint) -> Result
                  correspond to an existing index"
             ),
         )),
+    }
+}
+
+/// Refuses a hint of a find of a view that the view's source does not answer: an index of the
+/// collection the view reads in the end (through views of views), as MongoDB checks it, or
+/// `{$natural: 1}`. A reversed `$natural` reads the source backwards before the view's stages,
+/// which the in-memory MongoDB does not do.
+fn view_hint(state: &State, namespace: &Namespace, hint: &Hint) -> Result<()> {
+    let mut source = namespace.clone();
+    for _ in 0..=views::MAX_DEPTH {
+        let Some(view) = state.view(&source) else { break };
+        source = Namespace::new(&source.database, &view.on);
+    }
+    let Some(collection) = state.collection(&source) else { return Ok(()) };
+    match hinted(collection, &source, hint) {
+        Ok(ReadOrder::Natural { forward: false }) => {
+            Err(not_implemented("a hint of {$natural: -1} in a read of a view"))
+        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1748,6 +1771,27 @@ impl Backend for MemoryBackend {
                     Ok(find) => find,
                     Err(error) => return Step::Done(Err(error.clone())),
                 };
+                // A find of a view is an aggregation of its source, whose projection is a `$project`.
+                let of_view;
+                let find = match (state.view(namespace), request.projection.as_deref()) {
+                    (Some(_), Some(projection)) => {
+                        let spec = FindSpec {
+                            filter: Some(Doc::Raw(&request.filter)),
+                            sort: request.sort.as_deref().map(Doc::Raw),
+                            projection: Some(Doc::Raw(projection)),
+                            skip: request.skip,
+                            limit: Some(limit.unsigned_abs()),
+                        };
+                        match Find::parse_of_view(spec, self.engine()) {
+                            Ok(parsed) => {
+                                of_view = parsed;
+                                &of_view
+                            }
+                            Err(error) => return Step::Done(Err(engine_error(error))),
+                        }
+                    }
+                    _ => find,
+                };
                 let reader = match reader_of(state, session) {
                     Ok(reader) => reader,
                     Err(error) => return Step::Done(Err(error)),
@@ -2356,6 +2400,11 @@ impl Backend for MemoryBackend {
                     None => Vec::new(),
                     // A view: what its pipeline returns from its source.
                     Some(collection) if collection.view.is_some() => {
+                        if let Some(hint) = request.options.hint.as_ref()
+                            && let Err(error) = view_hint(state, namespace, hint)
+                        {
+                            return Step::Done(Err(error));
+                        }
                         match views::documents(state, namespace, reader, self.engine()) {
                             Ok(documents) => {
                                 documents.into_iter().enumerate().map(|(at, document)| (at as u64, document)).collect()

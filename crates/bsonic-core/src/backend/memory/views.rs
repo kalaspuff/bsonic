@@ -26,7 +26,7 @@ use crate::mql::pipeline::Pipeline;
 use crate::mql::value::{Arr, Doc};
 
 /// The deepest chain of views MongoDB reads through.
-const MAX_DEPTH: usize = 20;
+pub(super) const MAX_DEPTH: usize = 20;
 
 /// The stages a view's pipeline cannot have: they write.
 const WRITING_STAGES: &[&str] = &["$out", "$merge"];
