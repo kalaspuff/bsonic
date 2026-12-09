@@ -1817,7 +1817,7 @@ async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> In
     for plan in plans:
         collection = plan.collection
         if plan.view is not None:
-            await _ensure_view(plan)
+            await _ensure_view(plan, modify=modify)
             continue
         if plan.images:
             await _keep_images(collection, exists=plan.exists)
@@ -1843,8 +1843,12 @@ async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> In
     return _report(plans)
 
 
-async def _ensure_view(plan: _CollectionPlan) -> None:
-    """Creates the view of ``plan`` (``create``), or changes its source and pipeline in place (``collMod``)."""
+async def _ensure_view(plan: _CollectionPlan, *, modify: bool) -> None:
+    """Creates the view of ``plan`` (``create``), or changes its source and pipeline in place (``collMod``).
+
+    A view that another caller created meanwhile is compared again, as ``modify`` says: without
+    it, one that differs is refused (``CollectionMismatchError``) rather than changed.
+    """
     from bsonic.errors import CommandError
 
     collection, view = plan.collection, plan.view
@@ -1856,7 +1860,7 @@ async def _ensure_view(plan: _CollectionPlan) -> None:
             if error.code != 48:  # NamespaceExists: created meanwhile, compared again
                 raise
             plan.create_view = False
-            await _plan_view(plan, modify=True)
+            await _plan_view(plan, modify=modify)
             if not plan.modify_view:
                 return
         else:
