@@ -599,3 +599,100 @@ class Sign(bsonic.PydanticModel, collection="gql_signs"):
 class SignType:
     code: strawberry.auto
     text: strawberry.auto
+
+
+class Account(bsonic.PydanticModel, collection="gql_accounts"):
+    owner: str = pydantic.Field(frozen=True)
+    text: str = ""
+
+
+@bsonic_strawberry.type(model=Account)
+class AccountType:
+    owner: strawberry.auto
+    text: strawberry.auto
+
+
+class Ledger(bsonic.PydanticModel, collection="gql_ledgers"):
+    model_config = pydantic.ConfigDict(frozen=True)
+
+    total: int
+    writer: bsonic.Ref[Writer]
+    editors: list[bsonic.Ref[Writer]] = pydantic.Field(default_factory=list)
+
+
+@bsonic_strawberry.type(model=Ledger)
+class LedgerType:
+    total: strawberry.auto
+    writer: strawberry.auto  # shown as the id it refers to
+    editors: strawberry.auto
+
+
+@in_memory_client
+async def test_to_pydantic_refuses_changes_to_frozen_fields_as_assignment_does(client: bsonic.Client) -> None:
+    account = await Account.create(owner="alice", text="a")
+    with pytest.raises(pydantic.ValidationError) as assigned:
+        account.owner = "mallory"
+    shown = AccountType.from_pydantic(account)
+    shown.owner = "mallory"
+    shown.text = "b"
+    with pytest.raises(pydantic.ValidationError) as converted:
+        shown.to_pydantic()
+    assert [error["type"] for error in converted.value.errors()] == ["frozen_field"]
+    assert converted.value.errors() == assigned.value.errors()
+    assert (account.owner, account.text) == ("alice", "a")  # nothing stored
+    assert bsonic.changed(account) == frozenset()
+    with pytest.raises(pydantic.ValidationError, match="frozen"):
+        AccountType.from_pydantic(account).to_pydantic(owner="mallory")
+    # A frozen field left as it is does not stop a change of another one.
+    edit = AccountType.from_pydantic(account)
+    edit.text = "c"
+    assert edit.to_pydantic() is account
+    assert (account.owner, account.text) == ("alice", "c")
+
+
+@in_memory_client
+async def test_to_pydantic_refuses_changes_to_a_frozen_model_and_keeps_its_references(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    ledger = await Ledger.create(total=1, writer=bsonic.Ref(ada), editors=[bsonic.Ref(ada)])
+    # The references shown as ids are no change: nothing to refuse, and the instance is given back.
+    assert LedgerType.from_pydantic(ledger).to_pydantic() is ledger
+    shown = LedgerType.from_pydantic(ledger)
+    shown.total = 2
+    with pytest.raises(pydantic.ValidationError) as converted:
+        shown.to_pydantic()
+    assert [(error["type"], error["loc"]) for error in converted.value.errors()] == [("frozen_instance", ("total",))]
+    assert ledger.total == 1
+    assert bsonic.changed(ledger) == frozenset()
+
+
+@in_memory_client
+async def test_to_pydantic_of_unchanged_references_runs_no_validation(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    note = await Note.create(text="t", writer=bsonic.Ref(ada), editors=[bsonic.Ref(ada)])
+    calls: list[str] = []
+    original = Note.model_validate
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append("validate")
+        return original(*args, **kwargs)
+
+    Note.model_validate = counted  # type: ignore[method-assign]
+    try:
+        assert NoteIdsType.from_pydantic(note).to_pydantic() is note
+        assert NoteType.from_pydantic(note).to_pydantic() is note
+    finally:
+        del Note.model_validate
+    assert calls == []
+
+
+@in_memory_client
+async def test_to_pydantic_ignores_unknown_keywords_as_strawberry_does(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    note = await Note.create(text="t", writer=bsonic.Ref(ada))
+    assert NoteIdsType.from_pydantic(note).to_pydantic(unknown=1) is note
+    assert NoteIdsType.from_pydantic(note).to_pydantic(text="kw", unknown=1) is note
+    assert note.text == "kw"
+    assert not hasattr(note, "unknown")
+    # As the type of an instance never stored does: the model's extra="ignore" leaves it out.
+    made = NoteType.from_pydantic(Note(text="new", writer=bsonic.Ref(ada))).to_pydantic(unknown=1)
+    assert not hasattr(made, "unknown")

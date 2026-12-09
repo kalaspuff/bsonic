@@ -437,13 +437,19 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
     new values together; when only fields the edit leaves alone are refused, stored before a bound
     was added, the changes are assigned one by one to a copy, as plain assignments are), and stores
     them in that instance (``save()`` then writes the
-    fields whose values differ from the stored document). A value the model refuses raises, and
-    the instance keeps the values it had. An instance never stored gives a new one, as Strawberry
-    makes it.
+    fields whose values differ from the stored document). A reference shown as an ``ID`` is
+    unchanged while it holds the id the stored reference refers to. A change to a frozen field
+    (``Field(frozen=True)``), or to any field of a frozen model (``frozen=True`` in its
+    ``model_config``), is refused as assignment refuses it (a ``ValidationError`` of type
+    ``frozen_field`` or ``frozen_instance``). A value the model refuses raises, and the instance
+    keeps the values it had. Keywords that name no field of the model go to its validation, as
+    Strawberry hands them to the model (``extra="ignore"`` leaves them out). An instance never
+    stored gives a new one, as Strawberry makes it.
     """
     import dataclasses
 
     import pydantic
+    import pydantic_core
     from strawberry.experimental.pydantic.conversion import convert_strawberry_class_to_pydantic_model
 
     from bsonic._pydantic import _ASSIGNING
@@ -471,20 +477,37 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
             value = convert_strawberry_class_to_pydantic_model(getattr(self, name))
             values[name] = _from_id(ids[name], value) if name in ids else value
         values.update(kwargs)
-        changed = {name: value for name, value in values.items() if value != getattr(source, name)}
-        if not changed:
-            return source
         kind = builtins.type(source)  # a subclass of the type's model keeps its own fields
         own = kind.model_fields
+        unknown = {name: value for name, value in values.items() if name not in own}
+        changed = {
+            name: value
+            for name, value in values.items()
+            if name in own and not _unchanged(value, getattr(source, name))
+        }
+        if not changed and not unknown:
+            return source
+        # Refused as assignment refuses them (pydantic checks frozen before it validates).
+        frozen = kind.model_config.get("frozen", False)
+        refused: list[Any] = [
+            {"type": "frozen_instance" if frozen else "frozen_field", "loc": (name,), "input": value}
+            for name, value in changed.items()
+            if frozen or own[name].frozen
+        ]
+        if refused:
+            raise pydantic_core.ValidationError.from_exception_data(kind.__name__, refused)
         # Checked together, as the model checks a new instance (its validators see every new value at
         # once), then stored: a value the model refuses changes nothing.
         state = {name: getattr(source, name) for name in own}
         state.update(changed)
+        state.update(unknown)  # as Strawberry hands them to the model: its extra= decides
         token = _ASSIGNING.set(kind)  # the fields bsonic sets are the instance's own here
         try:
             fresh = kind.model_validate(state, by_alias=False, by_name=True)
         except pydantic.ValidationError as error:
-            if any(not found["loc"] or found["loc"][0] in changed for found in error.errors()):
+            if any(
+                not found["loc"] or found["loc"][0] in changed or found["loc"][0] in unknown for found in error.errors()
+            ):
                 raise
             # Only fields the edit leaves alone are refused (stored before a bound was added): the
             # changes are assigned as plain assignments are, in order, each validated alone, to a
@@ -504,6 +527,17 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
 
     cls.from_pydantic = staticmethod(from_pydantic)
     cls.to_pydantic = to_pydantic
+
+
+def _unchanged(value: Any, stored: Any) -> bool:
+    """Whether a value ``to_pydantic()`` converted is the stored one: a reference shown as an ``ID`` holds its id."""
+    if isinstance(stored, Ref) and not isinstance(value, Ref):
+        return value == stored.key
+    if isinstance(stored, list | tuple) and isinstance(value, list | tuple):
+        if len(value) != len(stored):
+            return False
+        return all(_unchanged(item, kept) for item, kept in zip(value, stored, strict=True))
+    return value == stored
 
 
 def _from_id(annotation: Any, value: Any) -> Any:
