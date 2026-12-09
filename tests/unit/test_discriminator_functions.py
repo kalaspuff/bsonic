@@ -99,3 +99,10 @@ async def test_a_function_given_as_the_fields_discriminator() -> None:
         bill = await Bill.create(client, payment=Invoice(number=7))
         read = await client.model(Bill).get_or_raise(bill.id)
         assert read.payment == Invoice(number=7)
+
+
+def test_schema_of_a_function_given_as_the_fields_discriminator_names_no_field() -> None:
+    field = bsonic.schema_of(Bill).fields["payment"]
+    assert field.discriminator is None
+    assert field.type.discriminator is None
+    assert field.type.classes == (Card, Invoice)
