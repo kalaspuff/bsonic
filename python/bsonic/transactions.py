@@ -675,7 +675,8 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
             deleting[start] = await applying.read_ids(query, confirmed=True)
         elif start in owning:
             write = planned[start][2]
-            assert applying is not None and write.filter is not None
+            assert applying is not None
+            assert write.filter is not None
             found = await write.repository._within(session).collection._find_one_raw(
                 write.filter, projection=applying.projection(write.cls)
             )

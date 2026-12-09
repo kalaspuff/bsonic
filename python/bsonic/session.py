@@ -349,7 +349,7 @@ class Session:
         await self._committed()
 
     def _on_commit(self, effect: Callable[[], Awaitable[None]]) -> None:
-        """Runs ``effect`` once the transaction in progress commits (not when it aborts, nor when its outcome is unknown).
+        """Runs ``effect`` once the transaction in progress commits (not when it aborts, or its outcome is unknown).
 
         For bsonic's effects outside the database that must follow the commit: ``effect`` reports
         its own failures (it never raises but a cancellation).
