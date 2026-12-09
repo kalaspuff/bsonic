@@ -272,6 +272,16 @@ def test_the_declaration_is_checked_when_the_class_is_created() -> None:
     with pytest.raises(TypeError, match=r"chosen_by= takes the name of a field and the member of each of its values"):
         field(chosen_by="layout")  # type: ignore[arg-type]
 
+    with pytest.raises(
+        TypeError,
+        match=r"Marked\.content: bsonic\.ChosenBy\(\.\.\.\) is for the fields of a pydantic model; a native model's "
+        r'field takes field\(chosen_by=\("layout", \{\.\.\.\}\)\), on the field that holds the union',
+    ):
+
+        class Marked(bsonic.Model, collection="x"):
+            layout: Attr[Literal["grid", "stack"]]
+            content: Attr[Annotated[Grid | Stack, bsonic.ChosenBy("layout", members)]]
+
 
 def test_schema_of_names_the_field_that_chooses() -> None:
     schema = bsonic.schema_of(Page).fields["content"]
@@ -380,6 +390,68 @@ def test_a_pydantic_declaration_is_checked_when_the_class_is_created() -> None:
 
     with pytest.raises(TypeError, match=r"bsonic.ChosenBy\(\) gives the member of each value of layout, and gives"):
         bsonic.ChosenBy("layout", {})
+
+
+_CHOSEN = bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})
+type _Body = Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+
+
+def test_the_marker_goes_at_the_top_of_the_annotation() -> None:
+    # In | None, it marks one arm: None goes inside, in the union that it marks.
+    with pytest.raises(
+        TypeError,
+        match=r'Optional\.body: bsonic\.ChosenBy\("layout", \{\.\.\.\}\) marks a union inside `\| None`: put None in '
+        r'that union, Annotated\[Columns \| Rows \| None, bsonic\.ChosenBy\("layout", \{\.\.\.\}\)\]$',
+    ):
+
+        class Optional(bsonic.PydanticModel, collection="x"):
+            layout: Literal["columns", "rows"]
+            body: Annotated[Columns | Rows, _CHOSEN] | None = None
+
+    with pytest.raises(TypeError, match=r"marks a union inside `\| None`"):
+
+        class AliasedOptional(bsonic.PydanticModel, collection="x"):
+            layout: Literal["columns", "rows"]
+            body: _Body | None = None
+
+    # In a list or a dict, there is no field to choose each element's member. (A list of them
+    # failed with "unhashable type: 'dict'" before ChosenBy was hashable.)
+    elsewhere = (
+        r"goes at the top of the field's annotation, around the whole union \(Annotated\[Columns \| Rows, "
+        r'bsonic\.ChosenBy\("layout", \{\.\.\.\}\)\], or a type alias of it\): a union in a list'
+    )
+    with pytest.raises(TypeError, match=rf"Listed\.body: .*{elsewhere}"):
+
+        class Listed(bsonic.PydanticModel, collection="x"):
+            layout: Literal["columns", "rows"]
+            body: list[Annotated[Columns | Rows, _CHOSEN]] = pydantic.Field(default_factory=list)
+
+    with pytest.raises(TypeError, match=elsewhere):
+
+        class Named(bsonic.PydanticModel, collection="x"):
+            layout: Literal["columns", "rows"]
+            body: dict[str, _Body] = pydantic.Field(default_factory=dict)
+
+    assert hash(_CHOSEN) == hash(bsonic.ChosenBy("layout", {"rows": Rows, "columns": Columns}))
+
+
+async def test_the_marker_in_a_type_alias_that_the_field_names() -> None:
+    class Aliased(bsonic.PydanticModel, collection="chosen_aliased"):
+        layout: Literal["columns", "rows"]
+        body: _Body
+        extra: Annotated[_Body, pydantic.Field(description="more")] = pydantic.Field(default_factory=Columns)
+
+    assert bsonic.schema_of(Aliased).fields["body"].chosen_by == ("layout", {"columns": Columns, "rows": Rows})
+    assert bsonic.schema_of(Aliased).fields["extra"].chosen_by == ("layout", {"columns": Columns, "rows": Rows})
+    aliased = Aliased.model_validate({"layout": "rows", "body": {"count": 2}, "extra": {}})
+    assert type(aliased.body) is Rows
+    async with memory_client() as client:
+        await client.model(Aliased).create(aliased)
+        read = await client.model(Aliased).get_or_raise(aliased.id)
+        assert type(read.body) is Rows
+        assert type(read.extra) is Rows
+        with pytest.raises(bsonic.ValidationError, match=r"body: a Columns, but layout is 'rows', which chooses Rows"):
+            await Aliased.create(client, layout="rows", body=Columns(), extra=Rows())
 
 
 def test_schema_of_a_pydantic_union_chosen_by_a_field() -> None:

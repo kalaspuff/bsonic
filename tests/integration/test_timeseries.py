@@ -68,6 +68,20 @@ class OtherTime(bsonic.Model, collection="readings", timeseries=bsonic.TimeSerie
 class Plain(bsonic.Model, collection="readings"):
     taken_at: Attr[datetime]
 
+    by_time = bsonic.Index("taken_at")
+
+
+class Event(bsonic.Model, collection="events", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+    at: Attr[datetime]
+    source: Attr[str]
+    value: Attr[float] = field(default=0.0)
+
+
+class Alert(bsonic.Model, collection="alerts"):
+    """A reference to a time series document, deleted with it."""
+
+    event: Attr[bsonic.Ref[Event]] = field(on_delete="cascade", index=True)
+
 
 async def listed(models: bsonic.Client, name: str) -> dict[str, Any]:
     database = models.model(Reading).collection.database
@@ -168,6 +182,32 @@ async def test_a_plain_collection_under_the_name_is_refused(models: bsonic.Clien
     assert raised.value.options == ("type",)
 
 
+async def test_a_view_under_the_name_is_refused(models: bsonic.Client) -> None:
+    database = models.model(Reading).collection.database
+    await database.command({"create": "sources"})
+    await database.command({"create": "readings", "viewOn": "sources", "pipeline": []})
+    for check in (models.ensure_indexes, models.verify_indexes, models.plan_indexes):
+        with pytest.raises(bsonic.CollectionMismatchError, match="and a view of that name exists") as raised:
+            await check(Reading)
+        assert raised.value.options == ("type",)
+    assert (await listed(models, "readings"))["type"] == "view"
+
+
+async def test_a_plain_model_of_a_time_series_collection_is_refused(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Reading)
+    indexes = await models.model(Reading).collection.list_indexes()
+    for check in (models.ensure_indexes, models.verify_indexes, models.plan_indexes):
+        with pytest.raises(
+            bsonic.CollectionMismatchError,
+            match=r"readings is a time series collection, and Plain declares a plain collection: .*declare "
+            r"timeseries=bsonic.TimeSeries\(...\) on the model \(its time field stored as 'taken_at' and its meta "
+            r"field as 'sensor'\)",
+        ) as raised:
+            await check(Plain)
+        assert raised.value.options == ("type",)
+    assert await models.model(Reading).collection.list_indexes() == indexes  # nothing was created
+
+
 async def test_a_missing_time_series_collection_fails_verify_indexes(models: bsonic.Client) -> None:
     with pytest.raises(bsonic.CollectionMismatchError, match=r"the time series collection .*readings does not exist"):
         await models.verify_indexes(Reading)
@@ -226,6 +266,33 @@ async def test_a_transaction_deletes_one_document_of_a_time_series_collection(
         # A command error (263) of a replica set; a write error of mongos, which wraps it.
         with pytest.raises((bsonic.CommandError, bsonic.WriteError), match="in a multi-document transaction"):
             await collection.insert_one({"taken_at": START, "sensor": {"name": "a"}}, session=session)
+
+
+async def test_a_delete_of_many_documents_applies_their_rules_without_a_transaction(
+    models: bsonic.Client, topology: str
+) -> None:
+    await models.ensure_indexes(Event, Alert)
+    events, alerts = models.model(Event), models.model(Alert)
+    first, second, third = (Event(at=START, source="a", value=value) for value in (1.0, 2.0, 3.0))
+    await events.batch_create([first, second, third])
+    await alerts.batch_create([Alert(event=bsonic.Ref(first)), Alert(event=bsonic.Ref(second))])
+    # MongoDB deletes many documents of a time series collection in no transaction (263), where the rules run.
+    for call in (
+        lambda: events.delete_many(Event.value < 2.5),
+        lambda: events.find(Event.value < 2.5).delete(),
+        lambda: events.delete_many(Event.value > 100),  # nothing to delete: refused all the same
+    ):
+        with pytest.raises(TypeError, match=r"Alert\.event \(on_delete='cascade'\) .* say atomic=False"):
+            await call()
+    assert (await events.find().count(), await alerts.find().count()) == (3, 2)
+    assert await events.delete_many(Event.value < 1.5, atomic=False) == 1
+    assert [alert.event.key for alert in await alerts.find().all()] == [second.id]
+    assert await events.find(Event.value < 2.5).delete(rules=False) == 1
+    assert await alerts.find().count() == 1  # left dangling, as rules=False says
+    if topology != "standalone":
+        await alerts.create(Alert(event=bsonic.Ref(third)))
+        assert await events.delete(third, returning=False)  # one document: its rules in its transaction
+        assert await alerts.find(Alert.event == third.id).count() == 0
 
 
 async def test_the_command_line_creates_and_changes_time_series_collections(

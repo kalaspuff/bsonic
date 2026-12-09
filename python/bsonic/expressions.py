@@ -430,6 +430,14 @@ def _documents_of(spec: TypeSpec | None) -> tuple[type, ...]:
     return ()
 
 
+def _told_by_function(spec: TypeSpec | None) -> bool:
+    """Whether ``spec`` (or its elements) is a union of documents told apart by a discriminator function."""
+    spec = _unwrap(spec)
+    if spec is not None and spec.form in _ARRAYS:
+        spec = _unwrap(spec.element)
+    return spec is not None and spec.form == "tagged" and len(spec.kind) > 4 and spec.kind[4] is not None
+
+
 def _ref_target(spec: TypeSpec | None) -> type | None:
     """The model that references of ``spec`` point to (a reference, or a list, tuple or set of them; else ``None``)."""
     if spec is not None and spec.form in _ARRAYS:
@@ -634,7 +642,7 @@ class Path[T](_Operand[T]):
     ``"_id"``). Paths are immutable; ``==`` builds a condition, so paths are hashed by identity.
     """
 
-    __slots__ = ("_array", "_field", "_model", "_python", "_root", "_spec", "_stored", "_unique")
+    __slots__ = ("_array", "_chooser", "_field", "_model", "_python", "_root", "_spec", "_stored", "_unique")
 
     _model: type | None
     _python: str
@@ -643,6 +651,9 @@ class Path[T](_Operand[T]):
     _spec: TypeSpec | None
     _root: int
     _array: bool
+    #: The path of a union told apart by a discriminator function that this path goes into a member
+    #: of (``None``: none), whose parts update actions leave alone (:meth:`_writable`).
+    _chooser: Path[Any] | None
 
     def __init__(self, model: type, name: str, stored: str, *, relative: bool = False) -> None:
         """The path of the field ``name`` of ``model``, stored as ``stored`` (models create these).
@@ -658,6 +669,7 @@ class Path[T](_Operand[T]):
         self._root = _RELATIVE if relative else _ABSOLUTE
         self._array = False
         self._unique: Any = _UNRESOLVED
+        self._chooser = None
 
     @staticmethod
     def _make(
@@ -678,6 +690,7 @@ class Path[T](_Operand[T]):
         path._root = root
         path._array = array
         path._unique = _UNRESOLVED
+        path._chooser = None
         return path
 
     # ---- what the path is -------------------------------------------------------------------
@@ -727,10 +740,14 @@ class Path[T](_Operand[T]):
         self, python: str, stored: _Segment, field: FieldSpec | None, spec: TypeSpec | None, *, through: bool = False
     ) -> Path[Any]:
         """A path inside this one; ``through``: a field of the elements of this array (any element)."""
-        return Path._make(self._model, self._root, python, (*self._stored, stored), field, spec, self._array or through)
+        path = Path._make(self._model, self._root, python, (*self._stored, stored), field, spec, self._array or through)
+        path._chooser = self._chooser
+        return path
 
     def _untyped(self, python: str, stored: str) -> Path[Any]:
-        return Path._make(self._model, self._root, python, (*self._stored, stored), None, None, self._array)
+        path = Path._make(self._model, self._root, python, (*self._stored, stored), None, None, self._array)
+        path._chooser = self._chooser
+        return path
 
     def _element(self) -> Path[Any]:
         """The path of the array's elements, relative to an element (for elem_match(), pull(), where())."""
@@ -848,7 +865,10 @@ class Path[T](_Operand[T]):
                     f"{self!r}.{name}: the documents of {spec.name} declare {name!r} differently; "
                     f'name it with bsonic.F("{".".join(map(str, self._stored))}.{other.stored}")'
                 )
-        return self._child(f"{self._python}.{name}", field.stored, field, field.type, through=base.form in _ARRAYS)
+        path = self._child(f"{self._python}.{name}", field.stored, field, field.type, through=base.form in _ARRAYS)
+        if path._chooser is None and _told_by_function(base):  # (the outermost: only it may be set whole)
+            path._chooser = self
+        return path
 
     # Concrete self types rather than the protocols of the methods below: pyright does not match
     # protocol self types in subscripts (`path[0]`), only in calls.
@@ -1736,6 +1756,16 @@ class Path[T](_Operand[T]):
             )
         if self._root == _ELEMENT:
             raise TypeError(f"{self!r}.{what}(): an element's path is for conditions only")
+        chooser = self._chooser
+        if chooser is not None:
+            union = chooser._type()
+            assert union is not None
+            raise TypeError(
+                f"{self!r}.{what}(): {chooser!r} is {union.name}, told apart by a discriminator function "
+                "of the whole stored document, and a change of a part of it could make it read back as another "
+                f"member, or as none: set {chooser!r} to a whole member ({chooser!r}.set(...)), or change the "
+                "instance and save() it"
+            )
         field = self._field_spec()
         if field is not None and len(self._stored) == 1 and self._root == _ABSOLUTE:
             if field.role == "id":

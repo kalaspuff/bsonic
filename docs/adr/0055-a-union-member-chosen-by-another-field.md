@@ -16,7 +16,11 @@ until now such a union was declared as one member, or rewritten with a tag field
 
 * **Declaration.** `field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))` on the union's
   field, `Annotated[Grid | Stack, bsonic.ChosenBy("layout", {...})]` in a pydantic model. The union
-  is of embedded document classes, alone or `| None`, not in a list or a dict. `layout` is a field
+  is of embedded document classes, alone or `| None`, not in a list or a dict. The pydantic marker
+  is at the top of the field's annotation, or of a type alias that the field names, so that it
+  marks the field's whole union: `| None` goes inside it (`Annotated[Grid | Stack | None,
+  bsonic.ChosenBy(...)]`), and a marker anywhere else (`Annotated[...] | None`, in a list) is
+  refused when the class is created, saying where it goes. `layout` is a field
   of the same document, declared before the union (so that pydantic's validation has its value when
   it reaches the union), whose type is a `Literal` or an enum, not optional. Each of its values
   names a member, and each member is named by one value at least. Anything else is refused when

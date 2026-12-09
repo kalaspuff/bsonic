@@ -97,6 +97,7 @@ from bsonic._schema import (
     TypeSpec,
     _check_datetime,
     _check_timedelta,
+    _chosen_by_in,
     _is_immutable,
     check_key,
     check_same_id,
@@ -462,6 +463,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             if role is not None and role != marked:
                 raise TypeError(f"{where}: a field takes one of bsonic.Id, CreatedAt, UpdatedAt, Version and TTL")
             role = marked
+    if "chosen_by" not in options and (aliased := _chosen_by_in(field.annotation)) is not None:
+        options["chosen_by"] = (aliased.field, aliased.members)  # in a type alias that the field names
     discriminator: Any = field.discriminator
     if isinstance(discriminator, Discriminator):
         discriminator = discriminator.discriminator
