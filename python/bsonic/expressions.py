@@ -2560,6 +2560,71 @@ class _TextSearch(Condition):
         return {"$text": dict(self.operand)}
 
 
+#: The comparisons of ``$expr`` that MongoDB answers from an index where they compare a field with a constant.
+_INDEXED_COMPARISONS: Final = frozenset({"$eq", "$ne", "$lt", "$lte", "$gt", "$gte"})
+
+
+def _never_indexed(document: Mapping[str, Any]) -> bool:
+    """Whether no index can answer a compiled filter, whatever the deployment's indexes.
+
+    MongoDB refuses ``$text`` under ``$or`` unless an index answers every other clause
+    (``NoQueryExecutionPlans``). An ``$and`` needs one of its parts answered, an ``$or`` all of
+    them; an ``$expr`` is answered where it compares a field with a constant (MongoDB rewrites
+    those into index bounds), and ``$size`` never is. Anything else may be: ``False`` when unsure.
+    """
+    entries = [(key, value) for key, value in document.items() if key != "$comment"]
+    if not entries:
+        return False
+    return all(_never_indexed_entry(key, value) for key, value in entries)
+
+
+def _never_indexed_entry(key: str, value: Any) -> bool:
+    if key in ("$and", "$nor"):  # a $nor is an $and of negations, and an index may answer a negation
+        return isinstance(value, list) and bool(value) and all(_never_indexed(part) for part in value)
+    if key == "$or":
+        return isinstance(value, list) and any(_never_indexed(part) for part in value)
+    if key == "$expr":
+        return not _expression_indexed(value)
+    if key.startswith("$"):
+        return False
+    if isinstance(value, Mapping) and value and _is_operators(value):
+        return all(
+            operator == "$size" or (operator == "$not" and isinstance(operand, Mapping) and set(operand) == {"$size"})
+            for operator, operand in value.items()
+        )
+    return False
+
+
+def _expression_indexed(expression: Any) -> bool:
+    """Whether an index may answer ``{"$expr": expression}``: a field compared with a constant, or an $and of one."""
+    if not isinstance(expression, Mapping) or len(expression) != 1:
+        return True  # a constant, or a shape bsonic does not compile: left to MongoDB
+    ((operator, operands),) = expression.items()
+    if operator == "$and":
+        return isinstance(operands, list) and any(_expression_indexed(operand) for operand in operands)
+    if operator in _INDEXED_COMPARISONS and isinstance(operands, list) and len(operands) == 2:
+        left, right = operands
+        return (_is_field_path(left) and not _reads_fields(right)) or (
+            _is_field_path(right) and not _reads_fields(left)
+        )
+    return False
+
+
+def _is_field_path(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("$") and not value.startswith("$$")
+
+
+def _reads_fields(value: Any) -> bool:
+    """Whether an aggregation expression reads a field of the document (``"$path"``), outside a ``$literal``."""
+    if isinstance(value, str):
+        return _is_field_path(value)
+    if isinstance(value, Mapping):
+        return any(key != "$literal" and _reads_fields(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(_reads_fields(item) for item in value)
+    return False
+
+
 def _parts(condition: Condition) -> Iterable[Condition]:
     """The condition and every condition inside it."""
     yield condition
@@ -2670,6 +2735,15 @@ class _Or(Condition):
                 "conditions on an element itself combine with & only: for one of several values use is_in() "
                 "(or contains_any() on the array)"
             )
+        if any(_has(part, _TextSearch) for part in self.parts):
+            for part, compiled in zip(self.parts, parts, strict=True):
+                if not _has(part, _TextSearch) and _never_indexed(compiled):
+                    raise TypeError(
+                        "MongoDB takes bsonic.text_search() under | only where an index answers each other condition, "
+                        f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr) "
+                        "and an array's size never are. Combine it with & instead, or find the documents of each "
+                        "side in a query of its own"
+                    )
         return {"$or": parts}
 
 

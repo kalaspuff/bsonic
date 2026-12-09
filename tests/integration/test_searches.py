@@ -64,6 +64,53 @@ async def test_text_search_finds_the_matches_best_first(models: bsonic.Client) -
     assert await Cafe.find(models, bsonic.text_search('{"$gt": ""}')).count() == 0
 
 
+class Rated(bsonic.Model, collection="rated"):
+    name: Attr[str]
+    rating: Attr[float] = field(default=0.0)
+
+    search = bsonic.Index(bsonic.text("name"))
+    by_rating = bsonic.Index("rating")
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $text")
+async def test_text_search_under_or_needs_an_index_for_each_other_condition(models: bsonic.Client) -> None:
+    await cafes(models)
+    # no index answers the rating of cafes: MongoDB finds no plan for the query (NoQueryExecutionPlans)
+    with pytest.raises(bsonic.CommandError) as refused:
+        await Cafe.find(models, bsonic.text_search("croissants") | (Cafe.rating == 5)).all()
+    assert refused.value.code == 291
+    # the _id index answers a condition of the id
+    (lab,) = await Cafe.find(models, Cafe.rating == 5).all()
+    either = bsonic.text_search("croissants") | (Cafe.id == lab.id)
+    assert names(await Cafe.find(models, either).sort(Cafe.name).all()) == ["Café crème", "Coffee lab"]
+
+    await models.ensure_indexes(Rated)
+    await Rated.create(models, name="Café crème", rating=2)
+    await Rated.create(models, name="Coffee lab", rating=5)
+    await Rated.create(models, name="Tea house", rating=3)
+    either = bsonic.text_search("crème") | (Rated.rating == 5)
+    found = await Rated.find(models, either).sort(Rated.name).all()
+    assert [rated.name for rated in found] == ["Café crème", "Coffee lab"]
+    assert await Rated.find(models, either).count() == 2
+    by_score = Rated.find(models, either).sort(bsonic.text_score())
+    if await models.server_version() < (8, 0):
+        with pytest.raises(bsonic.CommandError) as refused:  # 7.0 has no score to sort the $or by
+            await by_score.all()
+        assert refused.value.code == 40218
+    else:
+        best = await by_score.first()
+        assert best is not None
+        assert best.name == "Café crème"
+
+    # no index answers a comparison of two fields, whatever the indexes: bsonic refuses it as it is built
+    raw = {"$or": [{"$text": {"$search": "crème"}}, {"$expr": {"$gt": ["$rating", "$name"]}}]}
+    with pytest.raises(bsonic.CommandError) as refused:
+        await Rated.find(models, bsonic.raw_filter(raw)).all()
+    assert refused.value.code == 291
+    with pytest.raises(TypeError, match=r"under \| only where an index answers each other condition"):
+        Rated.find(models, bsonic.text_search("crème") | (Rated.rating * 2 > 9))
+
+
 @pytest.mark.server("the in-memory MongoDB refuses $text")
 async def test_text_scores_sort_and_project_in_aggregations(models: bsonic.Client) -> None:
     await cafes(models)
