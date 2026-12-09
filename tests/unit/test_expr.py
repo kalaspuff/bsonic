@@ -874,6 +874,8 @@ def test_sum_of_refuses_what_it_cannot_read_when_it_is_built() -> None:
         compiled(expr.sum_of(Basket.lines.parts, Part.qty))  # where it is compiled, as other paths
     with pytest.raises(TypeError, match="each\\(\\), where\\(\\)"):
         expr.sum_of(Basket.lines, lambda line: line.parts.each().qty)
+    with pytest.raises(TypeError, match=r"expr.sum_of\(\): Basket.lines.each\(\).parts names elements for updates"):
+        expr.sum_of(Basket.lines.each().parts, Part.qty)  # the array itself, when it is built
     # A field that one member of a union declares with another type than another member.
     with pytest.raises(TypeError, match=r"Ticket.qty is int in Ticket and str in Coupon, and the value reads it"):
         expr.sum_of(Basket.mixed, Ticket.qty)
