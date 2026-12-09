@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from types import TracebackType
 
-    from bsonic._core import RawBatch, RawDocument, ValueKind
+    from bsonic._core import RawBatch, RawDocument, Ref, ValueKind
     from bsonic._schema import TypeSpec
     from bsonic.aggregation import _RefPath
     from bsonic.concerns import ReadPreference, ReadPreferenceMode
@@ -605,7 +605,11 @@ class Query[M: _Persistence]:
                 "cannot load: remove fetch() (and join() without conditions), or read the instances"
             )
 
-    def fetch(self, *paths: _RefPath, through: Sequence[_RefPath] = ()) -> Self:
+    def fetch[A, B](
+        self,
+        *paths: _RefPath | Path[Ref[A] | Ref[B] | None] | Path[list[Ref[A] | Ref[B]] | None],
+        through: Sequence[_RefPath] = (),
+    ) -> Self:
         """The query loading the references at these paths with each read: ``ref.value`` is then the document.
 
         Example::
