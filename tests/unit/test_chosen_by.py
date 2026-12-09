@@ -437,3 +437,24 @@ async def test_partial_reads_of_one_union_read_every_union_the_field_chooses() -
         assert stored["layout"] == "grid"
         with pytest.raises(ValueError, match=r"cannot leave out Spread.layout, which chooses the member of Spread.r"):
             Spread.find(client).exclude(Spread.layout, Spread.left)
+
+
+class Wide(pydantic.BaseModel):
+    width: int = 1
+
+
+class Tall(pydantic.BaseModel):
+    height: int
+
+
+class Poster(bsonic.PydanticModel, collection="chosen_posters"):
+    shape: Literal["wide", "tall"]
+    body: Annotated[Wide | Tall, bsonic.ChosenBy("shape", {"wide": Wide, "tall": Tall})]
+
+
+def test_a_dict_that_the_chosen_member_refuses_names_the_path_and_leaves_the_input_out() -> None:
+    # {"width": ...} is a Wide, which the union takes, and no Tall, which shape chooses.
+    with pytest.raises(bsonic.ValidationError, match=r"Poster\.body\S*: Field required") as refused:
+        compile_update([A(Poster.shape).set("tall"), A(Poster.body).set(_input(width=31337))])
+    assert "31337" not in str(refused.value)  # the input is left out (values may be personal data)
+    assert "\n" not in str(refused.value)

@@ -3467,7 +3467,10 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
         try:
             instance = validate(value.given)
         except ValueError as error:
-            raise _invalid(path, error, value.given) from None
+            from bsonic._pydantic import problems_without_input
+
+            # pydantic's own text quotes the input (values may be personal data): its problems only.
+            raise _invalid(path, Invalid(problems_without_input(error)), value.given) from None
         built[index] = path.set(instance) if action.operator == "$set" else path.set_on_insert(instance)
     return built
 

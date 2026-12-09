@@ -889,6 +889,16 @@ def _message(error: PydanticValidationError) -> str:
     )
 
 
+def problems_without_input(error: ValueError) -> list[tuple[tuple[int | Key, ...], str]]:
+    """A pydantic error's problems as ``(path, message)`` pairs, without the input it quotes."""
+    if not isinstance(error, PydanticValidationError):
+        return [((), str(error))]
+    return [
+        (_segments(problem["loc"]), problem["msg"])
+        for problem in error.errors(include_url=False, include_context=False, include_input=False)
+    ]
+
+
 def _segments(loc: tuple[int | str, ...]) -> tuple[int | Key, ...]:
     """A path into a value from pydantic's ``loc``: positions, and keys (masked in messages)."""
     return tuple(Key(segment) if isinstance(segment, str) else segment for segment in loc)
