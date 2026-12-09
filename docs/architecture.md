@@ -114,7 +114,9 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
 * **Change streams** are `ChangeStreamPort`s (`Backend::watch`, which refuses by default, so
   that a backend without them needs no code). They hand over whole batches with the token to
   resume after each, and resume by themselves after resumable errors; the core counts each batch
-  as `watch_get_more` and emits `change_stream.resumed`.
+  as `watch_get_more` and emits `change_stream.resumed`. The in-memory backend answers them from
+  an oplog that each store keeps from its first stream on
+  ([ADR 0057](adr/0057-change-streams-in-the-in-memory-mongodb.md)).
 * **Read preference, read concern and write concern** are the client's, unless a database, a
   collection or a call gives its own: the core's `Client::with_concerns` returns a view of the
   client (the same pool, events and metrics) whose operations run on the backend that
@@ -157,7 +159,10 @@ read a snapshot, their writes hold their records until they end (another transac
 conflicts, a write outside one waits), and queries read the documents that the index of `_id`, or
 another index of the path, holds for the values of their equalities and `$in`s, and scan their
 collections otherwise ([ADR 0047](adr/0047-in-memory-queries-read-through-indexes.md)); indexes are
-also kept for what they refuse and for the order of a hinted one. Faults (`failCommand`, and
+also kept for what they refuse and for the order of a hinted one. From the first change stream
+opened on it, a store records what its writes change in an oplog of 64 MiB (`oplog.rs`), which its
+change streams read (`change_stream.rs`) and build events from as the server builds them
+([ADR 0057](adr/0057-change-streams-in-the-in-memory-mongodb.md)). Faults (`failCommand`, and
 `inject_fault()` for lost answers and latency) apply to each attempt. What it does not implement
 it refuses with `ErrorKind::Unsupported`, naming it.
 
@@ -581,7 +586,7 @@ These are relied upon across layers; tests cover each of them.
 | Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |
 | Repositories, queries and pages | `python/bsonic/repository.py`, `python/bsonic/query.py` |
 | Aggregations of models | `python/bsonic/aggregation.py` |
-| Change streams of models | `python/bsonic/changes.py`, `crates/bsonic-py/src/change.rs` |
+| Change streams of models | `python/bsonic/changes.py`, `crates/bsonic-py/src/change.rs`; in the in-memory MongoDB, `crates/bsonic-core/src/backend/memory/oplog.rs` and `change_stream.rs`, and their stages in `crates/bsonic-core/src/mql/pipeline/change_stream.rs` |
 | Indexes, shard keys, views and time series collections of models | `python/bsonic/indexes.py`; in the in-memory MongoDB, `crates/bsonic-core/src/backend/memory/views.rs` and `timeseries.rs` |
 | GeoJSON values (`bsonic.geo`) | `python/bsonic/geo.py`; the server's reading of stored geometries in the in-memory MongoDB, `crates/bsonic-core/src/mql/geo.rs` |
 | Delete rules of references | `python/bsonic/_delete_rules.py` |

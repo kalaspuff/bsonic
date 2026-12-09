@@ -457,6 +457,26 @@ pub trait CursorPort: Send + fmt::Debug {
     fn is_exhausted(&self) -> bool;
 }
 
+/// The label of errors after which a change stream can be opened again where it was.
+pub(crate) const RESUMABLE_CHANGE_STREAM_ERROR: &str = "ResumableChangeStreamError";
+/// The cursor is gone from the server (it was killed, or the server restarted).
+pub(crate) const CURSOR_NOT_FOUND: i32 = 43;
+/// The codes after which the change streams specification resumes a stream whose error has no
+/// label: the server's state changed under the cursor (a failover, a shutdown, a stale shard
+/// version) or the network failed. MongoDB 9.0 answers the `getMore` of a stream on a primary
+/// that stepped down with `InterruptedDueToReplStateChange` (11602) and no label (#209).
+pub(crate) const RESUMABLE_CODES: [i32; 17] =
+    [6, 7, 63, 89, 91, 133, 150, 189, 234, 262, 9001, 10107, 11600, 11602, 13388, 13435, 13436];
+
+/// Whether a change stream can be opened again after `error` (one of bsonic's): a network
+/// error, the cursor gone from the server, or a server error labelled as resumable or of a code
+/// the specification resumes after.
+pub(crate) fn change_stream_resumable(error: &crate::error::Error) -> bool {
+    error.has_label(RESUMABLE_CHANGE_STREAM_ERROR)
+        || error.kind == crate::error::ErrorKind::Network
+        || error.code.is_some_and(|code| code == CURSOR_NOT_FOUND || RESUMABLE_CODES.contains(&code))
+}
+
 /// What a change stream watches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchTarget {

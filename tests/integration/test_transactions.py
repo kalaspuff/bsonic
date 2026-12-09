@@ -87,6 +87,22 @@ async def test_an_exception_aborts_the_transaction(client: bsonic.Client, accoun
 
 
 @pytest.mark.usefixtures("replicated")
+async def test_an_aborted_transaction_undoes_the_collection_it_created(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    if topology == "sharded":
+        pytest.skip("a sharded cluster of MongoDB 7.0 wants collections created before a transaction (see accounts)")
+    await database["other"].insert_one({"_id": 0})  # the database exists
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await database["created"].insert_one({"_id": 1}, session=session)
+        await session.abort_transaction()
+    assert await database.list_collection_names() == ["other"]
+    await database["created"].insert_one({"_id": 2})
+    assert [document async for document in database["created"].find({})] == [{"_id": 2}]
+
+
+@pytest.mark.usefixtures("replicated")
 async def test_transactions_can_be_run_step_by_step(client: bsonic.Client, accounts: bsonic.Collection) -> None:
     async with client.start_session() as session:
         with pytest.raises(bsonic.ValidationError):

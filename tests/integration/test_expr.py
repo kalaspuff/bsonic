@@ -568,3 +568,31 @@ async def test_sum_of_selects_and_computes_in_aggregations(carts: bsonic.Client)
         .all()
     )
     assert (grouped.total, grouped.parts) == (9.0, 5)
+
+
+class Bundle(bsonic.Model, collection="bundles"):
+    lines: Attr[list[CartLine | None]] = field(default_factory=list)
+    pets: Attr[list[Cat | Dog]] = field(default_factory=list)
+    parts: Attr[int] = field(default=0)
+
+
+class BundleCounts(bsonic.Document):
+    cheap: Attr[int]
+    young: Attr[int]
+
+
+async def test_sum_of_counts_nothing_of_what_an_element_lacks(models: bsonic.Client) -> None:
+    lines = [CartLine(qty=1, price=1.0, parts=[Part()]), None, CartLine(qty=1, price=9.0)]
+    await models.model(Bundle).batch_create([Bundle(lines=lines, pets=[Cat(lives=1), Dog(), Dog()])])
+    # A None element, and a Dog, have no price or lives: < and <= count neither (missing orders first).
+    cheap = expr.sum_of(Bundle.lines, expr.cond(CartLine.price < 5, then=1, otherwise=0))
+    young = expr.sum_of(Bundle.pets, lambda pet: expr.cond(pet.lives <= 5, then=1, otherwise=0))
+    (counts,) = await Bundle.aggregate(models).project(BundleCounts, cheap=cheap, young=young).all()
+    assert (counts.cheap, counts.young) == (1, 1)
+    assert await Bundle.find(models, cheap == 1).count() == 1
+    # size() of an element's array is 0 where the element is None, which $size alone fails on.
+    await models.model(Bundle).update_many(
+        Bundle.parts >= 0, Bundle.parts.set(expr.sum_of(Bundle.lines, expr.size(CartLine.parts)))
+    )
+    (bundle,) = await Bundle.find(models).all()
+    assert bundle.parts == 1

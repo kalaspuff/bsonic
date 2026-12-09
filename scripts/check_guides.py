@@ -35,10 +35,9 @@ A marker takes options after a colon, separated by commas:
   change stream);
 * ``strict``: with ``script`` or ``alone``, the program is type-checked with pyright's strict mode
   (``# pyright: strict``), for code that projects in strict mode copy as it is (codecs);
-* ``server``: needs what the in-memory MongoDB refuses (change streams, text search, ``near()``).
+* ``server``: needs what the in-memory MongoDB refuses (text search, ``near()``).
   It is left out of the run on the in-memory MongoDB, and runs with ``--server`` against
-  ``BSONIC_TEST_URI`` (a replica set for change streams), in a database named after its page,
-  which it drops.
+  ``BSONIC_TEST_URI``, in a database named after its page, which it drops.
 
 Connection strings name servers the check does not have: while a program runs, ``bsonic.Client``
 makes clients of the in-memory MongoDB instead (the database of the connection string is the

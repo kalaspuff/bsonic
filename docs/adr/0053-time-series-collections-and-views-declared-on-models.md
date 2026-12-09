@@ -68,7 +68,8 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   collection, its kind, the options changed in place), and the command prints them.
 * **Differences are reported like those of indexes.** What MongoDB changes in place is changed by
   `ensure_indexes(modify=True)` through `collMod`, and refused without it: a view's source and
-  pipeline (compared as BSON, as `listCollections` lists them), a time series collection's
+  pipeline (compared as BSON, the declared one decoded first as `listCollections` lists it back: a
+  `bsonic.Int64` that fits in 32 bits reads back as an int), a time series collection's
   `expire_after`, a coarser granularity or a longer bucket span. What MongoDB cannot change raises
   `bsonic.CollectionMismatchError` (a `ConfigurationError`, naming the collection and the options)
   before anything changes: a collection of another kind under the name, other time or meta fields,
@@ -92,7 +93,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   `get_or_create()`, a `delete()` that returns the document (a `findAndModify`:
   `delete(returning=False)` sends `deleteOne`), upserts and pipeline updates, an `update_many()`
   whose filter or actions touch other fields than the meta field, and in a transaction every write
-  but a delete of one document. The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
+  but a delete of one document: also the transaction of `delete_many()` and `find(...).delete()`
+  that applies the delete rules of references to the model (`atomic=False` applies them after the
+  delete, `rules=False` deletes without them). The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
   is refused everywhere rather than taken only on 8.0 and later without retryable writes.
 * **The in-memory MongoDB answers views**: a view is its pipeline over its source's documents (a
   view of a view too), for finds, counts, distincts, aggregations and `$lookup`, with the server's

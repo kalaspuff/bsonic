@@ -22,6 +22,7 @@
 
 use bson::{RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
 
+use super::oplog::Change;
 use super::state::{Collection, State};
 use crate::backend::{IndexSpec, Namespace, Update};
 use crate::error::{Error, Result};
@@ -340,8 +341,31 @@ pub(super) fn modify(
             changed.rounding = rounding;
         }
     }
-    collection.timeseries = Some(changed);
+    // The server keeps the span in the definition of the view that it reads the buckets
+    // through: changing the span changes the view, which expanded change streams report.
+    let span_changed = changed.span != current.span;
+    collection.timeseries = Some(changed.clone());
+    if span_changed && state.oplog.recording() {
+        let description = definition(&namespace.collection, &changed);
+        state.log_catalog(namespace, None, Change::Modify { description, before: None });
+    }
     Ok(())
+}
+
+/// The definition of the view through which MongoDB reads the time series collection `name`'s
+/// buckets, as the change events of its creation and of a change of its span describe it.
+pub(super) fn definition(name: &str, series: &TimeSeries) -> RawDocumentBuf {
+    let mut unpack = rawdoc! { "timeField": series.time_field.as_str() };
+    if let Some(meta) = &series.meta_field {
+        unpack.append(bson::cstr!("metaField"), meta.as_str());
+    }
+    match i32::try_from(series.span) {
+        Ok(span) => unpack.append(bson::cstr!("bucketMaxSpanSeconds"), span),
+        Err(_) => unpack.append(bson::cstr!("bucketMaxSpanSeconds"), series.span),
+    }
+    let mut pipeline = bson::RawArrayBuf::new();
+    pipeline.push(rawdoc! { "$_internalUnpackBucket": unpack });
+    rawdoc! { "viewOn": format!("system.buckets.{name}"), "pipeline": pipeline }
 }
 
 /// A time series collection's entry of `listCollections`, as MongoDB 7.0 and 8.0 list it.

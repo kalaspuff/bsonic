@@ -1321,12 +1321,37 @@ def unique_types(cls: type) -> Mapping[str, Any] | None:
 
 
 def declared_index(cls: type, index: Index) -> DeclaredIndex | None:
-    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one."""
-    try:
-        indexes = model_indexes(cls)
-    except TypeError:
-        return None
-    return next((declared for declared in indexes if declared.source is index), None)
+    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one.
+
+    A view's model declares no indexes: its reads use its source's (MongoDB takes their hints on a
+    view), so an index of its source, or of the source's source, is one of the view's.
+    """
+    model: type | None = cls
+    while model is not None:
+        try:
+            indexes = model_indexes(model)
+        except TypeError:
+            return None
+        found = next((declared for declared in indexes if declared.source is index), None)
+        if found is not None:
+            return found
+        model = type.__getattribute__(model, "__bsonic_options__").view_on
+    return None
+
+
+def undeclared_hint(cls: type) -> str:
+    """The refusal of ``hint()`` of an :class:`~bsonic.Index` that :func:`declared_index` does not find on ``cls``."""
+    sources: list[str] = []
+    source = type.__getattribute__(cls, "__bsonic_options__").view_on
+    while source is not None:
+        sources.append(source.__name__)
+        source = type.__getattribute__(source, "__bsonic_options__").view_on
+    if not sources:
+        return f"hint() takes an index declared on {cls.__name__} (or a base), its name, or its keys"
+    return (
+        f"hint() of the view {cls.__name__} takes an index declared on {' or '.join(sources)} (or a base), "
+        "whose indexes its reads use, its name, or its keys"
+    )
 
 
 # ---- comparing with the collections ---------------------------------------------------------
@@ -1351,9 +1376,39 @@ def _same_keys(declared: Sequence[tuple[str, int | str]], existing: Mapping[str,
 
 
 def _same_document(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
+    """Whether a declared partial filter is the one that ``listIndexes`` lists.
+
+    Both are compared as read back (:func:`_as_listed`), and the values of each ``$in`` in any
+    order: the server takes ``{"$in": ["a", "b"]}`` and ``{"$in": ["b", "a"]}`` for the same
+    filter (85 IndexOptionsConflict, "Index already exists with a different name").
+    """
     if declared is None or existing is None:
         return declared is None and existing is None
-    return _core.encode(declared) == _core.encode(existing)
+    return _core.encode(_unordered_in(_as_listed(declared))) == _core.encode(_unordered_in(_as_listed(existing)))
+
+
+def _as_listed(document: Mapping[str, Any]) -> dict[str, Any]:
+    """``document`` as the server lists it back: decoded the way bsonic decodes its replies.
+
+    Decoding is not the identity: a ``bsonic.Int64`` that fits in 32 bits is read back as an
+    ``int``, which encodes as a 32-bit int. A declaration and what the server stores of it compare
+    equal only in that one form.
+    """
+    return _core.decode(_core.encode(document))
+
+
+def _unordered_in(value: Any) -> Any:
+    """A filter with the values of each ``$in`` in an order of their own (that of their BSON)."""
+    if isinstance(value, Mapping):
+        return {
+            key: sorted(item, key=lambda one: _core.encode({"": one}))
+            if key == "$in" and isinstance(item, list)
+            else _unordered_in(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_unordered_in(item) for item in value]
+    return value
 
 
 def _same_collation(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
@@ -1744,6 +1799,54 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
     return plans
 
 
+#: The collation that compares strings by their bytes, the only one a view's reads take (bsonic
+#: creates views without a collation of their own).
+SIMPLE_COLLATION: Final = {"locale": "simple"}
+
+#: What MongoDB does with a text search of a view.
+VIEW_TEXT_SEARCH: Final = (
+    "refuses text_search() on a view (27 in a find, 17313 in an aggregation after the view's stages), whose text "
+    "index is its source's"
+)
+
+#: What MongoDB does with a read of a view in another collation.
+VIEW_COLLATION: Final = "refuses a read in another collation than the view's (167), which is the simple one"
+
+
+def view_refusal(model: type, what: str) -> str | None:
+    """Why a read of ``model`` cannot take ``what``, if ``model`` is a view's (``view_on=``); else ``None``.
+
+    ``what`` says what MongoDB does: ``"refuses a collation other than the view's (167)"``. The
+    refusal names the collection model the view reads in the end, through views of views.
+    """
+    options = type.__getattribute__(model, "__bsonic_options__")
+    if options.view_on is None:
+        return None
+    source = options.view_on
+    while (further := type.__getattribute__(source, "__bsonic_options__").view_on) is not None:
+        source = further
+    return (
+        f"{model.__name__} is a view of {options.view_on.__name__}'s collection, and MongoDB {what}: query "
+        f"{source.__name__} (client.model({source.__name__}).find(...)) with it"
+    )
+
+
+#: The stages that write, which MongoDB refuses in a view's pipeline (167).
+_WRITING_STAGES: Final = ("$out", "$merge")
+
+
+def refuse_writing_stages(where: str, source: str, stages: Sequence[Mapping[str, Any]]) -> None:
+    """Refuses a view's pipeline with a stage that writes (``$out``, ``$merge``), which MongoDB refuses (167)."""
+    for stage in stages:
+        written = next((name for name in _WRITING_STAGES if name in stage), None)
+        if written is not None:
+            raise TypeError(
+                f"{where}: the view's pipeline has a {written} stage, which writes, and MongoDB refuses a view whose "
+                f"pipeline writes (167): leave it out of the view, and write with an aggregation of {source} "
+                f"(client.model({source}).aggregate().stage(bsonic.raw_pipeline([...])))"
+            )
+
+
 def _declared_view(client: Client, collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:
     """The view that the models of one collection declare (``create``'s ``viewOn`` and ``pipeline``), if any.
 
@@ -1799,7 +1902,9 @@ def _declared_view(client: Client, collection: Collection, group: Sequence[type]
                 "its stages only): give the values in the stages"
             )
         aggregation = built
-    return {"viewOn": source.collection.name, "pipeline": aggregation._pipeline()}
+    pipeline = aggregation._pipeline()
+    refuse_writing_stages(root.__name__, options.view_on.__name__, pipeline)
+    return {"viewOn": source.collection.name, "pipeline": pipeline}
 
 
 def _declared_timeseries(collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:
@@ -1968,8 +2073,9 @@ def _plan_view(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, modify:
     differ = []
     if options.get("viewOn") != view["viewOn"]:
         differ.append("viewOn")
-    if _core.encode({"pipeline": list(options.get("pipeline") or [])}) != _core.encode(
-        {"pipeline": list(view["pipeline"])}
+    # Compared as read back: the declared pipeline as the server would list it (a small Int64 is an int).
+    if _core.encode(_as_listed({"pipeline": list(options.get("pipeline") or [])})) != _core.encode(
+        _as_listed({"pipeline": list(view["pipeline"])})
     ):
         differ.append("pipeline")
     if differ and not modify:
