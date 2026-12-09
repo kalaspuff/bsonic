@@ -37,9 +37,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   docstring, the configuration reference and the guide say the same
   ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
 - **`unsaved_refs` counts only a write that stores the referenced instance**: in a
-  `client.transaction()` or a batch, any write of the referenced instance counted it as saved,
-  also a `delete()` or an `update()` whose actions leave its changed fields as they are, and the
-  holder's write was not refused. Only a `create()`, `put()` or `save()` of it counts now. The
+  `client.transaction()` or a batch, any write of the referenced instance counted it as saved, so
+  a `delete()` of it let the holder's write through though nothing stored its changes (an
+  `update()` of it was refused anyway, as an update of an instance with unsaved changes). Only a
+  `create()`, `put()` or `save()` of it counts now. The
   `Client` docstring said the option checks every write of an instance; it checks those that
   store one (`create()`, `put()`, `save()`), and says so, as do the configuration reference and the
   guide: `update()` writes its actions' values, not the instance, and is not checked

@@ -983,8 +983,9 @@ async def _changed_member(client: bsonic.Client) -> tuple[Ticket, Member]:
 
 
 async def test_unsaved_refs_counts_only_a_write_that_stores_the_referenced_instance() -> None:
-    # A transaction or a batch counted any write of the referenced instance as saving it: a delete,
-    # or an update whose actions leave the changed fields as they are, did not store the changes.
+    # A transaction or a batch counted any write of the referenced instance as saving it: a delete did
+    # not store the changes, and let the holder's write through. (An update of an instance with unsaved
+    # changes is refused on its own; now the holder's write ahead of it is refused first.)
     unsaved = r"member: refers to an instance of Member with unsaved changes \(name\)"
     async with memory_client(unsaved_refs="raise") as strict:
         ticket, member = await _changed_member(strict)
