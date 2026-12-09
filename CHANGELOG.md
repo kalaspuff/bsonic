@@ -16,7 +16,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   pydantic's `validate_default=True` and a validator that turns `None` into a value).
 - **An upsert by filter whose action a guard checks needs a unique index of its equalities**:
   `update_many(User.email == e, User.visits.increment(), upsert=True)` with `visits` bounded by
-  `le=` (or an `append()` under `max_length=`) is refused unless a unique index holds `email`;
+  `le=` (or an `append()` under `max_length=`, or any action on a key of a dict field,
+  `User.counts["de"].increment()`, which needs the dict) is refused unless a unique index holds
+  `email`;
   declare `field(unique=True)` (and run `ensure_indexes()`), or create the document first with
   `get_or_create()` and update it without `upsert=True`. Any upsert that `pull()`s, `discard()`s or
   pops a required field that nothing else sets, or `append()`s fewer elements than its
@@ -98,8 +100,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 - **An upsert no longer inserts a second document beside one that a guard skips, nor one that
   the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter
-  (`increment()` of a field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`)
-  made `update_many()` and `find_one_and_update()` with `upsert=True` miss a document that the
+  (`increment()` of a field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`,
+  an action on a key of a dict field, which needs the dict) made `update_many()` and `find_one_and_update()` with `upsert=True` miss a document that the
   filter found and the check skipped, and insert another beside it, with the amount of the
   increment as its value even where that broke the bound (`visits=-1`). Such an upsert is now refused with `ValueError` before
   anything is sent, unless the filter's equalities hold the fields of a unique index, whose index

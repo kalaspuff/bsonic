@@ -22,6 +22,7 @@ import contextlib
 import contextvars
 import copy as _copy
 import dataclasses
+import datetime as _dt
 import difflib
 import inspect
 import secrets
@@ -2766,10 +2767,12 @@ class Repository[M: _Persistence]:
     ) -> None:
         """Refuses an upsert by filter whose actions are checked in its filter, unless a unique index holds them.
 
-        A bound or a ``max_length`` that an action keeps is checked in the update's filter: a
-        document that the filter finds and the check skips does not match, and the upsert would
-        insert another beside it. A unique index of the filter's equalities refuses that insert
-        (``UniqueConstraintError``), as the ``_id`` index refuses that of an update by id.
+        A bound or a ``max_length`` that an action keeps is checked in the update's filter, and so
+        is the dict that holds a key an action changes (``labels['de']``: a document stored before
+        the field was declared has none): a document that the filter finds and the check skips
+        does not match, and the upsert would insert another beside it. A unique index of the
+        filter's equalities refuses that insert (``UniqueConstraintError``), as the ``_id`` index
+        refuses that of an update by id.
 
         Raises:
             ValueError: The update has such a check, and no unique index of the model holds the
@@ -2788,7 +2791,7 @@ class Repository[M: _Persistence]:
                 return
         error = guards[0][1]
         raise ValueError(
-            f"{method}(upsert=True) of {model.__name__}: {error.path} {error.message}, which the update checks in its "
+            f"{method}(upsert=True) of {model.__name__}: {error.path}: {error.message}, which the update checks in its "
             "filter: a document that the filter finds and the check skips would not match, and the upsert would "
             "insert another beside it; filter with equalities on the fields of a unique index "
             f"({self._unique_choices()}), whose index refuses that insert, or create the document first "
@@ -4296,6 +4299,9 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
                 continue
             if operator == "$inc":
                 amount = value.decode() if isinstance(value, _core.EncodedValue) else value
+                base = _unwrap(spec.type)
+                if base is not None and base.form == "timedelta" and isinstance(amount, int):
+                    amount = _dt.timedelta(milliseconds=amount)  # (stored as milliseconds)
                 try:
                     spec.check(amount)
                 except Invalid as error:

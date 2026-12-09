@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import copy
 import pickle
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any, Literal
 
 import pytest
@@ -694,6 +695,7 @@ class Stock(bsonic.Model, collection="stocks"):
     count: Attr[int] = field(default=0, ge=0)
     least: Attr[int] = field(default=5, ge=3)
     most: Attr[int] = field(default=0, le=10)
+    counts: Attr[dict[str, int]] = field(default_factory=dict)
     bins: Attr[list[str]] = field(default_factory=list, max_length=2)
     rate: Attr[float] = field(default=1.0, gt=0)
 
@@ -703,8 +705,10 @@ async def test_upserts_by_filter_refuse_guards_that_would_insert_beside_what_the
     # and the check skips would not match, and the upsert would insert another beside it.
     stocks = client.model(Stock)
     for action, problem in (
-        (Stock.most.increment(1), "most would be above its bound le=10"),
-        (Stock.bins.append(["a"]), "bins would have more elements than max_length=2"),
+        (Stock.most.increment(1), "most: would be above its bound le=10"),
+        (Stock.bins.append(["a"]), "bins: would have more elements than max_length=2"),
+        # A document stored before counts was declared has none, which the key's guard skips.
+        (Stock.counts["de"].set(1), r"counts\['de'\]: the document that holds the field is missing or null"),
     ):
         with pytest.raises(ValueError, match=rf"update_many\(upsert=True\) of Stock: {problem}, which the update"):
             await stocks.update_many(Stock.sku == "a", action, upsert=True)
@@ -774,6 +778,36 @@ async def test_upserts_refuse_inserts_that_the_model_cannot_read_or_refuses(clie
     for action in (Bag.pair.append(["z"]), Bag.pair.add_to_set(["z"]), Bag.pair.push("z", sort=1)):
         with pytest.raises(ValueError, match=r"upsert of Bag: an insert would store 1 element of pair, .*min_length=2"):
             await bags.find_one_and_update(Bag.key == "a", action, *required, upsert=True)
+
+
+class Job(bsonic.Model, collection="jobs"):
+    key: Attr[str]
+    spent: Attr[timedelta] = field(default=timedelta(0))
+    least: Attr[timedelta] = field(default=timedelta(minutes=1), ge=timedelta(seconds=10))
+    cost: Attr[Decimal] = field(default=Decimal(0))
+    fee: Attr[Decimal] = field(default=Decimal(5), ge=3)
+    ratio: Attr[float | None] = field(default=None)
+
+
+async def test_upserts_check_the_amounts_of_timedeltas_and_decimals_as_the_field_reads_them() -> None:
+    async with bsonic.testing.memory_client() as client:
+        jobs = client.model(Job)
+        actions = (
+            Job.spent.increment(timedelta(seconds=5)),
+            Job.cost.increment(Decimal("1.5")),
+            Job.ratio.increment(0.5),
+        )
+        await jobs.update_many(Job.key == "a", *actions, upsert=True)
+        found = await jobs.find_one_and_update(Job.key == "b", *actions, upsert=True)
+        assert found is not None
+        assert (found.spent, found.cost, found.ratio) == (timedelta(seconds=5), Decimal("1.5"), 0.5)
+        for action, refused in (
+            (Job.least.increment(timedelta(seconds=5)), "least"),
+            (Job.fee.increment(Decimal(1)), "fee"),
+        ):
+            with pytest.raises(ValueError, match=rf"an insert would store {refused} as the amount of its increment"):
+                await jobs.update_many(Job.key == "c", action, upsert=True)
+        assert await Job.find(client).count() == 2
 
 
 async def test_upserts_of_unguarded_amounts_insert_once() -> None:

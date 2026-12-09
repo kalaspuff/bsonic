@@ -535,7 +535,8 @@ when the action is built, before any I/O:
   Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
   and setting an element needs the element. An update whose guard fails changes nothing, and
   raises `ValidationError` for the field. An upsert by filter (`update_many()`,
-  `find_one_and_update()`) with such a guard is refused unless the filter's equalities hold the
+  `find_one_and_update()`) with such a guard (also that of a dict's key: a document stored before
+  the field was declared has no dict) is refused unless the filter's equalities hold the
   fields of a unique index: a document that the filter finds and the guard skips would not match,
   and the upsert would insert another beside it, which only a unique index refuses
   (`UniqueConstraintError`). What an upsert inserts from an action is checked against the field
