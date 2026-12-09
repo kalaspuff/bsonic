@@ -200,7 +200,8 @@ are listed first.
   not unwrapped, so the class was refused with an error that asked for the discriminator it had been
   given; `Field(discriminator=Discriminator("kind"))` there was skipped alike. The function or the
   field it names is now used, as for a bare `Discriminator(...)`, and documents round-trip through a
-  write and a read.
+  write and a read
+  ([#355](https://github.com/kalaspuff/bsonic/pull/355)).
 
 ## [0.4.0] - 2026-12-08
 
