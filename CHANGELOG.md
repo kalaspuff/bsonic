@@ -16,7 +16,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   UTC read every date as the day before (`expr.day(Order.day, timezone="America/New_York")` gave 28
   for March 1), and `date_diff()` counted weeks and months across the wrong boundaries. They now raise
   `TypeError` when the expression is built: leave out `timezone=`, whose parts in UTC are the date's
-  own, or store a `datetime` to compute in a time zone (PR).
+  own, or store a `datetime` to compute in a time zone ([#359](https://github.com/kalaspuff/bsonic/pull/359)).
 
 ## [0.5.0] - 2026-12-09
 
