@@ -20,7 +20,7 @@ dict, and `model_dump()` to write):
 | find 10,000 | 20.3 ms | 30.0 ms | 42.2 ms | 19.7 ms | 25.9 ms | 41.5 ms | 61.1 ms |
 | find 100,000 | 239 ms | 369 ms | 499 ms | 234 ms | 339 ms | 503 ms | 1,019 ms |
 | insert one | 81 µs | 88 µs |  | 71 µs | 126 µs | 144 µs | 136 µs |
-| insert 1,000 in one call | 6.5 ms | 8.7 ms |  | 1.3 ms | 3.8 ms | 11.8 ms | 7.5 ms |
+| insert 1,000 in one call | 6.1 ms | 8.0 ms |  | 1.3 ms | 3.8 ms | 11.8 ms | 7.5 ms |
 
 **Reads.** bsonic builds 100,000 models with 239 ms of the client's CPU: 30% less than
 PyMongo spends on dicts of the same documents (339 ms), less than half of what dataclasses built from them
@@ -45,12 +45,14 @@ The writes column for those is empty: they write as the others do.
 
 **Writes** build their objects first, as an application does: bsonic's models and pydantic's
 check every value as they are made, and a dataclass becomes a dict with `asdict()`. Of the
-6.5 ms that 1,000 bsonic models took, building and checking the instances took about 2.2 ms and
-`batch_create()` 3.7 ms (measured apart in 0.2.0, with the same documents): it runs each instance's hooks
+6.1 ms that 1,000 bsonic models took, building and checking the instances took about 2.4 ms and
+`batch_create()` 3.7 ms (measured apart, with the same documents): it runs each instance's hooks
 and model validators, sets its automatic fields, encodes it, and binds it to the document it
 stored, which an `insert_many()` of dicts (1.3 ms) does not. A model's constructor is written out
 for its fields as its first instance is built, and sets a value that its check would keep as it is
-(a `str` for a `str` field, say) without running the check. Pydantic models write in 8.7 ms,
+(a `str` for a `str` field, say) without running the check. A batch prepares the creates of a
+model without `before_save` hooks in one pass, with no coroutine per instance
+([#139](https://github.com/kalaspuff/bsonic/issues/139)). Pydantic models write in 8.0 ms,
 pydantic validating them as they are built.
 
 The documents have 10 fields, one of them an embedded document of four (about 310 bytes of BSON
@@ -67,7 +69,7 @@ per call, round trips to a server on the same machine included, follows the same
 | find 10,000 | 22.2 ms | 31.9 ms | 44.2 ms | 21.6 ms | 27.7 ms | 43.4 ms | 63.0 ms |
 | find 100,000 | 258 ms | 388 ms | 518 ms | 253 ms | 358 ms | 522 ms | 1,038 ms |
 | insert one | 144 µs | 152 µs |  | 134 µs | 176 µs | 195 µs | 186 µs |
-| insert 1,000 in one call | 8.3 ms | 10.4 ms |  | 2.9 ms | 5.4 ms | 13.3 ms | 9.0 ms |
+| insert 1,000 in one call | 7.9 ms | 9.8 ms |  | 2.9 ms | 5.4 ms | 13.3 ms | 9.0 ms |
 
 Measured in December 2026 with bsonic 0.3.0 (main after its release), PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15.0, against a
 standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs (the process pinned

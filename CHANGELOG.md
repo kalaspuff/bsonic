@@ -243,6 +243,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Performance
 
+- **`batch_create()` spends less of the client's CPU**: the creates of models without
+  `before_save` hooks are prepared in one pass, without a coroutine for each instance (those with
+  hooks as before). 1,000 instances take 6.1 ms of client CPU rather than 6.6 ms, and pydantic
+  models 8.0 ms rather than 8.9 ms, building them included (`scripts/benchmark.py`, `--profile dist`
+  wheel, MongoDB 9.0) ([#139](https://github.com/kalaspuff/bsonic/issues/139)).
 - **Queries and aggregations are quicker to build**: each call of a query's or an aggregation's
   builders (`filter()`, `sort()`, `limit()`, `fetch()`, `match()`, `lookup()`, ...) copied it slot
   by slot through `getattr()`, about 1.9 µs a call with their 21 to 24 slots, and a query walked its

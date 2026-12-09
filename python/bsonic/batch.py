@@ -283,7 +283,10 @@ async def prepare(queued: Sequence[Queued], positions: Sequence[int] | None = No
     written = _WrittenIds(lambda: (entry.target for entry in queued if entry.kind in _STORES))
     for position, entry in zip(positions if positions is not None else range(len(queued)), queued, strict=True):
         try:
-            write = await entry.prepared(written)
+            # A create without before_save hooks is prepared without a coroutine of its own.
+            write = entry.repository._prepare_create_now(entry.target, written) if entry.kind == "create" else None
+            if write is None:
+                write = await entry.prepared(written)
         except Exception as error:
             note(error, position, entry)
             raise
@@ -325,7 +328,10 @@ def requests(part: Part) -> list[BulkWriteSpec]:
         if write.repository is not repository:  # the writes of a batch are mostly of one repository
             repository = write.repository
             namespace = repository._namespace()
-        specs.append(write.request(*namespace))
+        if write.kind == "create":  # (inlined: most writes of batches are creates)
+            specs.append(("insert", *namespace, write.document))  # pyrefly: ignore[bad-argument-type]
+        else:
+            specs.append(write.request(*namespace))
     return specs
 
 
@@ -442,7 +448,7 @@ async def write_batch(
             object.__setattr__(instance, "_bsonic_raw", None)
         else:
             assert write.document is not None
-            write.repository._written(instance, write.document, write.stamps)
+            write.repository._written(instance, write.document, write.stamps, write.info.schema)
     hook_errors: list[Exception] = []
     for write in done:  # every instance is final before the first hook runs
         point = _AFTER[write.kind]
