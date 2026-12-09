@@ -520,7 +520,7 @@ def decode(query: Query[Any], batch: RawBatch, policy: DecodeErrorPolicy) -> lis
             for target in repository._load_batch(targets, repository._on_decode_error):
                 known[key(getattr(target, name))] = target
         for ref in reference.refs(instances):
-            ref._set_value(known.get(key(ref.id)))
+            ref._set_value(known.get(key(ref.key)))
     return instances
 
 

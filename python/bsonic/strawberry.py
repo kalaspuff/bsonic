@@ -153,7 +153,7 @@ _MISSING: Any = _Missing()
 def _ids(value: Any) -> Any:
     """What a field of ``ID`` holds: a reference as the id it refers to, in lists too."""
     if isinstance(value, Ref):
-        return value.id
+        return value.key
     if isinstance(value, list | tuple | set | frozenset):
         return [_ids(item) for item in value]
     return value

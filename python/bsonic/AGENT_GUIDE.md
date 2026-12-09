@@ -80,8 +80,7 @@ testing · recipes of a web application · limits of this release.
     clients or databases, and call nothing "to make sure the collection exists".
 11. **Porting code from another ODM: these differ without an error** (each has its fix and a
     checked example in the moving guide, "Traps that change data or results without an error"):
-    `ref.id` is the target's stored `_id` even when the target has a field named `id`; a `Ref` never
-    equals the instance it refers to, and models compare field by field (an id-based `__eq__` and
+    a `Ref` never equals the instance it refers to, and models compare field by field (an id-based `__eq__` and
     `__hash__` go in a base class, at the cost of equal-by-id for stale copies); `model_dump_json()`
     gives a `Ref` as its id, never the nested document; a content hash over "every field but
     these" changes when a field is added (`include=` the fields); indexes exist only after
@@ -313,7 +312,7 @@ order = await Order.create(
     client, customer=bsonic.Ref(ada), tags=[bsonic.Ref(urgent)]
 )  # or bsonic.Ref(Customer, ada_id)
 customer = await order.customer.fetch()  # Customer | None, one read when asked
-order.customer.id  # the id (typed Any)
+order.customer.id  # the id (typed Any); order.customer.key is the stored _id of any target
 orders = await Order.find(client, Order.customer == ada).all()  # conditions take an instance, ref or id
 await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
 orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)

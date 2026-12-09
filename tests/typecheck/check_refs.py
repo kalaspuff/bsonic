@@ -49,6 +49,7 @@ async def references(client: bsonic.Client, ada: Customer, ada_id: ObjectId, pro
     assert_type(order.tags, list[bsonic.Ref[Tag]])
     # The id: type checkers know a model's id only by the name `id`, as `Any` (ADR 0030).
     assert_type(order.customer.id, Any)
+    assert_type(order.customer.key, Any)
     assert_type(order.customer.model, type[Customer])
     assert_type(order.customer.fetched, bool)
     assert_type(order.customer.value, Customer | None)

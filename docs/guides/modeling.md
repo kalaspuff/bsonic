@@ -604,7 +604,12 @@ checkers take a `Ref` there: they see the field's type, so typed code writes `bs
 A reference has:
 
 * `ref.id`: the id (`Any` to type checkers, which know a model's id only by the name `id`,
-  [ADR 0030](../adr/0030-the-id-under-any-name.md)), and `ref.model`, the model.
+  [ADR 0030](../adr/0030-the-id-under-any-name.md)), and `ref.model`, the model. `ref.key` is the
+  same stored `_id` under a name no model takes: on a target that keeps its `_id` in a field of
+  another name and declares a field named `id` (`pk: Attr[ObjectId] = bsonic.id_field(...)` beside
+  `id: Attr[str]`), `ref.id` raises `AttributeError`, since the reference does not hold that field:
+  `ref.key` is the `_id`, and `ref.value.id` the field once the reference is fetched. Code that
+  handles references to any model reads `ref.key`.
 * `await ref.fetch()`: reads the document, `Customer | None`; a reference whose document was
   deleted reads `None`, never an error. It reads through the client passed
   (`await ref.fetch(client)`, or a session), else the client or session that read the document

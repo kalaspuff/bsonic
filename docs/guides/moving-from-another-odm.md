@@ -92,7 +92,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | `async with session.start_transaction()` around every save | Nothing: a write of one document is atomic ([below](#a-transaction-per-save-becomes-an-atomic-write)); `client.transaction()` for several |
 | A mongod in Docker for the tests | `bsonic.testing.memory_client()` |
 | A hash of `model_dump_json()` | A hash of a pinned set of fields ([below](#hashes-of-a-models-json)) |
-| Code that depends on `ref.id` being the application's id, on a `Ref` or a model comparing by id, on a reference dumping as its document, on indexes created on first use, or on a save cascading | Each runs and returns something else, with no error: [the traps](#traps-that-change-data-or-results-without-an-error), with the bsonic way of each |
+| Code that depends on a `Ref` or a model comparing by id, on a reference dumping as its document, on indexes created on first use, or on a save cascading | Each runs and returns something else, with no error: [the traps](#traps-that-change-data-or-results-without-an-error), with the bsonic way of each |
 
 ## A plan, step by step
 
@@ -241,6 +241,28 @@ be given when the instance is created (the field is required); `create()` of an 
 raises `DocumentAlreadyExistsError`, which is also how an
 [idempotency key](constraints-and-concurrency.md#idempotency) works. A second document with the
 `id` of `Account` raises `UniqueConstraintError`.
+
+**References to such a model.** A reference holds the `_id` of its document, never the field called
+`id`, so on such a target `ref.id` raises `AttributeError` rather than answer with the `_id` where
+old code read the application's id: `ref.key` is the stored `_id` (of any target: code that handles
+references to every model reads it), and the field `id` is read through the document, after
+`await ref.fetch()` (or `fetch_refs()` for a list):
+
+<!-- check -->
+```python
+class AccountOrder(bsonic.PydanticModel, collection="account_orders"):
+    account: bsonic.Ref[Account]
+
+
+order = await AccountOrder.create(client, account=bsonic.Ref(account))
+assert order.account.key == account.internal_id  # the stored _id (an ObjectId)
+try:
+    order.account.id  # neither: the reference does not hold the field called id
+except AttributeError as error:
+    assert "read ref.key for the stored _id (Account.internal_id), or ref.value.id" in str(error)
+fetched = await order.account.fetch()
+assert fetched is not None and fetched.id == "acc-7f3k"  # the application's id: through the document
+```
 
 A model with **no** `_id` of its own in the stored data (documents whose `_id` is an `ObjectId` the
 application never reads) needs nothing: `id` is there anyway.
@@ -622,28 +644,6 @@ serialization, or a one-time recompute of the stored hashes (a [rewrite](pattern
 Most of what a port gets wrong is refused by a type checker or raises when the class is created.
 These do neither: the code runs, and returns something other than it did. Each has the bsonic way
 beside it, and the blocks run on the in-memory MongoDB, so what they say holds.
-
-### `ref.id` is the stored `_id`, also when the target has a field named `id`
-
-A reference holds the `_id` of the document it refers to. When the target declares another field as
-its `_id` and an ordinary field named `id` (the [application id](#a-primary-field-with-another-name)
-of `Account` above), `order.account.id` is the `_id`, not the field called `id`: old code that read
-`order.account.id` as the application's id gets an `ObjectId`, and nothing fails until it is
-compared or sent somewhere. Read the field through the document (`await ref.fetch()`, or
-`fetch_refs()` for a list), and use `ref.id` only where the `_id` is meant, in a `get()` for one:
-
-<!-- check -->
-```python
-class AccountOrder(bsonic.PydanticModel, collection="account_orders"):
-    account: bsonic.Ref[Account]
-
-
-order = await AccountOrder.create(client, account=bsonic.Ref(account))
-assert order.account.id == account.internal_id  # the stored _id (an ObjectId)
-assert order.account.id != account.id  # not the field called id: "acc-7f3k"
-fetched = await order.account.fetch()
-assert fetched is not None and fetched.id == "acc-7f3k"  # the application's id: through the document
-```
 
 ### A `Ref` is not the instance it refers to, and models compare field by field
 
