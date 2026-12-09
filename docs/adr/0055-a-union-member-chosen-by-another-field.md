@@ -52,6 +52,12 @@ until now such a union was declared as one member, or rewritten with a tag field
   can be set with one of them alone (`get_or_create()` of the field and one union). An upsert that
   sets it alone with `set()` is refused: its guard joins the filter, so a document that the filter
   matches and whose stored member disagrees would be skipped and another inserted.
+  MongoDB copies an upsert filter's equalities into the document it inserts, so either may come
+  from there: the filter keeps the value given to an equality on the union
+  (`Page.content == Stack(...)`, whose stored form cannot tell the member), each value the insert
+  gets is checked against the other's when the call is made, and an equality on the field that
+  chooses stands for the guard (whose second equality on that field MongoDB would refuse, 54). An
+  equality bsonic cannot read (a `raw_filter()`'s) on either is refused in an upsert.
 * **pydantic.** `ChosenBy` wraps the field's validation with a before-validator that builds the
   chosen member from a dict of input (`info.data` holds the field declared before), where
   pydantic's own union would take the first member that validates. An instance of a member is kept

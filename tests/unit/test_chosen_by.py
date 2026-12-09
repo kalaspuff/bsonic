@@ -9,7 +9,7 @@ import pydantic
 import pytest
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, expr, field
 from bsonic.expressions import compile_update
 from bsonic.testing import memory_client
 
@@ -177,6 +177,60 @@ async def test_an_upserts_insert_sets_both() -> None:
         page.content = Stack()
         await repository.update(page, Page.title.set("x"), upsert=True)
         assert type((await repository.get_or_raise(page.id)).content) is Stack
+
+
+async def test_an_upsert_checks_what_its_filter_gives_against_its_actions() -> None:
+    async with memory_client() as client:
+        repository = client.model(Page)
+        collection = client.collection("chosen_pages")
+        # The filter's equality gives layout: it chooses the member that content is set to, or the
+        # upsert is refused; no guard repeats the equality, which MongoDB would refuse (54).
+        with pytest.raises(
+            ValueError, match=r"Page.content is set to a Stack, and the filter's equality gives layout 'grid'"
+        ):
+            await repository.update_many(Page.layout == "grid", Page.content.set(Stack()), upsert=True)
+        for action in (Page.content.set(Stack(size=2)), Page.content.set_on_insert(Stack(size=2))):
+            await collection.delete_many({})
+            result = await repository.update_many(Page.layout == "stack", action, upsert=True)
+            assert result.upserted_id is not None
+            assert (await Page.find(client).one()).content == Stack(size=2)
+        page = await repository.find_one_and_update(
+            Page.layout == "stack", Page.content.set(Stack(size=3)), upsert=True
+        )
+        assert page is not None
+        assert page.content == Stack(size=3)
+        # The filter's equality gives content: layout must choose its member.
+        await collection.delete_many({})
+        with pytest.raises(
+            ValueError, match=r"the filter's equality gives Page.content a Stack, and Page.layout is set to 'grid'"
+        ):
+            await repository.update_many(Page.content == Stack(size=2), Page.layout.set("grid"), upsert=True)
+        with pytest.raises(ValueError, match=r"gives Page.content a Stack, and Page.layout is set to 'grid'"):
+            await repository.find_one_and_update(Page.content == Stack(), Page.layout.set("grid"), upsert=True)
+        await repository.update_many(Page.content == Stack(size=2), Page.layout.set_on_insert("stack"), upsert=True)
+        assert (await Page.find(client).one()).content == Stack(size=2)
+        # Both from the filter.
+        await collection.delete_many({})
+        with pytest.raises(ValueError, match=r"gives Page.content a Stack, and Page.layout 'grid'"):
+            await repository.update_many(
+                (Page.layout == "grid") & (Page.content == Stack()), Page.title.set("x"), upsert=True
+            )
+        await repository.update_many(
+            (Page.layout == "stack") & (Page.content == Stack()), Page.title.set("x"), upsert=True
+        )
+        assert (await Page.find(client).one()).content == Stack()
+        # An update of one by id, with the field in its condition.
+        key = bsonic.ObjectId()
+        page = await repository.update(
+            key, Page.content.set(Stack(size=4)), condition=Page.layout == "stack", upsert=True
+        )
+        assert page is not None
+        assert page.content == Stack(size=4)
+        # What bsonic cannot tell the member of (a raw filter) is refused.
+        with pytest.raises(ValueError, match=r"cannot tell which member of Page.content the filter's equality gives"):
+            await repository.update_many(
+                bsonic.raw_filter({"content": {"$eq": {"size": 2}}}), Page.layout.set("grid"), upsert=True
+            )
 
 
 class Panel(bsonic.Document):
@@ -595,14 +649,19 @@ async def test_an_upsert_that_sets_the_field_alone_checks_the_union_it_inserts()
         assert page is not None
         assert (await pages.get_or_raise(page.id)).content == Grid(size=4)
         # A value that chooses another member than the instance's is refused before anything is sent.
-        with pytest.raises(ValueError, match=r"would hold the layout that the actions give beside content"):
+        with pytest.raises(
+            ValueError,
+            match=r"would hold the layout that the actions or the filter's equalities give beside content",
+        ):
             await pages.update(Page(layout="grid", content=Grid()), Page.layout.set_on_insert("stack"), upsert=True)
         # An enum field, which stores its value.
         badges = client.model(Badge)
         badge = await badges.update(Badge(mark=Square()), Badge.shape.set_on_insert(Shape.SQUARE), upsert=True)
         assert badge is not None
         assert (await badges.get_or_raise(badge.id)).mark == Square()
-        with pytest.raises(ValueError, match=r"would hold the shape that the actions give beside mark"):
+        with pytest.raises(
+            ValueError, match=r"would hold the shape that the actions or the filter's equalities give beside mark"
+        ):
             await badges.update(Badge(mark=Circle()), Badge.shape.set_on_insert(Shape.SQUARE), upsert=True)
 
 
@@ -644,3 +703,15 @@ def test_a_dict_that_the_chosen_member_refuses_names_the_path_and_leaves_the_inp
         compile_update([A(Poster.shape).set("tall"), A(Poster.body).set(_input(width=31337))])
     assert "31337" not in str(refused.value)  # the input is left out (values may be personal data)
     assert "\n" not in str(refused.value)
+
+
+def test_an_equality_of_a_chosen_union_has_an_expression_form() -> None:
+    # An upsert keeps the value of such an equality (pinned_values()); it compiles as any equality does.
+    condition = Page.content == Stack(size=2)
+    assert expr.cond(condition, then=1, otherwise=0).to_expression() == {
+        "$cond": {
+            "if": {"$eq": ["$content", {"$literal": {"size": 2}}]},
+            "then": {"$literal": 1},
+            "else": {"$literal": 0},
+        }
+    }

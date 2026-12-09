@@ -128,6 +128,29 @@ async def test_the_field_that_chooses_set_alone_where_it_is_missing(models: bson
         await repository.update(board, Board.layout.set("stack"))
 
 
+async def test_an_upsert_whose_filter_gives_the_field_that_chooses(models: bsonic.Client) -> None:
+    # The filter's equality on layout holds the documents it changes, and its insert, to "stack": the
+    # union set alone needs no guard, whose second equality on layout MongoDB would refuse (54).
+    repository = models.model(Board)
+    result = await repository.update_many(Board.layout == "stack", Board.content.set(Stack(size=2)), upsert=True)
+    assert result.upserted_id is not None
+    assert (await repository.get_or_raise(result.upserted_id)).content == Stack(size=2)
+    result = await repository.update_many(Board.layout == "stack", Board.content.set(Stack(size=3)), upsert=True)
+    assert (result.upserted_id, result.modified_count) == (None, 1)
+    board = await repository.find_one_and_update(
+        Board.layout == "stack", Board.content.set(Stack(size=4)), Board.views.set(1), upsert=True
+    )
+    assert board is not None
+    assert (board.content, board.views) == (Stack(size=4), 1)
+    # The filter's equality on content: layout chooses its member, and the guard still checks documents that exist.
+    await models.collection("chosen_boards").insert_one({"layout": "grid", "content": {"size": 7}})
+    result = await repository.update_many(Board.content == Stack(size=7), Board.layout.set("stack"), upsert=True)
+    assert (result.modified_count, result.upserted_id is not None) == (0, True)
+    assert (await repository.get_or_raise(result.upserted_id)).content == Stack(size=7)
+    with pytest.raises(ValueError, match=r"gives Board.content a Stack, and Board.layout is set to 'grid'"):
+        await repository.update_many(Board.content == Stack(size=7), Board.layout.set("grid"), upsert=True)
+
+
 class Renamed(bsonic.Model, collection="chosen_renamed"):
     layout: Attr[Literal["grid", "stack"]] = field(default="grid", read_names=["kind"])
     content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))
