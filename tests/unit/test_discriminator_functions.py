@@ -9,6 +9,7 @@ import pytest
 from pydantic import BaseModel, Discriminator, Tag
 
 import bsonic
+from bsonic import expr
 from bsonic.testing import memory_client
 
 
@@ -431,3 +432,92 @@ def test_a_native_function_discriminator_names_classes_of_their_own() -> None:
     schema = bsonic.schema_of(Desk).fields["main"]
     assert schema.type.kind == "tagged"
     assert schema.discriminator is None
+
+
+# ---- update actions: what they store is checked, what they compare with is not (#364) ------------------
+
+A = bsonic.attr
+_READS_AS_DENSE = (
+    r"the discriminator function of Sparse \| Dense gives 'dense' \(Dense\) for the document this Sparse is stored as"
+)
+
+
+@pytest.mark.parametrize(
+    ("build", "where"),
+    [
+        (lambda: A(Sheet.body).set(Sparse()), "body"),
+        (lambda: A(Sheet.body).set_on_insert(Sparse()), "body"),
+        (lambda: A(Sheet.pages)[0].set(Sparse()), r"pages\[0\]"),
+        (lambda: A(Sheet.pages).set([Dense(), Sparse()]), r"pages\[1\]"),
+        (lambda: A(Sheet.pages).push(Sparse()), "pages"),
+        (lambda: A(Sheet.pages).append([Sparse()]), "pages"),
+        (lambda: A(Sheet.pages).prepend([Sparse()]), "pages"),
+        (lambda: A(Sheet.pages).add_to_set([Sparse()]), "pages"),
+        (lambda: A(Shelf.holder).set(Holder(a=Sparse())), r"holder\.a"),
+        (lambda: A(Shelf.holder).a.set(Sparse()), r"holder\.a"),
+        (lambda: A(Shelf.holder).named.set({"x": Sparse()}), r"holder\.named"),
+        # Constants that a pipeline update stores: the branches of cond() and the default of if_null().
+        (lambda: A(Sheet.body).set(expr.cond(A(Sheet.told) == Dense(), A(Sheet.body), Sparse())), "body"),
+        (lambda: A(Sheet.body).set(A(Sheet.told).if_null(Sparse())), "body"),
+    ],
+)
+def test_update_actions_refuse_a_member_that_the_function_reads_back_as_another(build: Any, where: str) -> None:
+    with pytest.raises(bsonic.ValidationError, match=rf"{where}.*{_READS_AS_DENSE}"):
+        build()
+
+
+def test_native_update_actions_refuse_a_member_that_the_function_cannot_tell() -> None:
+    with pytest.raises(bsonic.ValidationError, match=r"side: the discriminator function of Panel \| Strip gives None"):
+        Desk.side.set(Panel(columns=None))
+    with pytest.raises(bsonic.ValidationError, match=r"side: the discriminator function of Panel \| Strip gives None"):
+        Desk.side.set(expr.cond(Desk.main == Strip(), Desk.side, Panel(columns=None)))
+    Desk.main.set(Panel(columns=None))  # panel_or_strip() reads {} as a Panel
+    Desk.more.push(Panel(columns=None), Strip())
+
+
+def test_conditions_and_removals_are_not_checked() -> None:
+    # A filter stores nothing: it finds the documents stored as {}, to repair them.
+    for condition in (
+        A(Sheet.body) == Sparse(),
+        A(Sheet.body) != Sparse(),
+        A(Sheet.body).is_in([Sparse()]),
+        A(Sheet.pages).contains(Sparse()),
+        Desk.side == Panel(columns=None),
+    ):
+        assert condition is not None
+    A(Sheet.pages).pull(Sparse())
+    # A constant that a pipeline update compares with, rather than stores.
+    A(Sheet.body).set(expr.cond(A(Sheet.body) == Sparse(), Dense(), A(Sheet.body)))
+    A(Sheet.body).set(Sparse(columns=2))
+    A(Sheet.pages).push(Sparse(columns=2), Dense())
+
+
+async def test_update_actions_are_checked_on_their_way_to_the_deployment() -> None:
+    async with memory_client() as client:
+        sheet = await Sheet.create(client, body=Dense(), pages=[Dense(rows=2)])
+        with pytest.raises(bsonic.ValidationError, match=_READS_AS_DENSE):
+            await client.model(Sheet).update(sheet, A(Sheet.pages).push(Sparse()))
+        await client.model(Sheet).update(
+            sheet, A(Sheet.pages).push(Sparse(columns=3)), A(Sheet.body).set(Sparse(columns=1))
+        )
+        read = await client.model(Sheet).get_or_raise(sheet.id)
+        assert read.pages == [Dense(rows=2), Sparse(columns=3)]
+        assert read.body == Sparse(columns=1)
+        # Stored as {} by another writer: a filter finds it, and an update repairs it.
+        await client.collection("fn_sheets").update_one({"_id": sheet.id}, {"$set": {"body": {}}})
+        found = await client.model(Sheet).update_many(A(Sheet.body) == Sparse(), A(Sheet.body).set(Sparse(columns=0)))
+        assert found.matched_count == 1
+
+
+class Defaulted(bsonic.PydanticModel, collection="fn_defaulted"):
+    key: str
+    body: Lenient = pydantic.Field(default_factory=Sparse)
+
+
+async def test_an_upserts_defaults_are_checked() -> None:
+    async with memory_client() as client:
+        with pytest.raises(bsonic.ValidationError, match=rf"body.*{_READS_AS_DENSE}"):
+            await client.model(Defaulted).update_many(
+                A(Defaulted.key) == "a", A(Defaulted.key).set_on_insert("a"), upsert=True
+            )
+        assert await client.collection("fn_defaulted").count_documents({}) == 0

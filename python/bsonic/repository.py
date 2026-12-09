@@ -2421,7 +2421,7 @@ class Repository[M: _Persistence]:
             assert values is not None
             sets = update.setdefault("$set", {})
             for spec in schema.computed:
-                sets[spec.stored] = spec.type.encode(values[spec.name], f"{name}.{spec.name}")
+                sets[spec.stored] = spec.type.encode(values[spec.name], f"{name}.{spec.name}", True)
             if write.expected is _UNCHECKED or kind.version is None:
                 # What the values were computed from: the fields read that the update leaves alone.
                 paths: Mapping[str, Path[Any]] = type.__getattribute__(cls, "__bsonic_paths__")
@@ -2442,7 +2442,7 @@ class Repository[M: _Persistence]:
             assert values is not None
             for spec in schema.computed:
                 if spec.stored not in sets:
-                    inserts.setdefault(spec.stored, spec.type.encode(values[spec.name], f"{name}.{spec.name}"))
+                    inserts.setdefault(spec.stored, spec.type.encode(values[spec.name], f"{name}.{spec.name}", True))
 
     def _compile_update(
         self,
@@ -2608,7 +2608,7 @@ class Repository[M: _Persistence]:
             known[spec.name] = value
             if value is None and spec.omit_none:
                 continue  # left out: reads give None
-            inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}")
+            inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}", True)
         entity = _options(cls).entity
         if entity is not None:
             inserts[_options(cls).type_attribute or "_type"] = entity

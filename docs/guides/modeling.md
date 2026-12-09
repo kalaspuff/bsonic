@@ -563,7 +563,9 @@ existed) are told apart by a function: `discriminator=` takes one that returns t
 document, given it as a dict of its stored names and values. Nothing is stored to tell the members
 apart, a document the function gives no member of fails to read with `DocumentDecodeError`, and a
 write calls the function too, with the document it is about to store, and refuses an instance that
-would read back as another member (a `ValidationError` naming the field). The members' class names
+would read back as another member (a `ValidationError` naming the field), as an update action does
+with the value it stores when it is built (`Sketch.marks.push(...)`; conditions are not checked, so
+a filter still finds documents stored in a form to repair). The members' class names
 are told apart in messages, so two members may not share one:
 
 <!-- check: script -->

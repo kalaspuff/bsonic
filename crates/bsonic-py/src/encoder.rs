@@ -926,8 +926,30 @@ impl PyValueKind {
     /// Raises `InvalidDocumentError` (a `ValidationError`) for a value that is not of the kind, or
     /// that holds a key MongoDB would read as an operator or a path.
     fn encode(&self, value: &Bound<'_, PyAny>, what: &Bound<'_, PyAny>) -> PyResult<PyEncodedValue> {
+        self.encode_with(value, what, None)
+    }
+
+    /// Encodes `value` as [`encode`](Self::encode) does, for an update that stores it (never for a
+    /// filter, which compares with it): the discriminator functions of the unions in the value
+    /// are checked against what it is stored as, as a write of an instance checks them.
+    ///
+    /// Raises `InvalidDocumentError` as `encode` does, and for a value that a discriminator
+    /// function would read back as another member, or as none.
+    fn encode_stored(&self, value: &Bound<'_, PyAny>, what: &Bound<'_, PyAny>) -> PyResult<PyEncodedValue> {
+        self.encode_with(value, what, Some(crate::codec::Check::All))
+    }
+}
+
+impl PyValueKind {
+    fn encode_with(
+        &self,
+        value: &Bound<'_, PyAny>,
+        what: &Bound<'_, PyAny>,
+        check: Option<crate::codec::Check>,
+    ) -> PyResult<PyEncodedValue> {
         let py = value.py();
         let mut encoder = Encoder::new(py, true)?;
+        encoder.check = check;
         match encoder.typed(&self.kind, value, 1) {
             Ok(tag) => Ok(PyEncodedValue { tag, bytes: encoder.buffer }),
             Err(error) => {
