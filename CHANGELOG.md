@@ -8,6 +8,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.5.** Check these (details below, under "Changes in behaviour"):
+
+- **A pydantic field that defaults to `None` declares `None` in its type**: `n: int = None`,
+  `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
+  model it embeds) is refused when the class is created; write `int | None` (or give the field
+  pydantic's `validate_default=True` and a validator that turns `None` into a value).
+
+### Changes in behaviour
+
+- **A pydantic field whose default is `None` while its type does not allow `None` is refused when
+  the class is created**, as native models and codec fields (0.5.0) already were: pydantic checks no
+  default, so the instance held `None` and the write failed far from the declaration
+  (`InvalidDocumentError: Order.n: expected int, got NoneType`). A type that allows `None`
+  (`int | None`, `Optional[int]`, a union or a type alias with `None`, `Any`) takes it, and a field
+  whose default pydantic validates (`validate_default=True`, of the field or the model) is left to
+  its validators. An id that defaults to `None` (`id: str = None`) is refused too: an id cannot be
+  `None` ([#348](https://github.com/kalaspuff/bsonic/issues/348)).
+
 ### Bug fixes
 
 - **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
