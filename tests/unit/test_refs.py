@@ -926,8 +926,9 @@ async def test_unsaved_refs_in_a_session_transaction_counts_what_was_saved_befor
         ada = await Customer.create(strict, name="Ada")
         order = await Order.create(strict, customer=Ref(ada))
         await order.customer.fetch()
-        customer = order.customer.value
-        assert customer is not None
+        held = order.customer.value
+        assert held is not None
+        customer: Customer = held  # (narrowed in the functions below too)
         customer.name = "Ada L."
         order.tags = [Ref(Tag, 1)]
         advice = (
