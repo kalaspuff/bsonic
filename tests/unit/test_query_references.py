@@ -258,3 +258,38 @@ def test_split_takes_the_results_of_a_join_apart() -> None:
     ):
         with pytest.raises(InvalidResponseError, match=message):
             _core.RawBatch.from_documents([_core.encode(shape)]).split("d", ["j0"])
+
+
+class Region(bsonic.Model, collection="regions"):
+    name: Attr[str] = field(default="")
+    parent: Attr[Ref[Region] | None] = field(default=None)
+    owner: Attr[Ref[Owner] | None] = field(default=None)
+
+
+class Holder(bsonic.Model, collection="holders"):
+    owner: Attr[Ref[Owner]]
+    region: Attr[Ref[Region] | None] = field(default=None)
+
+
+class Lord(bsonic.Model, collection="lords"):
+    region: Attr[Ref[Region]]
+
+
+async def test_fetch_through_refuses_paths_no_level_reaches_and_cycles(client: bsonic.Client) -> None:
+    holders = Holder.find(client)
+    with pytest.raises(TypeError, match=r"through=\(Region\.owner\): Region is not what Holder\.owner refers to"):
+        holders.fetch(Holder.owner, through=(Region.owner,))
+    with pytest.raises(TypeError, match=r"takes a tuple of paths"):
+        holders.fetch(Holder.region, through=Region.owner)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"Region\.name holds str, not references"):
+        holders.fetch(Holder.region, through=(Region.name,))  # type: ignore[list-item]
+    with pytest.raises(TypeError, match=r"Region\.parent refers to Region again.*fetch_refs\(\)"):
+        holders.fetch(Holder.region, through=(Region.parent,))
+    holders.fetch(Holder.region, through=(Region.owner,))
+    holders.fetch(Holder.region).fetch(Holder.owner, through=(Region.owner,))  # what earlier calls fetch counts
+    with pytest.raises(TypeError, match=r"Region is not what"):
+        await bsonic.fetch_refs([], Holder.owner, through=(Region.owner,))
+    with pytest.raises(TypeError, match=r"Region\.parent refers to Region again"):
+        await bsonic.fetch_refs([], through=(Region.parent,))
+    shown = repr(holders.fetch(Holder.region, through=(Region.owner,)))
+    assert shown.endswith("fetch(Holder.region, through=(Region.owner,))>")

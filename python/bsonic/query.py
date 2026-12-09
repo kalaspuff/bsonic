@@ -173,6 +173,7 @@ class Query[M: _Persistence]:
         "_repository",
         "_skip",
         "_sort",
+        "_through",
     )
 
     def __init__(self, repository: Repository[M]) -> None:
@@ -201,6 +202,8 @@ class Query[M: _Persistence]:
         self._into: Any = None
         #: The paths of references fetch() loads, and the joins of join().
         self._fetch: tuple[_joins.Reference, ...] = ()
+        #: The paths of fetch()'s through=, loaded level by level from what the paths of _fetch load.
+        self._through: tuple[_joins.Reference, ...] = ()
         self._joins: tuple[_joins.Join, ...] = ()
         #: Whether the reads send one aggregate (join(), or first() and one() of fetch()).
         self._lookup = False
@@ -223,7 +226,10 @@ class Query[M: _Persistence]:
                 conditions = [_plain(_compile(condition, target)) for condition in join.conditions]
                 shown += f" join({join.reference.path!r}{''.join(f', {item!r}' for item in conditions)})"
             if self._fetch:
-                shown += f" fetch({', '.join(repr(reference.path) for reference in self._fetch)})"
+                paths = ", ".join(repr(reference.path) for reference in self._fetch)
+                if self._through:
+                    paths += f", through=({''.join(f'{reference.path!r},' for reference in self._through)})"
+                shown += f" fetch({paths})"
         except Exception as error:  # noqa: BLE001 - a repr never raises
             shown = f"<{error}>"
         return f"<bsonic.Query {model.__name__} {shown}>"
@@ -562,7 +568,7 @@ class Query[M: _Persistence]:
                 "cannot load: remove fetch() (and join() without conditions), or read the instances"
             )
 
-    def fetch(self, *paths: _RefPath) -> Self:
+    def fetch(self, *paths: _RefPath, through: Sequence[_RefPath] = ()) -> Self:
         """The query loading the references at these paths with each read: ``ref.value`` is then the document.
 
         Example::
@@ -585,9 +591,22 @@ class Query[M: _Persistence]:
         instance. Order, pages, cursors, projections and every other setting apply as without
         ``fetch()``; counts, ids and distinct values ignore it.
 
+        ``through`` goes on through the documents loaded: paths of references of the models the
+        paths refer to, read level by level with one ``batch_get()`` per model and level, after
+        the paths' own read (never with a ``$lookup``)::
+
+            orders = await Order.find(client).fetch(Order.customer, through=(Customer.region, Region.country)).all()
+            customer = orders[0].customer.value  # Customer | None
+            region = customer.region.value if customer else None  # Region | None, no I/O
+
+        A path of ``through`` is read in every document of its model that a level loads (of any
+        path); a model that none loads, and paths that lead back to their own model
+        (``Region.parent``, which would read level after level), are refused.
+
         Raises:
             TypeError: A path is not a field of references of the model, or names elements
-                (``House.tags[0]``); or :meth:`only` or :meth:`exclude` leaves out its field.
+                (``House.tags[0]``); or :meth:`only` or :meth:`exclude` leaves out its field; or a
+                path of ``through`` is of a model that no level loads, or leads back to its model.
             ValueError: The query reads another class (:meth:`project`, :meth:`raw`).
         """
         model = self._repository.model_class
@@ -600,7 +619,13 @@ class Query[M: _Persistence]:
             found = _joins.reference(model, path, "fetch")
             if not any(known.key == found.key for known in fetched):
                 fetched.append(found)
-        query = self._replace(_fetch=tuple(fetched))
+        further = list(self._through)
+        for found in _joins.through_paths(fetched, through, "fetch"):
+            if not any(known.key == found.key and known.model is found.model for known in further):
+                further.append(found)
+        if self._through and through:  # the paths of earlier calls and these together
+            _joins.through_paths(fetched, [known.path for known in further], "fetch")
+        query = self._replace(_fetch=tuple(fetched), _through=tuple(further))
         query._check_fields(query._fields)
         return query
 
@@ -788,11 +813,20 @@ class Query[M: _Persistence]:
             return _joins.fetched_apart(self)
         return self._fetch
 
+    def _completes(self) -> bool:
+        """Whether :meth:`_complete` reads: paths of :meth:`fetch` read after each batch, or levels of ``through``."""
+        return bool(self._through) or bool(self._fetches())
+
     async def _complete(self, instances: list[Any]) -> list[Any]:
-        """``instances`` with the references of :meth:`fetch` loaded (one read per model they point to)."""
+        """``instances`` with the references of :meth:`fetch` loaded (one read per model they point to and level)."""
+        if not instances:
+            return instances
         fetches = self._fetches()
-        if fetches and instances:
+        if fetches:
             await _joins.fetch(self, instances, fetches)
+        if self._through:
+            first = [ref for reference in self._fetch for ref in reference.refs(instances)]
+            await _joins.load_through(first, self._through, lambda model: _joins.target_repository(self, model))
         return instances
 
     def _one_read(self) -> Self:
@@ -1670,7 +1704,7 @@ class QueryCursor[M]:
                 if batch is None:
                     raise StopAsyncIteration
                 pending = query._decode(batch, query._policy())
-                if not query._fetches():
+                if not query._completes():
                     buffer.extend(pending)
                     continue
                 self._pending = pending
