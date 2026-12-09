@@ -1737,6 +1737,21 @@ def test_the_refusal_of_a_default_of_none_shows_the_type_a_subclass_declares() -
             x: AwareDatetime = None  # type: ignore[assignment]
 
 
+def test_the_refusal_of_a_default_of_none_shows_datetime_in_a_class_completed_later() -> None:
+    # The class names a class defined after it: bsonic makes its datetimes aware twice, when it is
+    # created and when it is complete, and the second time kept no record of the first.
+    class Early(bsonic.PydanticModel, collection="pydantic_none_default"):
+        x: datetime = None  # type: ignore[assignment]
+        child: Later | None = None
+
+    class Later(BaseModel):
+        n: int = 0
+
+    Early.model_rebuild()
+    with pytest.raises(TypeError, match=r"Early\.x: the default is None, .*declare it datetime \| None"):
+        schema_of(Early)
+
+
 def test_an_id_whose_default_of_none_pydantic_validates_is_left_to_its_validators() -> None:
     import uuid
 

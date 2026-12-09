@@ -1269,9 +1269,12 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
         validated.update(decorator.info.fields)
     changed = False
     inherited: dict[str, Any] = getattr(cls, "__bsonic_declared__", {})
-    own = _own_annotations(cls)
-    # A base class's record holds for the fields it declares, not for those this class declares anew.
-    declared = {name: annotation for name, annotation in inherited.items() if name not in own}
+    if "__bsonic_declared__" in type.__getattribute__(cls, "__dict__"):
+        declared = dict(inherited)  # this class's own record, of an earlier call (rebuild=False)
+    else:
+        # A base class's record holds for the fields it declares, not for those this class declares anew.
+        own = _own_annotations(cls)
+        declared = {name: annotation for name, annotation in inherited.items() if name not in own}
     for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
         if field.metadata or field.validate_default or name in validated or "*" in validated:
             continue
