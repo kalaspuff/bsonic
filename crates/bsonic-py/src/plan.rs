@@ -125,10 +125,13 @@ pub struct Union {
     pub name: String,
 }
 
-/// Documents of several classes in one field, told apart by a discriminator field.
+/// Documents of several classes in one field, told apart by a discriminator field or a function.
 pub struct Tagged {
-    /// The discriminator's stored key.
+    /// The discriminator's stored key (empty when `choose` tells them apart).
     pub key: Box<[u8]>,
+    /// A function (pydantic's `Discriminator(function)`) called with the stored document as a
+    /// dict, which returns the tag of the class it is.
+    pub choose: Option<Py<PyAny>>,
     /// Each discriminator value's plan.
     pub plans: FxMap<Tag, Py<DocumentPlan>>,
     /// How messages name the union.
@@ -296,7 +299,8 @@ impl Kind {
                     })?;
                     plans.insert(tag, plan.cast::<DocumentPlan>()?.clone().unbind());
                 }
-                Self::Tagged(Box::new(Tagged { key: key.into_bytes().into_boxed_slice(), plans, name }))
+                let choose = if tuple.len() > 4 { Some(item(4)?.unbind()) } else { None };
+                Self::Tagged(Box::new(Tagged { key: key.into_bytes().into_boxed_slice(), choose, plans, name }))
             }
             "codec" => {
                 let name: String = item(1)?.extract()?;
@@ -538,7 +542,12 @@ impl Kind {
             | Self::Optional(inner) => inner.traverse(visit),
             Self::Document(plan) => visit.call(plan),
             Self::Union(union) => union.members.iter().try_for_each(|member| member.traverse(visit)),
-            Self::Tagged(tagged) => tagged.plans.values().try_for_each(|plan| visit.call(plan)),
+            Self::Tagged(tagged) => {
+                if let Some(choose) = &tagged.choose {
+                    visit.call(choose)?;
+                }
+                tagged.plans.values().try_for_each(|plan| visit.call(plan))
+            }
             Self::Codec(codec) => {
                 visit.call(&codec.codec)?;
                 codec.inner.traverse(visit)

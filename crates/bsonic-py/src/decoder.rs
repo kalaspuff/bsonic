@@ -622,6 +622,41 @@ impl<'py> Decoder<'py> {
                 if tag != reader::DOCUMENT {
                     return mismatch(kind, tag);
                 }
+                if let Some(choose) = &tagged.choose {
+                    let stored = self.dict(value, depth + 1, None)?;
+                    let chosen = match choose.bind(py).call1((stored,)) {
+                        Ok(chosen) => chosen,
+                        // As a codec's `decode()`: any `Exception` but `MemoryError` (a `KeyError` of a
+                        // document that lacks a key) is a document it cannot read, which
+                        // `on_decode_error` decides about; what is not an `Exception` stops the read.
+                        Err(error)
+                            if error.is_instance_of::<pyo3::exceptions::PyException>(py)
+                                && !error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) =>
+                        {
+                            let kind = error.get_type(py).qualname().map(|name| name.to_string());
+                            let kind = kind.unwrap_or_else(|_| "an exception".to_owned());
+                            return problem(format!(
+                                "the discriminator function of {} cannot read the stored document: {kind}: {}",
+                                tagged.name,
+                                error.value(py)
+                            ));
+                        }
+                        Err(error) => return Err(Problem::Fatal(error)),
+                    };
+                    return match Tag::of(&chosen)?.and_then(|found| tagged.plans.get(&found)) {
+                        Some(plan) => {
+                            if depth > MAX_DEPTH {
+                                return Err(Invalid("documents and arrays nest too deep").into());
+                            }
+                            self.instance(plan.bind(py), value, None, depth + 1, false)
+                        }
+                        None => problem(format!(
+                            "a document whose discriminator function gave {}, a tag that {} does not declare",
+                            chosen.repr().map_or_else(|_| "?".to_owned(), |shown| shown.to_string()),
+                            tagged.name
+                        )),
+                    };
+                }
                 let Some(element) = reader::find(value, &tagged.key)? else {
                     return problem(format!(
                         "a document without the discriminator {:?} that {} needs",

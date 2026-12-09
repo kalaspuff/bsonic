@@ -8,23 +8,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+bsonic 0.5.0 adds what an application needs from MongoDB beyond equality and ranges: text and 2dsphere
+indexes declared on models, `text_search()` and geospatial conditions with GeoJSON values
+(`bsonic.geo`), and typed aggregation expressions (`bsonic.expr`) for comparing fields, computed
+updates and computed projections and groups. The in-memory MongoDB answers the geospatial conditions
+on points. The rest is what porting an application with many models showed it needs: instance writes
+in a session, `find_one()`, `ref.key`, references loaded through references, reference fields in
+GraphQL types, and a check for saves that cascades used to make. The changes that may break a caller
+are listed first.
+
 **Upgrading from 0.4.0.** Check these (details below, under "Changes in behaviour"):
 
-- **A codec field that defaults to `None` declares `None` in its type**
-  ([#319](https://github.com/kalaspuff/bsonic/issues/319)): `due: Moment = None` (pydantic) or
-  `due: Attr[Moment] = field(default=None)` of a type stored by a codec is refused when the class is
-  created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
-  (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
-  `Moment | None` (`HttpUrl | None`).
-- **`to_pydantic()` of a `bsonic.strawberry` type returns the stored instance it came from**
-  ([#324](https://github.com/kalaspuff/bsonic/issues/324)): code that used it to copy a stored
-  instance (and changed the copy without wanting the original changed) makes the copy itself,
-  `instance.model_copy()`.
-- **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
-  `id`** ([#317](https://github.com/kalaspuff/bsonic/issues/317)): read `ref.key` for the stored
-  `_id`, or `ref.value.id` for the field once fetched.
 - **Instance writes take a client or a session first**
-  ([#321](https://github.com/kalaspuff/bsonic/issues/321)): a model's own `delete()`, `save()`,
+  ([#329](https://github.com/kalaspuff/bsonic/pull/329)): a model's own `delete()`, `save()`,
   `update()` or `refresh()` that overrides the instance method adds `client: bsonic.Client |
   bsonic.Session | None = None, /` before its other parameters (`async def delete(self, client=None,
   /, *, soft=False, **options)`; an `update()` override takes the client as its first positional
@@ -32,26 +28,30 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   override and `await order.save(session)` raises `TypeError` from it; and `put` is a name of the
   model API, which a field cannot take (keep its stored name with `bsonic.StoredName("put")` on a
   field of another name).
-- **`find_one` is a name of the model API** ([#323](https://github.com/kalaspuff/bsonic/issues/323)):
+- **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
+  `id`** ([#327](https://github.com/kalaspuff/bsonic/pull/327)): read `ref.key` for the stored
+  `_id`, or `ref.value.id` for the field once fetched.
+- **A codec field that defaults to `None` declares `None` in its type**
+  ([#326](https://github.com/kalaspuff/bsonic/pull/326)): `due: Moment = None` (pydantic) or
+  `due: Attr[Moment] = field(default=None)` of a type stored by a codec is refused when the class is
+  created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
+  (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
+  `Moment | None` (`HttpUrl | None`).
+- **`find_one` is a name of the model API** ([#330](https://github.com/kalaspuff/bsonic/pull/330)):
   a field named `find_one` is refused when the class is created; keep its stored name with
   `bsonic.StoredName("find_one")` on a field of another name.
+- **Models that share a collection are ensured together**
+  ([#313](https://github.com/kalaspuff/bsonic/pull/313)): `ensure_indexes()`, `plan_indexes()` and
+  `verify_indexes()` of models whose indexes conflict (one name with other keys or options, a second
+  text index, a unique index that does not start with the collection's shard key) now raise before
+  anything is created, where the first model's indexes were created and the others skipped.
+- **`to_pydantic()` of a `bsonic.strawberry` type returns the stored instance it came from**
+  ([#335](https://github.com/kalaspuff/bsonic/pull/335)): code that used it to copy a stored
+  instance (and changed the copy without wanting the original changed) makes the copy itself,
+  `instance.model_copy()`.
 
 ### Features
 
-- **Instance writes in a session**: `await order.save(session)`, `put(session)` (new on instances),
-  `update(session, ...)`, `delete(session)` and `refresh(session)` take a client or a session first,
-  as the classmethods do, and write through `session.model(Order)`: in the session and its
-  transaction, binding the instance to it. Without it, an instance read outside a transaction wrote
-  outside it, with no error ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
-- **`ref.key`**: the stored `_id` of the document a `bsonic.Ref` refers to, whatever its model names
-  its id field; code that handles references to any model reads it
-  ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
-- **`bsonic.is_stored_validation(info)`**: tells a pydantic validator whether bsonic validates its own
-  values (a read of a validated model, or the revalidation of an instance before a write) rather
-  than input (construction, `model_validate()`, an assignment). A validator that derives a value
-  from referenced documents, which reads and writes do not fetch, computes it only when this is
-  `False` ([pydantic guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md#validators-that-read-referenced-documents),
-  [#318](https://github.com/kalaspuff/bsonic/issues/318)).
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
   bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
   compared and planned by `ensure_indexes()`, `plan_indexes()` and `bsonic ensure-indexes` like other
@@ -74,7 +74,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([queries guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#text-search-and-places),
   [modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md#text-and-geospatial-indexes),
   [ADR 0048](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0048-text-and-geospatial-indexes-on-models.md),
-  [#146](https://github.com/kalaspuff/bsonic/issues/146)).
+  [#303](https://github.com/kalaspuff/bsonic/pull/303), [#304](https://github.com/kalaspuff/bsonic/pull/304), [#305](https://github.com/kalaspuff/bsonic/pull/305); [#146](https://github.com/kalaspuff/bsonic/issues/146)).
 - **Typed aggregation expressions** ([ADR 0049](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0049-typed-aggregation-expressions.md)):
   arithmetic of paths builds a `bsonic.Expression[T]` (`Order.price * Order.qty` is an
   `Expression[float]`), `path.if_null(default)` is `$ifNull`, and `bsonic.expr` holds `cond()`,
@@ -100,41 +100,57 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `project(Model, field=expression)`, `group(expression)` and the accumulators
   (`bsonic.sum(Order.price * Order.qty)`) take typed expressions; a projected field's type must hold
   the expression's values. See [Computed values](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/aggregation.md#computed-values).
-- **References of references** ([#315](https://github.com/kalaspuff/bsonic/issues/315)):
+- **Instance writes in a session**: `await order.save(session)`, `put(session)` (new on instances),
+  `update(session, ...)`, `delete(session)` and `refresh(session)` take a client or a session first,
+  as the classmethods do, and write through `session.model(Order)`: in the session and its
+  transaction, binding the instance to it. Without it, an instance read outside a transaction wrote
+  outside it, with no error ([#329](https://github.com/kalaspuff/bsonic/pull/329)).
+- **`Model.find_one(client, *conditions)`** and `client.model(Model).find_one(*conditions)`: the
+  first document that meets the conditions, or `None`, in one call, as `find(...).first()` (and on
+  `PydanticModel`), through the repository's `find()`
+  ([#330](https://github.com/kalaspuff/bsonic/pull/330)).
+- **`ref.key`**: the stored `_id` of the document a `bsonic.Ref` refers to, whatever its model names
+  its id field; code that handles references to any model reads it
+  ([#327](https://github.com/kalaspuff/bsonic/pull/327)).
+- **`bsonic.is_stored_validation(info)`**: tells a pydantic validator whether bsonic validates its own
+  values (a read of a validated model, or the revalidation of an instance before a write) rather
+  than input (construction, `model_validate()`, an assignment). A validator that derives a value
+  from referenced documents, which reads and writes do not fetch, computes it only when this is
+  `False` ([pydantic guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md#validators-that-read-referenced-documents),
+  [#328](https://github.com/kalaspuff/bsonic/pull/328)).
+- **References of references** ([#333](https://github.com/kalaspuff/bsonic/pull/333)):
   `Query.fetch(Order.customer, through=(Customer.region,))` and `bsonic.fetch_refs(orders,
   Order.customer, through=(Customer.region,))` go on through the documents they load, level by
   level, with one `find` per model and level (never a `$lookup`); `order.customer.value.region.value`
   is then the `Region`, typed. A path of a model that no level loads, and paths that lead back to
   their own model, are refused when the query is built. See [References loaded with the read](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md#references-loaded-with-the-read).
-- **Reference fields as GraphQL object types** ([#320](https://github.com/kalaspuff/bsonic/issues/320)):
+- **Reference fields as GraphQL object types** ([#334](https://github.com/kalaspuff/bsonic/pull/334)):
   `bsonic.strawberry.type(model=Order, refs={"customer": CustomerType})` makes `customer:
   strawberry.auto` of a `Ref[Customer]` the `CustomerType` (and a list of references a list of
   them), resolved through the request's `ref_loader()`, which the field makes when first needed and
   keeps in the request's context: one query per model for every reference a request asks for, and
   none for references `fetch()` loaded. Without `refs=`, a reference stays its `ID`. See [With
   references](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
-- **`Model.find_one(client, *conditions)`** and `client.model(Model).find_one(*conditions)`: the
-  first document that meets the conditions, or `None`, in one call, as `find(...).first()` (and on
-  `PydanticModel`), through the repository's `find()`
-  ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
-- **A check for changes of fetched references left unsaved** ([#316](https://github.com/kalaspuff/bsonic/issues/316)):
+- **A check for changes of fetched references left unsaved** ([#336](https://github.com/kalaspuff/bsonic/pull/336)):
   `bsonic.Client(..., unsaved_refs="raise")` refuses a write of an instance that holds a fetched
   reference whose instance has unsaved changes (`bsonic.changed(ref.value)`), with a
   `ValidationError` that names the field; `"warn"` gives a `bsonic.UnsavedRefWarning` and writes.
   It finds the saves that an ODM which saved references in cascade made; off by default, at no
   cost. See [Moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md#cascading-saves-become-explicit-saves-and-saving-the-holder-loses-the-changes-of-what-it-refers-to).
+- **Unions of embedded models told apart by a function** ([#325](https://github.com/kalaspuff/bsonic/issues/325)):
+  a pydantic field `Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")],
+  Discriminator(shape)]` was refused when the class was created; bsonic now calls the function
+  with each stored document as a dict and reads the member whose tag it returns, storing nothing
+  more. See [Pydantic models](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md).
 
 ### Changes in behaviour
 
-- **`to_pydantic()` of an object made by `from_pydantic()` of a stored instance returns that
-  instance** ([#324](https://github.com/kalaspuff/bsonic/issues/324)), with the object's values
-  that differ validated together with the instance's others, as the model validates a new instance
-  (a refused value changes nothing), and stored in it, so a mutation that edits a `bsonic.strawberry`
-  object type and saves the model behind it updates its document, and writes the changed fields
-  alone; before, it made a new instance, whose
-  `save()` wrote another document. An instance never stored still gives a new one. See [GraphQL
-  with Strawberry](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
-
+- **A model's override of an instance write keeps the client first, and `put` is reserved**: since
+  instance writes take a client or a session as their first argument, an override of `delete()`,
+  `save()`, `update()` or `refresh()` written without it no longer type-checks as an override (and a
+  call with a session raises `TypeError` from it), and a field named `put` is refused when the class
+  is created, as other names of the model API are
+  ([#329](https://github.com/kalaspuff/bsonic/pull/329)).
 - **A codec field whose default is `None` must allow `None`**: a field stored by a codec (its own,
   or its type's) whose default was `None` while its type did not allow `None` was accepted when the
   codec's `validate()` or the type's pydantic schema took `None`, and a write then handed `None` to
@@ -143,21 +159,23 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`website: HttpUrl = None`, `EmailStr`, `SecretStr`) failed the same way (`expected str, got
   NoneType`). Such a class is now refused when it is created, with a message that says to declare
   `X | None`, which stores `None` as `null`
-  ([#319](https://github.com/kalaspuff/bsonic/issues/319)).
+  ([#326](https://github.com/kalaspuff/bsonic/pull/326)).
 - **`ref.id` on a target with a field named `id` raises `AttributeError`**: a model that keeps its
   `_id` in a field of another name (`pk: Attr[ObjectId] = bsonic.id_field(...)`) and declares a field
   named `id` (the id its API shows) gave its `_id` as `ref.id` of a reference to it, so code that read
   it as the application's id ran on with the wrong value. It now raises `AttributeError` naming
   `ref.key` (the stored `_id`) and `ref.value.id` (the field, once fetched); other targets keep
-  `ref.id` ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
-- **A model's override of an instance write keeps the client first, and `put` is reserved**: since
-  instance writes take a client or a session as their first argument, an override of `delete()`,
-  `save()`, `update()` or `refresh()` written without it no longer type-checks as an override (and a
-  call with a session raises `TypeError` from it), and a field named `put` is refused when the class
-  is created, as other names of the model API are
-  ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
+  `ref.id` ([#327](https://github.com/kalaspuff/bsonic/pull/327)).
 - **`find_one` is reserved**: a field named `find_one` is refused when the class is created, as
-  other names of the model API are ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
+  other names of the model API are ([#330](https://github.com/kalaspuff/bsonic/pull/330)).
+- **`to_pydantic()` of an object made by `from_pydantic()` of a stored instance returns that
+  instance** ([#335](https://github.com/kalaspuff/bsonic/pull/335)), with the object's values
+  that differ validated together with the instance's others, as the model validates a new instance
+  (a refused value changes nothing), and stored in it, so a mutation that edits a `bsonic.strawberry`
+  object type and saves the model behind it updates its document, and writes the changed fields
+  alone; before, it made a new instance, whose
+  `save()` wrote another document. An instance never stored still gives a new one. See [GraphQL
+  with Strawberry](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
 
 ### Documentation
 
@@ -165,7 +183,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (a list of conditions combined at the end, sort names through an allowlist, cache keys from the
   `repr()` of the list), the minimum releases of pydantic (2.11) and Strawberry (0.345) in its first step, and
   `count()` of a paged query among the traps
-  ([#322](https://github.com/kalaspuff/bsonic/issues/322)).
+  ([#331](https://github.com/kalaspuff/bsonic/pull/331)).
 
 ### Bug fixes
 
@@ -174,7 +192,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   neither created nor reported. The indexes of all of them are now ensured together: an index both
   declare alike is one index, and one name declared with other keys or options, a second text index, a
   second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
-  refused before anything is created ([#308](https://github.com/kalaspuff/bsonic/issues/308)).
+  refused before anything is created ([#313](https://github.com/kalaspuff/bsonic/pull/313)).
 
 ## [0.4.0] - 2026-12-08
 
