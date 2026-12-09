@@ -39,7 +39,8 @@ testing · recipes of a web application · limits of this release.
    typed operation, deletes by id included (section 5 has a table of which is where). Collect an
    aggregate's queries in a `bsonic.Repository[User]` subclass rather than scattering raw calls.
    Instances a repository read or wrote write themselves: `await user.save()`,
-   `await user.increment(User.visits)`, `await user.delete()`. The client is optional in model
+   `await user.increment(User.visits)`, `await user.delete()`, or through a session or client given
+   first (`await user.save(session)`, also `put`, `update`, `delete`, `refresh`). The client is optional in model
    calls: without it they use the innermost `with bsonic.use(client):` block, else
    `bsonic.set_default_client(client)` (section 5, "A default client"). Pass it explicitly where
    an application has several clients.
@@ -358,6 +359,10 @@ adas = await (
   own decorator; `bsonic.strawberry.type(model=Order)` / `input(model=...)` (`uv add
   'bsonic[strawberry]'`) make them an `ID`, and `bsonic.strawberry.ref_loader(CustomerType.from_pydantic)`
   is the DataLoader of the objects (one query per model for a request: never `fetch()` in a resolver).
+  `type(model=Order, refs={"customer": CustomerType})` makes `customer: strawberry.auto` the
+  `CustomerType` (nullable; a list leaves deleted targets out), resolved through a `ref_loader()`
+  kept in the request's context (`context_value={}`; FastAPI's router gives one). Without `refs=`
+  it is the `ID`.
 
 ### Polymorphic models
 
@@ -526,12 +531,13 @@ What is on the class, what on the repository and what on an instance:
 
 | On the class: `User.x(client, ...)` (the client optional) | On the repository: `client.model(User).x(...)` | On an instance a repository read or wrote |
 | --- | --- | --- |
-| `get(id)`, `get_or_raise(id)`, `find(*conditions)`, `aggregate()`, `create(**values)` (field values) | the same, but `create(instance)` (an instance, never values); and every other operation: `exists`, `refresh`, `batch_get`, `estimated_count`, `put`, `save`, `update(instance or id, ...)`, `delete(instance or id)` (by id: no hooks), `get_or_create`, `find_one_and_update`, `find_one_and_delete`, `update_many`, `delete_many`, `batch_create`/`batch_put`/`batch_delete`, `without_hooks()`, `with_options()`, `watch()` | `save()`, `update(*actions)`, `increment()`, `decrement()`, `add()`, `refresh()`, `delete()` (its hooks run), `create([client])` for a new one |
+| `get(id)`, `get_or_raise(id)`, `find(*conditions)`, `aggregate()`, `create(**values)` (field values) | the same, but `create(instance)` (an instance, never values); and every other operation: `exists`, `refresh`, `batch_get`, `estimated_count`, `put`, `save`, `update(instance or id, ...)`, `delete(instance or id)` (by id: no hooks), `get_or_create`, `find_one_and_update`, `find_one_and_delete`, `update_many`, `delete_many`, `batch_create`/`batch_put`/`batch_delete`, `without_hooks()`, `with_options()`, `watch()` | `save()`, `put()`, `update(*actions)`, `increment()`, `decrement()`, `add()`, `refresh()`, `delete()` (its hooks run), `create([client])` for a new one; `save`, `put`, `update`, `delete` and `refresh` take a client or a session first (`await user.save(session)`) |
 
 A model's own `delete()` (a soft delete that sets `deleted_at` and saves) overrides the instance
 method as any method: with its two overloads (`returning: Literal[True]` gives `Self | None`,
-`Literal[False]` gives `bool`), or as `async def delete(self, **options: Any) -> Any` passing them
-on to `super().delete(**options)`; a signature without the keywords fails type checks.
+`Literal[False]` gives `bool`), or as `async def delete(self, client: bsonic.Client | bsonic.Session |
+None = None, /, **options: Any) -> Any` passing them on to `super().delete(client, **options)`; a
+signature without the client first or without the keywords fails type checks.
 
 <!-- check-setup
 await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vip"])
@@ -649,7 +655,7 @@ bsonic.set_default_client(None)  # clears it
 | Call | MongoDB | Refused with |
 | --- | --- | --- |
 | `users.create(user)`, `User.create(client, **values)`, `user.create(client)` (the client optional) | `insertOne` | `DocumentAlreadyExistsError`, `UniqueConstraintError` |
-| `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
+| `users.put(user)` / `user.put()` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
 | `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
 | `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError` (a stale instance), `ConditionalCheckFailedError` (a `condition=` that does not hold, a version you compare included), `ValidationError` (a guard) |
 | `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` (`returning=False`: `deleteOne`, returns whether it deleted) | `VersionConflictError` |
@@ -778,7 +784,11 @@ async with client.transaction() as tx:  # sent when the block ends; a block that
 - `await client.run_transaction(fn, timeout=30)` runs `async def fn(session)` in a transaction and
   runs it again after `TransientTransactionError`; it never runs it again after a commit whose
   outcome was unknown. Keep side effects outside it. In it, pass the session where a client goes:
-  `Account.get(session, id)`, `session.model(Account)`, `collection.find_one(..., session=session)`.
+  `Account.get(session, id)`, `session.model(Account)`, `collection.find_one(..., session=session)`,
+  and first to the writes of an instance read outside it (`await account.save(session)`, `put`,
+  `update(session, ...)`, `delete`, `refresh`), which otherwise run outside the transaction. A
+  model's own `delete()`, `save()` or `refresh()` keeps that client first and passes it on:
+  `async def delete(self, client=None, /, *, soft=False, **options)`.
 - `client.start_session()` gives causally consistent sessions; `start_session(snapshot=True)` reads
   one point in time. A session runs one operation at a time: give each concurrent task its own.
 - Transactions, snapshot reads and change streams raise `UnsupportedTopologyError` on a standalone

@@ -327,3 +327,150 @@ def test_all_fields_refuses_a_literal_field_too_and_a_field_declared_by_hand_is_
     assert "  status: String!\n" in printed
     task = Task(title="t", status="doing", options=["x"])
     assert ByHand.from_pydantic(task).status == "doing"
+
+
+@bsonic_strawberry.type(
+    model=Note, name="NoteObjects", refs={"writer": WriterType, "editors": WriterType, "reviewer": WriterType}
+)
+class NoteObjectsType:
+    text: strawberry.auto
+    writer: strawberry.auto  # WriterType, read by the request's loader
+    editors: strawberry.auto
+    reviewer: strawberry.auto
+
+
+@strawberry.type
+class ObjectsQuery:
+    @strawberry.field
+    async def notes(self) -> list[NoteObjectsType]:
+        return [NoteObjectsType.from_pydantic(note) for note in await Note.find().sort(bsonic.attr(Note.text)).all()]
+
+    @strawberry.field
+    async def fetched(self) -> list[NoteObjectsType]:
+        found = await Note.find().sort(bsonic.attr(Note.text)).fetch(bsonic.attr(Note.writer)).all()
+        return [NoteObjectsType.from_pydantic(note) for note in found]
+
+
+objects_schema = strawberry.Schema(ObjectsQuery)
+
+
+@bsonic_strawberry.type(model=Note, name="NoteEverything", all_fields=True, refs={"writer": WriterType})
+class NoteEverythingType:
+    pass
+
+
+def test_refs_makes_a_reference_field_the_object_type_of_its_target() -> None:
+    @strawberry.type
+    class Everything:
+        note: NoteEverythingType | None = None
+
+    assert "  writer: WriterType\n  editors: [ID!]!\n" in str(strawberry.Schema(Everything))
+    assert "  editors: [ID!]!\n" in str(strawberry.Schema(Everything))  # the others stay ids
+    printed = str(objects_schema)
+    assert "  writer: WriterType\n" in printed
+    assert "  editors: [WriterType!]!\n" in printed
+    assert "  reviewer: WriterType\n" in printed
+    assert "type NoteIds {\n  writer: ID!\n}" in str(schema)  # without refs=, the id as before
+
+
+@in_memory_client
+async def test_reference_objects_load_through_one_loader_per_request(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    grace = await Writer.create(name="Grace")
+    gone = await Writer.create(name="Gone")
+    for number, writer in enumerate([ada, grace, ada, gone]):
+        await Note.create(
+            text=f"n{number}",
+            writer=bsonic.Ref(writer),
+            editors=[bsonic.Ref(grace), bsonic.Ref(gone)],
+            reviewer=bsonic.Ref(ada) if number % 2 else None,
+        )
+    await gone.delete()
+    query = "{ notes { text writer { name } editors { name } reviewer { name } } }"
+    with bsonic.collect() as usage:
+        result = await objects_schema.execute(query, context_value={})
+    assert result.errors is None
+    assert result.data is not None
+    notes = result.data["notes"]
+    assert [note["writer"] for note in notes] == [{"name": "Ada"}, {"name": "Grace"}, {"name": "Ada"}, None]
+    assert all(note["editors"] == [{"name": "Grace"}] for note in notes)  # a deleted document is left out
+    assert [note["reviewer"] for note in notes] == [None, {"name": "Ada"}, None, {"name": "Ada"}]
+    # The notes, and the writers of every field and note in one query.
+    assert [record.collection for record in usage.records] == ["gql_notes", "gql_writers"]
+    # References fetch() loaded with the read need no further query.
+    with bsonic.collect() as usage:
+        result = await objects_schema.execute("{ fetched { writer { name } } }", context_value={})
+    assert result.errors is None
+    assert result.data is not None
+    assert [note["writer"] for note in result.data["fetched"]] == [
+        {"name": "Ada"},
+        {"name": "Grace"},
+        {"name": "Ada"},
+        None,
+    ]
+    assert [record.collection for record in usage.records] == ["gql_notes", "gql_writers"]  # fetch()'s own read
+    # A context object (Strawberry's FastAPI BaseContext, ...) keeps the loaders as an attribute.
+
+    class Context:
+        pass
+
+    result = await objects_schema.execute("{ notes { writer { name } } }", context_value=Context())
+    assert result.errors is None
+    result = await objects_schema.execute("{ notes { writer { name } } }")
+    assert result.errors is not None
+    assert "needs a context" in str(result.errors[0])
+
+    class Slotted:
+        __slots__ = ()
+
+    result = await objects_schema.execute("{ notes { writer { name } } }", context_value=Slotted())
+    assert result.errors is not None
+    assert "and Slotted takes no attributes" in str(result.errors[0])
+
+    @strawberry.type
+    class ByHandQuery:
+        @strawberry.field
+        def note(self) -> NoteObjectsType:
+            return NoteObjectsType(text="by hand")  # not from_pydantic(): no references kept
+
+    result = await strawberry.Schema(ByHandQuery).execute("{ note { writer { name } } }", context_value={})
+    assert result.errors is not None
+    assert "NoteObjectsType.writer resolves the references from_pydantic() kept" in str(result.errors[0])
+    assert "NoteObjectsType.from_pydantic(instance)" in str(result.errors[0])
+    # to_pydantic() gives the kept references back to the model (the resolver fields hold none).
+    note = await Note.find().sort(bsonic.attr(Note.text)).first()
+    assert note is not None
+    back = NoteObjectsType.from_pydantic(note).to_pydantic()
+    assert (back.writer, back.editors, back.reviewer) == (note.writer, note.editors, note.reviewer)
+
+
+def test_refs_refuses_what_is_not_a_reference_or_not_the_targets_type() -> None:
+    with pytest.raises(TypeError, match=r"refs=\{'text': \.\.\.\}: Note\.text is str, not a reference"):
+
+        @bsonic_strawberry.type(model=Note, refs={"text": WriterType})
+        class Bad:
+            text: strawberry.auto
+
+    with pytest.raises(TypeError, match=r"refs=\{'missing': \.\.\.\}: Note has no field missing"):
+
+        @bsonic_strawberry.type(model=Note, refs={"missing": WriterType})
+        class Missing:
+            text: strawberry.auto
+
+    with pytest.raises(TypeError, match=r"NoteIds is not a Strawberry type of Writer"):
+
+        @bsonic_strawberry.type(model=Note, refs={"writer": NoteIdsType})
+        class Other:
+            writer: strawberry.auto
+
+    with pytest.raises(TypeError, match=r"Note\.writer is declared by hand.*strawberry\.auto"):
+
+        @bsonic_strawberry.type(model=Note, refs={"writer": WriterType})
+        class ByHand:
+            writer: strawberry.ID
+
+    with pytest.raises(TypeError, match=r"an input type takes ids"):
+
+        @bsonic_strawberry.type(model=Note, is_input=True, refs={"writer": WriterType})
+        class Input:
+            writer: strawberry.auto
