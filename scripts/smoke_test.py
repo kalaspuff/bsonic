@@ -30,13 +30,14 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from datetime import datetime  # noqa: TC003 (models read their annotations at run time)
+from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from importlib import resources
 from pathlib import Path
+from types import SimpleNamespace
 
 import bsonic
-from bsonic import Attr, _core, field
+from bsonic import Attr, _core, expr, field, geo
 
 
 class Address(bsonic.Document):
@@ -123,6 +124,33 @@ bsonic.register_codec(Fraction, FractionCodec())  # once per type, before the mo
 
 class Recipe(bsonic.Model, collection="recipes"):
     portions: Attr[dict[str, Fraction]]
+
+
+class Basket(bsonic.Model, collection="baskets"):
+    name: Attr[str]
+    price: Attr[float]
+    qty: Attr[int]
+    cost: Attr[float] = field(default=0.0)
+    bought_at: Attr[datetime]
+    sent_at: Attr[datetime | None] = field(default=None)
+
+
+class Cafe(bsonic.Model, collection="cafes"):
+    name: Attr[str]
+    about: Attr[str] = field(default="")
+    location: Attr[geo.Point]
+
+    search = bsonic.Index(bsonic.text("name"), bsonic.text("about"), weights={"name": 5})
+    nearby = bsonic.Index(bsonic.geosphere("location"))
+
+
+class Account(bsonic.Model, collection="accounts"):
+    pk: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=bsonic.ObjectId)
+    id: Attr[str]  # the application's own id, not the stored _id
+
+
+class Holding(bsonic.Model, collection="holdings"):
+    account: Attr[bsonic.Ref[Account]]
 
 
 async def models() -> None:
@@ -324,6 +352,78 @@ async def newer_features() -> None:
         assert await writers.delete(await Writer.create(client, name="Lessing"), max_cascade=None) is not None
 
 
+async def latest_features() -> None:
+    """Touches what 0.5.0 adds to 0.4.0, each once."""
+    # Typed expressions: arithmetic of paths, bsonic.expr, comparisons of fields and their compiled forms.
+    total = Basket.price * Basket.qty
+    assert total.to_expression() == {"$multiply": ["$price", "$qty"]}, total.to_expression()
+    bulk = expr.cond(Basket.qty >= 100, then="bulk", otherwise="single")
+    assert list(bulk.to_expression()) == ["$cond"], bulk.to_expression()
+    late = Basket.sent_at > Basket.bought_at + timedelta(days=2)
+    assert list(late.to_filter()) == ["$expr"], late.to_filter()
+    # GeoJSON values are checked as they are made, and conditions on them compile when built.
+    here = geo.Point(10.75, 59.91)
+    assert here.to_geojson() == {"type": "Point", "coordinates": [10.75, 59.91]}, here.to_geojson()
+    refused: ValueError | None = None
+    try:
+        geo.Point(181, 0)
+    except ValueError as error:
+        refused = error
+    assert refused is not None, "a longitude out of range was accepted"
+    square = geo.Polygon([(10, 59), (11, 59), (11, 60), (10, 60), (10, 59)])
+    assert "$geoWithin" in Cafe.location.within(square).to_filter()["location"], "within() did not compile"
+    assert "$text" in bsonic.text_search("flat white -decaf").to_filter(), "text_search() did not compile"
+    # is_stored_validation() reads the context a validator is given: bsonic's own is one it can tell.
+    assert bsonic.is_stored_validation(SimpleNamespace(context=None)) is False  # type: ignore[arg-type]
+    async with bsonic.testing.memory_client() as client:
+        # Text and 2dsphere indexes are created and checked on the in-memory MongoDB, as declared.
+        await client.ensure_indexes(Cafe)
+        created = (await client.plan_indexes(Cafe)).created
+        assert not created, f"the indexes of Cafe differ after ensure_indexes(): {created}"
+        await Cafe.create(client, name="Coffee lab", about="coffee", location=geo.Point(10.76, 59.91))
+        await Cafe.create(client, name="Tea house", about="tea", location=geo.Point(30, 40))
+        cafe = await Cafe.find_one(client, Cafe.name == "Coffee lab")  # find_one(client, *conditions)
+        assert cafe is not None
+        assert cafe.location == geo.Point(10.76, 59.91), cafe  # a GeoJSON value read back equal
+        assert await Cafe.find_one(client, Cafe.name == "Nowhere") is None
+        assert await Cafe.find_one(client, Cafe.name == "Coffee lab") == cafe
+        assert await Cafe.find(client, Cafe.location.within(square)).count() == 1
+        assert await Cafe.find(client, Cafe.location.within_distance(here, 5000)).count() == 1
+        stored = await Cafe.find(client).raw().first()
+        assert stored is not None
+        assert stored["location"]["type"] == "Point", stored
+        # Comparisons of fields, a computed update and a computed projection run on the in-memory MongoDB.
+        paid = datetime(2026, 3, 2, tzinfo=UTC)
+        await Basket.create(client, name="shipped", price=40.0, qty=3, bought_at=paid, sent_at=paid + timedelta(days=7))
+        basket = await Basket.create(client, name="waiting", price=10.0, qty=2, bought_at=paid)
+        assert await Basket.find(client, late).count() == 1
+        assert await Basket.find(client, Basket.price * Basket.qty > 50).count() == 1
+        await client.model(Basket).update(basket, Basket.cost.set(Basket.price * Basket.qty))
+        assert (await client.model(Basket).get_or_raise(basket.id)).cost == 20.0
+        rows = await Basket.aggregate(client).group(None, spent=bsonic.sum(Basket.price * Basket.qty)).all()
+        assert [row["spent"] for row in rows] == [140.0], rows
+
+        # Instance writes take a client or a session first: in a transaction, they go with it.
+        async def rename(session: bsonic.Session) -> None:
+            basket.name = "renamed"
+            await basket.save(session)
+            assert (await session.model(Basket).get_or_raise(basket.id)).name == "renamed"
+
+        await client.run_transaction(rename)
+        assert (await client.model(Basket).get_or_raise(basket.id)).name == "renamed"  # committed with the transaction
+        # ref.key is the stored _id of any target, and ref.id refuses where a field named id hides it.
+        account = await Account.create(client, id="acc-7f3k")
+        holding = await Holding.create(client, account=bsonic.Ref(account))
+        assert holding.account.key == account.pk, holding.account.key
+        ambiguous: AttributeError | None = None
+        try:
+            _ = holding.account.id
+        except AttributeError as error:
+            ambiguous = error
+        assert ambiguous is not None, "ref.id of a target with a field named id was read"
+        assert "ref.key" in str(ambiguous), ambiguous
+
+
 async def ensure_indexes_command() -> None:
     """`bsonic ensure-indexes` plans, creates and verifies the indexes of the models of a module."""
     from bsonic import __main__ as command
@@ -433,6 +533,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(features())
     asyncio.run(new_features())
     asyncio.run(newer_features())
+    asyncio.run(latest_features())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):
