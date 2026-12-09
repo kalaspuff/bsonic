@@ -1436,7 +1436,7 @@ def str_len(value: _Of[str], /) -> Expression[int]:
     operand, info = _text(value, what)
     if info.nullable and info.form != "any":
         raise TypeError(f'{what}: {operand!r} may be None, which $strLenCP refuses: use {operand!r}.if_null("")')
-    return Expression("$strLenCP", (operand,), _spec("int", False), "one")
+    return _StrLen("$strLenCP", (operand,), _spec("int", False), "one")
 
 
 # ---- numbers -----------------------------------------------------------------------------------
@@ -1588,8 +1588,50 @@ def size(
         raise TypeError(f"{what} takes a path of a list or a set; {operand!r} is {info.form}")
     counted: Any = operand
     if info.nullable:
-        counted = Expression("$ifNull", (operand, _Literal(_ANY.encode([], what))), None)
-    return Expression("$size", (counted,), _spec("int", False), "one")
+        counted = _if_empty(operand, what)
+    return _Size("$size", (counted,), _spec("int", False), "one")
+
+
+def _if_empty(operand: Path[Any] | Expression[Any], what: str) -> Expression[Any]:
+    """``{"$ifNull": [operand, []]}``: an empty array where ``operand`` is null or missing."""
+    return Expression("$ifNull", (operand, _Literal(_ANY.encode([], what))), None)
+
+
+class _Size(Expression[int]):
+    """``$size``: 0 also where the context may lack the array although its type says it is there.
+
+    ``$size`` fails on a null or missing array; :func:`size` guards one whose type may be ``None``,
+    and this one whose element may be ``None`` or of a class without it (inside ``sum_of()``).
+    Aggregations refuse one of a field that an earlier stage left out themselves (``_refuse_failing``).
+    """
+
+    __slots__ = ()
+
+    @override
+    def _build(self, context: _Context, hide: bool) -> Any:
+        (operand,) = self._children()
+        if isinstance(context, _ElementScope) and context.missing(operand):
+            return {"$size": _build(_if_empty(operand, "expr.size()"), context, hide)}
+        return super()._build(context, hide)
+
+
+class _StrLen(Expression[int]):
+    """``$strLenCP``, which fails on a null or missing string: refused where an element may lack it (``sum_of()``).
+
+    Aggregations refuse one of a field that an earlier stage left out themselves (``_refuse_failing``).
+    """
+
+    __slots__ = ()
+
+    @override
+    def _build(self, context: _Context, hide: bool) -> Any:
+        (operand,) = self._children()
+        if isinstance(context, _ElementScope) and context.missing(operand):
+            raise TypeError(
+                f"expr.str_len(): {operand!r} may be missing here, which $strLenCP refuses: give it a default with "
+                f'{operand!r}.if_null("")'
+            )
+        return super()._build(context, hide)
 
 
 # ---- the elements of arrays ---------------------------------------------------------------------
@@ -1635,7 +1677,21 @@ class _ElementScope(_Context):
 
     @override
     def missing(self, operand: object) -> bool:
-        return False  # an element's fields are as their types say
+        """Whether an operand may be missing in an element although its type says it is not.
+
+        ``$$this.qty`` is missing where the element is ``None`` (a ``list[Line | None]``), a member
+        of a union without the field (``Ticket.seats`` of a ``Coupon``), or a dict without the key;
+        an expression of it is null there, unless a default of ``if_null()`` covers it.
+        """
+        if isinstance(operand, Path):
+            stored = operand._stored
+            return operand._root in (_RELATIVE, _ELEMENT) and bool(stored) and _element_lacks(self.element, stored[0])
+        if isinstance(operand, Expression):
+            if operand._operator in _NEVER_NULL:
+                return False
+            children = operand._children()
+            return any(self.missing(child) for child in (children[1:] if operand._operator == "$ifNull" else children))
+        return False
 
     @override
     def operand(self, path: Path[Any], what: str) -> str:
@@ -1667,6 +1723,7 @@ class _ElementScope(_Context):
             if not any(issubclass(owner, cls) or issubclass(cls, owner) for cls in classes):
                 names = " | ".join(cls.__name__ for cls in classes) or _element_name(self.element)
                 raise TypeError(f"{what}: {path!r} is not a field of the elements of {array!r} ({names})")
+            _refuse_subclass_fields(path, classes, owner, array, what)
             _refuse_other_members(path, classes, owner, what)
             spec = _type_at(path, path._stored[:1])
             start = 1
@@ -1698,9 +1755,52 @@ class _ElementScope(_Context):
             spec = following
 
 
+#: Operators whose value is never null, whatever their operands: "" for a null or missing string, 0 for an
+#: array's sum (``expr.sum_of()``).
+_NEVER_NULL: Final = frozenset({"$toUpper", "$toLower", "$substrCP", "$sum"})
+
+
+def _element_lacks(element: TypeSpec | None, segment: object) -> bool:
+    """Whether an element of type ``element`` may have no value at its field ``segment``.
+
+    It does where the element may be ``None``, is a dict or of any type, or is of a class (or a
+    member of a union) that does not declare the field.
+    """
+    base = _unwrap(element)
+    if element is None or base is None or element is not base or element.nullable:
+        return True
+    if base.form in ("union", "tagged"):
+        return _some_member_lacks(base, segment)
+    classes = _documents_of(base)
+    if not classes or not isinstance(segment, str):
+        return True
+    return any(schema_of(cls).by_stored.get(segment) is None for cls in classes)
+
+
 def _element_name(spec: TypeSpec | None) -> str:
     base = _unwrap(spec)
     return base.name if base is not None else "values of any type"
+
+
+def _refuse_subclass_fields(
+    path: Path[Any], classes: tuple[type, ...], owner: type, array: Path[Any], what: str
+) -> None:
+    """Refuses a field that a subclass of the elements' class declares and the class does not.
+
+    The elements read as the class: one of another subclass may store a field of that name with
+    another type, which ``$$this.lives`` reads all the same (and arithmetic fails the command on).
+    """
+    segment = path._stored[0]
+    if not isinstance(segment, str):
+        return
+    for cls in classes:
+        if cls is not owner and issubclass(owner, cls) and schema_of(cls).by_stored.get(segment) is None:
+            raise TypeError(
+                f"{what}: {path!r} is a field of {owner.__name__}, not of {cls.__name__}, which the elements of "
+                f"{array!r} are, and an element of another subclass may store {segment!r} with another type: declare "
+                f"the field on {cls.__name__}, or make the elements a union of the classes they are "
+                f"({owner.__name__} | ...)"
+            )
 
 
 def _refuse_other_members(path: Path[Any], classes: tuple[type, ...], owner: type, what: str) -> None:
@@ -1764,34 +1864,39 @@ def sum_of(array: _Elements[float] | _Elements[float | None], /) -> Expression[f
 @overload
 def sum_of(array: _Elements[Decimal] | _Elements[Decimal | None], /) -> Expression[Decimal]: ...
 @overload
-def sum_of[E](array: _Elements[E], value: _Value[int] | Callable[[Path[E]], _Value[int]], /) -> Expression[int]: ...
+def sum_of[E](array: _Elements[E], value: Callable[[Path[E]], _Value[Any]], /) -> Expression[Any]: ...
 @overload
-def sum_of[E](
-    array: _Elements[E], value: _Value[float] | Callable[[Path[E]], _Value[float]], /
-) -> Expression[float]: ...
+def sum_of(array: _Elements[Any], value: _Value[int], /) -> Expression[int]: ...
 @overload
-def sum_of[E](
-    array: _Elements[E], value: _Value[Decimal] | Callable[[Path[E]], _Value[Decimal]], /
-) -> Expression[Decimal]: ...
+def sum_of(array: _Elements[Any], value: _Value[float], /) -> Expression[float]: ...
+@overload
+def sum_of(array: _Elements[Any], value: _Value[Decimal], /) -> Expression[Decimal]: ...
 def sum_of(array: Any, value: Any = None, /) -> Expression[Any]:
     """The sum of the numbers of an array, or of a value computed from each of its elements (``$sum`` of ``$map``).
 
     The value reads the element's fields: the paths of the element's document class
     (``Line.qty``), or those of the element that a function receives (``lambda line: ...``),
-    which ``$map`` reads from ``$$this``. Elements whose value is null or missing count nothing,
-    as with ``$sum`` (and SQL's ``SUM``), and an array that is null, missing or empty sums to 0,
-    so the sum is never ``None``.
+    which ``$map`` reads from ``$$this``. Type checkers cannot see the fields of a function's
+    element, so its sum is ``Expression[Any]`` to them; bsonic checks the values' type when the
+    sum is built, and ``set()`` and comparisons when they are. Elements whose value is null or
+    missing count nothing, as with ``$sum`` (and SQL's ``SUM``), and an array that is null,
+    missing or empty sums to 0, so the sum is never ``None``. A field of an element that is
+    ``None``, or of a member of a union that does not declare it, is missing, as at the top level:
+    ``<`` and ``<=`` hold for no missing value, ``size()`` counts 0 of a missing array, and
+    ``str_len()`` asks for a default.
 
     Example::
 
         expr.sum_of(Order.lines, Line.qty * Line.unit_price) + Order.fee  # Expression[float]
-        expr.sum_of(Order.lines, lambda line: line.qty)  # the element a function receives
+        expr.sum_of(Order.lines, lambda line: line.qty)  # the element a function receives: Expression[Any]
         expr.sum_of(Order.scores)  # a list of numbers
 
     Raises:
         TypeError: The array is no path of a list or a set, the values are not numbers, or the
             value reads what is not the element's (a field of the document that holds the
-            array, an array inside the element, another array's elements).
+            array, an array inside the element, another array's elements, a field that only a
+            subclass of the elements' class declares), or ``str_len()`` of a field an element
+            may lack.
     """
     what = "expr.sum_of()"
     if not isinstance(array, Path):
