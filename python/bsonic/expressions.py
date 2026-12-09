@@ -866,7 +866,7 @@ class Path[T](_Operand[T]):
                     f'name it with bsonic.F("{".".join(map(str, self._stored))}.{other.stored}")'
                 )
         path = self._child(f"{self._python}.{name}", field.stored, field, field.type, through=base.form in _ARRAYS)
-        if _told_by_function(base):
+        if path._chooser is None and _told_by_function(base):  # (the outermost: only it may be set whole)
             path._chooser = self
         return path
 

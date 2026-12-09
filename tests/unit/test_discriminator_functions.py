@@ -578,6 +578,30 @@ def test_update_actions_of_a_part_of_a_member_are_refused(build: Any, holder: st
         build()
 
 
+class Frame(bsonic.Document):
+    inner: bsonic.Attr[Panel | Strip] = bsonic.field(discriminator=panel_or_strip)
+
+
+class Plain(bsonic.Document):
+    size: bsonic.Attr[int] = bsonic.field(default=1)
+
+
+def frame_or_plain(document: dict[str, Any]) -> type:
+    return Frame if "inner" in document else Plain
+
+
+class Wall(bsonic.Model, collection="fn_walls"):
+    hung: bsonic.Attr[Frame | Plain] = bsonic.field(discriminator=frame_or_plain)
+
+
+def test_a_union_in_a_member_of_a_union_is_set_whole_through_the_outermost() -> None:
+    # Wall.hung.inner is a part of Wall.hung, so only Wall.hung may be set whole.
+    for build in (lambda: Wall.hung.inner.rows.set(2), lambda: Wall.hung.inner.set(Strip(rows=2))):
+        with pytest.raises(TypeError, match=rf"{_PART}.*: set Wall\.hung to a whole member"):
+            build()
+    Wall.hung.set(Frame(inner=Strip(rows=2)))
+
+
 def test_conditions_on_a_part_of_a_member_and_updates_of_whole_members_are_fine() -> None:
     assert (Desk.side.columns == 2) is not None
     assert (Desk.more[0].rows > 1) is not None
