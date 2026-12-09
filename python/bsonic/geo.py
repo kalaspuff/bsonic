@@ -337,7 +337,7 @@ class MultiPoint(Geometry):
 
     _coordinates: tuple[Position, ...]
 
-    def __init__(self, points: Iterable[Point | Position]) -> None:
+    def __init__(self, points: Iterable[Point | Sequence[float]]) -> None:
         """Raises ``ValueError`` for a position that is not valid."""
         self._coordinates = _positions(points, "the points", least=1)
 
@@ -367,7 +367,7 @@ class LineString(Geometry):
 
     _coordinates: tuple[Position, ...]
 
-    def __init__(self, positions: Iterable[Point | Position]) -> None:
+    def __init__(self, positions: Iterable[Point | Sequence[float]]) -> None:
         """Raises ``ValueError`` for fewer than two positions, or a position that is not valid."""
         self._coordinates = _line(positions, "the line")
 
@@ -392,7 +392,7 @@ class MultiLineString(Geometry):
 
     _coordinates: tuple[tuple[Position, ...], ...]
 
-    def __init__(self, lines: Iterable[LineString | Iterable[Point | Position]]) -> None:
+    def __init__(self, lines: Iterable[LineString | Iterable[Point | Sequence[float]]]) -> None:
         """Raises ``ValueError`` for a line that is not valid."""
         self._coordinates = _some(
             tuple(
@@ -445,7 +445,7 @@ class Polygon(Geometry):
 
     _coordinates: tuple[tuple[Position, ...], ...]
 
-    def __init__(self, exterior: Iterable[Point | Position], *holes: Iterable[Point | Position]) -> None:
+    def __init__(self, exterior: Iterable[Point | Sequence[float]], *holes: Iterable[Point | Sequence[float]]) -> None:
         """Raises ``ValueError`` for a ring that is not closed or has fewer than four positions, or a bad position."""
         rings = [_ring(exterior, "the exterior ring")]
         rings.extend(_ring(hole, f"hole {index}") for index, hole in enumerate(holes))

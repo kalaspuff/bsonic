@@ -33,7 +33,16 @@ def values() -> None:
     assert_type(geo.Point.from_geojson({"type": "Point", "coordinates": [1, 2]}), geo.Point)
     assert_type(geo.EARTH_RADIUS, float)
 
+    # A JSON body gives positions as lists, which the constructors check at runtime.
+    ring: list[list[float]] = [[0, 0], [1, 0], [1, 1], [0, 0]]
+    assert_type(geo.Polygon(ring, ring).exterior, tuple[geo.Position, ...])
+    assert_type(geo.LineString(ring).coordinates, tuple[geo.Position, ...])
+    assert_type(geo.MultiPoint(ring).points, tuple[geo.Point, ...])
+    assert_type(geo.MultiLineString([ring]).lines, tuple[geo.LineString, ...])
+
     geo.Point("13.4", 52.5)  # type: ignore[arg-type]
+    geo.LineString([1.0, 2.0])  # type: ignore[list-item]  # a position, not a list of them
+    geo.Polygon(["ab", "cd", "ab"])  # type: ignore[list-item]
     geo.MultiPolygon([[(0, 0), (1, 0), (1, 1), (0, 0)]])  # type: ignore[list-item]
 
 
