@@ -207,19 +207,36 @@ pub(crate) struct Encoder<'py> {
     pub(crate) builder: Option<crate::instance::Builder<'py>>,
     /// Reads back what a discriminator function is given (created on first use: models without one never need it).
     pub(crate) decoder: Option<crate::decoder::Decoder<'py>>,
-    /// Which top-level fields of a model's document have their discriminator functions checked
-    /// (what a write stores, never a filter or a document to compare with): `None` none.
-    pub(crate) check: Option<Check<'py>>,
-    /// Whether the field being encoded is checked (set for each top-level field).
-    pub(crate) checking: bool,
+    /// Where the discriminator functions of unions are checked against what is encoded (what a
+    /// write stores, never a filter or a document to compare with): `None` nowhere.
+    pub(crate) check: Option<Check>,
+    /// The keys of the documents being encoded down to the value being encoded (kept only for
+    /// `Check::Paths`); an array's elements add [`ELEMENTS`].
+    pub(crate) path: Vec<String>,
 }
 
-/// The top-level fields whose unions told apart by a function a write checks.
-pub(crate) enum Check<'py> {
-    /// Every field: a document stored whole.
+/// Where a write checks the unions told apart by a function.
+pub(crate) enum Check {
+    /// Everywhere: a document stored whole.
     All,
-    /// The fields stored under these keys: those a save changes.
-    Keys(Bound<'py, pyo3::types::PySet>),
+    /// Where these paths (keys, from the top of the document) meet: what a save sets or unsets.
+    Paths(Vec<Vec<String>>),
+}
+
+/// The path segment of an array's elements: no key holds a NUL.
+pub(crate) const ELEMENTS: &str = "\0";
+
+impl Check {
+    /// Whether a union at `path` is checked: a changed path leads to it, or into it.
+    pub(crate) fn covers(&self, path: &[String]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Paths(paths) => paths.iter().any(|changed| {
+                let shared = changed.len().min(path.len());
+                changed[..shared] == path[..shared]
+            }),
+        }
+    }
 }
 
 /// Encodes `value` (a mapping) as a BSON document; `what` names it in messages (`"filter"`).
@@ -258,7 +275,7 @@ impl<'py> Encoder<'py> {
             builder: None,
             decoder: None,
             check: None,
-            checking: false,
+            path: Vec::new(),
         })
     }
 

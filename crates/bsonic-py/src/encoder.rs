@@ -108,14 +108,9 @@ impl<'py> Encoder<'py> {
             if let Some(value) = value
                 && !(field.omit_none && value.is_none())
             {
-                if depth == 1 {
-                    self.checking = match &self.check {
-                        None => false,
-                        Some(crate::codec::Check::All) => true,
-                        Some(crate::codec::Check::Keys(keys)) => {
-                            keys.contains(PyString::from_bytes(py, &field.key).map_err(python)?).map_err(python)?
-                        }
-                    };
+                let tracking = matches!(self.check, Some(crate::codec::Check::Paths(_)));
+                if tracking {
+                    self.path.push(String::from_utf8_lossy(&field.key).into_owned());
                 }
                 let tag_at = self.buffer.len();
                 self.buffer.push(0);
@@ -123,6 +118,9 @@ impl<'py> Encoder<'py> {
                 self.buffer.push(0);
                 let tag = self.typed(&field.kind, &value, depth).at(|| Segment::Key(field.label.clone()))?;
                 self.buffer[tag_at] = tag;
+                if tracking {
+                    self.path.pop();
+                }
             }
             if position == 0 && id_first {
                 self.entity(body)?;
@@ -233,6 +231,10 @@ impl<'py> Encoder<'py> {
         }
         let start = self.buffer.len();
         self.buffer.extend_from_slice(&[0; 4]);
+        let tracking = matches!(self.check, Some(crate::codec::Check::Paths(_)));
+        if tracking {
+            self.path.push(crate::codec::ELEMENTS.to_owned());
+        }
         for (index, item) in items.enumerate() {
             let tag_at = self.buffer.len();
             self.buffer.push(0);
@@ -240,6 +242,9 @@ impl<'py> Encoder<'py> {
             self.buffer.push(0);
             let tag = self.typed(kind, &item, depth).at(|| Segment::Index(index))?;
             self.buffer[tag_at] = tag;
+        }
+        if tracking {
+            self.path.pop();
         }
         self.buffer.push(0);
         self.patch_length(start)
@@ -258,11 +263,18 @@ impl<'py> Encoder<'py> {
             }
             Err(error) if error.is_instance_of::<PyTypeError>(py) => {
                 let mut encoded = Vec::new();
+                let tracking = matches!(self.check, Some(crate::codec::Check::Paths(_)));
+                if tracking {
+                    self.path.push(crate::codec::ELEMENTS.to_owned());
+                }
                 for item in value.try_iter().map_err(python)? {
                     let item = item.map_err(python)?;
                     let start = self.buffer.len();
                     let tag = self.typed(kind, &item, depth + 1)?;
                     encoded.push((tag, self.buffer.split_off(start)));
+                }
+                if tracking {
+                    self.path.pop();
                 }
                 encoded.sort_unstable();
                 encoded.dedup();
@@ -303,8 +315,15 @@ impl<'py> Encoder<'py> {
             encoder.buffer.push(0);
             encoder.buffer.extend_from_slice(text.as_bytes());
             encoder.buffer.push(0);
-            let tag = encoder.typed(kind, item, depth).at(|| Segment::Key(text.to_owned()))?;
-            encoder.buffer[tag_at] = tag;
+            let tracking = matches!(encoder.check, Some(crate::codec::Check::Paths(_)));
+            if tracking {
+                encoder.path.push(text.to_owned());
+            }
+            let tag = encoder.typed(kind, item, depth).at(|| Segment::Key(text.to_owned()));
+            if tracking {
+                encoder.path.pop();
+            }
+            encoder.buffer[tag_at] = tag?;
             Ok(())
         };
         if let Ok(dict) = value.cast::<PyDict>() {
@@ -501,7 +520,7 @@ impl<'py> Encoder<'py> {
                 let start = self.buffer.len();
                 self.instance(&own, value, depth + 1, None)?;
                 if let Some(choose) = &tagged.choose
-                    && self.checking
+                    && self.check.as_ref().is_some_and(|check| check.covers(&self.path))
                 {
                     self.check_chosen(tagged, choose.bind(py), &own, start, depth + 1)?;
                 }
@@ -991,8 +1010,8 @@ impl PyEncodedValue {
 /// write compares with and whose keys it does not send again.
 ///
 /// `checked` (what a write stores) has the discriminator functions of the unions in the document
-/// checked against what it holds: `True` in every field, a set of stored keys in those top-level
-/// fields only (what a save changes); `None` in none (a document to compare with).
+/// checked against what it holds: `True` everywhere, a list of dotted paths only where they lead to
+/// a union or into one (what a save sets and unsets); `None` nowhere (a document to compare with).
 ///
 /// Raises `InvalidDocumentError` (a `ValidationError`) naming the field whose value is not of its
 /// type or cannot be stored, or that a discriminator function would read back as another member.
@@ -1009,9 +1028,14 @@ pub fn encode_model<'py>(
     let mut encoder = Encoder::new(py, strict)?;
     encoder.check = match checked {
         None => None,
-        Some(keys) => match keys.cast::<pyo3::types::PySet>() {
-            Ok(keys) => Some(crate::codec::Check::Keys(keys.clone())),
-            Err(_) if keys.is_truthy()? => Some(crate::codec::Check::All),
+        Some(paths) => match paths.cast::<PyList>() {
+            Ok(paths) => Some(crate::codec::Check::Paths(
+                paths
+                    .iter()
+                    .map(|path| Ok(path.extract::<String>()?.split('.').map(str::to_owned).collect()))
+                    .collect::<PyResult<_>>()?,
+            )),
+            Err(_) if paths.is_truthy()? => Some(crate::codec::Check::All),
             Err(_) => None,
         },
     };

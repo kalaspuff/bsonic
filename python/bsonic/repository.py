@@ -1710,9 +1710,9 @@ class Repository[M: _Persistence]:
             # Against the instance as read: a field moved from an old key, or upgraded, is no change.
             _refuse_immutable(cls, kind, *_core.diff_documents(current, as_read))
         if kind.chooses:
-            # The unions told apart by a function in what the save changes read back as written.
-            keys = {key.split(".", 1)[0] for part in (changes, removals) if part is not None for key in part.decode()}
-            _core.encode_model(schema.plan, instance, computed, False, keys)
+            # The unions told apart by a function where the save sets or unsets a path read back as written.
+            paths = [path for part in (changes, removals) if part is not None for path in part.decode()]
+            _core.encode_model(schema.plan, instance, computed, False, paths)
         stamps = _stamps(kind, _now(), created=None)
         if stamps:
             current = _encode_values(schema, instance, {**computed, **stamps} if computed else stamps, raw)
