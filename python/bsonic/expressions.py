@@ -768,19 +768,35 @@ class Path[T](_Operand[T]):
             raise _invalid(self, error, value) from None
         return spec.encode(checked, self)
 
+    def _encode_stored(self, value: Any) -> EncodedValue:
+        """``value`` checked by the path's type and encoded as an update stores it.
+
+        Unlike :meth:`_encode` (what a condition compares with), the discriminator functions of the
+        unions it holds check what it is stored as, as a write of an instance does.
+        """
+        spec = self._type()
+        if spec is None or spec.form == "any":
+            _no_pattern(self, value)
+            return _ANY.encode(value, self)
+        try:
+            checked = spec.check(value)
+        except (ValueError, Invalid) as error:
+            raise _invalid(self, error, value) from None
+        return spec.encode(checked, self, True)
+
     def _element_type(self) -> TypeSpec | None:
         """The type of the elements of this array path (``None``: any value)."""
         base = _unwrap(self._type())
         return _unwrap(base.element) if base is not None and base.form in _ARRAYS else None
 
-    def _encode_element(self, value: Any, what: str) -> EncodedValue:
+    def _encode_element(self, value: Any, what: str, *, stored: bool = False) -> EncodedValue:
         spec = _unwrap(self._type())
         if spec is None or spec.form == "any":
             return self._encode(value, None)
         if spec.form not in _ARRAYS:
             raise TypeError(f"{self!r}.{what}() is for lists and sets; {self!r} is {spec.name}")
         element = self._element()
-        return element._encode(value)
+        return element._encode_stored(value) if stored else element._encode(value)
 
     # ---- paths into values ------------------------------------------------------------------
 
@@ -1681,16 +1697,16 @@ class Path[T](_Operand[T]):
         return found or None
 
     def _validated(self, value: Any, what: str) -> EncodedValue:
-        """``value`` validated by the field (type, constraints, validators) and encoded."""
+        """``value`` validated by the field (type, constraints, validators) and encoded as an update stores it."""
         self._writable(what)
         field = self._field_spec()
         if field is None:
-            return self._encode(value)
+            return self._encode_stored(value)
         try:
             checked = field.check(value)
         except (ValueError, Invalid) as error:
             raise _invalid(self, error, value) from None
-        return field.type.encode(checked, self)
+        return field.type.encode(checked, self, True)
 
     def _number(self, what: str) -> TypeSpec | None:
         base = _unwrap(self._type())
@@ -1775,7 +1791,7 @@ class Path[T](_Operand[T]):
         return None
 
     def _new_elements(self, values: Any, what: str) -> list[EncodedValue]:
-        items = [self._encode_element(value, what) for value in _values(self, values, what)]
+        items = [self._encode_element(value, what, stored=True) for value in _values(self, values, what)]
         base = _unwrap(self._type())
         if base is not None and base.form in _SETS:
             items = list(dict.fromkeys(items))

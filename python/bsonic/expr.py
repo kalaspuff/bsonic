@@ -56,7 +56,7 @@ from bsonic.expressions import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, MutableSequence, MutableSet, Sequence
+    from collections.abc import Callable, Iterator, MutableSequence, MutableSet, Sequence
     from datetime import date, datetime, timedelta
 
     from bsonic._core import EncodedValue
@@ -145,12 +145,18 @@ def _form_of_constant(value: object) -> str | None:
 
 
 class _Literal:
-    """A constant of an expression, encoded: compiled as ``{"$literal": value}``."""
+    """A constant of an expression, encoded: compiled as ``{"$literal": value}``.
 
-    __slots__ = ("value",)
+    ``given`` holds the value it was encoded from (``None`` for constants of bsonic's own: a
+    ``None`` branch, ``[]``, a time zone), which an update that stores the constant checks again
+    by the field it stores it in.
+    """
 
-    def __init__(self, value: EncodedValue) -> None:
+    __slots__ = ("given", "value")
+
+    def __init__(self, value: EncodedValue, given: tuple[object] | None = None) -> None:
         self.value = value
+        self.given = given
 
 
 class _Test:
@@ -271,7 +277,7 @@ def _constant(value: object, form: str, what: str | _Text) -> _Literal:
         checked = spec.check(value)
     except (ValueError, Invalid) as error:
         raise ValueError(f"{what}: {error}") from None
-    return _Literal(spec.encode(checked, what))
+    return _Literal(spec.encode(checked, what), (value,))
 
 
 def _like(value: object, spec: TypeSpec | None, what: str | _Text) -> _Literal:
@@ -280,12 +286,12 @@ def _like(value: object, spec: TypeSpec | None, what: str | _Text) -> _Literal:
     if base is None or base.form == "any":
         if isinstance(value, (Path, Expression, Condition)):
             raise TypeError(f"{what}: expected a value, got {type(value).__name__}")
-        return _Literal(_ANY.encode(value, what))
+        return _Literal(_ANY.encode(value, what), (value,))
     try:
         checked = base.check(value)
     except (ValueError, Invalid) as error:
         raise TypeError(f"{what}: {base.name} does not take {_shown(value)}: {error}") from None
-    return _Literal(base.encode(checked, what))
+    return _Literal(base.encode(checked, what), (value,))
 
 
 def _operand(value: object, what: str) -> Path[Any] | Expression[Any]:
@@ -619,7 +625,7 @@ def _if_null(self: object, default: object) -> Expression[Any]:
         fallback = default
         nullable = other.nullable
     elif isinstance(operand, Path) and base is not None:
-        fallback = _Literal(operand._encode(default, base))
+        fallback = _Literal(operand._encode(default, base), (default,))
         nullable = False
     else:
         fallback = _like(default, base, what)
@@ -824,6 +830,14 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
         guard = _Guard(condition, error)
     else:
         guard = path._parent_guard()
+    target_type = path._type()
+    if target_type is not None and target_type.holds_choices():
+        # The constants it stores (a branch of cond(), the default of if_null()) were encoded as
+        # values to compare with: check what they are stored as by the field's union of documents
+        # told apart by a function, as set() of a value does.
+        for constant in _stored_constants(operand):
+            if constant.given is not None:
+                path._encode_stored(constant.given[0])
     stored: Path[Any] | Expression[Any] = operand
     if result.nullable:
         # None is stored as set(None) stores it: no key where the field leaves None out
@@ -834,6 +848,20 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
         else:
             stored = Expression("$ifNull", (operand, None), result.spec)
     return UpdateAction("$set", path, _Computed(stored), guard)
+
+
+def _stored_constants(operand: object) -> Iterator[_Literal]:
+    """The constants that ``operand``'s value may be: itself, a branch of ``cond()``, the default of ``if_null()``."""
+    if isinstance(operand, _Literal):
+        yield operand
+    elif isinstance(operand, Expression):
+        if operand._operator == "$cond":
+            arguments = cast("dict[str, Any]", operand._arguments)
+            yield from _stored_constants(arguments["then"])
+            yield from _stored_constants(arguments["else"])
+        elif operand._operator == "$ifNull":
+            for argument in cast("tuple[Any, ...]", operand._arguments):
+                yield from _stored_constants(argument)
 
 
 def _check_holds(field: str, target: _Info, result: _Info, what: str) -> None:
