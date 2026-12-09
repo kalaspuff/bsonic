@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from types import TracebackType
 
-    from bsonic._core import RawBatch, RawDocument, ValueKind
+    from bsonic._core import RawBatch, RawDocument, Ref, ValueKind
     from bsonic._schema import TypeSpec
     from bsonic.aggregation import _RefPath
     from bsonic.concerns import ReadPreference, ReadPreferenceMode
@@ -604,7 +604,19 @@ class Query[M: _Persistence]:
                 "cannot load: remove fetch() (and join() without conditions), or read the instances"
             )
 
-    def fetch(self, *paths: _RefPath, through: Sequence[_RefPath] = ()) -> Self:
+    @overload
+    def fetch[A, B](
+        self,
+        *paths: _RefPath | Path[Ref[A] | Ref[B] | None] | Path[list[Ref[A] | Ref[B]] | None],
+        through: Sequence[_RefPath] = (),
+    ) -> Self: ...
+    @overload
+    def fetch[A, B, C](
+        self,
+        *paths: _RefPath | Path[Ref[A] | Ref[B] | Ref[C] | None] | Path[list[Ref[A] | Ref[B] | Ref[C]] | None],
+        through: Sequence[_RefPath] = (),
+    ) -> Self: ...
+    def fetch(self, *paths: _RefPath | Path[Any], through: Sequence[_RefPath] = ()) -> Self:
         """The query loading the references at these paths with each read: ``ref.value`` is then the document.
 
         Example::
@@ -638,6 +650,10 @@ class Query[M: _Persistence]:
         A path of ``through`` is read in every document of its model that a level loads (of any
         path); a model that none loads, and paths that lead back to their own model
         (``Region.parent``, which would read level after level), are refused.
+
+        Two fields of references to one of several models (``Ref[Post] | Ref[Photo]``, of two or
+        three models) that name different models go in calls of their own for pyright, which
+        solves the models once per call: ``.fetch(Note.about).fetch(Note.filed)``.
 
         Raises:
             TypeError: A path is not a field of references of the model, or names elements
