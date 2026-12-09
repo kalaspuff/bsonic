@@ -494,6 +494,23 @@ The type of a target must be declared before the type that refers to it. `refs=`
 types: an input type (`bsonic_strawberry.input()`) takes the ids, which `to_pydantic()` turns
 into references.
 
+`to_pydantic()` of an object made by `from_pydantic()` of an instance that was read or written
+returns that instance, with the object's values that differ assigned to it (checked as the model
+checks them; a value it refuses changes nothing), so a mutation that edits the object saves the
+document it came from, and `save()` writes the changed fields alone. A new instance is made only
+for an instance that was never stored, as Strawberry makes it:
+
+<!-- check -->
+```python
+before = await Author.create(client, name="Before")
+shown = AuthorType.from_pydantic(before)  # type: ignore[attr-defined]
+edited = shown.to_pydantic(name="After")  # type: ignore[attr-defined]  # or a field of shown, changed
+assert edited is before  # the instance read: save() updates its document
+assert bsonic.changed(edited) == {"name"}
+await edited.save()
+assert await client.model(Author).find(bsonic.attr(Author.name) == "After").count() == 1
+```
+
 Without the object, a `strawberry.auto` field of the reference is the id alone (`author:
 strawberry.auto` is `author: ID!`), and an input type (`bsonic_strawberry.input(model=Comment)`)
 takes the id from a client, which `to_pydantic()` validates as it validates one in a request body.

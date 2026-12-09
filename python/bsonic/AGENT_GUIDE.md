@@ -362,7 +362,8 @@ adas = await (
   `type(model=Order, refs={"customer": CustomerType})` makes `customer: strawberry.auto` the
   `CustomerType` (nullable; a list leaves deleted targets out), resolved through a `ref_loader()`
   kept in the request's context (`context_value={}`; FastAPI's router gives one). Without `refs=`
-  it is the `ID`.
+  it is the `ID`. `to_pydantic()` of an object made by `from_pydantic(stored)` returns `stored` with
+  the changed fields assigned (then `save()` updates it); of a never-stored instance, a new one.
 
 ### Polymorphic models
 

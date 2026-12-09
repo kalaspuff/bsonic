@@ -253,6 +253,7 @@ def _decorate(
             _convert_references(built, list(changed), list(objects))
         if changed:
             _convert_ids(built, changed)
+        _keep_source(built, model, changed)
         return built
 
     return decorate
@@ -423,6 +424,86 @@ def _convert_references(cls: builtins.type[Any], names: list[str], objects: list
             return to_original(self, **kwargs)
 
         cls.to_pydantic = to_pydantic
+
+
+def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mapping[str, Any]) -> None:
+    """Has ``to_pydantic()`` of an instance made by ``from_pydantic()`` of a stored instance return that instance.
+
+    Strawberry's ``to_pydantic()`` makes a new instance, which a ``save()`` would write as a new
+    document. When the instance ``from_pydantic()`` was given was read or written by a
+    repository, ``to_pydantic()`` converts the type's values as Strawberry does (``ids``: the
+    fields of ``ID`` s, which become the model's references and ids), validates those that differ
+    with the instance's other values as the model validates a new instance (its validators see the
+    new values together; when only fields the edit leaves alone are refused, stored before a bound
+    was added, the changes are assigned one by one to a copy, as plain assignments are), and stores
+    them in that instance (``save()`` then writes the
+    fields whose values differ from the stored document). A value the model refuses raises, and
+    the instance keeps the values it had. An instance never stored gives a new one, as Strawberry
+    makes it.
+    """
+    import dataclasses
+
+    import pydantic
+    from strawberry.experimental.pydantic.conversion import convert_strawberry_class_to_pydantic_model
+
+    from bsonic._pydantic import _ASSIGNING
+    from bsonic.refs import is_bound
+
+    from_original = cls.from_pydantic
+    to_original = cls.to_pydantic
+    fields = model.model_fields
+
+    def from_pydantic(instance: Any, extra: dict[str, Any] | None = None) -> Any:
+        built = from_original(instance, extra)
+        built._bsonic_source = instance
+        return built
+
+    def to_pydantic(self: Any, **kwargs: Any) -> Any:
+        source = getattr(self, "_bsonic_source", None)
+        if source is None or not is_bound(source):
+            return to_original(self, **kwargs)
+        held = getattr(self, "_bsonic_refs", {})
+        values: dict[str, Any] = {}
+        for field in dataclasses.fields(self):
+            name = field.name
+            if name not in fields or name in held or name in kwargs:
+                continue
+            value = convert_strawberry_class_to_pydantic_model(getattr(self, name))
+            values[name] = _from_id(ids[name], value) if name in ids else value
+        values.update(kwargs)
+        changed = {name: value for name, value in values.items() if value != getattr(source, name)}
+        if not changed:
+            return source
+        kind = builtins.type(source)  # a subclass of the type's model keeps its own fields
+        own = kind.model_fields
+        # Checked together, as the model checks a new instance (its validators see every new value at
+        # once), then stored: a value the model refuses changes nothing.
+        state = {name: getattr(source, name) for name in own}
+        state.update(changed)
+        token = _ASSIGNING.set(kind)  # the fields bsonic sets are the instance's own here
+        try:
+            fresh = kind.model_validate(state, by_alias=False, by_name=True)
+        except pydantic.ValidationError as error:
+            if any(not found["loc"] or found["loc"][0] in changed for found in error.errors()):
+                raise
+            # Only fields the edit leaves alone are refused (stored before a bound was added): the
+            # changes are assigned as plain assignments are, in order, each validated alone, to a
+            # copy first, so that a refused one changes nothing.
+            fresh = source.model_copy()
+            for name, value in changed.items():
+                setattr(fresh, name, value)
+        finally:
+            _ASSIGNING.reset(token)
+        stored = source.__dict__
+        for name in own:
+            value = fresh.__dict__[name]
+            if value != stored[name]:
+                stored[name] = value
+                source.__pydantic_fields_set__.add(name)
+        return source
+
+    cls.from_pydantic = staticmethod(from_pydantic)
+    cls.to_pydantic = to_pydantic
 
 
 def _from_id(annotation: Any, value: Any) -> Any:
