@@ -1311,6 +1311,58 @@ order = await client.model(Order).get(order_id, customer_id=customer_id)  # read
   starts with it. Sharding a collection is an operator's step; `client.shard_collection(Order)`
   does it on development and test clusters.
 
+## Views
+
+A model declared with `view_on=` is a [view](https://www.mongodb.com/docs/manual/core/views/): a
+read-only collection whose documents are the result of a pipeline over another model's collection,
+which MongoDB runs on each read. Its `pipeline=` is a function that builds the pipeline from the
+source model's typed aggregation, or a `bsonic.raw_pipeline([...])` of stages
+([ADR 0053](../adr/0053-time-series-collections-and-views-declared-on-models.md)).
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
+```python
+class Product(bsonic.Model, collection="products"):
+    name: Attr[str]
+    active: Attr[bool] = field(default=True)
+    price: Attr[float] = field(default=0.0)
+
+
+class ActiveProduct(
+    bsonic.Model,
+    collection="active_products",
+    view_on=Product,
+    pipeline=lambda products: products.match(Product.active == True).sort(Product.price.desc()),  # noqa: E712
+):
+    name: Attr[str]
+    price: Attr[float]
+
+
+await client.ensure_indexes(Product, ActiveProduct)  # a deployment step: creates the view
+await client.model(Product).create(Product(name="desk", price=120.0))
+await client.model(Product).create(Product(name="lamp", price=40.0, active=False))
+names = [product.name for product in await client.model(ActiveProduct).find().all()]  # ["desk"]
+```
+
+- The view's model declares the fields its documents have, and reads them like any model: `get()`,
+  `find()`, `count()` and `aggregate()`. A pipeline that leaves out `_id` or a field the model
+  requires makes its reads fail to decode.
+- Writes through a view's model raise `TypeError` before any request, the writes of batches and
+  transactions too, and so does `watch()`: write through the source model, and the view shows the
+  documents. A view declares no indexes, shard key or delete rules (the class is refused): its
+  source's indexes answer its reads.
+- `ensure_indexes()` (and the `bsonic ensure-indexes` command) creates the view where it is
+  missing, and refuses one that exists with another pipeline or source, or a collection of the
+  same name, with `CollectionMismatchError`; `ensure_indexes(modify=True)` changes the pipeline in
+  place (`collMod`). `plan_indexes()` reports what it would create in `created_collections`, and
+  `verify_indexes()` raises when a view is missing or differs.
+- The pipeline function receives `client.model(Source).aggregate()`, and what it returns is the
+  view's pipeline: stages that write (`$out`, `$merge`) and options of a request (`let()`, `hint()`,
+  `collation()`) are refused. A view may read another view, of the same database.
+- The in-memory MongoDB of `bsonic.testing` answers views as a server does.
+
 ## Codecs
 
 A field of a type bsonic does not store itself takes a codec: an object with `validate()`
