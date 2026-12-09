@@ -1076,8 +1076,16 @@ class Client:
         pre- and post-images for change streams (``changeStreamPreAndPostImages``), first
         created if they do not exist (``report.change_stream_images``).
 
+        Views (``view_on=``) and time series collections (``timeseries=``) are created before any
+        index (``report.created_collections``). What exists under a model's name is of the kind it
+        declares, or :class:`~bsonic.errors.CollectionMismatchError` is raised before anything
+        changes: a plain collection where a view or a time series collection is declared, and a
+        view or a time series collection where a model declares a plain one.
+
         Raises:
             IndexConflictError: An index exists with other keys or options than declared.
+            CollectionMismatchError: A collection of another kind than declared exists under a
+                model's name, or a view or time series collection differs from its declaration.
             TypeError: A model declares an index that MongoDB would refuse.
         """
         from bsonic.indexes import ensure_indexes
@@ -1095,6 +1103,8 @@ class Client:
 
         Raises:
             IndexConflictError: An index exists with other keys or options than declared.
+            CollectionMismatchError: A collection of another kind than declared exists under a
+                model's name, or a time series collection differs in what MongoDB cannot change.
         """
         from bsonic.indexes import plan_indexes
 
@@ -1129,6 +1139,8 @@ class Client:
             ConfigurationError: There are no models to check.
             MissingIndexError: A unique or TTL index (``strict=True``: any index) does not exist.
             IndexConflictError: An index exists with other keys or options than declared.
+            CollectionMismatchError: A collection of another kind than declared exists under a
+                model's name, or a declared view or time series collection is missing or differs.
         """
         from bsonic.indexes import verify_indexes
 

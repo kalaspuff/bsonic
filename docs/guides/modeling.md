@@ -566,7 +566,11 @@ apart, a document the function gives no member of fails to read with `DocumentDe
 write calls the function too, with the document it is about to store, and refuses an instance that
 would read back as another member (a `ValidationError` naming the field), as an update action does
 with the value it stores when it is built (`Sketch.marks.push(...)`; conditions are not checked, so
-a filter still finds documents stored in a form to repair). The members' class names
+a filter still finds documents stored in a form to repair). An update action of a part of a member
+(`Sketch.marks[0].length.set(3)`, `remove()`, `increment()`) could make it read back as another
+member, or as none, so it is refused when it is built: set the member whole
+(`Sketch.marks[0].set(Line(length=3))`), or change the instance and `save()` it, which checks what
+it stores; conditions on the parts (`Sketch.marks[0].length > 1`) are fine. The members' class names
 are told apart in messages, so two members may not share one:
 
 <!-- check: script -->
@@ -668,11 +672,19 @@ asyncio.run(main())
   (`Board.main.set(Panel(...))`) refuse a member that the field's value does not choose, with a
   `ValidationError` that says what to set.
 - **Update actions** set the two with `set()` (or both with `set_on_insert()`): together, their
-  values must agree; alone, the update's filter guards it with the stored field, so a document
-  whose stored member would no longer be the one it chooses is not changed (`ValidationError` from
-  an update of one document). Other actions on either, a computed value, `set_on_insert()` of one
-  alone and one alone through `each()` are refused, and so is an upsert that would insert one
-  beside the other as the instance or its default has it.
+  values must agree; alone, the update's filter guards it with the stored field (read as reads
+  read it: under an old name of `read_names` too, or as its default), so a document whose stored
+  member would no longer be the one it chooses is not changed (`ValidationError` from an update of
+  one document). Other actions on either, a computed value, `set_on_insert()` of the union alone
+  and one alone through `each()` are refused, and so is an upsert that would insert the union
+  beside the field as the instance or its default has it. An upsert that sets the field alone with
+  `set_on_insert()` inserts the union as the instance or its default has it (`None` takes any
+  value), checked against the field's value; one that sets it alone with `set()` is refused, since
+  a document that its guard skips would be inserted again.
+  An upsert's filter may give either by an equality, which MongoDB copies into the document it
+  inserts (`update_many(Page.layout == "stack", Page.content.set(Stack()), upsert=True)`, where
+  `set_on_insert()` of the other alone is fine too): the values must agree, or the call is refused
+  before anything is sent.
 - **Partial reads** read both or neither: `only(Page.content)` reads `layout` with it and
   `only(Page.layout)` reads `content`, and the unions that `layout` also chooses (so that a `save()`
   checks them together), and `exclude()` of
@@ -1488,15 +1500,25 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
 - Writes through a view's model raise `TypeError` before any request, the writes of batches and
   transactions too, and so does `watch()`: write through the source model, and the view shows the
   documents. A view declares no indexes, shard key or delete rules (the class is refused): its
-  source's indexes answer its reads.
+  source's indexes answer its reads, and its queries take their hints
+  (`ActiveProduct.find().hint(Product.by_name)`). A view is named apart from its source, and a
+  reference to a view's model takes no `on_delete=` (its documents are deleted as the source's):
+  both are refused when the class is created.
+- Reads of a view take no `near()`, `text_search()` or collation other than the simple one, which
+  MongoDB refuses on a view: they are refused when the query is built; query the source model.
 - `ensure_indexes()` (and the `bsonic ensure-indexes` command) creates the view where it is
   missing, and refuses one that exists with another pipeline or source, or a collection of the
   same name, with `CollectionMismatchError`; `ensure_indexes(modify=True)` changes the pipeline in
-  place (`collMod`). `plan_indexes()` reports what it would create in `created_collections`, and
+  place (`collMod`). A model that declares a plain collection of a view's name is refused the same
+  way. `plan_indexes()` reports what it would create in `created_collections`, and
   `verify_indexes()` raises when a view is missing or differs.
 - The pipeline function receives `client.model(Source).aggregate()`, and what it returns is the
   view's pipeline: stages that write (`$out`, `$merge`) and options of a request (`let()`, `hint()`,
-  `collation()`) are refused. A view may read another view, of the same database.
+  `collation()`) are refused. A view may read another view, of the same database. pyright (and
+  Pylance) check `view_on=` and `pipeline=` and type the function's parameter as a
+  `bsonic.Aggregation[dict[str, Any]]`; mypy and pyrefly check no class keywords of a model, so for
+  them give a function of your own with that annotation (`def active(products:
+  bsonic.Aggregation[dict[str, Any]]) -> bsonic.Aggregation[Any]`).
 - The in-memory MongoDB of `bsonic.testing` answers views as a server does.
 
 ## Time series collections
@@ -1561,17 +1583,29 @@ await readings.delete(latest, returning=False)  # deleteOne
   an upsert or a pipeline; `delete_many()` takes any filter. In a transaction, MongoDB takes no
   write of a time series collection but the delete of one document. Change streams are refused
   too.
-- **What the class may declare**: unique and text indexes are refused, and TTL indexes unless their
-  partial filter reads the meta field (`expire_after=` expires documents); so are `version()` and
+- **Delete rules of references to the model** (a `"cascade"` of the documents that refer to a
+  reading) run in a transaction with the delete, as `delete(returning=False)` of one document
+  runs them. MongoDB deletes many documents of a time series collection outside transactions
+  only, so when rules apply, `delete_many()` and `find(...).delete()` raise `TypeError` before any
+  request unless they say `atomic=False` (the rules are written after the delete, and a failure
+  part way leaves what was written) or `rules=False` (the documents are deleted without them).
+- **What the class may declare**: unique and text indexes are refused, hashed keys of the time
+  field and of measurement fields (a field of the meta field may be hashed), and TTL indexes but
+  those of the time field whose partial filter reads the meta field alone, through `$and` and
+  `$or` too (`expire_after=` expires documents); so are `version()` and
   `updated_at()`, which change on each update of one document, a shard key (sharded time series
   collections are left to the dict-level API), and delete rules other than `"deny"`, whose writes
   run in the delete's transaction.
 - **Changes**: `ensure_indexes(modify=True)` changes the expiry, a coarser granularity or a longer
-  bucket span in place (`collMod`), which raise `CollectionMismatchError` without it. MongoDB
-  changes nothing else: other time or meta fields, a finer granularity, a shorter span or a plain
-  collection under the name raise `CollectionMismatchError` even with `modify=True` (copy the
-  documents into a new collection). MongoDB creates an index of the meta and time fields itself,
-  which reports list as undeclared.
+  bucket span in place (`collMod`), which raise `CollectionMismatchError` without it; a bucket
+  span becomes a granularity only if the granularity's span and rounding are at least as long
+  (seconds: 3600 s and 60 s, minutes: 86400 s and 3600 s, hours: 2592000 s and 86400 s; a
+  `bucket_max_span` rounds to itself). MongoDB changes nothing else: other time or meta fields, a
+  finer granularity, a shorter span or a plain collection or a view under the name raise
+  `CollectionMismatchError` even with `modify=True` (copy the documents into a new collection). So
+  does a model without `timeseries=` whose name holds a time series collection, before any index
+  is created on it. MongoDB creates an index of the meta and time fields itself, which reports
+  list as undeclared.
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.

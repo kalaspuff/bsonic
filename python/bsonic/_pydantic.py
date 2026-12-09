@@ -93,9 +93,11 @@ from bsonic._schema import (
     Invalid,
     Key,
     Schema,
+    Segment,
     TypeSpec,
     _check_datetime,
     _check_timedelta,
+    _chosen_by_in,
     _is_immutable,
     check_key,
     check_same_id,
@@ -465,6 +467,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             if role is not None and role != marked:
                 raise TypeError(f"{where}: a field takes one of bsonic.Id, CreatedAt, UpdatedAt, Version and TTL")
             role = marked
+    if "chosen_by" not in options and (aliased := _chosen_by_in(field.annotation)) is not None:
+        options["chosen_by"] = (aliased.field, aliased.members)  # in a type alias that the field names
     discriminator: Any = field.discriminator
     if isinstance(discriminator, Discriminator):
         discriminator = discriminator.discriminator
@@ -892,6 +896,16 @@ def _message(error: PydanticValidationError) -> str:
         f"{render(_segments(problem['loc']))}: {problem['msg']}" if problem["loc"] else problem["msg"]
         for problem in error.errors(include_url=False, include_context=False, include_input=False)
     )
+
+
+def problems_without_input(error: ValueError) -> list[tuple[tuple[Segment, ...], str]]:
+    """A pydantic error's problems as ``(path, message)`` pairs, without the input it quotes."""
+    if not isinstance(error, PydanticValidationError):
+        return [((), str(error))]
+    return [
+        (_segments(problem["loc"]), problem["msg"])
+        for problem in error.errors(include_url=False, include_context=False, include_input=False)
+    ]
 
 
 def _segments(loc: tuple[int | str, ...]) -> tuple[int | Key, ...]:
@@ -1369,7 +1383,10 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
         declared = {name: annotation for name, annotation in inherited.items() if name not in own}
     for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
         # A union of references validates and dumps as one (ADR 0056), whatever else the field says.
-        annotation = ref_union(field.annotation)
+        try:
+            annotation = ref_union(field.annotation)
+        except TypeError as error:
+            raise TypeError(f"{cls.__name__}.{name}: {error}") from None
         original = field.annotation
         if annotation is not original:
             field.annotation = annotation
@@ -1386,6 +1403,18 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
     type.__setattr__(cls, "__bsonic_declared__", declared)
     if changed and rebuild:
         cls.model_rebuild(force=True)
+
+
+def _marks(where: str, annotation: Any) -> bool:
+    """Whether ``annotation`` holds a union of references (which :func:`~bsonic.refs.ref_union` marks).
+
+    Raises:
+        TypeError: A member of such a union has metadata of its own, named for the field ``where``.
+    """
+    try:
+        return ref_union(annotation) is not annotation
+    except TypeError as error:
+        raise TypeError(f"{where}: {error}") from None
 
 
 def _kind_holds(kind: Any, form: str) -> bool:
@@ -1475,7 +1504,10 @@ def build_schema(cls: type) -> Schema:
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
         _check_role(cls, where, role, spec, info, field)
-        if not issubclass(cls, PydanticModel) and _kind_holds(spec.kind, "refs"):
+        if not issubclass(cls, PydanticModel) and (
+            # (Sequence[...] and Mapping[...] are pydantic's to store: the annotation shows the union there)
+            _kind_holds(spec.kind, "refs") or _marks(where, field.annotation)
+        ):
             raise TypeError(
                 f"{where}: a union of references ({spec.name}) in a plain pydantic model, which pydantic validates "
                 "member by member (an id would be taken as the first model's) and dumps as ids: declare the field on "

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, cast
 
 import pytest
@@ -17,6 +18,8 @@ class Product(bsonic.Model, collection="products"):
     name: Attr[str]
     active: Attr[bool] = field(default=True)
     price: Attr[float] = field(default=0.0)
+
+    by_name = bsonic.Index("name")
 
 
 class Supplier(bsonic.Model, collection="suppliers", database="catalog"):
@@ -76,6 +79,27 @@ def test_a_subclass_of_a_view_model_is_a_view_too() -> None:
         ({"collection": "x", "view_on": Product, "change_stream_images": True}, "a view has no change streams"),
         ({"collection": "x", "view_on": Product, "database": "catalog"}, "leave out database="),
         ({"collection": "x", "view_on": Supplier}, "declare database='catalog'"),
+        # The view would read itself: MongoDB refuses it (48 where the collection exists, else a view cycle, 5).
+        ({"collection": "products", "view_on": Product}, "collection='products' is the collection of Product, and"),
+        (
+            {"collection": "products", "view_on": ActiveProduct},
+            "collection='products' is the collection of Product, which ActiveProduct reads",
+        ),
+        ({"collection": "active_products", "view_on": ActiveProduct}, "is the collection of ActiveProduct, and"),
+        # A stage that writes: MongoDB refuses the view (167).
+        (
+            {"collection": "x", "view_on": Product, "pipeline": bsonic.raw_pipeline([{"$out": "copies"}])},
+            r"the view's pipeline has a \$out stage, which writes, and MongoDB refuses a view whose pipeline writes "
+            r"\(167\): leave it out of the view, and write with an aggregation of Product",
+        ),
+        (
+            {
+                "collection": "x",
+                "view_on": Product,
+                "pipeline": bsonic.raw_pipeline([{"$match": {}}, {"$merge": {"into": "copies"}}]),
+            },
+            r"has a \$merge stage",
+        ),
     ],
 )
 def test_view_declarations_that_make_no_sense_are_refused(keywords: dict[str, Any], message: str) -> None:
@@ -124,6 +148,31 @@ def test_views_have_no_indexes_shard_keys_or_delete_rules() -> None:
 
         class Unique(ActiveProduct, entity="unique"):
             code: Attr[str] = field(default="", unique=True)
+
+
+def test_a_delete_rule_of_references_to_a_view_is_refused() -> None:
+    # A view's documents are deleted as its source's, never as the view's: the rule would never apply.
+    message = (
+        "Holder.product: on_delete='cascade' applies when a document it refers to is deleted, and ActiveProduct is a "
+        "view of Product's collection, whose documents are deleted as Product's, never as ActiveProduct's, so the "
+        "rule would never apply: refer to Product (Ref[Product]) for it to apply, or leave out on_delete="
+    )
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class Holder(bsonic.Model, collection="holders"):
+            product: Attr[bsonic.Ref[ActiveProduct]] = field(on_delete="cascade")
+
+    with pytest.raises(TypeError, match=r"Listing\.products: on_delete='pull' .* ActiveProduct is a view"):
+
+        class Listing(bsonic.Model, collection="listings"):
+            products: Attr[list[bsonic.Ref[ActiveProduct]]] = field(default_factory=list, on_delete="pull")
+
+    class Kept(bsonic.Model, collection="kept"):
+        # A rule of a union applies to its other models; a reference to a view without a rule is taken.
+        either: Attr[bsonic.Ref[ActiveProduct] | bsonic.Ref[Supplier] | None] = field(default=None, on_delete="nullify")
+        viewed: Attr[bsonic.Ref[ActiveProduct] | None] = field(default=None)
+
+    assert bsonic.schema_of(Kept).fields["either"].on_delete == "nullify"
 
 
 def test_pydantic_models_declare_views_too() -> None:
@@ -194,6 +243,92 @@ async def test_a_transaction_refuses_a_view_model_when_a_step_is_added() -> None
         assert await client.model(Product).find().count() == 0
 
 
+class Shop(bsonic.Model, collection="shops"):
+    name: Attr[str]
+    at: Attr[bsonic.geo.Point]
+
+
+class OpenShop(bsonic.Model, collection="open_shops", view_on=Shop):
+    name: Attr[str]
+    at: Attr[bsonic.geo.Point]
+
+
+class NamedShop(bsonic.Model, collection="named_shops", view_on=OpenShop):
+    """A view of a view."""
+
+    name: Attr[str]
+    at: Attr[bsonic.geo.Point]
+
+
+def test_reads_of_a_view_that_mongodb_refuses_are_refused_when_the_query_is_built(client: bsonic.Client) -> None:
+    folded = {"locale": "en", "strength": 2}
+    collation = (
+        "OpenShop is a view of Shop's collection, and MongoDB refuses a read in another collation than the view's "
+        "(167), which is the simple one: query Shop (client.model(Shop).find(...)) with it"
+    )
+    with pytest.raises(TypeError, match=re.escape(collation)):
+        OpenShop.find(client).collation(folded)
+    with pytest.raises(TypeError, match=re.escape(collation)):
+        OpenShop.aggregate(client).collation(folded)
+    with pytest.raises(TypeError, match=re.escape("NamedShop is a view of OpenShop's collection, and MongoDB")):
+        NamedShop.find(client).collation(folded)
+    assert OpenShop.find(client).collation({"locale": "simple"})._collation == {"locale": "simple"}
+    assert Shop.find(client).collation(folded)._collation == folded
+
+    text = (
+        "OpenShop is a view of Shop's collection, and MongoDB refuses text_search() on a view (27 in a find, 17313 "
+        "in an aggregation after the view's stages), whose text index is its source's: query Shop"
+    )
+    with pytest.raises(TypeError, match=re.escape(text)):
+        OpenShop.find(client, bsonic.text_search("coffee"))
+    with pytest.raises(TypeError, match=re.escape(text)):
+        OpenShop.find(client).filter(OpenShop.name == "a").filter(bsonic.text_search("coffee"))
+    with pytest.raises(TypeError, match=re.escape(text)):
+        OpenShop.aggregate(client).match(bsonic.text_search("coffee"))
+    with pytest.raises(TypeError, match=r"NamedShop is a view of OpenShop's collection, .* query Shop "):
+        NamedShop.find(client, bsonic.text_search("coffee"))
+    near = "OpenShop is a view of Shop's collection, and MongoDB refuses near() on a view (5626500)"
+    with pytest.raises(TypeError, match=re.escape(near)):
+        OpenShop.find(client, OpenShop.at.near(bsonic.geo.Point(0, 0), max_distance=100))
+    # What a view takes: other conditions, and a search of its source.
+    OpenShop.find(client, OpenShop.at.within_distance(bsonic.geo.Point(0, 0), 100))
+    Shop.find(client, bsonic.text_search("coffee"))
+    Shop.find(client, Shop.at.near(bsonic.geo.Point(0, 0), max_distance=100))
+
+
+# ---- queries -------------------------------------------------------------------------------------
+
+
+def test_a_view_takes_the_hint_of_an_index_of_its_source(client: bsonic.Client) -> None:
+    class CheapActive(
+        bsonic.Model,
+        collection="cheap_active_products",
+        view_on=ActiveProduct,
+        pipeline=lambda active: active.match(ActiveProduct.price < 10),
+    ):
+        name: Attr[str]
+
+    class Other(bsonic.Model, collection="others"):
+        name: Attr[str]
+
+        by_name = bsonic.Index("name")
+
+    # MongoDB hints a view's reads with its source's indexes (the view has none).
+    assert ActiveProduct.find(client).hint(Product.by_name)._hint == "name_1"
+    assert CheapActive.find(client).hint(Product.by_name)._hint == "name_1"  # through a view of a view
+    assert ActiveProduct.aggregate(client).hint(Product.by_name)._hint == "name_1"
+    message = (
+        "hint() of the view CheapActive takes an index declared on ActiveProduct or Product (or a base), whose "
+        "indexes its reads use, its name, or its keys"
+    )
+    with pytest.raises(TypeError, match=re.escape(message)):
+        CheapActive.find(client).hint(Other.by_name)
+    with pytest.raises(TypeError, match=re.escape(message)):
+        CheapActive.aggregate(client).hint(Other.by_name)
+    with pytest.raises(TypeError, match=re.escape("hint() takes an index declared on Other (or a base)")):
+        Other.find(client).hint(Product.by_name)
+
+
 # ---- the ensure step: what the pipeline function returns -----------------------------------------
 
 
@@ -225,6 +360,22 @@ async def test_a_pipeline_function_cannot_keep_options_that_a_view_does_not() ->
             await client.plan_indexes(Hinted)
 
 
+async def test_a_pipeline_function_cannot_write() -> None:
+    class Copying(
+        bsonic.Model,
+        collection="copying_products",
+        view_on=Product,
+        pipeline=lambda products: products.match(Product.active == True).stage(  # noqa: E712
+            bsonic.raw_pipeline([{"$out": "copies"}])
+        ),
+    ):
+        name: Attr[str]
+
+    async with bsonic.testing.memory_client() as client:
+        with pytest.raises(TypeError, match=r"Copying: the view's pipeline has a \$out stage, which writes"):
+            await client.plan_indexes(Copying)
+
+
 async def test_a_view_and_another_model_of_its_collection_are_refused() -> None:
     class Shadow(bsonic.Model, collection="active_products"):
         name: Attr[str]
@@ -239,3 +390,18 @@ async def test_plan_indexes_compiles_the_typed_pipeline_with_the_client_names() 
         report = await client.plan_indexes(ActiveProduct)
         assert report.created_collections == (bsonic.CollectionEntry("shop.active_products", "view"),)
         assert report.created == ()
+
+
+async def test_a_view_has_no_delete_rules_and_refuses_deletes_before_looking_for_them(client: bsonic.Client) -> None:
+    # A union's rule applies to its other models: a delete through the view is refused as any write,
+    # never sent in a transaction that applies the rule.
+    class Pinned(bsonic.Model, collection="pinned_products"):
+        either: Attr[bsonic.Ref[ActiveProduct] | bsonic.Ref[Supplier] | None] = field(default=None, on_delete="nullify")
+
+    views = client.model(ActiveProduct)
+    assert views._delete_rules(ActiveProduct) == ()
+    with pytest.raises(TypeError, match=r"ActiveProduct\.delete_many\(\): ActiveProduct is a view"):
+        await views.delete_many(ActiveProduct.price > 0)
+    with pytest.raises(TypeError, match=r"ActiveProduct\.delete_many\(\): ActiveProduct is a view"):
+        await views.find(ActiveProduct.price > 0).delete()
+    assert client.model(Supplier)._delete_rules(Supplier) != ()

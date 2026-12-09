@@ -20,6 +20,7 @@
 //! The server writes them in the order of a hash table whose seed changes when it restarts; the
 //! engine writes them sorted by path.
 
+pub mod diff;
 mod modifier;
 mod number;
 mod storage;
@@ -29,7 +30,7 @@ pub(crate) use self::storage::check_insert_id;
 
 use std::collections::BTreeMap;
 
-use bson::{Bson, DateTime, Document, Timestamp};
+use bson::{Bson, DateTime, Document, RawDocumentBuf, Timestamp};
 
 use self::modifier::{Env, Op};
 use self::tree::{Apply, ArrayFilters, Internal, Parse};
@@ -41,7 +42,7 @@ use super::expression::Context;
 use super::filter::{Filter, Node};
 use super::pipeline::UpdatePipeline;
 use super::value::{Doc, Value, type_name};
-use super::{Collator, Options};
+use super::{Collator, Options, Version};
 
 /// The clock of `$currentDate` and of the empty timestamps (`Timestamp(0, 0)`) at the top level
 /// of replacements.
@@ -82,6 +83,16 @@ pub struct Update {
     kind: Kind,
     filters: ArrayFilters,
     collator: Collator,
+    version: Version,
+}
+
+/// What the oplog records of a document an update changed (`UpdateDriver::update`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Logged {
+    /// The changes, as a `$v: 2` delta (`diff`): an update event.
+    Delta(RawDocumentBuf),
+    /// The whole new document: a replace event.
+    Replacement,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +125,7 @@ impl Update {
                     kind: Kind::Pipeline(Box::new(pipeline), DateTime::now()),
                     filters,
                     collator: options.collator.clone(),
+                    version: options.version,
                 })
             }
             Value::Document(document) if document.first().is_some_and(|(key, _)| key.starts_with('$')) => {
@@ -127,6 +139,7 @@ impl Update {
                     kind: Kind::Replacement(document.to_document()),
                     filters,
                     collator: options.collator.clone(),
+                    version: options.version,
                 })
             }
             other => Err(Error::type_mismatch(format!(
@@ -160,6 +173,7 @@ impl Update {
             kind: Kind::Replacement(replacement.to_document()),
             filters: BTreeMap::new(),
             collator: options.collator.clone(),
+            version: options.version,
         })
     }
 
@@ -196,7 +210,12 @@ impl Update {
         if parse.positional {
             return Err(Error::not_implemented("the positional $ update operator"));
         }
-        Ok(Update { kind: Kind::Operators(root), filters, collator: options.collator.clone() })
+        Ok(Update {
+            kind: Kind::Operators(root),
+            filters,
+            collator: options.collator.clone(),
+            version: options.version,
+        })
     }
 
     /// Whether this is a replacement document.
@@ -212,13 +231,38 @@ impl Update {
     /// Applies the update to a stored document: the updated document, or `None` when the update
     /// changes nothing. On an error the document is not changed.
     pub fn apply(&self, document: &Document, clock: &mut dyn Clock) -> Result<Option<Document>> {
+        Ok(self.apply_with(document, clock, false)?.map(|(updated, _)| updated))
+    }
+
+    /// [`Update::apply`], with what the oplog records of the change: the changes the operators
+    /// made, as the server logs them; the whole document for a replacement; for a pipeline, the
+    /// difference between the two documents unless it is no smaller than the new document
+    /// (`doc_diff::computeOplogDiff`).
+    pub fn apply_logged(&self, document: &Document, clock: &mut dyn Clock) -> Result<Option<(Document, Logged)>> {
+        Ok(self
+            .apply_with(document, clock, true)?
+            .map(|(updated, logged)| (updated, logged.unwrap_or(Logged::Replacement))))
+    }
+
+    fn apply_with(
+        &self,
+        document: &Document,
+        clock: &mut dyn Clock,
+        log: bool,
+    ) -> Result<Option<(Document, Option<Logged>)>> {
+        let mut logged = None;
         let updated = match &self.kind {
             Kind::Operators(tree) => {
                 let mut root = Bson::Document(document.clone());
-                let env = Env { collator: &self.collator, clock };
-                if !Apply::new(&mut root, false, true, &self.filters, env).run(tree)? {
+                let env = Env { collator: &self.collator, clock, version: self.version };
+                let mut apply = Apply::new(&mut root, false, true, &self.filters, env);
+                if log {
+                    apply = apply.logged();
+                }
+                if !apply.run(tree)? {
                     return Ok(None);
                 }
+                logged = apply.log.take().map(|log| Logged::Delta(log.diff()));
                 into_document(root)
             }
             Kind::Replacement(replacement) => {
@@ -240,7 +284,14 @@ impl Update {
                 if bytes(document) == bytes(&replacement) {
                     return Ok(None);
                 }
-                id_first(replace(document, &replacement, true)?)
+                let updated = id_first(replace(document, &replacement, true)?);
+                if log
+                    && let (Ok(pre), Ok(post)) =
+                        (RawDocumentBuf::try_from(document), RawDocumentBuf::try_from(&updated))
+                {
+                    logged = diff::compute_oplog_diff(&pre, &post, diff::DELTA_METADATA).map(Logged::Delta);
+                }
+                updated
             }
         };
         if storage::size(&updated) > storage::MAX_SIZE {
@@ -249,7 +300,7 @@ impl Update {
                 format!("Resulting document after update is larger than {}", storage::MAX_SIZE),
             ));
         }
-        Ok(Some(updated))
+        Ok(Some((updated, logged)))
     }
 
     /// The document an upsert inserts when its filter matches nothing: the filter's equality
@@ -261,7 +312,7 @@ impl Update {
         let mut id_built = false;
         match &self.kind {
             Kind::Operators(tree) => {
-                let env = Env { collator: &self.collator, clock };
+                let env = Env { collator: &self.collator, clock, version: self.version };
                 let mut apply = Apply::new(&mut root, true, false, &self.filters, env);
                 apply.run(tree)?;
                 id_built = apply.id_built;
@@ -485,7 +536,7 @@ fn placeholder(node: &Node) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use bson::doc;
+    use bson::{bson, doc};
 
     use super::*;
 
@@ -553,5 +604,200 @@ mod tests {
             assert_eq!(error.message(), "Field paths cannot contain more than 255 '.'");
         }
         assert!(Update::operators((&doc! {"$set": {path(255): 1}}).into(), &[], &options).is_ok());
+    }
+
+    /// Compact text of a document, for comparing with the JSON a server gave.
+    fn compact(text: impl std::fmt::Display) -> String {
+        text.to_string().chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// Applies updates one after the other to `document`, checking what the oplog records of
+    /// each against what a change stream of MongoDB 8.0 reported of it (`None`: no change).
+    fn check_logged(mut document: Document, cases: &[(Bson, Option<&str>)], version: Version) -> Document {
+        let options = Options::new(version);
+        let mut clock = SystemClock::default();
+        for (update, expected) in cases {
+            let parsed = Update::parse(Value::from(update), &[], false, &options).unwrap();
+            let applied = parsed.apply_logged(&document, &mut clock).unwrap();
+            match (applied, expected) {
+                (None, None) => {}
+                (Some((updated, Logged::Replacement)), Some("replace")) => document = updated,
+                (Some((updated, Logged::Delta(delta))), Some(expected)) => {
+                    let described = Document::try_from(diff::describe(&delta, false).as_ref()).unwrap();
+                    let mut text = compact(&described);
+                    if let Ok(when) =
+                        described.get_document("updatedFields").and_then(|fields| fields.get_datetime("when"))
+                    {
+                        text = text.replace(&compact(Bson::DateTime(*when)), "\"D\"");
+                    }
+                    assert_eq!(text, *expected, "{update}");
+                    document = updated;
+                }
+                (applied, expected) => panic!("{update}: {applied:?}, not {expected:?}"),
+            }
+        }
+        document
+    }
+
+    #[test]
+    fn operator_updates_log_what_the_server_logs() {
+        let document = doc! {"_id": 1, "a": 1, "b": {"x": 1, "y": [1, 2]}, "arr": [1, 2, 3], "objs": [{"k": 1}, {"k": 2}], "s": "t"};
+        let cases = [
+            (
+                bson!({"$set": {"n.m.o": 1}}),
+                Some(r#"{"updatedFields":{"n":{"m":{"o":1}}},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"b.x": 2}}),
+                Some(r#"{"updatedFields":{"b.x":2},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"b.z": 2}}),
+                Some(r#"{"updatedFields":{"b.z":2},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"b": {"x": 1, "q": 1}}}),
+                Some(r#"{"updatedFields":{"b":{"x":1,"q":1}},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (bson!({"$unset": {"s": ""}}), Some(r#"{"updatedFields":{},"removedFields":["s"],"truncatedArrays":[]}"#)),
+            (bson!({"$unset": {"nope": ""}}), None),
+            (
+                bson!({"$push": {"arr": 4}}),
+                Some(r#"{"updatedFields":{"arr.3":4},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$push": {"arr": {"$each": [5, 6]}}}),
+                Some(r#"{"updatedFields":{"arr.4":5,"arr.5":6},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$push": {"arr": {"$each": [0], "$position": 0}}}),
+                Some(r#"{"updatedFields":{"arr":[0,1,2,3,4,5,6]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$pop": {"arr": 1}}),
+                Some(r#"{"updatedFields":{"arr":[0,1,2,3,4,5]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$pop": {"arr": -1}}),
+                Some(r#"{"updatedFields":{"arr":[1,2,3,4,5]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$pull": {"arr": 2}}),
+                Some(r#"{"updatedFields":{"arr":[1,3,4,5]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$addToSet": {"arr": 9}}),
+                Some(r#"{"updatedFields":{"arr.4":9},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (bson!({"$addToSet": {"arr": 9}}), None),
+            (bson!({"$inc": {"a": 1}}), Some(r#"{"updatedFields":{"a":2},"removedFields":[],"truncatedArrays":[]}"#)),
+            (
+                bson!({"$rename": {"a": "aa"}}),
+                Some(r#"{"updatedFields":{"aa":2},"removedFields":["a"],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"arr.1": 77}}),
+                Some(r#"{"updatedFields":{"arr.1":77},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"arr.10": 7}}),
+                Some(r#"{"updatedFields":{"arr.10":7},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$unset": {"arr.1": ""}}),
+                Some(r#"{"updatedFields":{"arr.1":null},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"objs.1.k": 5}}),
+                Some(r#"{"updatedFields":{"objs.1.k":5},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"objs.$[].k": 6}}),
+                Some(r#"{"updatedFields":{"objs":[{"k":6},{"k":6}]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (bson!({"$min": {"aa": 0}}), Some(r#"{"updatedFields":{"aa":0},"removedFields":[],"truncatedArrays":[]}"#)),
+            (bson!({"$set": {"aa": 0}}), None),
+            (
+                bson!({"$set": {"z": 1, "y": 2, "b.x": 3}}),
+                Some(r#"{"updatedFields":{"y":2,"z":1,"b.x":3},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"1": "num", "b.1": "x"}}),
+                Some(r#"{"updatedFields":{"1":"num","b.1":"x"},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"arr": [1]}}),
+                Some(r#"{"updatedFields":{"arr":[1]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$currentDate": {"when": true}}),
+                Some(r#"{"updatedFields":{"when":"D"},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (bson!({"$mul": {"aa": 2}}), None),
+            (
+                bson!({"$pullAll": {"arr": [1]}}),
+                Some(r#"{"updatedFields":{"arr":[]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$push": {"arr": {"$each": [3, 1, 2], "$sort": 1}}}),
+                Some(r#"{"updatedFields":{"arr":[1,2,3]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$push": {"arr": {"$each": [8], "$slice": -2}}}),
+                Some(r#"{"updatedFields":{"arr":[3,8]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!({"$set": {"new": [1, {"d": 2}]}}),
+                Some(r#"{"updatedFields":{"new":[1,{"d":2}]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (bson!({"$setOnInsert": {"q": 1}}), None),
+        ];
+        check_logged(document, &cases, Version::V8_0);
+        // MongoDB 7.0 logs the whole array of an `$addToSet`.
+        let document = doc! {"_id": 1, "arr": [1, 3]};
+        let cases = [(
+            bson!({"$addToSet": {"arr": {"$each": [3, 9]}}}),
+            Some(r#"{"updatedFields":{"arr":[1,3,9]},"removedFields":[],"truncatedArrays":[]}"#),
+        )];
+        check_logged(document.clone(), &cases, Version::V7_0);
+        let cases = [(
+            bson!({"$addToSet": {"arr": {"$each": [3, 9]}}}),
+            Some(r#"{"updatedFields":{"arr.2":9},"removedFields":[],"truncatedArrays":[]}"#),
+        )];
+        check_logged(document, &cases, Version::V8_0);
+    }
+
+    #[test]
+    fn pipeline_updates_log_their_difference_unless_it_is_larger() {
+        let small = doc! {"_id": 1, "a": 1};
+        let cases = [(bson!([{"$set": {"a": 2}}]), Some(r#"replace"#))];
+        check_logged(small, &cases, Version::V8_0);
+        let large = doc! {"_id": 2, "a": 1, "long": "x".repeat(200), "arr": (0..10).collect::<Vec<i32>>(), "o": {"p": 1, "q": 2}};
+        let cases = [
+            (bson!([{"$set": {"a": 2}}]), Some(r#"{"updatedFields":{"a":2},"removedFields":[],"truncatedArrays":[]}"#)),
+            (
+                bson!([{"$set": {"arr": {"$slice": ["$arr", 5]}}}]),
+                Some(r#"{"updatedFields":{},"removedFields":[],"truncatedArrays":[{"field":"arr","newSize":5}]}"#),
+            ),
+            (
+                bson!([{"$set": {"arr": {"$concatArrays": ["$arr", [99]]}}}]),
+                Some(r#"{"updatedFields":{"arr.5":99},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!([{"$set": {"o.q": 3}}]),
+                Some(r#"{"updatedFields":{"o":{"p":1,"q":3}},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (bson!([{"$unset": "o"}]), Some(r#"{"updatedFields":{},"removedFields":["o"],"truncatedArrays":[]}"#)),
+            (
+                bson!([{"$replaceWith": {"_id": "$_id", "long": "$long", "a": "$a", "arr": "$arr"}}]),
+                Some(r#"{"updatedFields":{"a":2,"arr":[0,1,2,3,4,99]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (
+                bson!([{"$set": {"arr": {"$map": {"input": "$arr", "in": {"$multiply": ["$$this", 2]}}}}}]),
+                Some(r#"{"updatedFields":{"arr":[0,2,4,6,8,198]},"removedFields":[],"truncatedArrays":[]}"#),
+            ),
+            (bson!([{"$set": {"a": "$a"}}]), None),
+        ];
+        check_logged(large, &cases, Version::V8_0);
     }
 }
