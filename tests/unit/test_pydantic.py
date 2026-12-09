@@ -1752,6 +1752,22 @@ def test_the_refusal_of_a_default_of_none_shows_datetime_in_a_class_completed_la
         schema_of(Early)
 
 
+def test_the_refusal_shows_datetime_in_a_subclass_completed_later_that_declares_it_again() -> None:
+    class Dated(bsonic.PydanticModel, collection="pydantic_none_default"):
+        x: datetime
+
+    class Again(Dated, entity="again"):
+        x: datetime = None  # type: ignore[assignment]  # the record its base has
+        child: Afterwards | None = None
+
+    class Afterwards(BaseModel):
+        n: int = 0
+
+    Again.model_rebuild()
+    with pytest.raises(TypeError, match=r"Again\.x: the default is None, .*declare it datetime \| None"):
+        schema_of(Again)
+
+
 def test_an_id_whose_default_of_none_pydantic_validates_is_left_to_its_validators() -> None:
     import uuid
 

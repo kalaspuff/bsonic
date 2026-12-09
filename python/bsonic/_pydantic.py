@@ -1283,9 +1283,9 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
             declared[name] = field.annotation
             field.annotation = annotation
             changed = True
-    if declared != inherited:
-        # The annotations as the class declares them, for messages (``build_schema``).
-        type.__setattr__(cls, "__bsonic_declared__", declared)
+    # The annotations as the class declares them, for messages (``build_schema``): a record of its
+    # own, which a later call (the class completed) keeps.
+    type.__setattr__(cls, "__bsonic_declared__", declared)
     if changed and rebuild:
         cls.model_rebuild(force=True)
 
