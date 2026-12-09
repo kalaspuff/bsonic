@@ -193,11 +193,6 @@ are listed first.
   declare alike is one index, and one name declared with other keys or options, a second text index, a
   second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
   refused before anything is created ([#313](https://github.com/kalaspuff/bsonic/pull/313)).
-- **A distance too large for a float is refused with `ValueError`**: `near(max_distance=...)`,
-  `near(min_distance=...)` and `within_distance()` given an int beyond any double (`10**400`, which
-  a JSON body may hold) raised `OverflowError` from `float()`, not the `ValueError` they document
-  for distances that are negative or not finite, so an application that turns a `ValueError` into
-  a 400 answered 500. They now raise that `ValueError`, saying the int is too large for a float.
 
 ## [0.4.0] - 2026-12-08
 
