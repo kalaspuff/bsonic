@@ -566,7 +566,11 @@ apart, a document the function gives no member of fails to read with `DocumentDe
 write calls the function too, with the document it is about to store, and refuses an instance that
 would read back as another member (a `ValidationError` naming the field), as an update action does
 with the value it stores when it is built (`Sketch.marks.push(...)`; conditions are not checked, so
-a filter still finds documents stored in a form to repair). The members' class names
+a filter still finds documents stored in a form to repair). An update action of a part of a member
+(`Sketch.marks[0].length.set(3)`, `remove()`, `increment()`) could make it read back as another
+member, or as none, so it is refused when it is built: set the member whole
+(`Sketch.marks[0].set(Line(length=3))`), or change the instance and `save()` it, which checks what
+it stores; conditions on the parts (`Sketch.marks[0].length > 1`) are fine. The members' class names
 are told apart in messages, so two members may not share one:
 
 <!-- check: script -->

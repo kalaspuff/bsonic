@@ -160,7 +160,10 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   all left out is stored as `{}`, which the `shape()` below gives no tag of). An update action
   checks the value it stores the same way when it is built (`Page.content.set(Grid())`,
   `push()`, `add_to_set()`, the branches of an `expr.cond()` that `set()` stores); values of
-  conditions are not checked, so a filter still finds documents stored in a form to repair. The
+  conditions are not checked, so a filter still finds documents stored in a form to repair. An
+  update action of a part of a member (`Page.content.columns.set(2)`) is refused when it is built,
+  since the function could read the changed document as another member: set the member whole, or
+  change the instance and `save()` it; conditions on the parts are fine. The
   function sees the embedded document alone: a member that another field of the holder chooses
   (`layout`) takes `bsonic.ChosenBy(...)`, below. In a list, a dict or a tuple, the function goes in an inner `Annotated`, as a bare
   `Discriminator(shape)` or as `Field(discriminator=Discriminator(shape))`
