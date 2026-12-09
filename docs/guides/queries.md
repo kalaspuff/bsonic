@@ -538,7 +538,15 @@ when the action is built, before any I/O:
   room for its elements, and `pop_first()` of one with `min_length=` needs one element more.
   Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
   and setting an element needs the element. An update whose guard fails changes nothing, and
-  raises `ValidationError` for the field.
+  raises `ValidationError` for the field. An upsert by filter (`update_many()`,
+  `find_one_and_update()`) with such a guard (also that of a dict's key: a document stored before
+  the field was declared has no dict) is refused unless the filter's equalities hold the
+  fields of a unique index: a document that the filter finds and the guard skips would not match,
+  and the upsert would insert another beside it, which only a unique index refuses
+  (`UniqueConstraintError`). What an upsert inserts from an action is checked against the field
+  too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
+  that `append()` adds under `min_length=`, and a required field that only `pull()`, `discard()`
+  or a pop names (the insert would have none).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
   change several elements at once.

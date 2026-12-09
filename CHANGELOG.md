@@ -14,6 +14,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
   model it embeds) is refused when the class is created; write `int | None` (or give the field
   pydantic's `validate_default=True` and a validator that turns `None` into a value).
+- **An upsert by filter whose action a guard checks needs a unique index of its equalities**:
+  `update_many(User.email == e, User.visits.increment(), upsert=True)` with `visits` bounded by
+  `le=` (or an `append()` under `max_length=`, or any action on a key of a dict field,
+  `User.counts["de"].increment()`, which needs the dict) is refused unless a unique index holds
+  `email`;
+  declare `field(unique=True)` (and run `ensure_indexes()`), or create the document first with
+  `get_or_create()` and update it without `upsert=True`. Any upsert that `pull()`s, `discard()`s or
+  pops a required field that nothing else sets, or `append()`s fewer elements than its
+  `min_length=`, is refused too: the document it inserted could not be read, or broke the bound.
 
 ### Features
 
@@ -99,6 +108,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   two thirds of the time ([#369](https://github.com/kalaspuff/bsonic/issues/369), [ADR 0054](docs/adr/0054-sums-over-the-elements-of-arrays.md)).
 
 ### Changes in behaviour
+
+- **An upsert no longer inserts a second document beside one that a guard skips, nor one that
+  the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter
+  (`increment()` of a field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`,
+  an action on a key of a dict field, which needs the dict) made `update_many()` and `find_one_and_update()` with `upsert=True` miss a document that the
+  filter found and the check skipped, and insert another beside it, with the amount of the
+  increment as its value even where that broke the bound (`visits=-1`). Such an upsert is now refused with `ValueError` before
+  anything is sent, unless the filter's equalities hold the fields of a unique index, whose index
+  refuses the second document (`UniqueConstraintError`); an update by id already raised
+  `ValidationError`. What any upsert inserts from its actions is checked against the field too:
+  `increment(1)` of a field with `ge=3` is refused, as it would insert 1; so is `append(["z"])` of a
+  field with `min_length=2`, which would insert one element; and `pull()`, `discard()` or a pop of
+  a required field that nothing else sets, which inserted a document without it that every read
+  refused with `DocumentDecodeError`.
 
 - **A pydantic field whose default is `None` while its type does not allow `None` is refused when
   the class is created**, as native models and codec fields (0.5.0) already were: pydantic checks no
