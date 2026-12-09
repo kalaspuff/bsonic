@@ -50,6 +50,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`bsonic.strawberry` says what to do with a native model**: `refs={"customer": CustomerType}`
+  whose target is a native `bsonic.Model` advised `@bsonic.strawberry.type(model=Customer)`, which
+  refuses native models, so the two messages sent the reader in a circle. Both now say that
+  `bsonic.strawberry` takes `PydanticModel`s, and give the two ways on: declare the target a
+  `PydanticModel`, or keep the reference a `strawberry.Private` field and resolve it with
+  `ref_loader(convert)` ([#368](https://github.com/kalaspuff/bsonic/issues/368)).
+
 - **`text_score()` after `group()` is refused when the aggregation is built**: `sort(bsonic.text_score())`
   and `project(Hit, score=bsonic.text_score())` checked only that the aggregation started with a text
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
@@ -94,6 +101,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   transactions), and refuses such an instance with a `ValidationError` that names the field and the
   member it would read back as. Values of update actions are not checked yet. Models without a
   function discriminator do no more work ([#353](https://github.com/kalaspuff/bsonic/issues/353)).
+
+### Documentation
+
+- **What a third agent-usability trial stumbled on with 0.5.0's features**
+  ([#368](https://github.com/kalaspuff/bsonic/issues/368)): the usage guide lists the command of
+  each section (`bsonic guide usage#4-queries-and-paths`); `bsonic.attr()` of a pydantic class's
+  fields goes wherever a path goes (`fetch()` and `through=`, `lookup()`, `group()`, accumulators),
+  also through a list (`bsonic.attr(Order.lines).product`); `bsonic.strawberry` and `refs=` take
+  `PydanticModel`s, and a reference to a native model gets a resolver over `ref_loader()`; pydantic
+  calls a discriminator function with instances too; a FastAPI dependency alias made inside
+  `create_app` answers 422 on every route; a value computed after `group()` (`into()`, then
+  `project()`), a total of an array's elements (a raw pipeline, until a typed form), and text search
+  results ranked in an aggregation; the testing guide keeps `default_database` out of the client's
+  options and says which fixture keeps a test in memory; and which `ValidationError` a
+  `PydanticModel` raises, and how indexes are named.
 
 ## [0.5.0] - 2026-12-09
 

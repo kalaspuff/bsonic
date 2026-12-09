@@ -513,6 +513,53 @@ async def test_reference_objects_load_through_one_loader_per_request(client: bso
     assert (back.writer, back.editors, back.reviewer) == (note.writer, note.editors, note.reviewer)
 
 
+class Venue(bsonic.Model, collection="gql_venues"):
+    name: bsonic.Attr[str]
+
+
+class Gig(bsonic.PydanticModel, collection="gql_gigs"):
+    title: str
+    venue: bsonic.Ref[Venue]
+
+
+def test_native_models_are_refused_with_the_way_to_a_type_of_them() -> None:
+    # A native model has no bsonic.strawberry type, so refs= cannot take one of its target: the
+    # message says so, and how to resolve the reference instead (it once advised
+    # @bsonic.strawberry.type(model=Venue), which refuses native models).
+    @strawberry.type
+    class VenueType:
+        name: str
+
+    with pytest.raises(TypeError) as refused:
+
+        @bsonic_strawberry.type(model=Gig, refs={"venue": VenueType})
+        class GigType:
+            title: strawberry.auto
+            venue: strawberry.auto
+
+    message = str(refused.value)
+    assert "refs={'venue': ...}: Venue is a native model (bsonic.Model)" in message
+    assert "@bsonic.strawberry.type(model=Venue)" not in message
+    assert "declare Venue a bsonic.PydanticModel" in message
+    assert "strawberry.Private[bsonic.Ref[Venue]]" in message
+    assert "bsonic.strawberry.ref_loader(convert)" in message
+    assert "bsonic guide web-applications#with-references" in message
+
+    with pytest.raises(TypeError) as refused:
+
+        @bsonic_strawberry.type(model=Venue)
+        class NativeType:
+            name: strawberry.auto
+
+    message = str(refused.value)
+    assert message.startswith("bsonic.strawberry takes a bsonic.PydanticModel, got <class")
+    assert "Venue is a native model: write its Strawberry type by hand (@strawberry.type)" in message
+    assert "bsonic guide web-applications#with-references" in message
+
+    with pytest.raises(TypeError, match=r"takes a bsonic\.PydanticModel, got <class 'int'>$"):
+        bsonic_strawberry.input(model=int)(type("Plain", (), {}))
+
+
 def test_refs_refuses_what_is_not_a_reference_or_not_the_targets_type() -> None:
     with pytest.raises(TypeError, match=r"refs=\{'text': \.\.\.\}: Note\.text is str, not a reference"):
 
