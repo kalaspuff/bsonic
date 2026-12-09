@@ -9,6 +9,13 @@ what a delete of a document it refers to does to the documents that hold it:
 * ``"deny"`` refuses the delete while one holds it (:class:`~bsonic.errors.ReferencedError`);
 * ``"ignore"`` (the default) leaves the reference dangling, as a model without rules does.
 
+A field of GridFS file ids may declare that the document owns the files
+(``field(owns_files="attachments")``, ADR 0058): a delete of the document, a cascade's too,
+deletes them once it is applied (after its transaction commits). Those rules are :class:`Rule`
+objects too (``action == "files"``), of the model that holds the field, so that every delete
+that applies rules applies them; their files are read with the documents' ids (a projection)
+and deleted by :meth:`Applying.delete_files`.
+
 The rule is declared where the reference is, and the delete of the referenced model applies it:
 the rules of a model are those of the model classes that exist in the process (the registry of
 ADR 0035, models defined in functions included), found again when a model class is created.
@@ -23,11 +30,12 @@ import asyncio
 import typing
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
 from bsonic._core import Ref
 from bsonic.errors import ReferencedError, UnsupportedTopologyError, WriteConcernError, WriteOutcomeUnknownError
+from bsonic.events import EventKind
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -53,6 +61,12 @@ _CHUNK: Final = 1000
 
 #: The forms of the fields that hold several references.
 _MANY: Final = frozenset({"list", "tuple", "set", "frozenset"})
+
+#: The forms of the values of a field of GridFS file ids (the id types of buckets).
+_FILE_IDS: Final = frozenset({"objectid", "str", "int", "uuid"})
+
+#: What a rule does: a delete rule of references, or ``"files"``: the documents own GridFS files.
+type RuleAction = OnDeleteRule | Literal["files"]
 
 #: A token of the model classes that exist, replaced by a new one when a model class is created:
 #: the rules are found again on the next delete. A new object each time, never a counter, so that
@@ -172,6 +186,88 @@ def _spelled(rule: str, pydantic: bool) -> str:
     return f"bsonic.OnDelete({rule!r})" if pydantic else f"on_delete={rule!r}"
 
 
+def file_ids(spec: TypeSpec) -> bool | None:
+    """Whether a field of GridFS file ids holds several; ``None`` for a field of other values.
+
+    ``ObjectId``, ``str``, ``int`` and ``uuid.UUID`` (the id types of buckets) hold one, optional
+    too; a list, tuple, set or frozenset of them (optional too, with optional elements) several.
+    """
+    base = spec.inner if spec.form == "optional" and spec.inner is not None else spec
+    many = False
+    if base.form in _MANY and base.element is not None:
+        many = True
+        base = base.element
+        if base.form == "optional" and base.inner is not None:
+            base = base.inner
+    return many if base.form in _FILE_IDS else None
+
+
+def check_files(cls: type, specs: Sequence[FieldSpec], *, is_model: bool, pydantic: bool) -> tuple[FieldSpec, ...]:
+    """The fields of ``cls`` that own GridFS files (``field(owns_files=...)``), checked when its schema is built.
+
+    Raises:
+        TypeError: The option on a field that holds no file ids, on a field with a codec, on an
+            embedded document, or a subclass that changes the bucket of a field of its base.
+    """
+    name = cls.__name__
+    option = "bsonic.OwnsFiles" if pydantic else "owns_files="
+    owned: list[FieldSpec] = []
+    for spec in specs:
+        bucket = spec.info.owns_files
+        if bucket is None:
+            continue
+        where = f"{name}.{spec.name}"
+        if not is_model and not type.__getattribute__(cls, "__bsonic_options__").abstract:
+            raise TypeError(
+                f"{where}: {option} declares that a model's documents own the files whose ids the field holds, and "
+                f"{name} is an embedded document: declare it on a model's own field of file ids"
+            )
+        if spec.info.codec is not None:
+            raise TypeError(
+                f"{where}: {option} reads the file ids as the field stores them, and a codec stores another value: "
+                "declare the field as ObjectId, str, int or uuid.UUID (or a list of them) without a codec"
+            )
+        if file_ids(spec.type) is None:
+            raise TypeError(
+                f"{where}: {option} is for a field of GridFS file ids (ObjectId, str, int or uuid.UUID, optional, "
+                f"or a list, tuple or set of them), and {spec.name} is {spec.type.name}"
+            )
+        owned.append(spec)
+    _check_file_bases(cls, specs, pydantic)
+    return tuple(owned)
+
+
+def _owns(bucket: str | None, pydantic: bool) -> str:
+    if bucket is None:
+        return "no owns_files=" if not pydantic else "no bsonic.OwnsFiles"
+    return f"bsonic.OwnsFiles({bucket!r})" if pydantic else f"owns_files={bucket!r}"
+
+
+def _check_file_bases(cls: type, specs: Sequence[FieldSpec], pydantic: bool) -> None:
+    """Refuses a subclass that changes the bucket of a field of a base whose documents it shares.
+
+    A base with a collection deletes the files of every document of the collection, the
+    subclass's too, with its own bucket. A subclass may own files where its base does not.
+    """
+    for base in cls.__mro__[1:]:
+        own = type.__getattribute__(base, "__dict__")
+        options = own.get("__bsonic_options__")
+        infos = own.get("__bsonic_infos__")
+        if options is None or not options.is_model or options.collection is None or not isinstance(infos, dict):
+            continue
+        for spec in specs:
+            declared = infos.get(spec.name)
+            if declared is None or declared.info.owns_files is None:
+                continue
+            bucket = declared.info.owns_files
+            if spec.info.owns_files != bucket:
+                raise TypeError(
+                    f"{cls.__name__}.{spec.name}: {base.__name__}.{spec.name} declares {_owns(bucket, pydantic)}, "
+                    f"which applies to every {base.__name__} document, those of {cls.__name__} too: a subclass keeps "
+                    f"it (declare {_owns(bucket, pydantic)} here as well)"
+                )
+
+
 def _check_bases(cls: type, specs: Sequence[FieldSpec], pydantic: bool) -> None:
     """Refuses a subclass that changes the rule of a field of a base whose documents it shares.
 
@@ -211,17 +307,21 @@ class Rule:
             field with this rule, whose documents all follow it.
         field: The field's name.
         stored: Its stored name.
-        action: ``"cascade"``, ``"nullify"``, ``"deny"`` or ``"pull"``.
-        targets: The models the field refers to (several: a union of references, ``Ref[Post] | Ref[Photo]``).
-        many: The field holds several references (a list, tuple or set).
+        action: ``"cascade"``, ``"nullify"``, ``"deny"`` or ``"pull"``; ``"files"`` for a field of
+            file ids whose documents own the files (``owns_files=``).
+        targets: The models the field refers to (several: a union of references, ``Ref[Post] | Ref[Photo]``);
+            for ``"files"``, the holder: the rule applies to deletes of its own documents.
+        many: The field holds several references (a list, tuple or set), or several file ids.
+        bucket: For ``"files"``: the logical name of the files' GridFS bucket.
     """
 
     holder: weakref.ref[type]
     field: str
     stored: str
-    action: OnDeleteRule
+    action: RuleAction
     targets: tuple[weakref.ref[type], ...]
     many: bool
+    bucket: str | None = None
 
     def related(self, model: type) -> list[type]:
         """The models the field refers to whose documents may be of ``model`` (bases or subclasses of it).
@@ -244,6 +344,11 @@ class Rule:
     def where(self) -> str:
         holder = self.holder()
         return f"{holder.__name__ if holder is not None else '?'}.{self.field}"
+
+    @property
+    def said(self) -> str:
+        """The rule as its field declares it: ``on_delete='cascade'``, ``owns_files='attachments'``."""
+        return f"owns_files={self.bucket!r}" if self.action == "files" else f"on_delete={self.action!r}"
 
 
 #: The rules found, by the class that declares the collection of their targets, and the generation
@@ -280,7 +385,7 @@ def _find() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
         if not options.is_model or options.abstract or options.collection is None:
             continue
         schema = _schema(cls)
-        if schema is None or not schema.delete_rules:
+        if schema is None or not (schema.delete_rules or schema.owned_files):
             continue
         for spec in schema.delete_rules:
             holder = _holder(cls, spec)
@@ -301,6 +406,24 @@ def _find() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
             )
             for root in dict.fromkeys(collection_root(target) for target in targets):
                 by_root.setdefault(root, []).append(rule)
+        for spec in schema.owned_files:
+            holder = _file_holder(cls, spec)
+            if (holder, f"files:{spec.name}") in seen:
+                continue
+            seen.add((holder, f"files:{spec.name}"))
+            declared = schema_of(holder).fields[spec.name]
+            many = file_ids(declared.type)
+            assert many is not None  # checked when the schema was built
+            rule = Rule(
+                weakref.ref(holder),
+                spec.name,
+                declared.stored,
+                "files",
+                (weakref.ref(holder),),
+                many,
+                declared.info.owns_files,
+            )
+            by_root.setdefault(collection_root(holder), []).append(rule)
     return weakref.WeakKeyDictionary({root: tuple(rules) for root, rules in by_root.items()})
 
 
@@ -330,13 +453,19 @@ def _schema(cls: type) -> Schema | None:
             return None
         infos = own.get("__bsonic_infos__") or {}
         ruled = [
-            (name, declared.info.on_delete) for name, declared in infos.items() if declared.info.on_delete != "ignore"
+            (name, f"on_delete={declared.info.on_delete!r}")
+            for name, declared in infos.items()
+            if declared.info.on_delete != "ignore"
+        ] + [
+            (name, f"owns_files={declared.info.owns_files!r}")
+            for name, declared in infos.items()
+            if declared.info.owns_files is not None
         ]
         if not ruled:
             return None  # a model that cannot be used, with no rule to apply
         name, rule = ruled[0]
         raise TypeError(
-            f"{cls.__name__}.{name} declares on_delete={rule!r}, and the schema of {cls.__name__} cannot be built "
+            f"{cls.__name__}.{name} declares {rule}, and the schema of {cls.__name__} cannot be built "
             f"({type(error).__name__}: {error}), so the rules of its references cannot be told and no delete of a "
             "model may skip them: fix the model (define what its annotations name, give a type a codec), or "
             "delete with rules=False"
@@ -357,6 +486,20 @@ def _holder(cls: type, spec: FieldSpec) -> type:
             continue
         declared = schema_of(klass).fields.get(spec.name)
         if declared is not None and declared.info.on_delete == spec.info.on_delete:
+            return klass
+    return cls
+
+
+def _file_holder(cls: type, spec: FieldSpec) -> type:
+    """The first class of ``cls``'s collection that declares the field of ``spec`` with the same bucket."""
+    from bsonic._schema import schema_of
+
+    for klass in reversed(cls.__mro__):
+        options = type.__getattribute__(klass, "__dict__").get("__bsonic_options__")
+        if options is None or not options.is_model or options.collection is None:
+            continue
+        declared = schema_of(klass).fields.get(spec.name)
+        if declared is not None and declared.info.owns_files == spec.info.owns_files:
             return klass
     return cls
 
@@ -411,7 +554,7 @@ def check_shared(
             shared = False
         if not shared:
             continue
-        named = [f"{rule.where} (on_delete={rule.action!r})" for rule in live]
+        named = [f"{rule.where} ({rule.said})" for rule in live]
         subject = f"the deletes of {_a(model)}" if cascade is None else f"{cascade} to {model.__name__} documents"
         own = [rule for rule in _index().get(root, ()) if rule.holder() is not None]
         without = f"{'say' if cascade is None else 'delete with'} rules=False to delete without the rules"
@@ -426,7 +569,7 @@ def check_shared(
             way_out = f"have {refer} refer to {model.__name__} instead, or {without}"
         raise TypeError(
             f"{subject}: {other.__name__} is a model of the same collection ({namespace[1]}), and "
-            f"{', '.join(named)} {'refers' if len(named) == 1 else 'refer'} to its documents, whose rules bsonic "
+            f"{', '.join(named)} {_verb(live)} its documents, whose rules bsonic "
             f"keys by class and would not apply to a delete of {model.__name__} documents, so nothing was deleted: "
             f"{way_out}"
         )
@@ -440,16 +583,40 @@ def held_by(root: type) -> tuple[Rule, ...]:
         rule
         for rules in _index().values()
         for rule in rules
-        if (holder := rule.holder()) is not None and collection_root(holder) is root
+        if rule.action != "files" and (holder := rule.holder()) is not None and collection_root(holder) is root
     )
 
 
+def _verb(rules: Sequence[Rule]) -> str:
+    """``refers to`` (references alone), else ``applies to`` (owned files among them)."""
+    if all(rule.action != "files" for rule in rules):
+        return "refers to" if len(rules) == 1 else "refer to"
+    return "applies to" if len(rules) == 1 else "apply to"
+
+
 def describe(rules: Sequence[Rule]) -> str:
-    """The rules as the subject of a message: ``Book.author (on_delete='cascade') refers to it``."""
-    names = [f"{rule.where} (on_delete={rule.action!r})" for rule in rules]
-    if len(names) == 1:
-        return f"{names[0]} refers to it"
-    return f"{', '.join(names[:-1])} and {names[-1]} refer to it"
+    """The rules as the subject of a message: ``Book.author (on_delete='cascade') refers to it``.
+
+    Fields that own files: ``Attachment.file_id (owns_files='attachments') names files its delete deletes``.
+    """
+    parts: list[str] = []
+    references = [rule for rule in rules if rule.action != "files"]
+    owned = [rule for rule in rules if rule.action == "files"]
+    if references:
+        parts.append(f"{_listed(references)} {_verb(references)} it")
+    if owned:
+        parts.append(f"{_listed(owned)} {'names' if len(owned) == 1 else 'name'} files that its delete deletes")
+    return ", and ".join(parts)
+
+
+def _listed(rules: Sequence[Rule]) -> str:
+    names = [f"{rule.where} ({rule.said})" for rule in rules]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def files_only(rules: Sequence[Rule]) -> bool:
+    """Whether ``rules`` are all fields that own files: a delete applies them without a transaction."""
+    return all(rule.action == "files" for rule in rules)
 
 
 def check_max_cascade(value: object, method: str) -> None:
@@ -476,11 +643,12 @@ def refuse_batch(model: type, rules: Sequence[Rule], method: str) -> None:
     Raises:
         ValueError: Always (callers check that there are rules).
     """
+    left = "the files behind" if files_only(rules) else "the references dangling"
     raise ValueError(
         f"{method}() of {_a(model)}: {describe(rules)}, and a batch cannot apply delete rules (its "
         "writes each have their own outcome, and the rules run in a transaction with their delete): delete it with "
         "delete(), or in client.transaction() with tx.delete(); or say rules=False to delete it without applying "
-        "them, leaving the references dangling"
+        f"them, leaving {left}"
     )
 
 
@@ -605,6 +773,14 @@ class Applying:
         self.refused: Any = None
         #: How many documents the cascades of the delete being planned deleted, and may.
         self._budget = _Budget(None, method, model, None)
+        #: The GridFS files that the documents the delete deletes own (``owns_files=``), by the
+        #: class that declares their collection and the key of each document's id: (rule, file id).
+        #: Without a transaction, only those of the documents found deleted (:attr:`_confirmed`)
+        #: are deleted.
+        self._files: dict[type, dict[bytes, list[tuple[Rule, Any]]]] = {}
+        self._confirmed: dict[type, set[bytes]] = {}
+        #: The rules of fields that own files, by the model whose documents are read.
+        self._owners: dict[type, tuple[Rule, ...]] = {}
 
     def _repository(self, model: type) -> Repository[Any]:
         session = self.session
@@ -660,7 +836,8 @@ class Applying:
                     continue
                 for rule in rules_for(deleted):
                     holder = rule.holder()
-                    if holder is not None:
+                    # (The files of the documents are read with their ids: see owned().)
+                    if holder is not None and rule.action != "files":
                         await self._plan_rule(rule, holder, deleted, deleted_ids, depth, following)
             level = following
             depth += 1
@@ -804,7 +981,153 @@ class Applying:
         query = stored(repository, condition)
         if not self.transaction:
             query = query.read_preference("primary")  # what is stored now
-        return await query.ids()
+        # A cascade to documents that own files reads the files' ids with theirs, and deletes the
+        # files once the documents are: in a transaction, all of them (as it commits); without
+        # one, those the cascade's delete deleted (write() reads which).
+        return await self.read_ids(query, confirmed=False)
+
+    # ---- files that the documents own (owns_files=, ADR 0058) ----------------------------------
+
+    def owned(self, model: type) -> tuple[Rule, ...]:
+        """The rules of the fields that own files of the documents of ``model`` (its subclasses' too).
+
+        Raises:
+            TypeError: Two models of the collection store file ids of different buckets under one name.
+        """
+        found = self._owners.get(model)
+        if found is None:
+            found = tuple(rule for rule in rules_for(model) if rule.action == "files")
+            buckets: dict[str, Rule] = {}
+            for rule in found:
+                other = buckets.setdefault(rule.stored, rule)
+                if other.bucket != rule.bucket:
+                    raise TypeError(
+                        f"{self.method}() of {_a(self.model)}: {other.where} ({other.said}) and {rule.where} "
+                        f"({rule.said}) store file ids of different buckets under the same name ({rule.stored!r}) in "
+                        "one collection, so the bucket of a document's files cannot be told: give one of them "
+                        "another stored_name, or delete with rules=False"
+                    )
+            self._owners[model] = found
+        return found
+
+    def projection(self, model: type) -> dict[str, int] | None:
+        """What a read of the documents of ``model`` that the delete deletes reads: their ids, and their files'."""
+        owned = self.owned(model)
+        if not owned:
+            return None
+        return {"_id": 1, **{rule.stored: 1 for rule in owned}}
+
+    async def read_ids(self, query: Query[Any], *, confirmed: bool) -> list[Any]:
+        """The ids of the documents ``query`` finds (as ``Query.ids()`` reads them), noting their files.
+
+        ``confirmed``: the delete deletes them all, or is undone with them (a transaction's).
+
+        Raises:
+            DocumentDecodeError: A stored ``_id`` does not fit the model's id type.
+        """
+        from bsonic.query import _not_fitting, _value_kind_of
+
+        repository = query._repository
+        model = repository.model_class
+        projection = self.projection(model)
+        if projection is None:
+            return await query.ids()
+        kind = _value_kind_of(repository._id_path._type())
+        ids: list[Any] = []
+        errors: list[tuple[str, str]] = []
+        documents: list[bytes] = []
+        with repository.client._model_span(model, "ids"):
+            async with query._raw_cursor(projection=projection) as raw:
+                async for batch in raw:
+                    for data in batch.documents():
+                        found = _core.decode_fields(data, lambda name: kind if name == "_id" else None, errors)
+                        if errors:
+                            raise _not_fitting(
+                                model, repository._id_name, f"the _id of a {model.__name__} document", errors
+                            )
+                        ids.append(found.get("_id"))
+                        documents.append(data)
+        self.own(model, documents, confirmed=confirmed)
+        return ids
+
+    def own(self, model: type, documents: Sequence[bytes], *, confirmed: bool = True) -> None:
+        """Notes the files that ``documents`` (of ``model``, which the delete deletes) own.
+
+        ``confirmed``: they are deleted (or will be, as the transaction commits); otherwise
+        :meth:`confirm` says which were.
+        """
+        owned = self.owned(model)
+        if not owned or not documents:
+            return
+        from bsonic.indexes import collection_root
+
+        root = collection_root(model)
+        files = self._files.setdefault(root, {})
+        marked = self._confirmed.setdefault(root, set()) if confirmed else None
+        for data in documents:
+            document = _core.RawDocument(data)
+            key = _core.encode({"_id": document["_id"]})
+            found = files.setdefault(key, [])
+            for rule in owned:
+                value = document.get(rule.stored)
+                for item in value if isinstance(value, list) else (value,):
+                    if item is not None:
+                        found.append((rule, item))
+            if marked is not None:
+                marked.add(key)
+
+    def confirm(self, model: type, ids: Sequence[Any]) -> None:
+        """Notes that the documents of ``model`` with ``ids`` were deleted: their files are deleted too."""
+        from bsonic.indexes import collection_root
+
+        root = collection_root(model)
+        if root not in self._files:
+            return
+        key = self._key(root)
+        self._confirmed.setdefault(root, set()).update(key(value) for value in ids)
+
+    def files(self) -> dict[tuple[str, str], tuple[str, list[Any]]]:
+        """The files to delete, by database and bucket (their logical names): the model's name, and the ids.
+
+        In a transaction, those of every document noted (the transaction deletes them all, or
+        none); without one, those of the documents found deleted.
+        """
+        found: dict[tuple[str, str], tuple[str, list[Any]]] = {}
+        seen: set[tuple[str, str, bytes]] = set()
+        for root, documents in self._files.items():
+            confirmed = self._confirmed.get(root, set())
+            for key, owned in documents.items():
+                if not self.transaction and key not in confirmed:
+                    continue
+                for rule, value in owned:
+                    holder = rule.holder()
+                    assert rule.bucket is not None
+                    database = self._repository(holder if holder is not None else root).collection.database.name
+                    place = (database, rule.bucket)
+                    marked = (database, rule.bucket, _core.encode({"_id": value}))
+                    if marked in seen:
+                        continue
+                    seen.add(marked)
+                    found.setdefault(place, (holder.__name__ if holder is not None else root.__name__, []))[1].append(
+                        value
+                    )
+        return found
+
+    async def delete_files(self) -> None:
+        """Deletes the files of the documents deleted, once the delete is applied.
+
+        In a transaction, as it commits (:meth:`Session._after_commit`); otherwise now. The
+        delete applied: a failure to delete a file leaves it behind, and is reported with a
+        ``gridfs.files_left`` event rather than raised.
+        """
+        found = self.files()
+        if not found:
+            return
+        session = self.session
+        if session is not None and session.in_transaction:
+            session._on_commit(lambda: delete_files(self.client, found))
+            return
+        await delete_files(self.client, found)
 
     async def write(self) -> None:
         """Sends the writes of the rules, in order: level by level, as planned.
@@ -844,6 +1167,7 @@ class Applying:
             # skipped), and those gone are not, though a write before kept them.
             repository, found = write.children
             gone = await _gone(repository, found)
+            self.confirm(repository.model_class, gone)
             child = collection_root(repository.model_class)
             key = self._key(child)
             left = {key(value) for value in gone}
@@ -933,6 +1257,39 @@ class Applying:
         return False
 
 
+async def delete_files(client: Client, found: dict[tuple[str, str], tuple[str, list[Any]]]) -> None:
+    """Deletes the GridFS files of deleted documents (:meth:`Applying.files`), each bucket's in batches.
+
+    The documents are gone: a failure leaves the files of the bucket it reached behind, as
+    garbage for a cleanup to find, and a ``gridfs.files_left`` event (a warning) says how many,
+    never their ids. A cancellation does the same, then is raised.
+    """
+    for (database, bucket), (model, ids) in found.items():
+        name = client._physical_name(bucket)
+        gridfs = client.database(database).gridfs(name, id_type=object)
+        try:
+            await gridfs._delete_ids(ids)
+        except BaseException as error:
+            if not isinstance(error, (Exception, asyncio.CancelledError)):
+                raise
+            _files_left(client, model, database, name, len(ids), error)
+            if not isinstance(error, Exception):
+                raise
+
+
+def _files_left(client: Client, model: str, database: str, bucket: str, count: int, error: BaseException) -> None:
+    events = client.events
+    if not events.wants(EventKind.GRIDFS_FILES_LEFT):
+        return
+    reason = "cancelled" if isinstance(error, asyncio.CancelledError) else type(error).__name__
+    events.emit(
+        EventKind.GRIDFS_FILES_LEFT,
+        f"a delete of {model} documents was applied, and up to {count} files they owned in the GridFS bucket "
+        f"{bucket} were left behind ({reason}): a cleanup of the bucket's files that no document names finds them",
+        {"model": model, "database": database, "bucket": bucket, "files": count, "error": reason},
+    )
+
+
 def _a(model: type) -> str:
     name = model.__name__
     return f"an {name}" if name[:1].lower() in "aeiou" else f"a {name}"
@@ -1011,14 +1368,19 @@ async def delete_one(
     async def attempt(session: Session) -> bytes | bool | None:
         write = await prepare()
         assert write.filter is not None
-        data = await _remove(_inside(repository, session).collection, write.filter, returning)
+        applying = Applying(client, session, "delete", write.cls)
+        data = await _remove(
+            _inside(repository, session).collection, write.filter, returning, applying.projection(write.cls)
+        )
         if not data:
             return data  # gone, or its version or condition does not hold: the caller reads why
-        applying = Applying(client, session, "delete", write.cls)
+        if isinstance(data, bytes):
+            applying.own(write.cls, [data])
         await applying.plan(write.cls, [write.id_value], max_cascade=max_cascade)
         await applying.write()
         await applying.check_denies()
-        return data
+        await applying.delete_files()  # as the transaction commits
+        return data if returning else True
 
     session = repository.session
     if session is not None and session.in_transaction:  # the application's: checked before anything is sent
@@ -1033,11 +1395,14 @@ async def delete_one(
                 return (None if returning else False), write  # gone, or its condition does not hold
             raise
         with _sending(write, "delete"):
-            data = await _remove(repository.collection, write.filter, returning)
+            data = await _remove(repository.collection, write.filter, returning, applying.projection(write.cls))
         if data:
+            if isinstance(data, bytes):
+                applying.own(write.cls, [data])
             await applying.write()
-        return data, write
-    if not atomic:
+            await applying.delete_files()  # as the application's transaction commits
+        return (data if returning or not data else True), write
+    if not atomic or files_only(rules):  # (files alone: deleted after the delete, which needs no transaction)
         write = await prepare()
         assert write.filter is not None
         write.rules_after = True  # an unknown outcome leaves them to the delete that finds it applied
@@ -1045,10 +1410,15 @@ async def delete_one(
         await applying.plan(write.cls, [write.id_value], max_cascade=max_cascade)
         await applying.check_denies()
         with _sending(write, "delete"):
-            data = await _remove(repository.collection, write.filter, returning)
+            data = await _remove(repository.collection, write.filter, returning, applying.projection(write.cls))
         if data:
-            await _write_after(applying, f"the {write.cls.__name__} document was deleted")
-        return data, write
+            if isinstance(data, bytes):
+                applying.own(write.cls, [data])
+            try:
+                await _write_after(applying, f"the {write.cls.__name__} document was deleted")
+            finally:
+                await applying.delete_files()  # (those of the documents found deleted)
+        return (data if returning or not data else True), write
     sent = False  # the attempt sent everything, and its commit may have been sent
 
     async def run(session: Session) -> bytes | bool | None:
@@ -1107,37 +1477,40 @@ async def delete_many(
 
     async def attempt(session: Session) -> int:
         inside = _inside(repository, session)
-        ids = await query(inside, filter).ids()
+        applying = Applying(client, session, method, model)
+        ids = await applying.read_ids(query(inside, filter), confirmed=True)
         if not ids:
             return 0
         count = await inside._send_delete_many(
             inside._plan_delete_many(filter), hint=hint, collation=collation, comment=comment
         )
-        applying = Applying(client, session, method, model)
         await applying.plan(model, ids, max_cascade=max_cascade)
         await applying.write()
         await applying.check_denies()
+        await applying.delete_files()  # as the transaction commits
         return count
 
     session = repository.session
     if session is not None and session.in_transaction:  # the application's: checked before anything is sent
-        ids = await query(repository, filter).ids()
+        applying = Applying(client, session, method, model, ahead=True)
+        ids = await applying.read_ids(query(repository, filter), confirmed=True)
         if not ids:
             return 0
-        applying = Applying(client, session, method, model, ahead=True)
         await applying.plan(model, ids, max_cascade=max_cascade)
         await applying.check_denies()
         count = await repository._send_delete_many(
             repository._plan_delete_many(filter), hint=hint, collation=collation, comment=comment
         )
         await applying.write()
+        await applying.delete_files()  # as the application's transaction commits
         return count
-    if atomic:
+    if atomic and not files_only(rules):  # (files alone: deleted after the delete, which needs no transaction)
         return await _transaction(repository, method, model, rules, attempt)
-    ids = await query(repository, filter).read_preference("primary").ids()
+    applying = Applying(client, session, method, model)
+    ids = await applying.read_ids(query(repository, filter).read_preference("primary"), confirmed=False)
     if not ids:
         return 0
-    applying = Applying(client, session, method, model)
+    first = applying  # what was read: the files of the documents it deleted
     await applying.plan(model, ids, max_cascade=max_cascade)
     await applying.check_denies()
     count = 0
@@ -1166,9 +1539,11 @@ async def delete_many(
             raise
     if count < len(ids):  # some changed since they were read and were kept: only the rules of those it deleted
         try:
+            gone = await _gone(repository, ids)
+            first.confirm(model, gone)
             applying = Applying(client, session, method, model)
             # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
-            await applying.plan(model, await _gone(repository, ids))
+            await applying.plan(model, gone)
         except Exception as error:
             if count:
                 error.add_note(
@@ -1177,7 +1552,14 @@ async def delete_many(
                     "filter finds nothing to delete)"
                 )
             raise
-    await _write_after(applying, f"{count} {model.__name__} documents were deleted")
+    else:
+        first.confirm(model, ids)
+    try:
+        await _write_after(applying, f"{count} {model.__name__} documents were deleted")
+    finally:
+        await first.delete_files()  # (those of the documents found deleted)
+        if applying is not first:
+            await applying.delete_files()
     return count
 
 
@@ -1232,14 +1614,16 @@ async def find_one_and_delete(
         if data is None:
             return None
         applying = Applying(client, session, method, model)
+        applying.own(model, [data])
         await applying.plan(model, [_id_of(repository, data)], max_cascade=max_cascade)
         await applying.write()
         await applying.check_denies()
+        await applying.delete_files()  # as the transaction commits
         return data
 
     session = repository.session
     users = session is not None and session.in_transaction  # the application's: checked before anything is sent
-    if atomic and not users:
+    if atomic and not users and not files_only(rules):
         return await _transaction(repository, method, model, rules, attempt)
     first = await repository.collection._find_one_raw(
         compiled(repository, filter), projection={"_id": 1}, sort=order, read_preference=repository._primary()
@@ -1265,10 +1649,15 @@ async def find_one_and_delete(
             )
         raise
     if data is not None:  # (None: changed since it was read, and no longer meets the filter)
+        applying.own(model, [data])
         if users:
             await applying.write()
+            await applying.delete_files()  # as the application's transaction commits
         else:
-            await _write_after(applying, f"the {model.__name__} document was deleted")
+            try:
+                await _write_after(applying, f"the {model.__name__} document was deleted")
+            finally:
+                await applying.delete_files()
     return data
 
 

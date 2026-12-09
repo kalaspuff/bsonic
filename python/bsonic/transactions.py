@@ -647,8 +647,13 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
     errors: dict[int, tuple[str, BsonicError]] = {}
     gone: set[int] = set()
     ruled = _ruled(planned)
+    applying = _rules.Applying(client, session, "tx.delete", planned[min(ruled)][2].cls) if ruled else None
+    #: The deletes whose documents own GridFS files (owns_files=): their files are read before them.
+    owning = {index for index in ruled if applying is not None and applying.owned(planned[index][2].cls)}
     #: The ids that each write by filter with rules deletes, read in the transaction before it.
     deleting: dict[int, list[Any]] = {}
+    #: The ids of the files of the document of each delete of one that owns files, read before it.
+    documents: dict[int, bytes] = {}
     while len(outcomes) < len(planned) and not errors:
         start = len(outcomes)
         database = _database(planned[start][2])
@@ -658,13 +663,24 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
                 for index in range(start, len(planned))
                 if _database(planned[index][2]) != database
                 or (index > start and index in ruled and planned[index][1].kind == "delete_many")
+                or (index > start and index in owning)
             ),
             len(planned),
         )
         if start in ruled and planned[start][1].kind == "delete_many":
             step = planned[start][1]
             assert step.condition is not None  # the filter of a write by filter
-            deleting[start] = await _rules.stored(step.repository._within(session), step.condition).ids()
+            assert applying is not None
+            query = _rules.stored(step.repository._within(session), step.condition)
+            deleting[start] = await applying.read_ids(query, confirmed=True)
+        elif start in owning:
+            write = planned[start][2]
+            assert applying is not None and write.filter is not None
+            found = await write.repository._within(session).collection._find_one_raw(
+                write.filter, projection=applying.projection(write.cls)
+            )
+            if found is not None:
+                documents[start] = found
         writes = [write for _, _, write in planned[start:end]]
         answered, _, failure = await client._bulk_write(
             [write.request(*write.repository._namespace()) for write in writes],
@@ -705,8 +721,8 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
     if errors:
         outcomes.extend((_NOT_SENT, None) for _ in range(len(outcomes), len(planned)))
         raise _canceled(planned, outcomes, errors)
-    if ruled:
-        await _apply_rules(session, planned, outcomes, ruled, deleting, gone)
+    if applying is not None:
+        await _apply_rules(applying, planned, outcomes, ruled, deleting, documents, gone)
     return _Written(await _read_updated(session, planned), gone)
 
 
@@ -720,23 +736,24 @@ def _ruled(planned: Sequence[_Planned]) -> set[int]:
 
 
 async def _apply_rules(
-    session: Session,
+    applying: _rules.Applying,
     planned: Sequence[_Planned],
     outcomes: Sequence[BulkWriteOutcome],
     ruled: set[int],
     deleting: dict[int, list[Any]],
+    documents: dict[int, bytes],
     gone: set[int],
 ) -> None:
     """Applies the delete rules of the deletes once every write was sent, in the transaction (ADR 0038).
 
     A ``"deny"`` rule is checked last, so that a document the transaction changes or deletes
-    does not count. A refused delete aborts the transaction as a failed write does.
+    does not count. A refused delete aborts the transaction as a failed write does. The files
+    that the deleted documents own (ADR 0058) are deleted once the transaction commits.
 
     Raises:
         TransactionCanceledError: A ``"deny"`` rule refused a delete, or a cascade goes too deep or
             deletes more documents than its delete's ``max_cascade``.
     """
-    applying = _rules.Applying(session.client, session, "tx.delete", planned[min(ruled)][2].cls)
     try:
         for index in sorted(ruled):
             if index in gone:
@@ -744,6 +761,8 @@ async def _apply_rules(
             _, step, write = planned[index]
             if step.kind == "delete":
                 if not _matched_nothing(outcomes[index]):
+                    if index in documents:
+                        applying.own(write.cls, [documents[index]])
                     await applying.plan(
                         write.cls, [write.id_value], method="tx.delete", tag=index, max_cascade=step.max_cascade
                     )
@@ -753,6 +772,7 @@ async def _apply_rules(
                 )
         await applying.write()
         await applying.check_denies()
+        await applying.delete_files()  # as the transaction commits
     except ReferencedError as error:
         failed = applying.refused if isinstance(applying.refused, int) else min(ruled)
         raise _canceled(planned, outcomes, {failed: ("ConditionalCheckFailed", error)}) from error

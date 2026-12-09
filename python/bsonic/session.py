@@ -119,6 +119,7 @@ class Session:
     """
 
     __slots__ = (
+        "_after_commit",
         "_causal_consistency",
         "_client",
         "_ended",
@@ -145,6 +146,9 @@ class Session:
         self._transaction_outer: Any = None
         # Its repositories (`model()`), built on first use.
         self._repositories: dict[type, Repository[Any]] = {}
+        # What runs once the current transaction commits (bsonic's own effects outside the
+        # database: the files of deleted documents, ADR 0058), dropped when it does not.
+        self._after_commit: list[Callable[[], Awaitable[None]]] = []
 
     @override
     def __repr__(self) -> str:
@@ -306,6 +310,7 @@ class Session:
         options = self._transaction_options(read_concern, write_concern, max_commit_time)
         native = await self._core_session(self._client)
         await self._client._run(native.start_transaction(**options))
+        self._after_commit = []
         self._begin_span()
 
     def _begin_span(self) -> Any:
@@ -341,6 +346,24 @@ class Session:
             self._end_span("failed", error)
             raise
         self._end_span("committed")
+        await self._committed()
+
+    def _on_commit(self, effect: Callable[[], Awaitable[None]]) -> None:
+        """Runs ``effect`` once the transaction in progress commits (not when it aborts, nor when its outcome is unknown).
+
+        For bsonic's effects outside the database that must follow the commit: ``effect`` reports
+        its own failures (it never raises but a cancellation).
+        """
+        self._after_commit.append(effect)
+
+    async def _committed(self) -> None:
+        """Runs what waited for the commit that just succeeded (:meth:`_on_commit`), in order."""
+        effects = self._after_commit
+        if not effects:
+            return
+        self._after_commit = []
+        for effect in effects:
+            await effect()
 
     async def _abort_native(self, native: CoreSession) -> None:
         """Sends the abort (an operation of its own), and ends the transaction's span."""
@@ -484,6 +507,7 @@ class Session:
             attempt += 1
             native = await self._core_session(self._client)
             await self._client._run(native.start_transaction(**options))
+            self._after_commit = []  # (an earlier attempt's: aborted)
             span = self._begin_span()
             if span is not None:
                 span.set_attribute("bsonic.transaction.attempt", attempt)
@@ -502,8 +526,10 @@ class Session:
                         continue
                     raise
                 if not self.in_transaction:  # the function committed or aborted it
+                    self._after_commit = []  # (a commit of its own ran them)
                     return result, attempt
                 if await self._commit(native, attempt, started, deadline, limit):
+                    await self._committed()
                     return result, attempt
 
     async def _commit(self, native: CoreSession, attempt: int, started: float, deadline: float, limit: float) -> bool:

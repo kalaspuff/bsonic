@@ -68,6 +68,7 @@ class EventKind(StrEnum):
     DOCUMENT_SKIPPED = "document.skipped"
     OPERATION_SUCCEEDED = "operation.succeeded"
     OPERATION_FAILED = "operation.failed"
+    GRIDFS_FILES_LEFT = "gridfs.files_left"
 
 
 #: Default level and description of the kinds the Python layer emits (the Rust kinds come from
@@ -105,6 +106,12 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
         "info",
         "An operation failed: the fields of operation.succeeded, with the exception's class and the server's code "
         "(never its message, which can quote values).",
+    ),
+    EventKind.GRIDFS_FILES_LEFT: (
+        "warning",
+        "A delete of documents that own GridFS files (owns_files=) was applied, and deleting their files after it "
+        "failed or was cancelled: the files are left behind. The event names the model, the database, the bucket, "
+        "how many files and the exception's class, never the ids.",
     ),
 }
 

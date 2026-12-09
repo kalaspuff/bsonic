@@ -82,7 +82,7 @@ from pydantic.types import AllowInfNan, Discriminator, FailFast, Strict, Tag
 from pydantic_core import CoreSchema, PydanticCustomError, PydanticUndefined, SchemaValidator
 
 from bsonic import _core
-from bsonic._delete_rules import check_fields, model_created
+from bsonic._delete_rules import check_fields, check_files, model_created
 from bsonic._schema import (
     _ALL_BSON,
     _BUILD_LOCK,
@@ -126,6 +126,7 @@ from bsonic.attributes import (
     Id,
     Indexed,
     OnDelete,
+    OwnsFiles,
     Role,
     Stored,
     StoredName,
@@ -452,6 +453,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             options["codec"] = marker.codec
         elif isinstance(marker, OnDelete):
             options["on_delete"] = marker.rule
+        elif isinstance(marker, OwnsFiles):
+            options["owns_files"] = marker.bucket
         elif isinstance(marker, StoreNone):
             options["store_none"] = marker.store
         elif isinstance(marker, ChosenBy):
@@ -1545,6 +1548,7 @@ def build_schema(cls: type) -> Schema:
             f"{name}: the type attribute {entity_key!r} is also the stored name of {stored_names[entity_key]}"
         )
     delete_rules = check_fields(cls, specs, computed, is_model=is_model, pydantic=True)
+    owned_files = check_files(cls, specs, is_model=is_model, pydantic=True)
     decorators = cls.__pydantic_decorators__  # pyrefly: ignore[missing-attribute]
     revalidates = bool(_own_validators(decorators) or decorators.root_validators)
     inputs = _input_keys(cls) if not exact or revalidates else {attr: attr for attr in infos}  # pyrefly: ignore
@@ -1581,6 +1585,7 @@ def build_schema(cls: type) -> Schema:
         validators.insert(0, _Revalidate(inputs))
     schema = Schema(cls, specs, plan, validators, upgrades, hooks, computed)
     schema.delete_rules = delete_rules
+    schema.owned_files = owned_files
     extra = PydanticSchema(exact=exact, reasons=reasons, inputs=inputs, times=())
     schema.pydantic = extra
     type.__setattr__(cls, "__bsonic_schema__", schema)

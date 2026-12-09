@@ -681,6 +681,18 @@ class GridFSBucket[I]:
         if deleted.deleted_count == 0:
             raise self._not_found(id)
 
+    async def _delete_ids(self, ids: list[Any]) -> None:
+        """Deletes the files of ``ids`` (read from documents that owned them, ADR 0058), those that exist.
+
+        A thousand at a time: their files documents, then their chunks. An id no file has is no
+        error (deleted already, or never uploaded).
+        """
+        with self._client._model_span(None, "gridfs.delete"):
+            for start in range(0, len(ids), _DELETE_BATCH):
+                batch = ids[start : start + _DELETE_BATCH]
+                await self._files.delete_many(_ids_filter("_id", batch))
+                await self._chunks.delete_many(_ids_filter("files_id", batch))
+
     async def delete_by_name(self, filename: str, *, session: Session | None = None) -> int:
         """Deletes every revision of the file of the name ``filename``, and returns how many it deleted.
 
