@@ -8,6 +8,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
+  fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
+  transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each
+  write as it is made, and cannot count a save that comes after the one it checks. It now says
+  "save it first (in the same transaction when they must change together), or both in
+  `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
+  docstring, the configuration reference and the guide say the same
+  ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
+
 ## [0.5.0] - 2026-12-09
 
 bsonic 0.5.0 adds what an application needs from MongoDB beyond equality and ranges: text and 2dsphere

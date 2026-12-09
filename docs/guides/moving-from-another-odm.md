@@ -928,9 +928,12 @@ assert (await client.model(Customer).get_or_raise(ada.id)).name == "Ada Lovelace
 To find the places where the old ODM's cascade did that save, make the client check it:
 `bsonic.Client(..., unsaved_refs="raise")` refuses a write of an instance that holds a fetched
 reference whose instance has unsaved changes, naming the field (`"warn"` gives a
-`bsonic.UnsavedRefWarning` and writes). An instance saved in the same transaction or batch counts
-as saved, and so does the instance being written, for references to itself. Turn it on in the test suite (and in staging, with `"warn"`) while the port goes on;
-off, the default, it costs nothing:
+`bsonic.UnsavedRefWarning` and writes). An instance saved in the same `client.transaction()` or
+batch counts as saved, in any order, and so does the instance being written, for references to
+itself. A session's transaction (`client.start_session()`, `run_transaction()`) sends each write as
+it is made, and cannot know that a later one will save the referenced instance: save it first there.
+Turn it on in the test suite (and in staging, with `"warn"`) while the port goes on; off, the
+default, it costs nothing:
 
 <!-- check -->
 ```python
@@ -944,7 +947,7 @@ async with bsonic.testing.memory_client(unsaved_refs="raise") as strict:
     try:
         await held.save()
     except bsonic.ValidationError as error:
-        assert "unsaved changes (name): save it too" in str(error)  # customer: refers to ...
+        assert "unsaved changes (name): save it first" in str(error)  # customer: refers to ...
     else:
         raise AssertionError("the unsaved customer was not refused")
     async with strict.transaction() as tx:  # both: refused no more

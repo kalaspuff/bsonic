@@ -204,6 +204,33 @@ async def test_fetch_in_a_session_reads_in_its_transaction(models: bsonic.Client
     assert (await read.customer.fetch()).name == "Ada"  # type: ignore[union-attr]  # the session ended
 
 
+async def test_unsaved_refs_in_a_session_transaction_needs_the_referenced_instance_saved_first(
+    connect: Any, app_name: str, database: bsonic.Database, topology: str
+) -> None:
+    if topology == "standalone":
+        pytest.skip("transactions need a replica set or a sharded cluster")
+    async with connect(app_name=app_name, default_database=database.name, unsaved_refs="raise") as strict:
+        for model in (Customer, Order):
+            collection = strict.model(model).collection
+            await collection.database.command({"create": collection.name})
+        ada = await Customer.create(strict, name="Ada")
+        order = await Order.create(strict, customer=Ref(ada))
+        await order.customer.fetch()
+        customer = order.customer.value
+        assert customer is not None
+        customer.name = "Ada L."
+        order.status = "paid"
+        async with strict.start_session() as session:
+            await session.start_transaction()
+            with pytest.raises(bsonic.ValidationError, match=r"save it first .*or both in client\.transaction\(\)"):
+                await order.save(session)
+            await customer.save(session)
+            await order.save(session)
+            await session.commit_transaction()
+        assert (await stored(strict, Customer, ada.id) or {})["name"] == "Ada L."
+        assert (await stored(strict, Order, order.id) or {})["status"] == "paid"
+
+
 async def test_a_dangling_reference_is_none_never_an_error(models: bsonic.Client) -> None:
     order = await Order.create(models, customer=Ref(Customer, ObjectId()), tags=[Ref(Tag, 5)])
     assert await order.customer.fetch(models) is None
