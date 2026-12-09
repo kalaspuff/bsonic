@@ -30,12 +30,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   it are refused when the class is created. The in-memory MongoDB answers views as a server does
   ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
   [#155](https://github.com/kalaspuff/bsonic/issues/155)).
+- **Time series collections declared on models, created by `ensure_indexes()`**: `class
+  Reading(bsonic.Model, collection="readings", timeseries=bsonic.TimeSeries("taken_at",
+  meta_field="sensor", granularity="minutes", expire_after=timedelta(days=30)))` declares one.
+  `ensure_indexes()` creates it before its indexes (a first insert would create a plain
+  collection), reports it as a `CollectionEntry` of kind `"timeseries"`, changes its expiry, a
+  coarser granularity or a longer bucket span with `modify=True`, and raises
+  `CollectionMismatchError` for what MongoDB cannot change; `verify_indexes()` refuses one that is
+  missing or differs. The writes MongoDB refuses on one are refused before any request with a
+  `TypeError` that says what to do instead (`put()`, a `save()` or `update()` of a stored document,
+  `find_one_and_*()`, `get_or_create()`, `delete()` without `returning=False`, an `update_many()`
+  of other fields than the meta field, writes in a transaction but the delete of one document),
+  and so are, when the class is created, unique, text and TTL indexes, `version()`,
+  `updated_at()`, a shard key and delete rules other than `"deny"`. The in-memory MongoDB stores
+  one as a plain collection with its options and refuses what MongoDB refuses, with its codes
+  ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
+  [#155](https://github.com/kalaspuff/bsonic/issues/155)).
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
-  (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, venue_type)}`, a
+  (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
   Strawberry type written by hand and the function that builds it from the document, read through
   the request's loaders as pydantic targets are (one query per model for the request). The refusal
   of a native target without a function says so ([#370](https://github.com/kalaspuff/bsonic/issues/370)).
-
 - **`field(discriminator=function)` on native models**: a union of embedded documents stored
   without a tag field is told apart by a function that returns the class of a stored document,
   given it as a dict of its stored names and values, as pydantic models do with
@@ -82,6 +97,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
   projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
   project the score into a field before it and group by or accumulate that field ([#365](https://github.com/kalaspuff/bsonic/pull/365)).
+- **A union of documents that reads cannot tell apart names both forms of the discriminator**: the
+  refusal said only "give documents a discriminator (`field(discriminator=...)`)". It now names a
+  `Literal` field that each member declares (`field(discriminator="kind")`, pydantic's
+  `Field(discriminator="kind")`) and a function of the stored document
+  (`field(discriminator=function)`, pydantic's `Discriminator(function)` with `Tag`ged members); a
+  union of other values stored alike (`int | timedelta`) names no discriminator. Where a native
+  model's annotation holds pydantic's `Discriminator`, which native models do not read, it says to
+  move it to `field(discriminator=...)` or to declare the model a `PydanticModel`
+  ([#371](https://github.com/kalaspuff/bsonic/issues/371)).
 - **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
   fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
   transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each

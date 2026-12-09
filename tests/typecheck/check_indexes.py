@@ -62,6 +62,22 @@ class PlainView(bsonic.Model, collection="plain_members", view_on=Member):
     email: Attr[str]
 
 
+class Probe(bsonic.Document):
+    name: Attr[str]
+
+
+class Reading(
+    bsonic.Model,
+    collection="readings",
+    timeseries=bsonic.TimeSeries(
+        "taken_at", meta_field="probe", granularity="minutes", expire_after=timedelta(days=30)
+    ),
+):
+    taken_at: Attr[datetime]
+    probe: Attr[Probe]
+    celsius: Attr[float]
+
+
 def declarations() -> None:
     assert_type(bsonic.desc("joined"), tuple[str, Literal[-1]])
     assert_type(bsonic.hashed("id"), tuple[str, Literal["hashed"]])
@@ -118,10 +134,29 @@ async def deployment(client: bsonic.Client) -> None:
     assert_type(views.modified_collections, tuple[bsonic.CollectionEntry, ...])
     created = views.created_collections[0]
     assert_type(created.collection, str)
-    assert_type(created.kind, Literal["view"])
+    assert_type(created.kind, Literal["view", "timeseries"])
     assert_type(created.options, tuple[str, ...])
     assert_type(await ActiveMember.find(client).all(), list[ActiveMember])
     assert_type(bsonic.schema_of(ActiveMember).view_on, type | None)
+    series = bsonic.TimeSeries("at", meta_field="source", bucket_max_span=3600, expire_after=timedelta(hours=1))
+    assert_type(series.time_field, str)
+    assert_type(series.meta_field, str | None)
+    assert_type(series.granularity, Literal["seconds", "minutes", "hours"] | None)
+    assert_type(series.bucket_max_span, int | None)
+    assert_type(series.expire_after, int | None)
+    assert_type(series.span, int)
+    assert_type(bsonic.schema_of(Reading).timeseries, bsonic.TimeSeries | None)
+    await client.ensure_indexes(Reading)
+    assert_type(
+        await client.model(Reading).update_many(Reading.probe.name == "a", Reading.probe.name.set("b")),
+        bsonic.UpdateResult,
+    )
+    assert_type(
+        await client.model(Reading).delete(
+            Reading(taken_at=datetime.now(), probe=Probe(name="a"), celsius=1.0), returning=False
+        ),
+        bool,
+    )
     try:
         await client.verify_indexes(ActiveMember)
     except bsonic.CollectionMismatchError as error:
@@ -129,6 +164,8 @@ async def deployment(client: bsonic.Client) -> None:
         assert_type(error.options, tuple[str, ...])
 
     bsonic.Index("a", allow="duplicate")  # type: ignore[arg-type]
+    bsonic.TimeSeries("at", granularity="days")  # type: ignore[arg-type]
+    bsonic.TimeSeries("at", "source")  # type: ignore[call-arg]
     await client.ensure_indexes(3)  # type: ignore[arg-type]
     await client.verify_indexes(Member, strict="yes")  # type: ignore[arg-type]
     await client.ensure_indexes(module=3)  # type: ignore[arg-type]

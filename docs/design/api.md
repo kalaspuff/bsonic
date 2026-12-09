@@ -847,6 +847,32 @@ class ActiveProduct(
   (`TypeError`, naming the model to write through), and change streams too. Indexes, a shard key
   and delete rules on the view's model are refused when the class is created.
 
+### 3.17 Time series collections
+
+```python
+class Reading(
+    bsonic.Model,
+    collection="readings",
+    timeseries=bsonic.TimeSeries("taken_at", meta_field="sensor", granularity="minutes", expire_after=timedelta(days=30)),
+):
+    taken_at: Attr[datetime]
+    sensor: Attr[Sensor]
+    celsius: Attr[float]
+```
+
+- **Declared where the collection is**, with `bsonic.TimeSeries`: the time field (a required
+  `datetime` field), the meta field, the granularity or a bucket span of its own, and the expiry.
+  `ensure_indexes()` creates the collection before its indexes, which would otherwise create a
+  plain one; `modify=True` changes the expiry, a coarser granularity and a longer span in place,
+  and the rest raises `CollectionMismatchError` ([ADR 0053](../adr/0053-time-series-collections-and-views-declared-on-models.md)).
+- **Written as MongoDB takes it**: documents are created and deleted (`delete(returning=False)`,
+  `delete_many()`), and `update_many()` changes the meta field of the documents its filter on
+  the meta field finds. The rest raises `TypeError` before any request: `put()`, a `save()` or
+  `update()` of a stored document, `find_one_and_*()`, `get_or_create()`, upserts and pipeline
+  updates, and in a transaction every write but the delete of one document. Unique, text and
+  TTL indexes (but one filtered on the meta field), `version()`, `updated_at()`, a shard key and
+  delete rules other than `"deny"` are refused when the class is created.
+
 ## 4. Typed query paths
 
 ### 4.1 Paths and conditions
@@ -2015,8 +2041,8 @@ schema = bsonic.schema_of(User)  # what the class declares: fields, stored names
 ```
 
 - `ensure_indexes()` creates missing collections, with the model's options (default collation,
-  pre- and post-images), the views models declare ([section 3.16](#316-views)), and missing
-  indexes. It drops nothing. A view with another source or pipeline raises
+  pre- and post-images), the views and time series collections models declare
+  ([sections 3.16](#316-views) and [3.17](#317-time-series-collections)), and missing indexes. It drops nothing. A view with another source or pipeline raises
   `CollectionMismatchError` before anything is changed, and is changed in place with
   `modify=True` (`collMod`); so does a collection under a view's name that is not a view, which
   MongoDB cannot turn into one. It compares indexes by name, key
@@ -2151,7 +2177,7 @@ Performance claims in docs and pull requests come from this benchmark, with how 
 | References between documents that load themselves, cascading saves, and cascading deletes that nobody declared | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked, many at once with `bsonic.fetch_refs()` ([section 3.6](#36-embedded-documents), [ADR 0034](../adr/0034-references-between-models.md)), and `lookup()` in aggregations says what it reads. A query loads references with the read only when it is asked (`fetch()`, `join()`, [ADR 0042](../adr/0042-references-loaded-with-the-read.md)). Writes save what they are given. A delete deletes what it is given, and what the delete rules that fields of references declare reach (`field(on_delete=...)`, opt-in and applied in one transaction with it, [ADR 0038](../adr/0038-delete-rules-of-references.md)). |
 | `set_if_not_exists()` | It needs a pipeline update of `$ifNull` of the field itself; `Order.note.set(Order.note.if_null("x"))` writes it with a typed expression ([section 4.5](#45-aggregation-expressions), [ADR 0051](../adr/0051-pipeline-updates-of-computed-values.md)), which covers updates that read other fields too. |
 | Typed conditions on full documents in change streams | A `$match` on looked-up documents can lose its resume token while documents are deleted quickly ([change streams][change-streams]). Filter by operation type, or use `raw_pipeline`. |
-| Time series and capped collections | Other access patterns. The dict-level API reaches them. Views are no longer left out: models declare them ([section 3.16](#316-views), [ADR 0053](../adr/0053-time-series-collections-and-views-declared-on-models.md)). GridFS is no longer left out: buckets on the client (`client.gridfs(...)`) store files as the drivers do, streamed in the core ([ADR 0039](../adr/0039-gridfs-buckets.md), [files guide](../guides/gridfs.md)). |
+| Capped collections | Other access patterns. The dict-level API reaches them. Views and time series collections are no longer left out: models declare them ([sections 3.16](#316-views) and [3.17](#317-time-series-collections), [ADR 0053](../adr/0053-time-series-collections-and-views-declared-on-models.md)). GridFS is no longer left out: buckets on the client (`client.gridfs(...)`) store files as the drivers do, streamed in the core ([ADR 0039](../adr/0039-gridfs-buckets.md), [files guide](../guides/gridfs.md)). |
 | Client-side field-level and Queryable Encryption | A large, separate design. |
 | `$jsonSchema` validators generated from models | bsonic validates its writes already. Generating a validator for other writers is a later feature. |
 | Server-side JavaScript (`$where`, `$function`, `$accumulator`, map-reduce) | Never emitted. Map-reduce is deprecated since 5.0 ([server-side JavaScript][server-js]). |

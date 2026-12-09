@@ -256,15 +256,16 @@ def _print_report(report: IndexReport, out: TextIO, err: TextIO, *, models: int,
             ("create" if plan else "created", report.created, ""),
             ("modify" if plan else "modified", report.modified, ""),
         ]
-    for action, entries, suffix in changes:
-        for entry in entries:
-            print(_line(action, entry) + suffix, file=out)
+    # Collections first: a time series collection is created before its indexes.
     for entry in report.created_collections:
         action = "create" if plan else "created"
         print(f"{action:<9} {entry.collection}  ({entry.kind})", file=out)
     for entry in report.modified_collections:
         action = "modify" if plan else "modified"
         print(f"{action:<9} {entry.collection}  ({entry.kind}: {', '.join(entry.options)})", file=out)
+    for action, entries, suffix in changes:
+        for entry in entries:
+            print(_line(action, entry) + suffix, file=out)
     for collection in report.change_stream_images:
         action = "images" if planned else "imaged"
         print(f"{action:<9} {collection}  (keeps change stream pre- and post-images)", file=out)

@@ -1,0 +1,605 @@
+//! Time series collections (`create` with `timeseries`), as MongoDB 7.0 and 8.0 answer them
+//! (probed against 7.0.48, 8.0.38 and 9.0.8, standalone and replica set).
+//!
+//! The in-memory MongoDB stores a time series collection as a plain collection that keeps its
+//! options: it does not bucket documents (their fields keep their order, and a second document
+//! with an `_id` is stored, as MongoDB stores it), nor expire them (`expireAfterSeconds` is kept
+//! and listed). What MongoDB checks, it checks:
+//!
+//! * `create` refuses what MongoDB refuses of the options (40414, 40415, 2, 72, and the range
+//!   of `bucketMaxSpanSeconds`, 51024 on 7.0 and 2 on 8.0), creates the index of the meta and
+//!   time fields that MongoDB creates, and refuses a name that exists otherwise (48);
+//!   `listCollections` lists it as `type: "timeseries"` with its options as MongoDB does;
+//! * `collMod` changes `expireAfterSeconds` (or `"off"`), makes the granularity coarser and the
+//!   bucket span longer, and refuses the rest (72);
+//! * writes: a document without a datetime in the time field is refused (2); an update must be a
+//!   multi-update whose filter reads the meta field alone (no `$expr`) and whose operators
+//!   change it alone, without an upsert or a pipeline (72); `findAndModify` is refused on 7.0
+//!   (166), and on 8.0 but as a delete without retryable writes (72, 7308305); in a transaction,
+//!   inserts and the updates and deletes of many documents are refused (263);
+//! * unique and text indexes are refused, and TTL indexes but those filtered on the meta field (72).
+
+use bson::{RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
+
+use super::state::{Collection, State};
+use crate::backend::{IndexSpec, Namespace, Update};
+use crate::error::{Error, Result};
+use crate::mql;
+
+/// The longest bucket span MongoDB takes (a year), in seconds.
+const MAX_SPAN: i64 = 31_536_000;
+
+/// The granularities, finest first, and the bucket span of each.
+const GRANULARITIES: [(&str, i64); 3] = [("seconds", 3_600), ("minutes", 86_400), ("hours", 2_592_000)];
+
+/// The options of a time series collection, as `create` and `collMod` left them.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TimeSeries {
+    /// The field of each document's time (`timeField`).
+    pub time_field: String,
+    /// The field buckets group documents by (`metaField`).
+    pub meta_field: Option<String>,
+    /// The granularity (`None`: a bucket span of its own, `bucketMaxSpanSeconds` with an equal
+    /// `bucketRoundingSeconds`).
+    pub granularity: Option<&'static str>,
+    /// The longest time a bucket holds, in seconds.
+    pub span: i64,
+    /// How long documents are kept after their time (`expireAfterSeconds`).
+    pub expire_after: Option<i64>,
+}
+
+/// The time series collection `namespace` is, if it is one.
+pub(super) fn of<'s>(state: &'s State, namespace: &Namespace) -> Option<&'s TimeSeries> {
+    state.collection(namespace)?.timeseries.as_ref()
+}
+
+/// The time series collection that a `create` command declares (`timeseries`), if any, checked
+/// as MongoDB checks it; `images` and `view`: whether it asks for pre- and post-images or a view.
+pub(super) fn declared(
+    command: &RawDocument,
+    namespace: &Namespace,
+    version: mql::Version,
+    images: bool,
+    view: bool,
+) -> Result<Option<TimeSeries>> {
+    let expire = expire_after(command)?;
+    let options = match command.get("timeseries") {
+        Ok(None) => {
+            if expire.is_some() {
+                return Err(invalid_options(
+                    "'expireAfterSeconds' is only supported on time-series collections or when the 'clusteredIndex' \
+                     option is specified",
+                ));
+            }
+            return Ok(None);
+        }
+        Ok(Some(RawBsonRef::Document(options))) => options,
+        Ok(Some(other)) => return Err(wrong_type("create.timeseries", other, "object")),
+        Err(error) => return Err(Error::invalid_argument(format!("invalid create: {error}"))),
+    };
+    let mut time_field = None;
+    let mut meta_field = None;
+    let mut granularity = None;
+    let mut span = None;
+    let mut rounding = None;
+    for entry in options {
+        let (key, value) = entry.map_err(|error| Error::invalid_argument(format!("invalid create: {error}")))?;
+        let field = format!("create.timeseries.{}", key.as_str());
+        match key.as_str() {
+            "timeField" => time_field = Some(string(value, &field)?),
+            "metaField" => meta_field = Some(string(value, &field)?),
+            "granularity" => {
+                let given = string(value, &field)?;
+                granularity = Some(granularity_named(&given).ok_or_else(|| {
+                    Error::server(
+                        2,
+                        Some("BadValue".to_owned()),
+                        format!("Enumeration value '{given}' for field '{field}' is not a valid value."),
+                    )
+                })?);
+            }
+            "bucketMaxSpanSeconds" => span = Some(seconds(value, &field, "bucketMaxSpanSeconds", version)?),
+            "bucketRoundingSeconds" => rounding = Some(seconds(value, &field, "bucketRoundingSeconds", version)?),
+            _ => return Err(unknown_field(&field)),
+        }
+    }
+    let Some(time_field) = time_field else {
+        return Err(Error::server(
+            40414,
+            Some("IDLFailedToParse".to_owned()),
+            "BSON field 'create.timeseries.timeField' is missing but a required field",
+        ));
+    };
+    if view {
+        return Err(invalid_options(format!("{namespace}: 'timeseries' is not allowed with 'viewOn'")));
+    }
+    if images {
+        return Err(invalid_options(format!(
+            "{namespace}: 'timeseries' is not allowed with 'changeStreamPreAndPostImages'"
+        )));
+    }
+    if let Some(meta) = &meta_field {
+        if meta == "_id" {
+            return Err(invalid_options("'metaField' cannot be \"_id\""));
+        }
+        if *meta == time_field {
+            return Err(invalid_options("'metaField' cannot be the same as 'timeField'"));
+        }
+    }
+    for (name, field) in [("timeField", Some(&time_field)), ("metaField", meta_field.as_ref())] {
+        if field.is_some_and(|field| field.contains('.')) {
+            return Err(invalid_options(format!(
+                "{namespace}: '{name}' must be a top-level field and not contain a '.'"
+            )));
+        }
+    }
+    let span = match granularity {
+        Some(granularity) => {
+            let default = span_of(granularity);
+            if span.is_some_and(|span| span != default) {
+                return Err(invalid_options(format!(
+                    "Time-series 'bucketMaxSpanSeconds' cannot be set to a value other than the default of {default} \
+                     for the provided granularity"
+                )));
+            }
+            if rounding.is_some() {
+                return Err(invalid_options(
+                    "Time-series 'bucketRoundingSeconds' cannot be set alongside the granularity parameter",
+                ));
+            }
+            default
+        }
+        None => match (span, rounding) {
+            (None, None) => span_of("seconds"),
+            (Some(span), Some(rounding)) if span == rounding => span,
+            _ => {
+                return Err(invalid_options(
+                    "Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'",
+                ));
+            }
+        },
+    };
+    let granularity = match (granularity, span, rounding) {
+        (Some(granularity), _, _) => Some(granularity),
+        (None, _, None) => Some("seconds"),
+        (None, _, Some(_)) => None,
+    };
+    Ok(Some(TimeSeries { time_field, meta_field, granularity, span, expire_after: expire }))
+}
+
+/// Creates the time series collection `namespace` (with the index of its meta and time fields,
+/// as MongoDB creates it), or refuses a name that exists otherwise (48).
+pub(super) fn create(
+    state: &mut State,
+    namespace: &Namespace,
+    series: TimeSeries,
+    engine: &mql::Options,
+) -> Result<()> {
+    if let Some(existing) = state.collection(namespace) {
+        return match &existing.timeseries {
+            Some(existing) if *existing == series => Ok(()),
+            Some(_) => Err(namespace_exists(format!("A timeseries collection already exists. NS: {namespace}"))),
+            None => Err(namespace_exists(format!("Collection {namespace} already exists."))),
+        };
+    }
+    let mut collection = Collection::of_timeseries(series.clone());
+    if let Some(meta) = &series.meta_field {
+        let time = &series.time_field;
+        let mut keys = RawDocumentBuf::new();
+        keys.append(cstr(meta)?, 1);
+        keys.append(cstr(time)?, 1);
+        let spec = IndexSpec { keys, name: Some(format!("{meta}_1_{time}_1")), ..IndexSpec::default() };
+        collection.indexes.push(super::index::Index::new(&spec, engine)?);
+    }
+    state.insert_collection(namespace, collection);
+    Ok(())
+}
+
+/// The refusal of a `create` of a plain collection where a time series collection is (48).
+pub(super) fn refuse_collection(state: &State, namespace: &Namespace, version: mql::Version) -> Result<()> {
+    if of(state, namespace).is_none() {
+        return Ok(());
+    }
+    let dot = if version < mql::Version::V8_0 { "." } else { "" };
+    let database = &namespace.database;
+    Err(namespace_exists(format!(
+        "namespace {namespace} already exists, but is a view on {database}.system.buckets.{} rather than {database}{dot}",
+        namespace.collection
+    )))
+}
+
+/// Whether a `collMod` changes options of a time series collection (`expireAfterSeconds`,
+/// `timeseries`).
+pub(super) fn modifies(command: &RawDocument) -> bool {
+    matches!(command.get("expireAfterSeconds"), Ok(Some(_))) || matches!(command.get("timeseries"), Ok(Some(_)))
+}
+
+/// Changes the time series collection `namespace` as a `collMod` asks (`expireAfterSeconds`,
+/// `timeseries`'s granularity and bucket span), or refuses it as MongoDB does.
+pub(super) fn modify(
+    state: &mut State,
+    namespace: &Namespace,
+    command: &RawDocument,
+    images: bool,
+    version: mql::Version,
+) -> Result<()> {
+    let Some(collection) = state.existing_mut(namespace) else {
+        return Err(Error::server(26, Some("NamespaceNotFound".to_owned()), format!("ns does not exist: {namespace}")));
+    };
+    let Some(current) = collection.timeseries.clone() else {
+        if matches!(command.get("timeseries"), Ok(Some(_))) {
+            return Err(invalid_options("option only supported on a time-series collection: timeseries"));
+        }
+        return Err(invalid_options("'expireAfterSeconds' option is only supported on collections clustered by _id"));
+    };
+    if images {
+        return Err(invalid_options("option not supported on a time-series collection: changeStreamPreAndPostImages"));
+    }
+    if version >= mql::Version::V8_0
+        && matches!(command.get("timeseries"), Ok(Some(_)))
+        && matches!(command.get("expireAfterSeconds"), Ok(Some(_)))
+    {
+        return Err(invalid_options(
+            "Cannot combine timeseries option with other modification options in a single collMod command. Send \
+             separate collMod commands for timeseries and other options.",
+        ));
+    }
+    let mut changed = current.clone();
+    match command.get("expireAfterSeconds") {
+        Ok(None) => {}
+        Ok(Some(RawBsonRef::String("off"))) => changed.expire_after = None,
+        Ok(Some(_)) => changed.expire_after = expire_after(command)?,
+        Err(error) => return Err(Error::invalid_argument(format!("invalid collMod: {error}"))),
+    }
+    if let Ok(Some(value)) = command.get("timeseries") {
+        let RawBsonRef::Document(options) = value else {
+            return Err(wrong_type("collMod.timeseries", value, "object"));
+        };
+        let mut granularity = None;
+        let mut span = None;
+        let mut rounding = None;
+        for entry in options {
+            let (key, value) = entry.map_err(|error| Error::invalid_argument(format!("invalid collMod: {error}")))?;
+            let field = format!("collMod.timeseries.{}", key.as_str());
+            match key.as_str() {
+                "granularity" => {
+                    let given = string(value, &field)?;
+                    granularity = Some(granularity_named(&given).ok_or_else(|| {
+                        Error::server(
+                            2,
+                            Some("BadValue".to_owned()),
+                            format!("Enumeration value '{given}' for field '{field}' is not a valid value."),
+                        )
+                    })?);
+                }
+                "bucketMaxSpanSeconds" => {
+                    span = Some(seconds(value, &field, "bucketMaxSpanSeconds", mql::Version::V8_0)?)
+                }
+                "bucketRoundingSeconds" => {
+                    rounding = Some(seconds(value, &field, "bucketRoundingSeconds", mql::Version::V8_0)?);
+                }
+                _ => return Err(unknown_field(&field)),
+            }
+        }
+        if let Some(granularity) = granularity {
+            if span.is_some() || rounding.is_some() {
+                return Err(invalid_options(
+                    "Time-series 'bucketRoundingSeconds' cannot be set alongside the granularity parameter",
+                ));
+            }
+            let coarser = match current.granularity {
+                Some(existing) => rank(granularity) >= rank(existing),
+                None => span_of(granularity) >= current.span,
+            };
+            if !coarser {
+                return Err(invalid_options(if current.granularity.is_some() {
+                    "Invalid transition for timeseries.granularity. Can only transition from 'seconds' to 'minutes' \
+                     or 'minutes' to 'hours'."
+                } else {
+                    "Timeseries 'bucketMaxSpanSeconds' needs to be equal or greater to transition"
+                }));
+            }
+            changed.granularity = Some(granularity);
+            changed.span = span_of(granularity);
+        } else if span.is_some() || rounding.is_some() {
+            let (Some(span), Some(rounding)) = (span, rounding) else {
+                return Err(invalid_options(
+                    "Timeseries 'bucketMaxSpanSeconds' and 'bucketRoundingSeconds' need to be set alongside each other",
+                ));
+            };
+            if span != rounding {
+                return Err(invalid_options(
+                    "Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'",
+                ));
+            }
+            if span < current.span {
+                return Err(invalid_options(
+                    "Timeseries 'bucketMaxSpanSeconds' needs to be equal or greater to transition",
+                ));
+            }
+            changed.granularity = None;
+            changed.span = span;
+        }
+    }
+    collection.timeseries = Some(changed);
+    Ok(())
+}
+
+/// A time series collection's entry of `listCollections`, as MongoDB 7.0 and 8.0 list it.
+pub(super) fn entry(name: &str, series: &TimeSeries, name_only: bool) -> RawDocumentBuf {
+    if name_only {
+        return rawdoc! { "name": name, "type": "timeseries" };
+    }
+    let mut options = RawDocumentBuf::new();
+    if let Some(expire) = series.expire_after {
+        options.append(bson::cstr!("expireAfterSeconds"), expire);
+    }
+    let mut timeseries = rawdoc! { "timeField": series.time_field.as_str() };
+    if let Some(meta) = &series.meta_field {
+        timeseries.append(bson::cstr!("metaField"), meta.as_str());
+    }
+    match series.granularity {
+        Some(granularity) => timeseries.append(bson::cstr!("granularity"), granularity),
+        None => timeseries.append(bson::cstr!("bucketRoundingSeconds"), clamp(series.span)),
+    }
+    timeseries.append(bson::cstr!("bucketMaxSpanSeconds"), clamp(series.span));
+    options.append(bson::cstr!("timeseries"), timeseries);
+    rawdoc! { "name": name, "type": "timeseries", "options": options, "info": { "readOnly": false } }
+}
+
+// ---- writes ------------------------------------------------------------------------------------
+
+/// The refusal of a document that a time series collection cannot store: one without a datetime
+/// in its time field (2, a write error).
+pub(super) fn check_insert(series: &TimeSeries, document: &RawDocument) -> Option<Error> {
+    match document.get(series.time_field.as_str()) {
+        Ok(Some(RawBsonRef::DateTime(_))) => None,
+        _ => Some(Error::server(
+            2,
+            None,
+            format!("'{}' must be present and contain a valid BSON UTC datetime value", series.time_field),
+        )),
+    }
+}
+
+/// The refusals of writes in a transaction (263, a command error): inserts, and the updates and
+/// deletes of many documents. `kind` is `"insert"`, `"update"` or `"delete"`.
+pub(super) fn in_transaction(namespace: &Namespace, kind: &str, version: mql::Version) -> Error {
+    let buckets = format!("{}.system.buckets.{}", namespace.database, namespace.collection);
+    let message = match kind {
+        "insert" => format!(
+            "time-series insert failed: {namespace} :: caused by :: Cannot insert into a time-series collection in a \
+             multi-document transaction: {namespace}"
+        ),
+        "update" if version < mql::Version::V8_0 => {
+            format!("Cannot perform a multi-document transaction on a time-series collection: {namespace}")
+        }
+        "update" => format!(
+            "Cannot perform a multi update inside of a multi-document transaction on a time-series collection: \
+             {buckets}"
+        ),
+        _ => format!(
+            "Cannot perform a multi delete inside of a multi-document transaction on a time-series collection: \
+             {buckets}"
+        ),
+    };
+    Error::server(263, Some("OperationNotSupportedInTransaction".to_owned()), message)
+}
+
+/// The refusal of an update of a time series collection (72, unwrapped: the caller makes it a
+/// write error): `update` is `None` for a replacement.
+pub(super) fn check_update(
+    series: &TimeSeries,
+    filter: &RawDocument,
+    update: Option<&Update>,
+    many: bool,
+    upsert: bool,
+) -> Option<Error> {
+    let refused = |message: String| Some(Error::server(72, None, message));
+    let Some(update) = update.filter(|_| many) else {
+        return refused("Cannot perform a non-multi update on a time-series collection".to_owned());
+    };
+    let meta = series.meta_field.as_deref();
+    let mut read = Vec::new();
+    filter_fields(filter, &mut read);
+    if read.iter().any(|field| field == "$expr") {
+        return refused("Cannot use $expr when performing an update or delete on a time-series collection".to_owned());
+    }
+    let named = meta.map(|meta| format!(" '{meta}'")).unwrap_or_default();
+    if read.iter().any(|field| !under(field, meta)) {
+        return refused(format!(
+            "Cannot perform an update or delete on a time-series collection when querying on a field that is not \
+             the metaField{named}"
+        ));
+    }
+    if upsert {
+        return refused("Cannot perform an upsert on a time-series collection".to_owned());
+    }
+    let Update::Document(update) = update else {
+        return refused("Cannot perform an update on a time-series collection using a pipeline update".to_owned());
+    };
+    for (operator, changes) in update.into_iter().flatten() {
+        let RawBsonRef::Document(changes) = changes else { continue };
+        for (path, value) in changes.into_iter().flatten() {
+            let target = match (operator.as_str(), value) {
+                ("$rename", RawBsonRef::String(target)) => Some(target),
+                _ => None,
+            };
+            if !under(path.as_str(), meta) || target.is_some_and(|target| !under(target, meta)) {
+                return refused(format!(
+                    "Cannot perform an update on a time-series collection which updates a field that is not the \
+                     metaField{named}"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The refusal of a `findAndModify` of a time series collection (a command error): every one on
+/// 7.0 (166); on 8.0, an update (72) and a delete as a retryable write (7308305).
+pub(super) fn check_find_and_modify(
+    namespace: &Namespace,
+    delete: bool,
+    retryable: bool,
+    version: mql::Version,
+) -> Option<Error> {
+    if version < mql::Version::V8_0 {
+        return Some(Error::server(
+            166,
+            Some("CommandNotSupportedOnView".to_owned()),
+            format!("Taking {namespace} lock for timeseries is not allowed"),
+        ));
+    }
+    if !delete {
+        return Some(invalid_options("Cannot perform a non-multi update on a time-series collection"));
+    }
+    retryable.then(|| {
+        Error::server(
+            7_308_305,
+            Some("Location7308305".to_owned()),
+            "Retryable findAndModify on a timeseries is not supported",
+        )
+    })
+}
+
+/// The refusal of an index that a time series collection cannot have (72): unique, text, and
+/// TTL unless filtered on the meta field.
+pub(super) fn check_index(series: &TimeSeries, spec: &IndexSpec) -> Option<Error> {
+    if spec.unique == Some(true) {
+        return Some(invalid_options("Unique indexes are not supported on time-series collections"));
+    }
+    if spec.keys.into_iter().flatten().any(|(_, kind)| matches!(kind, RawBsonRef::String("text"))) {
+        return Some(invalid_options("Text indexes are not supported on time-series collections"));
+    }
+    if spec.expire_after.is_some() {
+        let meta = series.meta_field.as_deref();
+        let filtered = spec.partial_filter.as_ref().is_some_and(|filter| {
+            let mut read = Vec::new();
+            filter_fields(filter, &mut read);
+            !read.is_empty() && read.iter().all(|field| under(field, meta))
+        });
+        if !filtered {
+            return Some(invalid_options(
+                "TTL indexes on time-series collections require a partialFilterExpression on the metaField",
+            ));
+        }
+    }
+    None
+}
+
+/// The fields a filter reads (`"$expr"` for an expression), through `$and`, `$or` and `$nor`.
+fn filter_fields(filter: &RawDocument, into: &mut Vec<String>) {
+    for (key, value) in filter.into_iter().flatten() {
+        match (key.as_str(), value) {
+            ("$and" | "$or" | "$nor", RawBsonRef::Array(parts)) => {
+                for part in parts.into_iter().flatten() {
+                    if let RawBsonRef::Document(part) = part {
+                        filter_fields(part, into);
+                    }
+                }
+            }
+            ("$comment", _) => {}
+            (key, _) => into.push(key.to_owned()),
+        }
+    }
+}
+
+/// Whether `path` is the meta field or inside it.
+fn under(path: &str, meta: Option<&str>) -> bool {
+    meta.is_some_and(|meta| path == meta || path.strip_prefix(meta).is_some_and(|rest| rest.starts_with('.')))
+}
+
+// ---- options -----------------------------------------------------------------------------------
+
+fn granularity_named(name: &str) -> Option<&'static str> {
+    GRANULARITIES.iter().map(|(granularity, _)| *granularity).find(|granularity| *granularity == name)
+}
+
+fn span_of(granularity: &str) -> i64 {
+    GRANULARITIES.iter().find(|(name, _)| *name == granularity).map_or(3_600, |(_, span)| *span)
+}
+
+fn rank(granularity: &str) -> usize {
+    GRANULARITIES.iter().position(|(name, _)| *name == granularity).unwrap_or(0)
+}
+
+fn clamp(span: i64) -> i32 {
+    i32::try_from(span).unwrap_or(i32::MAX)
+}
+
+/// `expireAfterSeconds` of a `create` or a `collMod`, refused below 0 (72).
+fn expire_after(command: &RawDocument) -> Result<Option<i64>> {
+    let seconds = match command.get("expireAfterSeconds") {
+        Ok(None) => return Ok(None),
+        Ok(Some(RawBsonRef::Int32(value))) => i64::from(value),
+        Ok(Some(RawBsonRef::Int64(value))) => value,
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(Some(RawBsonRef::Double(value))) if value.is_finite() => value as i64,
+        Ok(Some(other)) => return Err(wrong_type("expireAfterSeconds", other, "long")),
+        Err(error) => return Err(Error::invalid_argument(error.to_string())),
+    };
+    if seconds < 0 {
+        return Err(invalid_options("TTL index 'expireAfterSeconds' option cannot be less than 0"));
+    }
+    Ok(Some(seconds))
+}
+
+/// A bucket span or rounding, in range (51024 on 7.0, 2 on 8.0).
+fn seconds(value: RawBsonRef<'_>, field: &str, name: &str, version: mql::Version) -> Result<i64> {
+    let seconds = match value {
+        RawBsonRef::Int32(value) => i64::from(value),
+        RawBsonRef::Int64(value) => value,
+        #[allow(clippy::cast_possible_truncation)]
+        RawBsonRef::Double(value) if value.is_finite() && value.fract() == 0.0 => value as i64,
+        other => return Err(wrong_type(field, other, "int")),
+    };
+    let bound = if seconds < 1 {
+        Some(format!("BSON field '{name}' value must be >= 1, actual value '{seconds}'"))
+    } else if seconds > MAX_SPAN {
+        Some(format!("BSON field '{name}' value must be <= {MAX_SPAN}, actual value '{seconds}'"))
+    } else {
+        None
+    };
+    match bound {
+        Some(message) if version < mql::Version::V8_0 => {
+            Err(Error::server(51024, Some("Location51024".to_owned()), message))
+        }
+        Some(message) => Err(Error::server(2, Some("BadValue".to_owned()), message)),
+        None => Ok(seconds),
+    }
+}
+
+fn string(value: RawBsonRef<'_>, field: &str) -> Result<String> {
+    match value {
+        RawBsonRef::String(value) => Ok(value.to_owned()),
+        other => Err(wrong_type(field, other, "string")),
+    }
+}
+
+fn cstr(name: &str) -> Result<&bson::raw::CStr> {
+    <&bson::raw::CStr>::try_from(name).map_err(|error| Error::invalid_argument(error.to_string()))
+}
+
+fn wrong_type(field: &str, value: RawBsonRef<'_>, expected: &str) -> Error {
+    Error::server(
+        14,
+        Some("TypeMismatch".to_owned()),
+        format!(
+            "BSON field '{field}' is the wrong type '{}', expected type '{expected}'",
+            super::views::type_name(value)
+        ),
+    )
+}
+
+fn unknown_field(field: &str) -> Error {
+    Error::server(40415, Some("IDLUnknownField".to_owned()), format!("BSON field '{field}' is an unknown field."))
+}
+
+fn namespace_exists(message: String) -> Error {
+    Error::server(48, Some("NamespaceExists".to_owned()), message)
+}
+
+fn invalid_options(message: impl Into<String>) -> Error {
+    Error::server(72, Some("InvalidOptions".to_owned()), message)
+}
