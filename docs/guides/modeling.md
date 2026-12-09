@@ -1561,6 +1561,12 @@ await readings.delete(latest, returning=False)  # deleteOne
   an upsert or a pipeline; `delete_many()` takes any filter. In a transaction, MongoDB takes no
   write of a time series collection but the delete of one document. Change streams are refused
   too.
+- **Delete rules of references to the model** (a `"cascade"` of the documents that refer to a
+  reading) run in a transaction with the delete, as `delete(returning=False)` of one document
+  runs them. MongoDB deletes many documents of a time series collection outside transactions
+  only, so when rules apply, `delete_many()` and `find(...).delete()` raise `TypeError` before any
+  request unless they say `atomic=False` (the rules are written after the delete, and a failure
+  part way leaves what was written) or `rules=False` (the documents are deleted without them).
 - **What the class may declare**: unique and text indexes are refused, and TTL indexes unless their
   partial filter reads the meta field (`expire_after=` expires documents); so are `version()` and
   `updated_at()`, which change on each update of one document, a shard key (sharded time series
