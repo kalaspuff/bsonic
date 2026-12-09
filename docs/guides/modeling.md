@@ -566,7 +566,11 @@ apart, a document the function gives no member of fails to read with `DocumentDe
 write calls the function too, with the document it is about to store, and refuses an instance that
 would read back as another member (a `ValidationError` naming the field), as an update action does
 with the value it stores when it is built (`Sketch.marks.push(...)`; conditions are not checked, so
-a filter still finds documents stored in a form to repair). The members' class names
+a filter still finds documents stored in a form to repair). An update action of a part of a member
+(`Sketch.marks[0].length.set(3)`, `remove()`, `increment()`) could make it read back as another
+member, or as none, so it is refused when it is built: set the member whole
+(`Sketch.marks[0].set(Line(length=3))`), or change the instance and `save()` it, which checks what
+it stores; conditions on the parts (`Sketch.marks[0].length > 1`) are fine. The members' class names
 are told apart in messages, so two members may not share one:
 
 <!-- check: script -->
@@ -1492,7 +1496,8 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
 - `ensure_indexes()` (and the `bsonic ensure-indexes` command) creates the view where it is
   missing, and refuses one that exists with another pipeline or source, or a collection of the
   same name, with `CollectionMismatchError`; `ensure_indexes(modify=True)` changes the pipeline in
-  place (`collMod`). `plan_indexes()` reports what it would create in `created_collections`, and
+  place (`collMod`). A model that declares a plain collection of a view's name is refused the same
+  way. `plan_indexes()` reports what it would create in `created_collections`, and
   `verify_indexes()` raises when a view is missing or differs.
 - The pipeline function receives `client.model(Source).aggregate()`, and what it returns is the
   view's pipeline: stages that write (`$out`, `$merge`) and options of a request (`let()`, `hint()`,
@@ -1565,6 +1570,12 @@ await readings.delete(latest, returning=False)  # deleteOne
   an upsert or a pipeline; `delete_many()` takes any filter. In a transaction, MongoDB takes no
   write of a time series collection but the delete of one document. Change streams are refused
   too.
+- **Delete rules of references to the model** (a `"cascade"` of the documents that refer to a
+  reading) run in a transaction with the delete, as `delete(returning=False)` of one document
+  runs them. MongoDB deletes many documents of a time series collection outside transactions
+  only, so when rules apply, `delete_many()` and `find(...).delete()` raise `TypeError` before any
+  request unless they say `atomic=False` (the rules are written after the delete, and a failure
+  part way leaves what was written) or `rules=False` (the documents are deleted without them).
 - **What the class may declare**: unique and text indexes are refused, and TTL indexes unless their
   partial filter reads the meta field (`expire_after=` expires documents); so are `version()` and
   `updated_at()`, which change on each update of one document, a shard key (sharded time series
@@ -1573,8 +1584,9 @@ await readings.delete(latest, returning=False)  # deleteOne
 - **Changes**: `ensure_indexes(modify=True)` changes the expiry, a coarser granularity or a longer
   bucket span in place (`collMod`), which raise `CollectionMismatchError` without it. MongoDB
   changes nothing else: other time or meta fields, a finer granularity, a shorter span or a plain
-  collection under the name raise `CollectionMismatchError` even with `modify=True` (copy the
-  documents into a new collection). MongoDB creates an index of the meta and time fields itself,
+  collection or a view under the name raise `CollectionMismatchError` even with `modify=True` (copy
+  the documents into a new collection). So does a model without `timeseries=` whose name holds a
+  time series collection, before any index is created on it. MongoDB creates an index of the meta and time fields itself,
   which reports list as undeclared.
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
