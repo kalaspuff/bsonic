@@ -276,6 +276,10 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
   `hint()`. `sort(bsonic.text_score())` needs a text search, and an order by it takes `limit()`
   and `skip()` rather than pages. In an aggregation, `match(bsonic.text_search(...))` is the first
   stage, and `project(Hit, score=bsonic.text_score())` puts each match's score in a `float` field.
+  The score stays through `match()`, `sort()`, `skip()`, `limit()`, `project()`, `unwind()` and
+  `lookup()`, but not through `group()`, whose documents have none (MongoDB would sort by nothing
+  and project no score): project it into a field before `group()` and group by or accumulate that
+  field (`bsonic.max(Hit.score)`).
 - **Under `|`, an index must answer every other condition.** `bsonic.text_search("cake") |
   (Cafe.rating == 5)` works where the collection has an index on `rating` (declare one with
   `bsonic.Index("rating")`; `_id` always has one), and MongoDB refuses it when it is sent where it

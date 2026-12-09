@@ -2961,7 +2961,9 @@ def text_score() -> TextScore:
     """The score of each document's match of the query's :func:`text_search`, for ``sort()`` and ``project()``.
 
     Higher is better: sorting by it puts the best matches first. A query that sorts by it needs a
-    text search, and pages (``page()``, ``pages()``) take no such order.
+    text search, and pages (``page()``, ``pages()``) take no such order. In an aggregation, the
+    stages after ``group()`` cannot read it, as its documents have no score: project it into a
+    field before ``group()``.
     """
     return _TEXT_SCORE
 

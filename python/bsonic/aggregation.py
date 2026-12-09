@@ -857,6 +857,7 @@ class Aggregation[R]:
         "_searched",
         "_shape",
         "_stages",
+        "_unscored",
         "_unwound",
     )
 
@@ -866,6 +867,8 @@ class Aggregation[R]:
         self._stages: tuple[dict[str, Any], ...] = ()
         # Whether the first stage is a $match with a text search, whose scores later stages may read.
         self._searched = False
+        # The stage that made documents without the search's text score (group()), which no later stage reads.
+        self._unscored: str | None = None
         self._shape: type | None = model
         # The models that lookups added to the documents, and the fields they are in.
         self._joined: tuple[tuple[type, str | None], ...] = ()
@@ -946,11 +949,11 @@ class Aggregation[R]:
         """Sorts the documents (``$sort``): ``sort(User.age.desc(), User.name)``; a bare path sorts ascending.
 
         ``bsonic.text_score()`` sorts by the score of the first stage's ``bsonic.text_search()``,
-        best first.
+        best first, until a :meth:`group` makes documents without it.
 
         Raises:
             TypeError: No key, a path that does not name a field of the documents here, or
-                ``text_score()`` without a text search.
+                ``text_score()`` without a text search or after :meth:`group`.
             ValueError: A path is given twice.
         """
         if not keys:
@@ -977,6 +980,13 @@ class Aggregation[R]:
         if not self._searched:
             raise TypeError(
                 f"{what} reads the score of a text search: start the aggregation with match(bsonic.text_search(...))"
+            )
+        if self._unscored is not None:
+            # MongoDB 7.0-9.0 sort by nothing there and project no score, so a result model's field fails the read
+            raise TypeError(
+                f"{what} reads the score of a text search, which {self._unscored} leaves out of the documents it "
+                f"makes: put it in a field before {self._unscored} (project(Hit, score=bsonic.text_score())) and "
+                "group by or accumulate that field"
             )
 
     def skip(self, skip: int) -> Self:
@@ -1081,6 +1091,7 @@ class Aggregation[R]:
                         element_nulls[name] = f"{accumulator!r} adds None for the documents where {where}"
         return self._then(
             {"$group": document},
+            _unscored="group()" if self._searched else None,
             _shape=None,
             _joined=(),
             _unwound=frozenset(),
@@ -1102,8 +1113,9 @@ class Aggregation[R]:
 
         Raises:
             TypeError: ``model`` is no result model, a keyword names no field of it, a required
-                field has no field of its stored name in the documents, or a path or an expression
-                gives values its field does not hold.
+                field has no field of its stored name in the documents, a path or an expression
+                gives values its field does not hold, or ``bsonic.text_score()`` has no text search
+                or comes after :meth:`group`.
             ValidationError: A constant that its field refuses.
         """
         cls = _result_class(model, "project()")
