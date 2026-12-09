@@ -9,7 +9,7 @@ import pydantic
 import pytest
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, expr, field
 from bsonic.expressions import compile_update
 from bsonic.testing import memory_client
 
@@ -599,3 +599,15 @@ def test_a_dict_that_the_chosen_member_refuses_names_the_path_and_leaves_the_inp
         compile_update([A(Poster.shape).set("tall"), A(Poster.body).set(_input(width=31337))])
     assert "31337" not in str(refused.value)  # the input is left out (values may be personal data)
     assert "\n" not in str(refused.value)
+
+
+def test_an_equality_of_a_chosen_union_has_an_expression_form() -> None:
+    # An upsert keeps the value of such an equality (pinned_values()); it compiles as any equality does.
+    condition = Page.content == Stack(size=2)
+    assert expr.cond(condition, then=1, otherwise=0).to_expression() == {
+        "$cond": {
+            "if": {"$eq": ["$content", {"$literal": {"size": 2}}]},
+            "then": {"$literal": 1},
+            "else": {"$literal": 0},
+        }
+    }

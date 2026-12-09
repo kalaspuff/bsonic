@@ -41,6 +41,7 @@ from bsonic.expressions import (
     _Context,
     _documents_of,
     _Elements,
+    _Equal,
     _Field,
     _Guard,
     _hides,
@@ -928,7 +929,8 @@ def _condition_expression(condition: Condition, context: _Context, hide: bool = 
     expression = getattr(condition, "_expression", None)
     if expression is not None:  # a comparison of expressions
         return expression(context, hide)
-    if type(condition) is not _Field:
+    # An equality of a union whose member a field chooses keeps its value (_Equal); $near (_Near) has none.
+    if not isinstance(condition, _Field) or type(condition) not in (_Field, _Equal):
         raise TypeError(
             f"{condition!r} has no expression form: an expression takes comparisons, is_in(), not_in(), exists() and "
             "not_exists() of fields that are not arrays, combined with & | ~"
