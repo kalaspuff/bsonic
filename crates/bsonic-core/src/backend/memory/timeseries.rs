@@ -17,7 +17,9 @@
 //!   change it alone, without an upsert or a pipeline (72); `findAndModify` is refused on 7.0
 //!   (166), and on 8.0 but as a delete without retryable writes (72, 7308305); in a transaction,
 //!   inserts and the updates and deletes of many documents are refused (263);
-//! * unique and text indexes are refused, and TTL indexes but those filtered on the meta field (72).
+//! * unique, text and sparse indexes of measurement fields are refused (72), keys of the time
+//!   field but ascending and descending ones and of measurement fields but those and `2dsphere`
+//!   (67), and TTL indexes but those of the time field filtered on the meta field alone (72).
 
 use bson::{RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
 
@@ -463,17 +465,49 @@ pub(super) fn check_find_and_modify(
     })
 }
 
-/// The refusal of an index that a time series collection cannot have (72): unique, text, and
-/// TTL unless filtered on the meta field.
+/// The refusal of an index that a time series collection cannot have, as MongoDB checks them:
+/// text (72); keys of the time field but ascending or descending ones, and of measurement fields
+/// (neither the time nor the meta field) but those and `2dsphere` (67); unique (72); sparse on a
+/// measurement field (72); TTL unless filtered on the meta field alone, and on the time field (72).
 pub(super) fn check_index(series: &TimeSeries, spec: &IndexSpec) -> Option<Error> {
+    let keys = || spec.keys.into_iter().flatten();
+    if keys().any(|(_, kind)| matches!(kind, RawBsonRef::String("text"))) {
+        return Some(invalid_options("Text indexes are not supported on time-series collections"));
+    }
+    let meta = series.meta_field.as_deref();
+    let time = series.time_field.as_str();
+    for (path, kind) in keys() {
+        let number = matches!(
+            kind,
+            RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_) | RawBsonRef::Decimal128(_)
+        );
+        let refused = if path.as_str() == time {
+            (!number).then_some("the time field must be ascending or descending (numbers only)")
+        } else if under(path.as_str(), meta) {
+            None
+        } else {
+            (!number && !matches!(kind, RawBsonRef::String("2dsphere")))
+                .then_some("measurement fields must be ascending or descending (numbers only), or '2dsphere'")
+        };
+        if let Some(rule) = refused {
+            return Some(Error::server(
+                67,
+                Some("CannotCreateIndex".to_owned()),
+                format!(
+                    "BadValue: Invalid index spec for time-series collection: {}. Indexes on {rule}: {}",
+                    mql::display::document(mql::value::Doc::Raw(&spec.keys), mql::display::Length::Short),
+                    mql::display::element(path.as_str(), kind.into(), mql::display::Length::Short)
+                ),
+            ));
+        }
+    }
     if spec.unique == Some(true) {
         return Some(invalid_options("Unique indexes are not supported on time-series collections"));
     }
-    if spec.keys.into_iter().flatten().any(|(_, kind)| matches!(kind, RawBsonRef::String("text"))) {
-        return Some(invalid_options("Text indexes are not supported on time-series collections"));
+    if spec.sparse == Some(true) && keys().any(|(path, _)| path.as_str() != time && !under(path.as_str(), meta)) {
+        return Some(invalid_options("Sparse indexes are not supported on time-series measurements"));
     }
     if spec.expire_after.is_some() {
-        let meta = series.meta_field.as_deref();
         let filtered = spec.partial_filter.as_ref().is_some_and(|filter| {
             let mut read = Vec::new();
             filter_fields(filter, &mut read);
@@ -482,6 +516,11 @@ pub(super) fn check_index(series: &TimeSeries, spec: &IndexSpec) -> Option<Error
         if !filtered {
             return Some(invalid_options(
                 "TTL indexes on time-series collections require a partialFilterExpression on the metaField",
+            ));
+        }
+        if keys().any(|(path, _)| path.as_str() != time) {
+            return Some(invalid_options(
+                "TTL indexes on non-time fields are not supported on time-series collections",
             ));
         }
     }

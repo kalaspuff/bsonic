@@ -6,6 +6,7 @@ with its options, and refuses the writes that MongoDB refuses on one.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -189,6 +190,52 @@ async def test_the_server_refuses_what_bsonic_refuses_first(models: bsonic.Clien
     with pytest.raises(bsonic.CommandError, match="Unique indexes are not supported") as unique:
         await collection.create_index("celsius", unique=True)
     assert unique.value.code == 72
+
+
+@pytest.mark.parametrize(
+    ("keys", "options", "code", "message"),
+    [
+        ("seen", {"expire_after": 60, "partial_filter": {"sensor.site": "roof"}}, 72, "TTL indexes on non-time fields"),
+        (
+            "taken_at",
+            {"expire_after": 60, "partial_filter": {"sensor.site": "roof", "celsius": {"$gt": 1}}},
+            72,
+            "require a partialFilterExpression on the metaField",
+        ),
+        (
+            "taken_at",
+            {"expire_after": 60, "partial_filter": {"$or": [{"sensor.site": "roof"}, {"celsius": 1}]}},
+            72,
+            "require a partialFilterExpression on the metaField",
+        ),
+        (
+            [("celsius", "hashed")],
+            {},
+            67,
+            "Indexes on measurement fields must be ascending or descending (numbers only), or '2dsphere'",
+        ),
+        ([("taken_at", "hashed")], {}, 67, "Indexes on the time field must be ascending or descending (numbers only)"),
+        ([("sensor.site", 1), ("celsius", 1)], {"sparse": True}, 72, "Sparse indexes are not supported"),
+    ],
+)
+async def test_the_server_refuses_the_indexes_bsonic_refuses_on_a_time_series_collection(
+    models: bsonic.Client, keys: Any, options: dict[str, Any], code: int, message: str
+) -> None:
+    await models.ensure_indexes(Reading)
+    collection = models.model(Reading).collection
+    with pytest.raises(bsonic.CommandError, match=re.escape(message)) as refused:
+        await collection.create_index(keys, **options)
+    assert refused.value.code == code
+
+
+async def test_the_server_takes_the_indexes_bsonic_takes_on_a_time_series_collection(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Reading)
+    collection = models.model(Reading).collection
+    partial = {"$and": [{"sensor.site": "roof"}, {"$or": [{"sensor.name": "a"}, {"sensor.name": "b"}]}]}
+    await collection.create_index("taken_at", expire_after=60, partial_filter=partial)
+    await collection.create_index([("sensor.site", "hashed")])
+    await collection.create_index([("celsius", -1), ("sensor.name", "hashed")])
+    await collection.create_index([("sensor.site", 1), ("taken_at", 1)], sparse=True)
 
 
 async def test_find_one_and_delete_is_refused_where_mongodb_refuses_it(models: bsonic.Client, topology: str) -> None:

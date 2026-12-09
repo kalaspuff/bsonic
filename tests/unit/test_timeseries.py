@@ -132,7 +132,42 @@ def test_a_time_series_model_keeps_its_options_and_subclasses_inherit_them() -> 
             bsonic.TimeSeries("taken_at", meta_field="sensor"),
             {"expiry": bsonic.Index("taken_at", expire_after=60)},
             {},
-            r"TTL indexes that are not filtered on the meta field on one \(72\): expire documents with TimeSeries\(",
+            r"TTL indexes unless their partial filter reads the meta field alone on one \(72\): declare it on "
+            r"taken_at with a partial filter on sensor alone, or expire documents with TimeSeries\(",
+        ),
+        (
+            bsonic.TimeSeries("taken_at", meta_field="sensor"),
+            {"expiry": bsonic.Index("taken_at", expire_after=60, partial_filter={"sensor": "a", "value": 1.0})},
+            {},
+            "TTL indexes unless their partial filter reads the meta field alone",
+        ),
+        (
+            bsonic.TimeSeries("taken_at", meta_field="sensor"),
+            {
+                "expiry": bsonic.Index(
+                    "taken_at", expire_after=60, partial_filter={"$and": [{"sensor": "a"}, {"value": {"$gt": 1}}]}
+                )
+            },
+            {},
+            "TTL indexes unless their partial filter reads the meta field alone",
+        ),
+        (
+            bsonic.TimeSeries("taken_at", meta_field="sensor"),
+            {"expiry": bsonic.Index("seen", expire_after=60, partial_filter={"sensor": "a"})},
+            {},
+            r"refuses TTL indexes of fields other than the time field \(taken_at\) on one \(72\)",
+        ),
+        (
+            bsonic.TimeSeries("taken_at", meta_field="sensor"),
+            {"by_value": bsonic.Index(bsonic.hashed("value"))},
+            {},
+            r"refuses hashed keys of its measurement fields .* \(67\): index value ascending",
+        ),
+        (
+            bsonic.TimeSeries("taken_at", meta_field="sensor"),
+            {"by_time": bsonic.Index(bsonic.hashed("taken_at"))},
+            {},
+            r"refuses keys of its time field but ascending and descending ones \(67\)",
         ),
         (
             bsonic.TimeSeries("taken_at"),
@@ -168,6 +203,8 @@ def test_time_series_declarations_that_mongodb_refuses_are_refused(
         annotations["version"] = Attr[str]
     if "changed" in body:
         annotations["changed"] = Attr[datetime]
+    if "expiry" in body:
+        annotations["seen"] = Attr[datetime]
     namespace = dict(body)
     if annotations:
         namespace["__annotations__"] = {
@@ -186,6 +223,33 @@ def test_a_ttl_index_filtered_on_the_meta_field_is_taken() -> None:
         {"expiry": bsonic.Index("taken_at", expire_after=60, partial_filter={"sensor": {"$exists": True}})},
     )
     assert [index.expire_after for index in bsonic.schema_of(model).indexes] == [60]
+
+
+@pytest.mark.parametrize(
+    "partial_filter",
+    [
+        {"$and": [{"sensor": {"$gt": "a"}}, {"sensor": {"$lt": "m"}}]},
+        {"$or": [{"sensor": "a"}, {"sensor": "b"}]},
+        {"$and": [{"$or": [{"sensor": "a"}, {"sensor": "b"}]}, {"sensor": {"$exists": True}}]},
+    ],
+)
+def test_a_ttl_index_whose_filter_reads_the_meta_field_alone_through_and_and_or_is_taken(
+    partial_filter: dict[str, Any],
+) -> None:
+    # MongoDB 7.0 and 9.0 take each: every field the filter reads is the meta field.
+    model = declare(
+        bsonic.TimeSeries("taken_at", meta_field="sensor"),
+        {"expiry": bsonic.Index("taken_at", expire_after=60, partial_filter=partial_filter)},
+    )
+    assert [index.expire_after for index in bsonic.schema_of(model).indexes] == [60]
+
+
+def test_hashed_keys_of_the_meta_field_and_2dsphere_keys_of_measurement_fields_are_taken() -> None:
+    model = declare(
+        bsonic.TimeSeries("taken_at", meta_field="sensor"),
+        {"by_sensor": bsonic.Index(bsonic.hashed("sensor")), "by_time": bsonic.Index(bsonic.desc("taken_at"))},
+    )
+    assert [index.keys for index in bsonic.schema_of(model).indexes] == [(("sensor", "hashed"),), (("taken_at", -1),)]
 
 
 def test_timeseries_is_declared_where_the_collection_is_and_on_models_only() -> None:
