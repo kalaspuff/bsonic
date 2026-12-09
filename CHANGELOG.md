@@ -162,8 +162,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **`text_search()` under `|` is refused when the query is built beside a condition that no index
   answers**: MongoDB takes `$text` under `$or` only where an index answers each other condition, and
   refused `bsonic.text_search("cake") | (Cafe.rating * 2 > 9)` when it was sent, whatever the
-  indexes. A comparison of two fields or of a computed value (`bsonic.expr`) and an array's size, which no
-  index answers, now raise `TypeError` when the query is built; the queries guide says which
+  indexes. A comparison of two fields or of a computed value (`bsonic.expr`), `!=` of an expression, an
+  array's size, and `~` of an `|` of several conditions or of such a comparison, which no index
+  answers, now raise `TypeError` when the query is built; the queries guide says which
   conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362)).
 - **A write checks a union told apart by a function against what it stores**: with
   `Discriminator(function)`, bsonic stored a member without asking the function how it would read
