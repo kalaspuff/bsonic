@@ -61,6 +61,7 @@ try:
 except ImportError as error:  # pragma: no cover - exercised by installing without the extra
     raise ImportError("bsonic.strawberry needs Strawberry: install it with `uv add 'bsonic[strawberry]'`") from error
 
+from bsonic.models import Model
 from bsonic.refs import Ref, fetch_refs
 from bsonic.types import ObjectId
 
@@ -216,7 +217,14 @@ def _decorate(
         _resolve_strings(cls, annotations, sys._getframe(1).f_locals)  # the scope of the class statement
         fields = getattr(model, "model_fields", None)
         if fields is None:
-            raise TypeError(f"bsonic.strawberry takes a bsonic.PydanticModel, got {model!r}")
+            native = ""
+            if _is_native(model):
+                native = (
+                    f": {model.__name__} is a native model: write its Strawberry type by hand (@strawberry.type), and "
+                    "resolve a reference to it with bsonic.strawberry.ref_loader(convert), convert building that type "
+                    "from the document (bsonic guide web-applications#with-references)"
+                )
+            raise TypeError(f"bsonic.strawberry takes a bsonic.PydanticModel, got {model!r}{native}")
         objects = _check_refs(model, fields, refs or {}, options.get("is_input", False))
         changed: dict[str, Any] = {}
         for name, info in fields.items():
@@ -291,6 +299,15 @@ def _check_refs(
             )
         target, many, optional = shape
         behind = getattr(target_type, "_pydantic_type", None)
+        if _is_native(target):
+            raise TypeError(
+                f"{shown}: {target.__name__} is a native model (bsonic.Model), and refs= takes the types of "
+                f"targets that are bsonic.PydanticModels (bsonic.strawberry.type() takes no other): declare "
+                f"{target.__name__} a bsonic.PydanticModel, or leave {name} out of refs=, declare it "
+                f"strawberry.Private[bsonic.Ref[{target.__name__}]] and give the type a resolver of another name "
+                "that loads it with bsonic.strawberry.ref_loader(convert) "
+                "(bsonic guide web-applications#with-references)"
+            )
         if not isinstance(target_type, builtins.type) or not isinstance(behind, builtins.type):
             raise TypeError(
                 f"{shown}: {target_type!r} is not a Strawberry type of {target.__name__} "
@@ -303,6 +320,11 @@ def _check_refs(
             )
         found[name] = (target_type, many, optional)
     return found
+
+
+def _is_native(model: object) -> bool:
+    """Whether ``model`` is a native model class (``bsonic.Model``), which ``bsonic.strawberry`` takes no type of."""
+    return isinstance(model, builtins.type) and issubclass(model, Model)
 
 
 def _ref_shape(annotation: Any) -> tuple[Any, bool, bool] | None:
