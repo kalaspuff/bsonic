@@ -683,11 +683,12 @@ async fn memory_run(
 // ---- comparing ----------------------------------------------------------------------------------
 
 /// What each deployment makes up, replaced: tokens, cluster times (numbered by first
-/// appearance), wall clock times, session ids (numbered too); and the drops of a database's
-/// collections, which a server logs in no fixed order, sorted.
+/// appearance), wall clock times, transactions (their session id and number, numbered by
+/// transaction: a server's driver hands a later transaction the session of an earlier one or a
+/// new one, depending on when the abort of the earlier one returned it); and the drops of a
+/// database's collections, which a server logs in no fixed order, sorted.
 fn normalize(transcript: Transcript) -> Transcript {
     let mut times: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut sessions: HashMap<Vec<u8>, u8> = HashMap::new();
     let mut transactions: HashMap<(Vec<u8>, i64), i64> = HashMap::new();
     let sizes = fancy_regex::Regex::new(r"\d+ \(0x[0-9A-Fa-f]+\)").expect("a valid pattern");
     // The server cuts long strings in messages short (`"8263...5F..."`).
@@ -722,17 +723,15 @@ fn normalize(transcript: Transcript) -> Transcript {
                     _ => Vec::new(),
                 };
                 let next = transactions.len() as i64 + 1;
-                entry.insert("txnNumber", *transactions.entry((session, number)).or_insert(next));
+                let transaction = *transactions.entry((session, number)).or_insert(next);
+                entry.insert("txnNumber", transaction);
+                if let Ok(lsid) = entry.get_document_mut("lsid") {
+                    let id = vec![u8::try_from(transaction).unwrap_or(u8::MAX); 16];
+                    lsid.insert("id", bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: id });
+                }
             }
             if entry.contains_key("wallTime") {
                 entry.insert("wallTime", bson::DateTime::from_millis(0));
-            }
-            if let Ok(lsid) = entry.get_document_mut("lsid")
-                && let Some(Bson::Binary(id)) = lsid.get("id")
-            {
-                let next = sessions.len() as u8 + 1;
-                let number = *sessions.entry(id.bytes.clone()).or_insert(next);
-                lsid.insert("id", bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: vec![number; 16] });
             }
             Bson::Document(shorten(entry))
         })
