@@ -53,6 +53,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   gives no member of fails to read, and a write refuses an instance that would read back as another
   member, naming the field ([#325](https://github.com/kalaspuff/bsonic/issues/325)).
 
+- **`expr.sum_of()`: typed sums over the elements of an array**: `Order.total.set(expr.sum_of(Order.lines,
+  Line.qty * Line.unit_price) + Order.fee)` has MongoDB compute an order's total from its lines
+  (`$sum` of a `$map`), which needed a raw pipeline. The value reads each element's fields, by the
+  element class's paths or a function's element (`lambda line: ...`), its constants are
+  `$literal`s, and type checkers follow the types; `expr.sum_of(Order.scores)` sums a list of
+  numbers. Null values count nothing and a missing array sums to 0, so the sum is never `None`. It
+  goes in `set()` (whose field bounds are guards), comparisons, `project()`, `group()` and the
+  accumulators, and the in-memory MongoDB runs it. Building an expression also no longer compiles its
+  operands for error messages it does not raise: a `set()` of the sum of two fields builds in about
+  two thirds of the time ([#369](https://github.com/kalaspuff/bsonic/issues/369), [ADR 0054](docs/adr/0054-sums-over-the-elements-of-arrays.md)).
+
 ### Changes in behaviour
 
 - **A pydantic field whose default is `None` while its type does not allow `None` is refused when

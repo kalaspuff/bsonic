@@ -451,9 +451,35 @@ fn variables() -> Vec<Case> {
     ]
 }
 
+/// Orders of lines, as `bsonic.expr.sum_of()` reads them: numbers of each type, null and missing
+/// fields, and arrays that are null, missing or empty.
+fn lines() -> Vec<Document> {
+    vec![
+        doc! {"_id": 1, "fee": 1.5, "lines": [
+            {"qty": 2, "price": 2.5, "p": {"x": 1}, "parts": [{"q": 2}, {"q": 3}]},
+            {"qty": 1_i64, "price": 4, "p": null, "parts": []},
+        ]},
+        doc! {"_id": 2, "fee": 1, "lines": [
+            {"qty": 3, "price": decimal("1.10")},
+            {"qty": 1, "price": decimal("0.20"), "p": {"x": 2.5}},
+        ]},
+        doc! {"_id": 3, "fee": 0, "lines": [{"qty": 2, "price": null}, {"price": 3.0}, {"qty": i32::MAX, "price": 2}]},
+        doc! {"_id": 4, "fee": 0, "lines": []},
+        doc! {"_id": 5, "fee": 0, "lines": null},
+        doc! {"_id": 6, "fee": 0},
+    ]
+}
+
+/// `{$sum: {$map: {input: "$lines", in: {$multiply: ["$$this.qty", "$$this.price"]}}}}`.
+fn line_totals_of_lines() -> Document {
+    doc! {"$sum": {"$map": {"input": "$lines", "in": {"$multiply": ["$$this.qty", "$$this.price"]}}}}
+}
+
 fn accumulators() -> Vec<Case> {
     let numbers = numbers();
     let values = values();
+    let lines = lines();
+    let line_totals = line_totals_of_lines();
     vec![
         computed("sum-of-fields", &numbers, doc! {"$sum": ["$a", "$b"]}),
         computed("sum-of-an-array", &values, doc! {"$sum": "$arr"}),
@@ -467,6 +493,28 @@ fn accumulators() -> Vec<Case> {
         computed("sum-of-long-overflow", &[doc! {"_id": 1, "a": [i64::MAX, 1_i64]}], doc! {"$sum": "$a"}),
         computed("sum-of-int-overflow", &[doc! {"_id": 1, "a": [i32::MAX, 1]}], doc! {"$sum": "$a"}),
         computed("sum-with-a-decimal", &[doc! {"_id": 1, "a": [0.1, decimal("0.2"), 1_i64]}], doc! {"$sum": "$a"}),
+        computed("sum-of-a-map-of-element-fields", &lines, line_totals.clone()),
+        computed("sum-of-a-map-of-element-fields-plus-a-field", &lines, doc! {"$add": [line_totals, "$fee"]}),
+        computed(
+            "sum-of-a-map-of-an-embedded-document-of-each-element",
+            &lines,
+            doc! {"$sum": {"$map": {"input": "$lines", "in": "$$this.p.x"}}},
+        ),
+        computed(
+            "sum-of-a-map-of-nested-maps",
+            &lines,
+            doc! {"$sum": {"$map": {"input": "$lines", "in": {"$sum": {"$map": {"input": "$$this.parts", "in": "$$this.q"}}}}}},
+        ),
+        computed(
+            "sum-of-a-map-with-a-condition-of-each-element",
+            &lines,
+            doc! {"$sum": {"$map": {"input": "$lines", "in": {"$cond": {
+                "if": {"$gt": ["$$this.qty", {"$literal": 1}]},
+                "then": "$$this.qty",
+                "else": {"$literal": 0},
+            }}}}},
+        ),
+        computed("sum-of-a-map-of-a-document-fails", &[doc! {"_id": 1, "lines": {"qty": 1}}], line_totals_of_lines()),
         computed("avg-of-fields", &numbers, doc! {"$avg": ["$a", "$b"]}),
         computed("avg-of-an-array", &values, doc! {"$avg": "$arr"}),
         computed("avg-of-nothing-is-null", &values, doc! {"$avg": []}),

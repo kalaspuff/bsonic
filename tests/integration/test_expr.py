@@ -457,3 +457,114 @@ async def test_batches_and_transactions_send_pipeline_updates(stocks: bsonic.Cli
     async with stocks.transaction() as transaction:
         transaction.update(a, Stock.qty.set(Stock.qty + 1), Stock.total.set(Stock.price * (Stock.qty + 1)))
     assert (a.qty, a.total) == (5, 12.5)
+
+
+# ---- sums of the elements of arrays (#369) --------------------------------------------------------
+
+
+class Part(bsonic.Document):
+    qty: Attr[int] = field(default=1)
+
+
+class CartLine(bsonic.Document):
+    qty: Attr[int]
+    price: Attr[float]
+    cost: Attr[Decimal] = field(default=Decimal(0))
+    discount: Attr[float | None] = field(default=None)
+    parts: Attr[list[Part]] = field(default_factory=list)
+
+
+class Cart(bsonic.Model, collection="carts"):
+    name: Attr[str]
+    lines: Attr[list[CartLine] | None] = field(default=None)
+    scores: Attr[list[int]] = field(default_factory=list)
+    fee: Attr[float] = field(default=0.0)
+    total: Attr[float] = field(default=0.0, le=100)
+    cost: Attr[Decimal] = field(default=Decimal(0))
+    items: Attr[int] = field(default=0)
+
+
+class CartTotals(bsonic.Document):
+    name: Attr[str]
+    total: Attr[float]
+    items: Attr[int]
+    discounts: Attr[float]
+
+
+class AllCarts(bsonic.Document):
+    total: Attr[float]
+    parts: Attr[int]
+
+
+@pytest.fixture
+async def carts(models: bsonic.Client) -> bsonic.Client:
+    await models.model(Cart).batch_create(
+        [
+            Cart(
+                name="two",
+                lines=[
+                    CartLine(qty=2, price=2.5, cost=Decimal("1.10"), discount=0.5, parts=[Part(qty=2), Part(qty=3)]),
+                    CartLine(qty=1, price=4.0, cost=Decimal("2.20")),
+                ],
+                scores=[1, 2, 3],
+                fee=1.5,
+            ),
+            Cart(name="empty", lines=[], fee=1.0),
+            Cart(name="none", fee=2.0),  # lines is null
+        ]
+    )
+    return models
+
+
+async def test_sum_of_sets_a_total_of_the_lines(carts: bsonic.Client) -> None:
+    repository = carts.model(Cart)
+    total = expr.sum_of(Cart.lines, CartLine.qty * CartLine.price) + Cart.fee
+    result = await repository.update_many(
+        Cart.fee > 0,
+        Cart.total.set(total),
+        Cart.cost.set(expr.sum_of(Cart.lines, lambda line: line.cost * line.qty)),
+        Cart.items.set(expr.sum_of(Cart.lines, CartLine.qty) + expr.sum_of(Cart.scores)),
+    )
+    assert result.modified_count == 3
+    stored = {cart.name: (cart.total, cart.cost, cart.items) for cart in await Cart.find(carts).all()}
+    # A null, missing or empty array sums to 0; Decimal values stay exact.
+    assert stored == {"two": (10.5, Decimal("4.40"), 9), "empty": (1.0, Decimal(0), 0), "none": (2.0, Decimal(0), 0)}
+    # The field's bounds are guards on the computed value.
+    two = await Cart.find(carts, Cart.name == "two").first()
+    assert two is not None
+    with pytest.raises(bsonic.ValidationError, match="would be outside its bounds"):
+        await two.update(Cart.total.set(expr.sum_of(Cart.lines, CartLine.price * 100)))
+    assert (await repository.get_or_raise(two.id)).total == 10.5
+
+
+async def test_sum_of_selects_and_computes_in_aggregations(carts: bsonic.Client) -> None:
+    big = await Cart.find(carts, expr.sum_of(Cart.lines, CartLine.qty * CartLine.price) > 5).all()
+    assert [cart.name for cart in big] == ["two"]
+    projected = (
+        await Cart.aggregate(carts)
+        .sort(Cart.name)
+        .project(
+            CartTotals,
+            name=Cart.name,
+            total=expr.sum_of(Cart.lines, CartLine.qty * CartLine.price) + Cart.fee,
+            items=expr.sum_of(Cart.lines, CartLine.qty),
+            discounts=expr.sum_of(Cart.lines, CartLine.discount),  # null counts nothing
+        )
+        .all()
+    )
+    assert [(row.name, row.total, row.items, row.discounts) for row in projected] == [
+        ("empty", 1.0, 0, 0.0),
+        ("none", 2.0, 0, 0.0),
+        ("two", 10.5, 3, 0.5),
+    ]
+    (grouped,) = (
+        await Cart.aggregate(carts)
+        .group(
+            None,
+            total=bsonic.sum(expr.sum_of(Cart.lines, CartLine.qty * CartLine.price)),
+            parts=bsonic.sum(expr.sum_of(Cart.lines, expr.sum_of(CartLine.parts, Part.qty))),
+        )
+        .into(AllCarts)
+        .all()
+    )
+    assert (grouped.total, grouped.parts) == (9.0, 5)

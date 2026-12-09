@@ -420,6 +420,17 @@ class _Shape(_Context):
     def missing(self, operand: object) -> bool:
         return bool(self.preserved) and _null_where(operand, self, self.preserved) is not None
 
+    @override
+    def elements(self, path: Path[Any], what: str) -> str:
+        """An array whose elements an expression reads one by one: refused where unwind() made it one element."""
+        operand = self.operand(path, what)
+        if operand[1:] in self.unwound:
+            raise TypeError(
+                f"{what}: {path!r} is one element in each document here, since unwind() made the array one element: "
+                "sum the array before unwind(), or accumulate the elements with group()"
+            )
+        return operand
+
 
 def _expression_path(path: Path[Any], context: _Shape, what: str) -> str:
     """``"$stored.path"``: a field path in an aggregation expression.
@@ -518,8 +529,9 @@ def _refuse_failing(value: object, context: _Shape, what: str) -> None:
         _refuse_failing(part, context, what)
 
 
-#: Operators whose value is never null, whatever their operands: "" for a null or missing string.
-_NEVER_NULL: Final = frozenset({"$toUpper", "$toLower", "$substrCP"})
+#: Operators whose value is never null, whatever their operands: "" for a null or missing string, 0 for an
+#: array's sum (``expr.sum_of()``).
+_NEVER_NULL: Final = frozenset({"$toUpper", "$toLower", "$substrCP", "$sum"})
 
 
 def _null_where(value: object, context: _Shape, preserved: frozenset[str]) -> str | None:

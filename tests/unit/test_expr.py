@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import re
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
@@ -728,3 +729,176 @@ def test_cond_refuses_decimal_beside_float() -> None:
     widened = Owner.pet.lives.if_null(Owner.ratio)._type
     assert widened is not None
     assert (widened.form, widened.nullable) == ("float", False)
+
+
+# ---- sums of the elements of arrays (#369) --------------------------------------------------------
+
+
+class Part(bsonic.Document):
+    qty: Attr[int] = field(default=1)
+
+
+class Priced(bsonic.Document):
+    qty: Attr[int]
+    unit_price: Attr[float]
+    cost: Attr[Decimal] = field(default=Decimal(0))
+    discount: Attr[float | None] = field(default=None)
+    sku: Attr[str] = field(default="")
+    home: Attr[Address | None] = field(default=None)
+    parts: Attr[list[Part]] = field(default_factory=list)
+    secret: Attr[float] = field(default=0.0, secret=True)
+    counts: Attr[dict[str, int]] = field(default_factory=dict)
+
+
+class Coupon(bsonic.Document):
+    kind: Attr[Literal["coupon"]] = field(default="coupon")
+    qty: Attr[str] = field(default="")
+    unit_price: Attr[float] = field(default=0.0)
+
+
+class Ticket(bsonic.Document):
+    kind: Attr[Literal["ticket"]] = field(default="ticket")
+    unit_price: Attr[float] = field(default=0.0)
+    seats: Attr[int] = field(default=1)
+    qty: Attr[int] = field(default=1)
+
+
+class Basket(bsonic.Model, collection="baskets"):
+    lines: Attr[list[Priced]] = field(default_factory=list)
+    maybe: Attr[list[Priced] | None] = field(default=None)
+    mixed: Attr[list[Coupon | Ticket]] = field(default_factory=list)
+    scores: Attr[list[int]] = field(default_factory=list)
+    weights: Attr[list[float | None]] = field(default_factory=list)
+    amounts: Attr[frozenset[Decimal]] = field(default_factory=frozenset)
+    tags: Attr[list[str]] = field(default_factory=list)
+    grid: Attr[list[list[int]]] = field(default_factory=list)
+    home: Attr[Address | None] = field(default=None)
+    fee: Attr[float] = field(default=0.0)
+    total: Attr[float] = field(default=0.0, ge=0)
+    count: Attr[int] = field(default=0)
+
+
+def test_sum_of_maps_each_element_and_sums_the_values() -> None:
+    line_total = Priced.qty * Priced.unit_price
+    assert compiled(expr.sum_of(Basket.lines, line_total) + Basket.fee) == {
+        "$add": [
+            {"$sum": {"$map": {"input": "$lines", "in": {"$multiply": ["$$this.qty", "$$this.unit_price"]}}}},
+            "$fee",
+        ]
+    }
+    # A function of the element reads the same fields.
+    assert compiled(expr.sum_of(Basket.lines, lambda line: line.qty * line.unit_price)) == compiled(
+        expr.sum_of(Basket.lines, line_total)
+    )
+    # Without a value: the array's numbers.
+    assert compiled(expr.sum_of(Basket.scores)) == {"$sum": "$scores"}
+    assert compiled(expr.sum_of(Basket.scores, lambda score: score * 2)) == {
+        "$sum": {"$map": {"input": "$scores", "in": {"$multiply": ["$$this", {"$literal": 2}]}}}
+    }
+    # Values stay values; an embedded document's field and a dict's key are read below $$this.
+    assert compiled(expr.sum_of(Basket.lines, Priced.qty * 2 + Priced.home.zip + Priced.counts["x"])) == {
+        "$sum": {
+            "$map": {
+                "input": "$lines",
+                "in": {"$add": [{"$multiply": ["$$this.qty", {"$literal": 2}]}, "$$this.home.zip", "$$this.counts.x"]},
+            }
+        }
+    }
+    # cond() takes the element's conditions.
+    assert compiled(expr.sum_of(Basket.lines, expr.cond(Priced.sku == "x", then=Priced.qty, otherwise=0))) == {
+        "$sum": {
+            "$map": {
+                "input": "$lines",
+                "in": {
+                    "$cond": {
+                        "if": {"$eq": ["$$this.sku", {"$literal": "x"}]},
+                        "then": "$$this.qty",
+                        "else": {"$literal": 0},
+                    }
+                },
+            }
+        }
+    }
+
+
+def test_sum_of_nests_over_the_arrays_of_elements() -> None:
+    nested = {
+        "$sum": {"$map": {"input": "$lines", "in": {"$sum": {"$map": {"input": "$$this.parts", "in": "$$this.qty"}}}}}
+    }
+    assert compiled(expr.sum_of(Basket.lines, expr.sum_of(Priced.parts, Part.qty))) == nested
+    assert compiled(expr.sum_of(Basket.lines, lambda line: expr.sum_of(line.parts, lambda part: part.qty))) == nested
+    with pytest.raises(TypeError, match=r"Basket.lines\[\*\].qty is an element of another array"):
+        expr.sum_of(Basket.lines, lambda line: expr.sum_of(line.parts, lambda part: part.qty * line.qty))
+
+
+def test_the_type_of_a_sum_is_the_values_never_none() -> None:
+    assert expr.sum_of(Basket.lines, Priced.qty)._type.name == "int"  # type: ignore[union-attr]
+    assert expr.sum_of(Basket.lines, Priced.qty * Priced.unit_price)._type.name == "float"  # type: ignore[union-attr]
+    assert expr.sum_of(Basket.lines, Priced.cost * Priced.qty)._type.name == "Decimal"  # type: ignore[union-attr]
+    # Null and missing values count nothing, and a null or missing array sums to 0.
+    assert expr.sum_of(Basket.lines, Priced.discount)._type.name == "float"  # type: ignore[union-attr]
+    assert expr.sum_of(Basket.maybe, Priced.qty)._type.name == "int"  # type: ignore[union-attr]
+    assert expr.sum_of(Basket.weights)._type.name == "float"  # type: ignore[union-attr]
+    assert expr.sum_of(Basket.amounts)._type.name == "Decimal"  # type: ignore[union-attr]
+
+
+def test_sum_of_refuses_what_it_cannot_read_when_it_is_built() -> None:
+    with pytest.raises(
+        TypeError, match=r"expr.sum_of\(\) takes the path of a list or a set \(Order.lines\); Basket.fee is float"
+    ):
+        expr.sum_of(Basket.fee)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match=r"takes the path of a list or a set \(Order.lines\), got int 3"):
+        expr.sum_of(3)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match=r"sums numbers \(int, float, Decimal\); the elements of Basket.tags are str"):
+        expr.sum_of(Basket.tags)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"sums numbers \(int, float, Decimal\); Priced.sku is str"):
+        expr.sum_of(Basket.lines, Priced.sku)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"the elements of Basket.grid are list"):
+        expr.sum_of(Basket.grid)  # type: ignore[arg-type]
+    # The value reads the element: not the document that holds the array, another class, an array inside it.
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "expr.sum_of(): Basket.fee is not a field of the elements of Basket.lines: the value of each element reads "
+            "only the element's fields; compute with other fields outside it (expr.sum_of(...) * Basket.fee)"
+        ),
+    ):
+        expr.sum_of(Basket.lines, Priced.qty * Basket.fee)
+    with pytest.raises(TypeError, match=r"Line.qty is not a field of the elements of Basket.lines \(Priced\)"):
+        expr.sum_of(Basket.lines, Line.qty)
+    with pytest.raises(TypeError, match=r"Priced.parts.qty goes through an array of the element.*expr.sum_of\(\)"):
+        expr.sum_of(Basket.lines, Priced.parts.qty)
+    with pytest.raises(TypeError, match=r"Line.qty is not a field of the elements of Basket.scores \(int\)"):
+        expr.sum_of(Basket.scores, Line.qty)
+    with pytest.raises(TypeError, match="goes through the array 'lines'"):
+        compiled(expr.sum_of(Basket.lines.parts, Part.qty))  # where it is compiled, as other paths
+    with pytest.raises(TypeError, match="each\\(\\), where\\(\\)"):
+        expr.sum_of(Basket.lines, lambda line: line.parts.each().qty)
+    with pytest.raises(TypeError, match=r"expr.sum_of\(\): Basket.lines.each\(\).parts names elements for updates"):
+        expr.sum_of(Basket.lines.each().parts, Part.qty)  # the array itself, when it is built
+    # A field that one member of a union declares with another type than another member.
+    with pytest.raises(TypeError, match=r"Ticket.qty is int in Ticket and str in Coupon, and the value reads it"):
+        expr.sum_of(Basket.mixed, Ticket.qty)
+    assert compiled(expr.sum_of(Basket.mixed, Ticket.unit_price * Ticket.seats))["$sum"]["$map"]["input"] == "$mixed"
+    # A path of an element anywhere else is refused where it is compiled.
+    with pytest.raises(TypeError, match=r"relative to Priced documents: .*or in the value of expr.sum_of\(\) of it"):
+        compiled(Priced.qty + 1)
+    with pytest.raises(TypeError, match=r"relative to Priced documents"):
+        compiled(expr.cond(Priced.qty > 1, then=1, otherwise=0))
+
+
+def test_sum_of_in_set_takes_the_fields_type_and_bounds() -> None:
+    total = expr.sum_of(Basket.lines, Priced.qty * Priced.unit_price) + Basket.fee
+    compiled_update = compile_update([Basket.total.set(total)], Basket)
+    assert compiled_update.update == [{"$set": {"total": compiled(total)}}]
+    ((guard, error),) = compiled_update.guards
+    assert guard.to_filter() == {"$expr": {"$gte": [compiled(total), {"$literal": 0}]}}
+    assert error.message == "would be outside its bounds (ge=0)"
+    with pytest.raises(TypeError, match=r"Basket.count is int, and the values are float"):
+        Basket.count.set(expr.sum_of(Basket.lines, Priced.unit_price))  # type: ignore[arg-type]
+    Basket.count.set(expr.sum_of(Basket.lines, Priced.qty))  # never None: no if_null()
+
+
+def test_a_sum_of_secret_fields_hides_its_constants() -> None:
+    assert "<secret>" in repr(expr.sum_of(Basket.lines, Priced.secret * 2))
+    assert "<secret>" in repr(expr.sum_of(Basket.lines, lambda line: line.secret * 2))

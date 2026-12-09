@@ -558,8 +558,10 @@ Update actions: `set(v)`, `remove()`, `increment(n)`, `decrement(n)`, `add(n)` (
 `pull(v or condition)`, `pop_first()`, `pop_last()`, `add({...})`/`discard({...})` (sets),
 `set_on_insert(v)`, elements by index (`User.lines[0].qty.set(3)`), every element
 (`User.lines.each().qty.increment()`) and matching ones
-(`User.lines.where(Line.sku == "x").qty.set(0)`); `bsonic.raw_update({...})` and
-`bsonic.raw_pipeline([...])` for the rest. An action whose result depends on the stored value
+(`User.lines.where(Line.sku == "x").qty.set(0)`); `set()` of a typed expression that MongoDB
+computes from the document (`Order.total.set(expr.sum_of(Order.lines, Line.qty * Line.price) +
+Order.fee)`, `from bsonic import expr`: a sum over the elements of an array needs no raw stage);
+`bsonic.raw_update({...})` and `bsonic.raw_pipeline([...])` for the rest. An action whose result depends on the stored value
 carries a guard (`increment(10)` of a field with `le=150` needs `{"$lte": 140}`): when it fails,
 nothing changes and `ValidationError` names the field. Actions that would change the id,
 `updated_at` or `version`, overlap, or go through an array without naming elements are refused

@@ -2439,6 +2439,10 @@ class _Context:
                 )
         return f"${key}"
 
+    def elements(self, path: Path[Any], what: str) -> str:
+        """``"$stored.path"``: an array whose elements an expression reads one by one (``$map``'s input)."""
+        return self.operand(path, what)
+
     def _identifier(self, matching: _Matching) -> str:
         filters = self.filters
         if filters is None:
@@ -2464,7 +2468,8 @@ class _Context:
             if root == _RELATIVE:
                 raise TypeError(
                     f"{path!r} is relative to {owner.__name__} documents: use it inside elem_match(), pull() or "
-                    f"where() of the array that holds them (Order.lines.elem_match(Line.sku == ...))"
+                    f"where() of the array that holds them (Order.lines.elem_match(Line.sku == ...)), or in the value "
+                    "of expr.sum_of() of it"
                 )
             if root == _ABSOLUTE and self.seen is not None:
                 self.seen.add(owner)
