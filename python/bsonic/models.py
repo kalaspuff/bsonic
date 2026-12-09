@@ -70,6 +70,8 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from decimal import Decimal
 
+    from pydantic import ValidationInfo
+
     from bsonic._core import DocumentPlan
     from bsonic.aggregation import Aggregation
     from bsonic.expressions import UpdateAction, _Sequence, _Set, _Value
@@ -339,6 +341,43 @@ def validator[F: Callable[..., Any]](function: F) -> F:
                     raise ValueError("ends must be after starts")
     """
     return _mark(function, "validator")
+
+
+#: The validation context of what bsonic read or is about to write (an empty mapping, as no context
+#: would be to a validator that reads one): :func:`is_stored_validation` and the check of input keys
+#: of pydantic models know it by identity.
+_STORED_CONTEXT: Final = types.MappingProxyType({})
+
+
+def is_stored_validation(info: ValidationInfo) -> bool:
+    """Whether a pydantic validator runs on bsonic's own values, rather than on input.
+
+    bsonic validates a :class:`~bsonic.PydanticModel` with validators (or ``validate_reads=True``) as
+    it reads a document, and validates an instance's values again before each write, so that model
+    validators see changes made in place. Those validations pass a context of their own, which this
+    tells from construction, ``model_validate()`` and assignments (with or without a context of the
+    application's). A validator that derives a value from referenced documents, which only
+    construction holds, computes it when this is ``False`` and the reference is fetched: a read
+    fetches no reference before it validates, and the value read is the one stored. Assignments
+    (``validate_assignment=True``) run the validators again with this ``False``, on instances read
+    without their references too, so the ``fetched`` guard is needed with it.
+
+    Example::
+
+        class Order(bsonic.PydanticModel, collection="orders"):
+            customer: bsonic.Ref[Customer]
+            label: str = ""
+
+            @pydantic.model_validator(mode="after")
+            def derive_label(self, info: pydantic.ValidationInfo) -> Self:
+                if not bsonic.is_stored_validation(info) and not self.label and self.customer.fetched:
+                    self.label = self.customer.value.name  # built from an instance: Order(customer=ada)
+                return self
+
+    Args:
+        info: The ``pydantic.ValidationInfo`` the validator takes.
+    """
+    return info.context is _STORED_CONTEXT
 
 
 def upgrade[F: Callable[..., Any]](function: F) -> F:

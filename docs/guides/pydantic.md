@@ -240,6 +240,58 @@ keyword. A document that does not validate fails to read with `DocumentDecodeErr
 messages give the fields and pydantic's message, never the values. Queries skip such documents,
 or replace them, when `on_decode_error=` says so ([repositories](repositories.md)).
 
+### Validators that read referenced documents
+
+A validated read runs the validators before any reference is fetched (`.fetch(Order.customer)` on
+the query fetches after them), and writes validate the instance's values again before they are
+sent (so that model validators see changes made in place), whether or not its references were
+fetched. A validator that derives a value from the documents its references point to (a label, a
+hash over fields of the customer and the article) has them only when the instance is built from
+them: `ref.value` raises `bsonic.RefNotFetchedError` otherwise. `bsonic.is_stored_validation(info)`
+tells bsonic's own validations (reads, and the revalidation before a write) from construction,
+`model_validate()` and assignments: compute when it is `False`, and keep what was stored when it
+is `True`.
+
+<!-- check: alone -->
+```python
+from typing import Self
+
+import pydantic
+
+import bsonic
+
+
+class Customer(bsonic.PydanticModel, collection="customers"):
+    name: str
+
+
+class Order(bsonic.PydanticModel, collection="orders"):
+    customer: bsonic.Ref[Customer]
+    label: str = ""
+
+    @pydantic.model_validator(mode="after")
+    def derive_label(self, info: pydantic.ValidationInfo) -> Self:
+        if not bsonic.is_stored_validation(info) and not self.label and self.customer.fetched:
+            self.label = f"order of {self.customer.value.name if self.customer.value else '?'}"
+        return self
+
+
+ada = await Customer.create(client, name="Ada")
+order = await Order.create(client, customer=bsonic.Ref(ada))  # built from the instance: fetched
+assert order.label == "order of Ada"
+read = await Order.get_or_raise(client, order.id)  # validated, nothing fetched: the stored label
+assert read.label == "order of Ada"
+await read.save()  # the revalidation keeps it too
+```
+
+Three guards keep such a validator working, and it takes all of them: `not self.label` because
+assigning a field runs the model validators again (`validate_assignment=True`); the predicate,
+because bsonic's reads and revalidations keep what was stored; and `self.customer.fetched`, because
+an assignment to an instance read without its references (`read.qty = 3` on a document stored
+before the label existed) runs the validators with the predicate `False`.
+`model_validate()` of a request body with ids builds references nothing fetched: compute the value
+where the documents are at hand (fetch them first), or let the guard leave it empty.
+
 ## Writes
 
 - **Assignments are validated** by pydantic (`validate_assignment=True`): a wrong value raises

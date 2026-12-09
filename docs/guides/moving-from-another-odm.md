@@ -343,6 +343,19 @@ except Exception as error:
     assert "not an email address" in str(error)  # pydantic's ValidationError, as on any pydantic model
 ```
 
+**Validators that read referenced documents.** A validator that derives a value from the documents
+its references point to (an id hashed from the customer's and the article's, a label) worked in an
+ODM that loaded references with the document. In bsonic, reads validate before any reference is
+fetched and writes validate the instance again before they are sent, so `ref.value` raises
+`RefNotFetchedError` there and the read fails with `DocumentDecodeError`, or the `save()` of an
+instance read without its references fails. Compute such a value only when the instance is built:
+when `bsonic.is_stored_validation(info)` is `False` (it is `True` for bsonic's reads and
+revalidations) and the reference is fetched (`self.customer.fetched`: an assignment to an instance
+read without its references runs the validators with the predicate `False`), and only while the
+field is not set yet (an assignment in the validator runs it again). Reads keep the stored value.
+[Validators that read referenced documents](pydantic.md#validators-that-read-referenced-documents)
+has the full example.
+
 **Hooks.** The pre- and post-save callbacks of the old ODM become methods marked
 `@bsonic.before_save` and `@bsonic.after_save` (and `before_update`, `after_update`,
 `before_delete`, `after_delete`; sync or async). They run around the writes of instances: `create()`,
