@@ -22,10 +22,30 @@ soft delete, versions from a client, filters and pages from query parameters, a 
 GraphQL, tests), enough to build one from this guide alone. `bsonic guide skill` prints the rules
 for an application's own repository, and `bsonic guide llms` the map in the llms.txt format.
 
-Contents: rules of thumb · a complete program · modeling · queries and paths · reading · writing ·
-unique values and versions · batches · transactions and sessions · aggregations · change streams ·
-collections of dicts and files (GridFS) · read preference and concerns · configuration · errors · observability ·
-testing · recipes of a web application · limits of this release.
+Contents. Read section 1 first; then print only the sections a task needs, each with its own
+command (`bsonic guide usage#4-queries-and-paths`), rather than the whole guide:
+
+| Section | `bsonic guide usage#...` |
+| --- | --- |
+| 1. Rules of thumb | `1-rules-of-thumb` |
+| 2. A complete program | `2-a-complete-program` |
+| 3. Modeling: fields, validators and hooks, references, polymorphic models, indexes, pydantic models | `3-modeling` (or one part: `references-between-models`, `indexes-and-shard-keys`, `pydantic-models`) |
+| 4. Queries and paths: conditions, text search and places, update actions | `4-queries-and-paths` |
+| 5. Reading, and a default client | `5-reading` |
+| 6. Writing | `6-writing` |
+| 7. Unique values and versions | `7-unique-values-and-versions` |
+| 8. Batches | `8-batches` |
+| 9. Transactions and sessions | `9-transactions-and-sessions` |
+| 10. Aggregations | `10-aggregations` |
+| 11. Change streams | `11-change-streams` |
+| 12. Collections of dicts, and files (GridFS) | `12-collections-of-dicts` |
+| 13. Read preference and concerns | `13-read-preference-and-concerns` |
+| 14. Configuration | `14-configuration` |
+| 15. Errors | `15-errors` |
+| 16. Observability | `16-observability` |
+| 17. Testing | `17-testing` |
+| 18. Recipes of a web application: soft delete, filters and pages, GridFS, an audit log, FastAPI, GraphQL | `18-recipes-a-web-application` (or one: `fastapi-the-client-and-tests-that-need-no-server`, `graphql-tasks-with-their-projects-one-query-for-all-of-the-projects`) |
+| 19. Limits of this release | `19-limits-of-this-release` |
 
 ## 1. Rules of thumb
 
@@ -164,7 +184,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
 | `bsonic.Ref[Customer]` (lists, `\| None`) | the referenced document's id, in the type of its id (see References) |
-| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called with each stored document as a dict, and with what a write of an instance stores, which is refused when it would read back as another member) |
+| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called by bsonic with each stored document as a dict, and with what a write of an instance stores, which is refused when it would read back as another member, and by pydantic with a member's instance (or a dict of input) when a model is built: the function handles both) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
 | other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins). A codec never sees `None` but on a field of `Any` or `object`: a field that defaults to `None` is `Attr[X | None]` (pydantic: `X | None = None`), and `X = None` is refused when the class is created |
@@ -415,6 +435,9 @@ class Member(bsonic.Model, collection="members"):
   every model defined so far (`module="myapp.models"` limits it). They warn (`bsonic.IndexWarning`,
   `report.warnings`) about indexes that start with the id or that another index starts with;
   remove them, or `Index(..., allow="redundant")` / `allow="id_prefix"` keeps one.
+- An index is named as MongoDB names it, from its keys (`org_id_1_number_1`, `location_2dsphere`,
+  `title_text_body_text`), never from the class attribute, unless `name=` gives one; the
+  attribute names it in Python (`query.hint(Member.number_per_org)`).
 - Index rules (64 per collection, one hashed key, TTL on one field, allowed partial filter
   operators) are checked when the class is created. Text keys `bsonic.text("title")` (on `str` or
   `list[str]` fields, one text index per collection, `weights={"title": 10}`, `default_language=`,
@@ -467,6 +490,14 @@ a number. A
 `PydanticModel` has every repository operation of a `bsonic.Model`; bsonic imports pydantic only
 when it is used. pydantic 2.11 or later.
 
+To type checkers a pydantic class's attribute is the field's value (`Order.total` a `float`), so
+every argument that takes a path takes `bsonic.attr(...)` of it, not only conditions and update
+actions: `fetch(bsonic.attr(Order.customer), through=(bsonic.attr(Customer.region),))`, `join()`,
+`lookup()`, `group()`, the accumulators (`bsonic.sum(bsonic.attr(Order.total))`), expressions,
+`sort()` and `ids()`. Without it everything runs, and pyright says only `"Ref[Customer]" is not
+assignable to "_RefPath"` or `No overloads for "sum"`. A path through a list of embedded models
+goes on from the list's: `bsonic.attr(Order.lines).product` (a `Path[Any]`).
+
 A model with validators validates each document it reads, before any reference is fetched, and
 validates an instance again before each write: a validator that derives a value from referenced
 documents (`self.customer.value`) computes it only when `not bsonic.is_stored_validation(info)`
@@ -515,7 +546,8 @@ never under `~` (use `-word` in the search), with `hint()` or beside `near()`, a
 beside a comparison of two fields or of a computed value or an array's size (an index must answer
 each other condition of the `|`: `_id`, or a field with an index; MongoDB refuses the rest when sent);
 `sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
-`match(bsonic.text_search(...))` comes first and `project(Hit, score=bsonic.text_score())` reads the
+`match(bsonic.text_search(...))` comes first, `sort(bsonic.text_score())` ranks the matches (an
+aggregation leaves them unordered without it) and `project(Hit, score=bsonic.text_score())` reads the
 score, which no stage after `group()` can (project it into a field before `group()`). One `near()` per query, never under `|`/`~`, in `count()`, `join()`, an aggregation or pages
 without a `sort()`: on a field of points use `within_distance(center, meters)` there (the same
 documents); on lines and polygons it finds only shapes entirely inside the circle, so use a
@@ -1017,7 +1049,7 @@ server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never q
 
 | Error | Raised when | What to do |
 | --- | --- | --- |
-| `ValidationError` | A value or request is invalid, before it is sent (`.errors`) | Fix the input |
+| `ValidationError` | A value or request is invalid, before it is sent (`.errors`); a `PydanticModel`'s constructor (also through `create(**values)`), `model_validate()` and assignments raise pydantic's own `pydantic.ValidationError` instead, a class of its own | Fix the input |
 | `DocumentTooLargeError` | A `ValidationError`: a document or update over MongoDB's 16 MiB limit (before it is sent, or the server's `BSONObjectTooLarge`) | 413, or store the large value elsewhere and keep a reference |
 | `DocumentNotFoundError` | `get_or_raise()`, `one()`, `refresh()`, a write of a missing document (`.id`); `GridFSFileNotFoundError`, a GridFS file by id or name | 404, or create it |
 | `GridFSCorruptFileError` | A GridFS file's chunk is missing or of the wrong size (`.id`, `.n`) | Upload it again, or read from the primary |
@@ -1198,7 +1230,7 @@ FastAPI and Strawberry glue around it is shown as the shape to follow.
 | | `bsonic.Model` | `bsonic.PydanticModel` |
 | --- | --- | --- |
 | Fields | `name: Attr[str] = field(min_length=1)` | `name: str = Field(min_length=1)`; bsonic's options are markers in `Annotated[...]`: `bsonic.Unique()`, `Indexed()`, `CreatedAt()`, `UpdatedAt()`, `Version()`, `OnDelete("cascade")` |
-| Paths in queries and updates | `User.age > 18`, `User.visits.increment()` | `bsonic.attr(User.age) > 18`: a class attribute is a plain `int` to type checkers, and `User.deleted_at == None` is a `bool` |
+| Paths in queries, updates, `fetch()`, aggregations | `User.age > 18`, `User.visits.increment()`, `fetch(Task.project)` | `bsonic.attr(User.age) > 18`, `fetch(bsonic.attr(Task.project))`, `bsonic.sum(bsonic.attr(Order.total))`: a class attribute is a plain `int` to type checkers (pyright refuses it where a path goes), and `User.deleted_at == None` is a `bool` |
 | References | `Attr[bsonic.Ref[Org]]` with `field(on_delete="cascade")` | `bsonic.Ref[Org]` with `OnDelete("cascade")` |
 | Server-set fields | `Attr[datetime] = bsonic.created_at()` | `Annotated[datetime \| None, bsonic.CreatedAt()] = None` (`None` until the first write) |
 | In an API | convert by hand (`{"id": str(user.id), ...}`) | a response model and request body as it is; `model_dump_json()` writes a `Ref` as its id |
@@ -1545,7 +1577,10 @@ def create_app(client: bsonic.Client | None = None) -> FastAPI:
 Write `Annotated[bsonic.Client, Depends(get_client)]` in each signature as above, or alias it with a
 module-level `type Db = Annotated[bsonic.Client, Depends(get_client)]`, which needs `get_client` at
 module level too (take the client from `request.app.state`, as above). An alias made inside
-`create_app` is refused by pyright: `Variable not allowed in type expression`.
+`create_app` is refused by pyright (`Variable not allowed in type expression`), and FastAPI cannot
+resolve it either in a module with `from __future__ import annotations`: it takes `db` for a
+required query parameter, and every route answers 422 (`{"loc": ["query", "db"], "msg": "Field
+required"}`) with no error when the app starts.
 
 A test builds the app around the plugin's client. `httpx.ASGITransport` does not run the
 lifespan (hence `create_app(client)` sets the client at once); the handlers then run in the test's
@@ -1571,6 +1606,13 @@ async def test_missing_task_is_404(api: httpx.AsyncClient) -> None:
 ```
 
 ### GraphQL: tasks with their projects, one query for all of the projects
+
+`bsonic.strawberry.type()` and `input()` take `PydanticModel`s only, and so do the targets of
+`refs=`, which writes the resolver of a reference field for you
+(`type(model=Task, refs={"project": ProjectType})` with `ProjectType` made by
+`type(model=Project)`; `bsonic guide web-applications#with-references`). The target here,
+`Project`, is a native model: its Strawberry type is written by hand, and so is the resolver, as
+below (or declare the target a `PydanticModel` and use `refs=`).
 
 In Strawberry, give the type the reference as a private field and a resolver under another name
 (a resolver called like the private field fails with `PrivateStrawberryFieldError: Field project

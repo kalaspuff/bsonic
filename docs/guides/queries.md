@@ -261,7 +261,12 @@ found = await Cafe.find(client, bsonic.text_search("coffee")).sort(bsonic.text_s
 closest = await Cafe.find(client, Cafe.location.near(here, max_distance=1000)).all()  # nearest first
 nearby = await Cafe.find(client, Cafe.location.within_distance(here, 5000)).count()  # within 5 km
 hits = await (
-    client.model(Cafe).aggregate().match(bsonic.text_search("cake")).project(Hit, score=bsonic.text_score()).all()
+    client.model(Cafe)
+    .aggregate()
+    .match(bsonic.text_search("cake"))
+    .sort(bsonic.text_score())  # best first: an aggregation is not ranked without it
+    .project(Hit, score=bsonic.text_score())
+    .all()
 )
 assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hits[0].score > 0
 ```
@@ -275,7 +280,9 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
   `~` (exclude words with `-word` instead), inside `elem_match()`, beside `near()` or with
   `hint()`. `sort(bsonic.text_score())` needs a text search, and an order by it takes `limit()`
   and `skip()` rather than pages. In an aggregation, `match(bsonic.text_search(...))` is the first
-  stage, and `project(Hit, score=bsonic.text_score())` puts each match's score in a `float` field.
+  stage, `sort(bsonic.text_score())` ranks the matches (they come in no order without it), and
+  `project(Hit, score=bsonic.text_score())` puts each match's score in a `float` field, which a
+  later stage sorts by as `Hit.score.desc()` (a `BaseModel` result has no paths: `bsonic.F("score")`).
   The score stays through `match()`, `sort()`, `skip()`, `limit()`, `project()`, `unwind()` and
   `lookup()`, but not through `group()`, whose documents have none (MongoDB would sort by nothing
   and project no score): project it into a field before `group()` and group by or accumulate that
@@ -589,3 +596,27 @@ await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
 * **Everywhere an update goes**: `update()` and `find_one_and_update()` of a repository, a model
   and an instance, `update_many()`, a query's `update()`, `BatchWriter.update()` and a
   transaction's `update()`. The in-memory MongoDB runs these pipelines too.
+
+A value computed from the elements of an array (an order's total, the sum of its lines' quantity
+times price) has no typed expression yet: write the stage with `bsonic.raw_pipeline()`, whose
+paths and values bsonic does not check, so a value from input goes in a `$literal`, and the
+field's bounds are not guards. It goes wherever a `set()` of an expression goes:
+
+<!-- check -->
+```python
+class CartLine(bsonic.Document):
+    qty: Attr[int]
+    price: Attr[float]
+
+
+class Cart(bsonic.Model, collection="carts"):
+    lines: Attr[list[CartLine]]
+    total: Attr[float] = field(default=0.0)
+
+
+cart = await Cart.create(client, lines=[CartLine(qty=2, price=2.5), CartLine(qty=1, price=4.0)])
+fee = 1.5  # from input: a $literal, never read as a path or an operator
+line_totals = {"$map": {"input": "$lines", "as": "line", "in": {"$multiply": ["$$line.qty", "$$line.price"]}}}
+await cart.update(bsonic.raw_pipeline([{"$set": {"total": {"$add": [{"$sum": line_totals}, {"$literal": fee}]}}}]))
+assert cart.total == 10.5  # the instance holds the stored result
+```
