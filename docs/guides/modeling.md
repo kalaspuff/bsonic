@@ -1492,7 +1492,8 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
 - Writes through a view's model raise `TypeError` before any request, the writes of batches and
   transactions too, and so does `watch()`: write through the source model, and the view shows the
   documents. A view declares no indexes, shard key or delete rules (the class is refused): its
-  source's indexes answer its reads.
+  source's indexes answer its reads, and its queries take their hints
+  (`ActiveProduct.find().hint(Product.by_name)`).
 - `ensure_indexes()` (and the `bsonic ensure-indexes` command) creates the view where it is
   missing, and refuses one that exists with another pipeline or source, or a collection of the
   same name, with `CollectionMismatchError`; `ensure_indexes(modify=True)` changes the pipeline in

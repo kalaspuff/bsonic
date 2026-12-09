@@ -63,7 +63,7 @@ from bsonic.expressions import (
     and_,
     searches,
 )
-from bsonic.indexes import Index, declared_index
+from bsonic.indexes import Index, declared_index, undeclared_hint
 from bsonic.query import DecodeErrorPolicy, _check_policy, _ReadAhead
 
 if TYPE_CHECKING:
@@ -1379,6 +1379,8 @@ class Aggregation[R]:
     def hint(self, index: Index | str | dict[str, Any]) -> Self:
         """The index of the model's collection to use: one declared on the model, its name or its keys.
 
+        A view's model takes the indexes of its source.
+
         Raises:
             TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
         """
@@ -1388,9 +1390,7 @@ class Aggregation[R]:
         if isinstance(index, Index):
             declared = declared_index(model, index)
             if declared is None:
-                raise TypeError(
-                    f"hint() takes an index declared on {model.__name__} (or a base), its name, or its keys"
-                )
+                raise TypeError(undeclared_hint(model))
             return cast("Self", self._replace(_hint=declared.name))
         if not isinstance(index, (str, dict)):
             raise TypeError(f"hint() takes an index declared on the model, its name or its keys, got {index!r}")
