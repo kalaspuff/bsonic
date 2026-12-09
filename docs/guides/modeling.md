@@ -1082,11 +1082,12 @@ class Task(bsonic.Model, collection="tasks"):
     project: Attr[bsonic.Ref[Project]] = field(on_delete="cascade", hooks=True, index=True)
     title: Attr[str]
 
-    @bsonic.after_delete
-    def unindex(self) -> None:
-        unindexed.append(self.title)  # a search index, a cache: what lives outside MongoDB
+
+def unindex(task: Task, context: bsonic.HookContext) -> None:
+    unindexed.append(task.title)  # a search index, a cache: what lives outside MongoDB
 
 
+client.hook("after_delete", Task, unindex)  # (or an @bsonic.after_delete method of Task)
 apollo = await Project.create(client, name="Apollo")
 await Task.create(client, project=bsonic.Ref(apollo), title="Launch")
 await apollo.delete()  # the task is deleted, and its after_delete hook runs
