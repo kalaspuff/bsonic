@@ -193,6 +193,12 @@ are listed first.
   declare alike is one index, and one name declared with other keys or options, a second text index, a
   second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
   refused before anything is created ([#313](https://github.com/kalaspuff/bsonic/pull/313)).
+- **A write of an instance that refers to itself**: with `Client(unsaved_refs="raise"|"warn")`, an
+  instance whose reference (in a field, a list of references or an embedded document) held the
+  instance itself had its own unsaved changes reported, so its `save()` or `put()` was refused (or
+  warned of), though that write is the one that stores them; and whatever the option, a `create()`
+  or `put()` of a new instance that referred to itself was refused as referring to an instance never
+  written. The instance being written now counts as written and saved for its own references.
 
 ## [0.4.0] - 2026-12-08
 

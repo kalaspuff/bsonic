@@ -929,7 +929,7 @@ To find the places where the old ODM's cascade did that save, make the client ch
 `bsonic.Client(..., unsaved_refs="raise")` refuses a write of an instance that holds a fetched
 reference whose instance has unsaved changes, naming the field (`"warn"` gives a
 `bsonic.UnsavedRefWarning` and writes). An instance saved in the same transaction or batch counts
-as saved. Turn it on in the test suite (and in staging, with `"warn"`) while the port goes on;
+as saved, and so does the instance being written, for references to itself. Turn it on in the test suite (and in staging, with `"warn"`) while the port goes on;
 off, the default, it costs nothing:
 
 <!-- check -->

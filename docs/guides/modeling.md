@@ -626,8 +626,8 @@ of a model that holds one (`create()`, `put()`, `save()`, `update()` with a `set
 it, `batch_writer()`, `transaction()`) raises `ValidationError` before any I/O, naming the field
 (`customer: refers to an instance of Customer that was never written: create() it first`), so that
 no document stores an id nobody wrote. An instance counts as written when a repository read or
-wrote it, or when the same batch or transaction writes it (queued before or after the write that
-refers to it). References built from an id are never checked: they cost no I/O, and a document
+wrote it, when the same batch or transaction writes it (queued before or after the write that
+refers to it), or when it is the instance being written (a reference to itself). References built from an id are never checked: they cost no I/O, and a document
 stored by someone else may be what they point to.
 
 The value is a snapshot: nothing refreshes it. `fetch()` always reads again, and a reference read
