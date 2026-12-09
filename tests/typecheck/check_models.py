@@ -358,6 +358,25 @@ async def inferred_discriminators(client: bsonic.Client, purchase: Purchase) -> 
     Purchase(method="card")  # type: ignore[arg-type]
 
 
+# ---- a union of documents told apart by a function that returns the class ---------------------------
+
+
+def method_of(document: dict[str, Any]) -> type:
+    return CardMethod if "last4" in document else TransferMethod
+
+
+class Refund(bsonic.Model, collection="refunds"):
+    method: Attr[CardMethod | TransferMethod] = field(discriminator=method_of)
+    history: Attr[list[CardMethod | TransferMethod]] = field(default_factory=list, discriminator=method_of)
+
+
+def function_discriminators(refund: Refund) -> None:
+    assert_type(refund.method, CardMethod | TransferMethod)
+    assert_type(refund.history, list[CardMethod | TransferMethod])
+    field(discriminator=lambda document: CardMethod)
+    field(discriminator=1)  # type: ignore[arg-type]
+
+
 class Essay(bsonic.Model, collection="essays"):
     title: Attr[str]
     tags: Attr[list[str]] = field(default_factory=list)

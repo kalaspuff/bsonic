@@ -178,7 +178,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `unique=True`, `index=True` | Indexes on the field |
 | `immutable=True` | Cannot change once stored |
 | `secret=True`, `repr=False` | Kept out of `repr()` (secret values also out of the reprs of conditions, updates and queries; a secret field, or a document that holds one, cannot sort pages or be a `bsonic.path()` target) |
-| `codec=`, `discriminator=`, `description=` | A codec; which `Literal` field tells a union of documents apart; documentation |
+| `codec=`, `discriminator=`, `description=` | A codec; which `Literal` field tells a union of documents apart (or a function that returns the class of a stored document, given it as a dict); documentation |
 
 - Defaults go in `field(default=...)` (type checkers refuse a bare `= 0`). A field without a
   default is required; `X | None` makes `None` a value, not a default. A default of `None` needs
