@@ -368,7 +368,14 @@ class Untagged(BaseModel):
 
 def test_unions_that_reads_cannot_tell_apart_are_refused() -> None:
     with pytest.raises(
-        TypeError, match=r"Card and Untagged are both stored as BSON object.*Field\(discriminator=\.\.\.\)"
+        TypeError,
+        match=(
+            r"Card and Untagged are both stored as BSON object, so a stored value cannot tell them apart\. Give the "
+            r"union a discriminator: Field\(discriminator=\"kind\"\) names a Literal field that each member declares "
+            r"with a value of its own, and Discriminator\(function\) takes a function that returns the tag of a "
+            r"stored document, given it as a dict, with each member Annotated\[Card, Tag\(\.\.\.\)\]; or store one of "
+            r"them differently \(bsonic\.UseCodec\(\.\.\.\)\)$"
+        ),
     ):
 
         class Bad(bsonic.PydanticModel, collection="bad"):
