@@ -7,7 +7,11 @@ run each case on the engine and on a real `mongod` and compare the answers: docu
 upserted `_id` of updates. The cases cover finds, updates, aggregation pipelines and `distinct`. Cases that
 declare indexes (the `index` group) also run on the in-memory MongoDB with those indexes, which reads
 the documents an index finds for a query's equalities and `$in`s ([ADR 0047](../adr/0047-in-memory-queries-read-through-indexes.md)),
-and its answers must be the server's too. CI runs them against MongoDB 7.0.48 and 8.0.38.
+and its answers must be the server's too. The cases of change streams (the `stream` group) open the
+same stream on the server and on the in-memory MongoDB, make the same writes, and compare the events
+and errors ([ADR 0057](../adr/0057-change-streams-in-the-in-memory-mongodb.md)). CI runs them against
+replica sets of MongoDB 7.0.48 and 8.0.38 (the cases of change streams need a replica set, and are
+skipped on a standalone server unless `BSONIC_TEST_MQL_REQUIRED` is set).
 
 The two logs record every hand-written case as the server answered it: the documents, the request
 and the answer. Where the logs differ, the releases differ.
@@ -38,6 +42,7 @@ each against each release.
 | `distinct` | 32 | `distinct`: what a field gives (an array its elements, an array inside it one value, a missing field nothing, `null` a value), paths through embedded documents, arrays of documents and positions, equal values of several numeric types (the first read is kept), the order the values come in (MongoDB's order of comparison, not the order read), the query (and its errors while it runs), and what the command refuses: its fields' types (named `distinct.` on 7.0 and `distinctCommandRequest.` on 8.0), the key as a field path, checked after the query |
 | `index` | 76 | Reads through the index of `_id` and through other indexes, on the in-memory MongoDB too: equalities and `$in`s of numbers of every type (signed zeros, NaN of both types, a long beyond 2^53 and the nearest double, a decimal and the double it prints as), arrays (an element, and the array whole, which an index holds as its elements), `null` and missing fields, regular expressions beside values, strings and symbols, documents (their fields' order), MinKey and MaxKey, an empty `$in`, conditions beside them, under `$and` and `$or`, `$nin` and `$not`; paths through arrays and numeric parts, compound, sparse, partial, hidden and collated indexes; updates, an upsert and an aggregate's leading `$match` |
 | `geo` | 69 | `$geoWithin` of a polygon (holes, a multipolygon, a ring in either direction, a large one whose edges are great circles rather than parallels, points a thousandth of a degree from an edge) or of a `$centerSphere` (across the antimeridian, of no radius), the legacy `$within`, and `$geoIntersects` of a polygon, on GeoJSON points and multipoints, legacy pairs and arrays of them, values that are no geometry, paths through arrays, `$elemMatch`, `$not`, `$or`, an aggregate's `$match` and an update; the polygons S2 refuses, with the server's error (code 2): a ring that crosses itself (the first pair of edges, their locations to seven decimals, the ring as given), a vertex twice (but in a row, which counts once), a hole outside its polygon or across its edge, the rings in their order, in a multipolygon and of `$geoIntersects`; without an index and with a 2dsphere index, on the in-memory MongoDB too; and what the engine refuses (stored lines, a point on an edge, `$box`, `$near`, a polygon larger than a hemisphere) |
+| `stream` | 95 | Change streams, on the in-memory MongoDB (the server's events of the same writes): inserts, updates (the `updateDescription` of each operator and of pipeline updates), replacements, deletes, upserts, `findAndModify`, failed writes; the cluster times events share (a transaction's, a batch of an insert of several documents on 8.0, a batch of a delete of many documents, last first, but on a collection with pre-images); transactions on collection and database streams, aborted and empty ones; drops and `dropDatabase` and the invalidations they bring; `resumeAfter`, `startAfter` (an invalidation too) and `startAtOperationTime`, and tokens that are not tokens; `fullDocument` and `fullDocumentBeforeChange` with and without images, and the error of a missing one; the stages a stream takes and what changing `_id` does, the stages it refuses and under which name; `$changeStreamSplitLargeEvent` and an event too large without it; batch sizes; views and system collections |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
 
@@ -159,9 +164,9 @@ What the engine does not reproduce, on purpose or not yet:
 
 ```bash
 make test-parity    # against MongoDB 7.0 and 8.0
-python scripts/mongodb.py run --server-version 8.0 -- cargo test -p bsonic-core --test mql_differential
+python scripts/mongodb.py run --server-version 8.0 --topology replset -- cargo test -p bsonic-core --test mql_differential
 # only the cases whose names contain a text:
-python scripts/mongodb.py run --server-version 7.0 -- cargo test -p bsonic-core --test mql_differential -- find/sort
+python scripts/mongodb.py run --server-version 7.0 --topology replset -- cargo test -p bsonic-core --test mql_differential -- find/sort
 # more generated cases, with another seed:
 BSONIC_PROPTEST_CASES=5000 BSONIC_PROPTEST_SEED=7 python scripts/mongodb.py run --server-version 8.0 -- \
     cargo test -p bsonic-core --test mql_differential -- generated
@@ -172,7 +177,7 @@ again:
 
 ```bash
 for version in 7.0 8.0; do
-    BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-$version.log python scripts/mongodb.py run --server-version $version -- \
+    BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-$version.log python scripts/mongodb.py run --server-version $version --topology replset -- \
         cargo test -p bsonic-core --test mql_differential
 done
 ```

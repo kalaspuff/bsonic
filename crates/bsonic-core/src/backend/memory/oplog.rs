@@ -5,9 +5,10 @@
 //! recording after that, so that a stream resumed later finds the changes it has not read. Before
 //! then a write costs nothing more than a check of a flag. Each entry is one change of a document
 //! (an insert, an update with the delta MongoDB logs, a replacement, a deletion) or of the
-//! collections (a drop, a database's drop), at a cluster time of its own; the changes of a
-//! transaction are recorded as it commits, at one cluster time, with its session and number. The
-//! log keeps the most recent [`LOG_BYTES`] of entries: a stream whose resume point is older than
+//! collections (a drop, a database's drop), at a cluster time of its own, but for those that the
+//! server writes as one oplog entry, which share one: a transaction's, recorded as it commits with
+//! its session and number, a batch of the documents of an insert on MongoDB 8.0, and a batch of a
+//! delete of many documents (reported last first, as the server reports them). The log keeps the most recent [`LOG_BYTES`] of entries: a stream whose resume point is older than
 //! the oldest entry fails with `ChangeStreamHistoryLost` (286), as one does on a server whose
 //! oplog has rolled over.
 //!

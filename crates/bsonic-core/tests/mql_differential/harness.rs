@@ -1242,7 +1242,7 @@ pub fn main(groups: &[Group], generated: &[GeneratedGroup], stream_groups: &[Str
     // CI sets BSONIC_TEST_MQL_REQUIRED, so that a missing or other server fails rather than skips.
     let skip = |reason: String| {
         let message = format!(
-            "mql_differential: skipped, {reason}: run `python scripts/mongodb.py run --server-version 8.0 -- cargo test -p \
+            "mql_differential: skipped, {reason}: run `python scripts/mongodb.py run --server-version 8.0 --topology replset -- cargo test -p \
              bsonic-core --test mql_differential` (or --server-version 7.0)"
         );
         assert!(env("BSONIC_TEST_MQL_REQUIRED").is_none(), "{message}");

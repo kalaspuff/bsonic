@@ -64,6 +64,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   one as a plain collection with its options and refuses what MongoDB refuses, with its codes
   ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
   [#155](https://github.com/kalaspuff/bsonic/issues/155)).
+- **Change streams on the in-memory MongoDB**: `watch()` on a client of
+  `bsonic.testing.memory_client()` (a collection's, a database's, the client's, and a model's) works
+  as on a replica set of 7.0 or 8.0, so tests of change streams need no server. The store records
+  what its writes change from its first stream on (the most recent 64 MiB; an older resume point
+  fails with `ChangeStreamHistoryLost`, 286), and its events are the server's: their fields and
+  order, update descriptions, the cluster times that a transaction's changes or a batch of inserts
+  or deletes share, pre- and post-images, invalidations, `resume_after`, `start_after` and
+  `start_at_operation_time`, the stages a stream takes and the errors of those it refuses, and
+  events over 16 MiB split. Resume tokens are its own, and `show_expanded_events=True` is refused
+  with `UnsupportedFeatureError`. Differential cases compare its events with those of 7.0 and 8.0
+  replica sets ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
   (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
   Strawberry type written by hand and the function that builds it from the document, read through

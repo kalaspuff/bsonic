@@ -80,8 +80,9 @@ jobs:
         with:
           path: ~/.cache/bsonic/mongodb
           key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ matrix.mongodb }}-${{ hashFiles('scripts/mongodb.py') }}
+      # On a replica set: the cases of change streams need one.
       - name: Differential tests (the engine answers as the server does)
-        run: python3 scripts/mongodb.py run --server-version "$MONGODB" -- cargo test -p bsonic-core --test mql_differential
+        run: python3 scripts/mongodb.py run --server-version "$MONGODB" --topology replset -- cargo test -p bsonic-core --test mql_differential
         env:
           MONGODB: ${{ matrix.mongodb }}
           BSONIC_TEST_MQL_REQUIRED: "1"

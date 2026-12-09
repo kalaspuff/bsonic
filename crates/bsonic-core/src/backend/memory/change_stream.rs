@@ -833,3 +833,189 @@ fn lookup(state: &State, namespace: &Namespace, key: &RawDocument) -> Option<Sto
         .into_iter()
         .find_map(|record| collection.record(record)?.latest().filter(|document| same(document)).cloned())
 }
+
+#[cfg(test)]
+mod tests {
+    use bson::rawdoc;
+
+    use super::*;
+    use crate::ServerVersion;
+    use crate::backend::memory::{MemoryOptions, MemoryStore};
+    use crate::backend::{Backend, Write, WriteModel};
+    use crate::config::ClientConfig;
+
+    fn store(version: ServerVersion) -> (MemoryStore, MemoryBackend) {
+        let store =
+            MemoryStore::new(MemoryOptions { server_version: version, ..MemoryOptions::default() }).expect("a store");
+        let backend = store.backend(&ClientConfig::default());
+        (store, backend)
+    }
+
+    fn namespace() -> Namespace {
+        Namespace::new("db", "c")
+    }
+
+    fn request(start: Option<StartPoint>) -> WatchRequest {
+        WatchRequest { start, max_await_time: Some(Duration::from_millis(10)), ..WatchRequest::default() }
+    }
+
+    async fn open(backend: &MemoryBackend, start: Option<StartPoint>) -> Result<Box<dyn ChangeStreamPort>> {
+        backend.watch(WatchTarget::Collection(namespace()), request(start)).await
+    }
+
+    /// The events of the batches up to the first empty one after the first (that of the opening,
+    /// which has none).
+    async fn events(stream: &mut Box<dyn ChangeStreamPort>) -> Result<Vec<bson::Document>> {
+        let mut events = Vec::new();
+        let mut first = true;
+        while let Some(batch) = stream.next_batch().await? {
+            let documents = batch.batch.documents()?;
+            let before = events.len();
+            for event in documents {
+                let event = event.expect("an event").as_document().expect("a document");
+                events.push(bson::Document::try_from(event).expect("an event of valid BSON"));
+            }
+            if events.len() == before && !std::mem::take(&mut first) {
+                break;
+            }
+            first = false;
+        }
+        Ok(events)
+    }
+
+    async fn insert(backend: &MemoryBackend, ids: impl IntoIterator<Item = i32>) {
+        let documents = ids.into_iter().map(|id| rawdoc! {"_id": id}).collect();
+        backend.insert_many(&namespace(), documents, true, None).await.expect("inserted");
+    }
+
+    /// How many cluster times the events have, in a row.
+    fn times(events: &[bson::Document]) -> Vec<usize> {
+        let mut runs: Vec<(bson::Timestamp, usize)> = Vec::new();
+        for event in events {
+            let time = event.get_timestamp("clusterTime").expect("a cluster time");
+            match runs.last_mut() {
+                Some((last, count)) if *last == time => *count += 1,
+                _ => runs.push((time, 1)),
+            }
+        }
+        runs.into_iter().map(|(_, count)| count).collect()
+    }
+
+    #[tokio::test]
+    async fn writes_before_the_first_stream_are_not_recorded() {
+        let (store, backend) = store(ServerVersion::new(8, 0, 0));
+        insert(&backend, [1]).await;
+        assert!(!store.shared.state.lock().oplog.recording());
+        let mut stream = open(&backend, None).await.expect("a stream");
+        insert(&backend, [2]).await;
+        let events = events(&mut stream).await.expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].get_document("documentKey").expect("a key"), &doc! {"_id": 2});
+        // A cluster time from before the oplog started recording is no longer in it.
+        let error = open(&backend, Some(StartPoint::OperationTime(bson::Timestamp { time: 1, increment: 0 })))
+            .await
+            .expect_err("refused");
+        assert_eq!(error.code, Some(286));
+    }
+
+    #[tokio::test]
+    async fn the_log_records_after_its_streams_close_and_resumes_them() {
+        let (_store, backend) = store(ServerVersion::new(8, 0, 0));
+        let mut stream = open(&backend, None).await.expect("a stream");
+        insert(&backend, [1]).await;
+        let first = events(&mut stream).await.expect("events");
+        drop(stream);
+        insert(&backend, [2, 3]).await;
+        let token = raw_token(&first[0]);
+        let mut resumed = open(&backend, Some(StartPoint::ResumeAfter(token))).await.expect("resumed");
+        let ids: Vec<i32> = events(&mut resumed)
+            .await
+            .expect("events")
+            .iter()
+            .map(|event| event.get_document("documentKey").and_then(|key| key.get_i32("_id")).expect("an _id"))
+            .collect();
+        assert_eq!(ids, [2, 3]);
+    }
+
+    fn raw_token(event: &bson::Document) -> RawDocumentBuf {
+        RawDocumentBuf::try_from(event.get_document("_id").expect("a token")).expect("raw")
+    }
+
+    #[tokio::test]
+    async fn a_resume_point_the_log_dropped_or_a_reset_lost_fails_with_history_lost() {
+        let (store, backend) = store(ServerVersion::new(8, 0, 0));
+        let mut stream = open(&backend, None).await.expect("a stream");
+        insert(&backend, [0]).await;
+        let token = raw_token(&events(&mut stream).await.expect("events")[0]);
+        // 70 MiB of documents: more than the log keeps.
+        let large = "x".repeat(1 << 20);
+        for id in 1..=70 {
+            backend
+                .insert_many(&namespace(), vec![rawdoc! {"_id": id, "a": large.as_str()}], true, None)
+                .await
+                .expect("inserted");
+        }
+        let error = open(&backend, Some(StartPoint::ResumeAfter(token))).await.expect_err("refused");
+        assert_eq!((error.code, error.code_name.as_deref()), (Some(286), Some("ChangeStreamHistoryLost")));
+        // So does the stream, which had read up to there.
+        let error = events(&mut stream).await.expect_err("fell behind the log");
+        assert_eq!(error.code, Some(286));
+        let mut stream = open(&backend, None).await.expect("a stream");
+        insert(&backend, [100]).await;
+        let latest = raw_token(&events(&mut stream).await.expect("events")[0]);
+        store.reset();
+        let error = open(&backend, Some(StartPoint::ResumeAfter(latest))).await.expect_err("refused");
+        assert_eq!(error.code, Some(286));
+    }
+
+    #[tokio::test]
+    async fn a_stream_waits_for_the_next_write() {
+        let (_store, backend) = store(ServerVersion::new(8, 0, 0));
+        let request = WatchRequest { max_await_time: Some(Duration::from_secs(30)), ..WatchRequest::default() };
+        let mut stream = backend.watch(WatchTarget::Collection(namespace()), request).await.expect("a stream");
+        assert!(stream.next_batch().await.expect("the first batch").is_some());
+        let writer = backend.clone();
+        let started = Instant::now();
+        let write = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            insert(&writer, [1]).await;
+        });
+        let batch = stream.next_batch().await.expect("a batch").expect("not ended");
+        assert_eq!(batch.batch.documents().expect("events").into_iter().count(), 1);
+        assert!(started.elapsed() < Duration::from_secs(10), "woken by the write");
+        write.await.expect("written");
+    }
+
+    #[tokio::test]
+    async fn inserts_share_a_cluster_time_per_batch_on_8_0() {
+        for (version, expected) in
+            [(ServerVersion::new(8, 0, 0), vec![500, 500, 200]), (ServerVersion::new(7, 0, 0), vec![1; 1200])]
+        {
+            let (_store, backend) = store(version);
+            let mut stream = open(&backend, None).await.expect("a stream");
+            insert(&backend, 1..=1200).await;
+            assert_eq!(times(&events(&mut stream).await.expect("events")), expected, "{version:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_inserts_of_a_bulk_write_share_a_cluster_time_on_8_0() {
+        let (_store, backend) = store(ServerVersion::new(8, 0, 0));
+        let mut stream = open(&backend, None).await.expect("a stream");
+        let write = |model| Write { namespace: namespace(), model };
+        let writes = vec![
+            write(WriteModel::Insert(rawdoc! {"_id": 1})),
+            write(WriteModel::Insert(rawdoc! {"_id": 2})),
+            write(WriteModel::Delete(crate::backend::DeleteRequest {
+                filter: rawdoc! {"_id": 1},
+                many: false,
+                options: Default::default(),
+            })),
+            write(WriteModel::Insert(rawdoc! {"_id": 3})),
+            write(WriteModel::Insert(rawdoc! {"_id": 4})),
+            write(WriteModel::Insert(rawdoc! {"_id": 5})),
+        ];
+        backend.bulk_write(writes, true, None).await.expect("written");
+        assert_eq!(times(&events(&mut stream).await.expect("events")), [2, 1, 3]);
+    }
+}

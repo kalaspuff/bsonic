@@ -4,7 +4,9 @@
 //! gives clients of it. It runs what bsonic sends as a MongoDB 7.0 or 8.0 server runs it, on the
 //! query engine ([`crate::mql`]): documents, unique, sparse, partial and TTL indexes, cursors,
 //! sessions, transactions (snapshot isolation, write conflicts, and writes outside a transaction
-//! that wait for the transactions whose changes they meet), and snapshot reads. Errors are
+//! that wait for the transactions whose changes they meet), snapshot reads, and change streams
+//! (from an oplog that the deployment keeps from its first stream on: `oplog.rs`,
+//! `change_stream.rs`). Errors are
 //! MongoDB's, with its codes, labels and the kinds the driver gives them, so that callers see the
 //! same errors as from a server. What it does not implement it refuses with
 //! [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported), naming the operator, stage, option

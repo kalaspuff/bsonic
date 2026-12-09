@@ -1,4 +1,4 @@
-"""Change streams on replica sets and sharded clusters, and their refusal on a standalone server."""
+"""Change streams on replica sets, sharded clusters and the in-memory MongoDB; refused on a standalone server."""
 
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ import pytest
 
 import bsonic
 from tests.integration.conftest import Connect, FailPoints, cancel_once_answered
-
-
 
 #: Short server waits, so that a batch without changes comes back at once.
 WAIT = 0.1
