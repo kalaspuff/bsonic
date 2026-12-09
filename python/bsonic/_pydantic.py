@@ -135,6 +135,7 @@ from bsonic.expressions import Attr
 from bsonic.indexes import ShardKey, check_declarations, model_indexes, shard_key_of
 from bsonic.models import (
     _MODEL_SLOTS,
+    _STORED_CONTEXT,
     ModelOptions,
     _decode,
     _get,
@@ -684,9 +685,9 @@ def _automatic_inputs(cls: type) -> dict[str, str]:
     return keys
 
 
-#: The validation context of what bsonic read or wrote (an empty mapping, as no context would be to a
-#: validator that reads one): its check of input keys passes it.
-_TRUSTED: Final = types.MappingProxyType({})
+#: The validation context of what bsonic read or wrote (``bsonic.is_stored_validation()`` tells it):
+#: its check of input keys passes it.
+_TRUSTED: Final = _STORED_CONTEXT
 
 #: The class of the instance whose attribute is being assigned (``validate_assignment=True`` hands
 #: its before-validators the instance's whole state, which is code, not input).

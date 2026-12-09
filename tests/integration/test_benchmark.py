@@ -73,4 +73,13 @@ async def test_the_references_benchmark_reads_each_way_and_prints_a_table(
     )
     output = capsys.readouterr().out
     rows = [line.split("|")[1].strip() for line in output.splitlines() if line.startswith("| ") and "---" not in line]
-    assert rows == ["", "find + fetch_refs()", "fetch()", "join()", "join() + condition", "lookup() dicts"]
+    assert rows == [
+        "",
+        "find + fetch_refs()",
+        "fetch()",
+        "join()",
+        "join() + condition",
+        "lookup() dicts",
+        "fetch() + fetch_refs() regions",
+        "fetch(through=) regions",
+    ]

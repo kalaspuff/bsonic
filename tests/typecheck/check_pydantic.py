@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal, assert_type
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, ValidationInfo, computed_field
 
 import bsonic
 from bsonic import Attr, Query, Repository, UpdateAction
@@ -221,3 +221,9 @@ async def stored_properties(client: bsonic.Client, post: Post) -> None:
     assert_type(Post.slug == "hello", Condition)
     assert_type(await Post.find(client, Post.slug == "hello").all(), list[Post])
     assert_type(bsonic.changed(post), frozenset[str])
+
+
+def stored_validation(info: ValidationInfo) -> None:
+    # A validator tells bsonic's reads and revalidations from construction (#318).
+    assert_type(bsonic.is_stored_validation(info), bool)
+    bsonic.is_stored_validation({})  # type: ignore[arg-type]
