@@ -50,7 +50,9 @@ until now such a union was declared as one member, or rewritten with a tag field
   chosen member from a dict of input (`info.data` holds the field declared before), where
   pydantic's own union would take the first member that validates. An instance of a member is kept
   as it is, and a write checks it: checking it at construction, with `validate_assignment`, would
-  refuse changing the two one at a time.
+  refuse changing the two one at a time. An update action `set()` of a dict to the union builds it
+  the same way, when the update is compiled, as the member that the update's `set()` of the field
+  chooses; without one, the update is refused and asks for an instance of a member.
 * **Partial reads** read both or neither: `only()` of either reads the other with it (and every
   union the field chooses), and
   `exclude()` of one alone is refused, so that a `save()` of a partial instance never writes one
