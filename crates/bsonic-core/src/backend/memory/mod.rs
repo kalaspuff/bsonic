@@ -2714,6 +2714,7 @@ mod tests {
             meta_field: None,
             granularity: Some("seconds"),
             span: 3600,
+            rounding: 60,
             expire_after: None,
         };
         state.insert_collection(&namespace, state::Collection::of_timeseries(series));
