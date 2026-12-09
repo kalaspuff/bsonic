@@ -514,9 +514,51 @@ async fn memory_step(
             };
             backend.find_and_modify(&namespace, request, session).await.map(drop)
         }
+        "createIndexes" => {
+            let specs = command.get_array("indexes").expect("indexes").iter().filter_map(Bson::as_document);
+            let specs = specs.map(index_spec).collect();
+            backend.create_indexes(&namespace, specs).await.map(drop)
+        }
+        "dropIndexes" => match command.get("index").expect("an index") {
+            Bson::Array(names) => {
+                let mut dropped = Ok(());
+                for name in names.iter().filter_map(Bson::as_str) {
+                    dropped = backend.drop_index(&namespace, name).await;
+                    if dropped.is_err() {
+                        break;
+                    }
+                }
+                dropped
+            }
+            Bson::String(name) => backend.drop_index(&namespace, name).await,
+            other => panic!("dropIndexes of {other}"),
+        },
         _ => backend.command(database, raw(command), session).await.map(drop),
     };
     result.err().map(|error| memory_error(&error))
+}
+
+/// The index of a `createIndexes` command's `indexes`, as bsonic's `create_indexes()` takes it.
+fn index_spec(index: &Document) -> bsonic_core::backend::IndexSpec {
+    let string = |key: &str| index.get_str(key).ok().map(str::to_owned);
+    let seconds = |value: &Bson| match value {
+        Bson::Int32(seconds) => Duration::from_secs(*seconds as u64),
+        Bson::Int64(seconds) => Duration::from_secs(*seconds as u64),
+        other => panic!("expireAfterSeconds of {other}"),
+    };
+    bsonic_core::backend::IndexSpec {
+        keys: raw(index.get_document("key").expect("a key")),
+        name: string("name"),
+        unique: index.get_bool("unique").ok(),
+        sparse: index.get_bool("sparse").ok(),
+        expire_after: index.get("expireAfterSeconds").map(seconds),
+        partial_filter: index.get_document("partialFilterExpression").ok().map(raw),
+        hidden: index.get_bool("hidden").ok(),
+        collation: None,
+        weights: index.get_document("weights").ok().map(raw),
+        default_language: string("default_language"),
+        language_override: string("language_override"),
+    }
 }
 
 async fn memory_open(
@@ -566,6 +608,7 @@ async fn memory_open(
         start,
         batch_size: case.batch_size.map(|size| size as u32),
         max_await_time: Some(Duration::from_millis(20)),
+        show_expanded_events: case.options.get_bool("showExpandedEvents").ok(),
         ..WatchRequest::default()
     };
     let mut port = backend.watch(target, request).await.map_err(|error| memory_error(&error))?;
@@ -682,14 +725,31 @@ async fn memory_run(
 
 // ---- comparing ----------------------------------------------------------------------------------
 
-/// What each deployment makes up, replaced: tokens, cluster times (numbered by first
-/// appearance), wall clock times, transactions (their session id and number, numbered by
+/// Whether two transcripts are the same byte for byte: events in the same field order (`==` of
+/// documents leaves their order out).
+fn same_transcript(a: &Transcript, b: &Transcript) -> bool {
+    let bytes = |entry: &Bson| doc! {"entry": entry.clone()}.to_vec().expect("an entry encodes");
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| bytes(a) == bytes(b))
+}
+
+/// What each deployment makes up, replaced: tokens, cluster times and collection UUIDs (numbered
+/// by first appearance), wall clock times, transactions (their session id and number, numbered by
 /// transaction: a server's driver hands a later transaction the session of an earlier one or a
 /// new one, depending on when the abort of the earlier one returned it); and the drops of a
 /// database's collections, which a server logs in no fixed order, sorted.
 fn normalize(transcript: Transcript) -> Transcript {
     let mut times: HashMap<(u32, u32), u32> = HashMap::new();
     let mut transactions: HashMap<(Vec<u8>, i64), i64> = HashMap::new();
+    let mut collections: HashMap<Vec<u8>, u8> = HashMap::new();
+    // A collection's UUID, numbered by first appearance: the same collection keeps its number,
+    // one created again gets another.
+    let mut collection = |value: Option<&mut Bson>| {
+        if let Some(Bson::Binary(uuid)) = value {
+            let next = collections.len() as u8 + 1;
+            let number = *collections.entry(uuid.bytes.clone()).or_insert(next);
+            uuid.bytes = vec![number; 16];
+        }
+    };
     let sizes = fancy_regex::Regex::new(r"\d+ \(0x[0-9A-Fa-f]+\)").expect("a valid pattern");
     // The server cuts long strings in messages short (`"8263...5F..."`).
     let tokens = fancy_regex::Regex::new(r#"_data: "[0-9A-Fa-f]+(\.\.\.)?""#).expect("a valid pattern");
@@ -732,6 +792,12 @@ fn normalize(transcript: Transcript) -> Transcript {
             }
             if entry.contains_key("wallTime") {
                 entry.insert("wallTime", bson::DateTime::from_millis(0));
+            }
+            collection(entry.get_mut("collectionUUID"));
+            if let Ok(before) = entry.get_document_mut("stateBeforeChange")
+                && let Ok(options) = before.get_document_mut("collectionOptions")
+            {
+                collection(options.get_mut("uuid"));
             }
             Bson::Document(shorten(entry))
         })
@@ -836,7 +902,7 @@ pub fn check(client: &Client, database: &Database, version: mql::Version, case: 
     }
     let unsupported =
         memory.iter().any(|entry| entry.as_document().is_some_and(|entry| entry.get_i32("error").ok() == Some(-1)));
-    let differs = if case.refused { !unsupported } else { server != memory };
+    let differs = if case.refused { !unsupported } else { !same_transcript(&server, &memory) };
     let failure = differs.then(|| {
         let mut text = String::from("server:\n");
         for entry in &server {
@@ -1328,6 +1394,7 @@ pub fn cases() -> Vec<StreamCase> {
             .setup(vec![command(doc! {"create": "c"}), command(doc! {"create": "v", "viewOn": "c", "pipeline": []})])
             .on("system.views"),
     ];
+    cases.extend(expanded_cases());
     let refused = [
         doc! {"$group": {"_id": null}},
         doc! {"$count": "n"},
@@ -1362,4 +1429,226 @@ pub fn cases() -> Vec<StreamCase> {
         cases.push(stream(format!("stream/{label} is refused"), vec![]).pipeline(vec![stage]));
     }
     cases
+}
+
+/// A database stream that shows expanded events, opened before anything exists.
+fn expanded(name: &str, steps: Vec<Step>) -> StreamCase {
+    stream(format!("stream/expanded/{name}"), steps)
+        .watch(Watch::Database)
+        .options(doc! {"showExpandedEvents": true})
+        .setup(vec![])
+}
+
+/// `createIndexes` of `c`.
+fn create_indexes(indexes: Vec<Document>) -> Step {
+    command(doc! {"createIndexes": "c", "indexes": indexes})
+}
+
+/// The cases of streams that show expanded events (`showExpandedEvents`): the creations, indexes
+/// and `collMod`s of collections, views and time series collections, and `collectionUUID`.
+fn expanded_cases() -> Vec<StreamCase> {
+    let ttl = |seconds: i64| Bson::Int64(seconds);
+    let time = bson::DateTime::from_millis(1_704_067_200_000);
+    vec![
+        expanded("an insert creates its collection", vec![insert(vec![doc! {"_id": 1}])]),
+        expanded(
+            "an upsert creates its collection",
+            vec![update(doc! {"_id": 1}, doc! {"$set": {"a": 1}}, false, true)],
+        ),
+        expanded("the inserts of a new collection", vec![insert((1..=3).map(|id| doc! {"_id": id}).collect())]),
+        expanded(
+            "createIndexes creates its collection, then reports each index",
+            vec![create_indexes(vec![
+                doc! {"key": {"x": 1}, "name": "x_1"},
+                doc! {"key": {"y": -1}, "name": "y", "unique": true, "sparse": true},
+            ])],
+        ),
+        expanded(
+            "index specifications in the server's order",
+            vec![
+                command(doc! {"create": "c"}),
+                create_indexes(vec![
+                    doc! {"key": {"t": 1}, "name": "ttl", "expireAfterSeconds": ttl(60)},
+                    doc! {"key": {"p": 1}, "name": "partial", "partialFilterExpression": {"p": {"$gt": 1}}, "hidden": true},
+                    doc! {"key": {"s": "text"}, "name": "text"},
+                    doc! {"key": {"g": "2dsphere"}, "name": "geo"},
+                    doc! {"key": {"h": "hashed"}, "name": "hash"},
+                    doc! {"key": {"a": 1, "b": -1}, "name": "ab", "unique": true, "partialFilterExpression": {"a": {"$exists": true}}},
+                ]),
+            ],
+        ),
+        expanded(
+            "dropIndexes reports each index dropped",
+            vec![
+                command(doc! {"create": "c"}),
+                create_indexes(vec![doc! {"key": {"x": 1}, "name": "x_1"}]),
+                create_indexes(vec![doc! {"key": {"y": 1}, "name": "y_1", "hidden": true}]),
+                create_indexes(vec![doc! {"key": {"z": 1}, "name": "z_1"}]),
+                command(doc! {"dropIndexes": "c", "index": "z_1"}),
+                command(doc! {"dropIndexes": "c", "index": "*"}),
+            ],
+        ),
+        expanded(
+            "an index or a collection that exists already is no event",
+            vec![
+                command(doc! {"create": "c"}),
+                command(doc! {"create": "c"}),
+                create_indexes(vec![doc! {"key": {"x": 1}, "name": "x_1"}]),
+                create_indexes(vec![doc! {"key": {"x": 1}, "name": "x_1"}]),
+            ],
+        ),
+        expanded(
+            "a createIndexes that fails creates no index",
+            vec![
+                command(doc! {"create": "c"}),
+                create_indexes(vec![doc! {"key": {"x": 1}, "name": "x_1"}]),
+                create_indexes(vec![doc! {"key": {"y": 1}, "name": "y_1"}, doc! {"key": {"x": 1}, "name": "other"}]),
+            ],
+        ),
+        expanded(
+            "a collection that keeps images",
+            vec![command(doc! {"create": "c", "changeStreamPreAndPostImages": {"enabled": true}})],
+        ),
+        expanded(
+            "collMod of images: what it sets, and what was before",
+            vec![
+                command(doc! {"create": "c", "changeStreamPreAndPostImages": {"enabled": true}}),
+                command(doc! {"collMod": "c", "changeStreamPreAndPostImages": {"enabled": false}}),
+                command(doc! {"collMod": "c", "changeStreamPreAndPostImages": {"enabled": false}}),
+                command(doc! {"collMod": "c", "changeStreamPreAndPostImages": {"enabled": true}}),
+                command(doc! {"collMod": "c"}),
+            ],
+        ),
+        expanded(
+            "collMod of an index: its TTL whenever set, whether it is hidden when that changes",
+            vec![
+                command(doc! {"create": "c"}),
+                create_indexes(vec![doc! {"key": {"t": 1}, "name": "t_1", "expireAfterSeconds": ttl(5)}]),
+                command(doc! {"collMod": "c", "index": {"keyPattern": {"t": 1}, "expireAfterSeconds": ttl(9)}}),
+                command(doc! {"collMod": "c", "index": {"name": "t_1", "expireAfterSeconds": ttl(9)}}),
+                command(doc! {"collMod": "c", "index": {"name": "t_1", "hidden": true}}),
+                command(doc! {"collMod": "c", "index": {"name": "t_1", "hidden": true}}),
+                command(doc! {"collMod": "c", "index": {"name": "t_1", "hidden": false, "expireAfterSeconds": ttl(7)}}),
+                command(
+                    doc! {"collMod": "c", "index": {"name": "t_1", "hidden": true}, "changeStreamPreAndPostImages": {"enabled": true}},
+                ),
+                command(
+                    doc! {"collMod": "c", "changeStreamPreAndPostImages": {"enabled": false}, "index": {"name": "t_1", "hidden": false}},
+                ),
+                command(doc! {"collMod": "c", "index": {"name": "t_1", "expireAfterSeconds": 11}}),
+                command(doc! {"collMod": "c", "index": {"name": "t_1", "expireAfterSeconds": ttl(12)}}),
+                command(doc! {"collMod": "c", "index": {"name": "missing", "hidden": true}}),
+            ],
+        ),
+        expanded(
+            "a view's creation, collMod and drop",
+            vec![
+                command(doc! {"create": "c"}),
+                command(doc! {"create": "v", "viewOn": "c", "pipeline": [{"$project": {"a": 1}}]}),
+                command(doc! {"collMod": "v", "viewOn": "c", "pipeline": [{"$match": {"a": 1}}]}),
+                command(doc! {"collMod": "v", "viewOn": "c"}),
+                command(doc! {"drop": "v"}),
+            ],
+        ),
+        expanded(
+            "a time series collection: its creation, its span and its drop",
+            vec![
+                command(doc! {
+                    "create": "ts",
+                    "timeseries": {"timeField": "t", "metaField": "m", "granularity": "minutes"},
+                    "expireAfterSeconds": 100,
+                }),
+                command(doc! {"insert": "ts", "documents": [{"t": time, "m": 1}]}),
+                command(doc! {"collMod": "ts", "expireAfterSeconds": 200}),
+                command(doc! {"collMod": "ts", "timeseries": {"granularity": "minutes"}}),
+                command(doc! {"collMod": "ts", "timeseries": {"granularity": "hours"}}),
+                command(doc! {"createIndexes": "ts", "indexes": [{"key": {"m": 1}, "name": "m_1"}]}),
+                command(doc! {"drop": "ts"}),
+            ],
+        ),
+        expanded(
+            "time series collections of a bucket span and without a meta field",
+            vec![
+                command(doc! {"create": "ts", "timeseries": {"timeField": "t", "granularity": "seconds"}}),
+                command(doc! {
+                    "create": "spans",
+                    "timeseries": {"timeField": "t", "metaField": "m", "bucketMaxSpanSeconds": 500, "bucketRoundingSeconds": 500},
+                }),
+                command(
+                    doc! {"collMod": "spans", "timeseries": {"bucketMaxSpanSeconds": 700, "bucketRoundingSeconds": 700}},
+                ),
+            ],
+        ),
+        expanded(
+            "a database's drop reports its collections, not its views",
+            vec![
+                command(doc! {"create": "c"}),
+                command(doc! {"create": "v", "viewOn": "c", "pipeline": []}),
+                command(doc! {"create": "ts", "timeseries": {"timeField": "t"}}),
+                command(doc! {"dropDatabase": 1}),
+            ],
+        ),
+        expanded(
+            "updates disambiguate their paths",
+            vec![
+                insert(vec![doc! {"_id": 1, "a": {"1": {"x": 1}}, "arr": [{"b.c": 1}], "o": {"d.e": 1}}]),
+                update(doc! {"_id": 1}, doc! {"$set": {"a.1.x": 2, "arr.0.z": 5}}, false, false),
+                update(doc! {"_id": 1}, vec![doc! {"$set": {"o": {"$literal": {"d.e": 7}}}}], false, false),
+                update(doc! {"_id": 1}, doc! {"$unset": {"a.1": ""}}, false, false),
+                update(doc! {"_id": 1}, doc! {"$set": {"5": 1}}, false, false),
+            ],
+        ),
+        expanded(
+            "a transaction's write creates its collection in the transaction",
+            vec![
+                command(doc! {"create": "other"}),
+                Step::Transaction(vec![
+                    doc! {"insert": "n", "documents": [{"_id": 1}]},
+                    doc! {"insert": "n", "documents": [{"_id": 2}]},
+                ]),
+            ],
+        ),
+        expanded(
+            "a stream resumes after a creation",
+            vec![command(doc! {"create": "c"}), create_indexes(vec![doc! {"key": {"x": 1}, "name": "x_1"}])],
+        )
+        .resume(Resume::After(0)),
+        stream(
+            "stream/expanded/a collection stream sees its collection's creation and catalog",
+            vec![
+                insert(vec![doc! {"_id": 1}]),
+                create_indexes(vec![doc! {"key": {"x": 1}, "name": "x_1"}]),
+                command(doc! {"collMod": "c", "changeStreamPreAndPostImages": {"enabled": true}}),
+                command(doc! {"dropIndexes": "c", "index": "x_1"}),
+                command(doc! {"drop": "c"}),
+            ],
+        )
+        .options(doc! {"showExpandedEvents": true})
+        .setup(vec![]),
+        stream(
+            "stream/expanded/a deployment stream",
+            vec![command(doc! {"create": "c"}), insert(vec![doc! {"_id": 1}])],
+        )
+        .watch(Watch::Deployment)
+        .options(doc! {"showExpandedEvents": true})
+        .setup(vec![]),
+        stream(
+            "stream/expanded/a stream without expanded events sees none of them",
+            vec![
+                command(doc! {"create": "c"}),
+                create_indexes(vec![doc! {"key": {"x": 1}, "name": "x_1"}]),
+                command(doc! {"collMod": "c", "index": {"name": "x_1", "hidden": true}}),
+                insert(vec![doc! {"_id": 1, "a": {"1": 1}}]),
+                update(doc! {"_id": 1}, doc! {"$set": {"a.1": 2}}, false, false),
+                command(doc! {"create": "v", "viewOn": "c", "pipeline": []}),
+                command(doc! {"drop": "v"}),
+                command(doc! {"create": "ts", "timeseries": {"timeField": "t"}}),
+                command(doc! {"drop": "ts"}),
+                command(doc! {"dropIndexes": "c", "index": "x_1"}),
+                command(doc! {"drop": "c"}),
+            ],
+        )
+        .watch(Watch::Database)
+        .setup(vec![]),
+    ]
 }

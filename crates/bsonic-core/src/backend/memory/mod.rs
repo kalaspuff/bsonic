@@ -2600,9 +2600,6 @@ impl Backend for MemoryBackend {
             return Err(Error::standalone_change_streams());
         }
         check_collation(request.collation.as_ref())?;
-        if request.show_expanded_events == Some(true) {
-            return Err(not_implemented("showExpandedEvents (the change events of creations, indexes and collMod)"));
-        }
         Ok(Box::new(change_stream::MemoryChangeStream::open(self.clone(), target, request).await?))
     }
 

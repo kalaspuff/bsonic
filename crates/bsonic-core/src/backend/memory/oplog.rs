@@ -5,7 +5,9 @@
 //! recording after that, so that a stream resumed later finds the changes it has not read. Before
 //! then a write costs nothing more than a check of a flag. Each entry is one change of a document
 //! (an insert, an update with the delta MongoDB logs, a replacement, a deletion) or of the
-//! collections (a drop, a database's drop), at a cluster time of its own, but for those that the
+//! collections (a creation, an index created or dropped, a `collMod`, a drop, a database's drop;
+//! all but drops are reported only to streams that show expanded events), with the UUID of its
+//! collection, at a cluster time of its own, but for those that the
 //! server writes as one oplog entry, which share one: a transaction's, recorded as it commits with
 //! its session and number, a batch of the documents of an insert on MongoDB 8.0, and a batch of a
 //! delete of many documents (reported last first, as the server reports them). The log keeps the most recent [`LOG_BYTES`] of entries: a stream whose resume point is older than
@@ -71,10 +73,67 @@ pub(super) enum Change {
         /// The document before, when the collection keeps images.
         before: Option<Stored>,
     },
-    /// The collection was dropped.
+    /// The collection was dropped (a view or a time series collection, of no UUID, is reported
+    /// only to streams that show expanded events).
     Drop,
     /// The database was dropped, after its collections (the namespace's collection is empty).
     DropDatabase,
+    /// A collection, a view or a time series collection was created.
+    Create {
+        /// What the event's `operationDescription` says: the collection's options and its index
+        /// of `_id`, or the view's definition.
+        description: RawDocumentBuf,
+        /// What was created (the event's `nsType`, on MongoDB 8.0).
+        kind: Kind,
+    },
+    /// An index was created.
+    CreateIndex {
+        /// Its specification, as `listIndexes` gives it.
+        spec: RawDocumentBuf,
+    },
+    /// An index was dropped.
+    DropIndex {
+        /// Its specification.
+        spec: RawDocumentBuf,
+    },
+    /// The options of a collection or an index, or the definition of a view, changed (`collMod`).
+    Modify {
+        /// What the event's `operationDescription` says: what the command changed.
+        description: RawDocumentBuf,
+        /// What the event's `stateBeforeChange` says (none for a view): the collection's options
+        /// before, and the index's.
+        before: Option<RawDocumentBuf>,
+    },
+}
+
+/// What a creation created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// A collection.
+    Collection,
+    /// A view.
+    View,
+    /// A time series collection.
+    Timeseries,
+}
+
+impl Kind {
+    /// Its name in a change event (`nsType`).
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Kind::Collection => "collection",
+            Kind::View => "view",
+            Kind::Timeseries => "timeseries",
+        }
+    }
+}
+
+/// A collection's UUID.
+pub(super) type Uuid = [u8; 16];
+
+/// A UUID as BSON (`BinData(4, ...)`).
+pub(super) fn uuid_value(uuid: &Uuid) -> Binary {
+    Binary { subtype: BinarySubtype::Uuid, bytes: uuid.to_vec() }
 }
 
 impl Change {
@@ -93,6 +152,11 @@ impl Change {
             }
             Change::Delete { key, before } => key.as_bytes().len() + before.as_ref().map_or(0, stored),
             Change::Drop | Change::DropDatabase => 0,
+            Change::Create { description, .. } => description.as_bytes().len(),
+            Change::CreateIndex { spec } | Change::DropIndex { spec } => spec.as_bytes().len(),
+            Change::Modify { description, before } => {
+                description.as_bytes().len() + before.as_ref().map_or(0, |before| before.as_bytes().len())
+            }
         }
     }
 }
@@ -123,8 +187,8 @@ const EMPTY_USER: [u8; 32] = [
     0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
 ];
 
-/// A session id for a new session: a random (version 4) UUID.
-pub(super) fn session_id() -> [u8; 16] {
+/// A random (version 4) UUID: a new session's id, a new collection's UUID.
+pub(super) fn random_uuid() -> Uuid {
     let mut id = [0u8; 16];
     if getrandom::fill(&mut id).is_err() {
         // No randomness: an id unique within the process.
@@ -147,6 +211,8 @@ pub(super) struct Entry {
     pub wall: DateTime,
     /// The collection it changed.
     pub namespace: Namespace,
+    /// The collection's UUID (none for a view, a time series collection or a database).
+    pub uuid: Option<Uuid>,
     /// What it changed.
     pub change: Change,
     /// The transaction that made it, if one did.
@@ -254,11 +320,12 @@ impl Oplog {
         time: Timestamp,
         wall: DateTime,
         namespace: Namespace,
+        uuid: Option<Uuid>,
         change: Change,
         txn: Option<Arc<Txn>>,
     ) {
         self.bytes += ENTRY_BYTES + namespace.database.len() + namespace.collection.len() + change.size();
-        self.entries.push_back(Entry { seq: self.next, time, wall, namespace, change, txn });
+        self.entries.push_back(Entry { seq: self.next, time, wall, namespace, uuid, change, txn });
         self.next += 1;
         if order(time) > order(self.latest) {
             self.latest = time;
@@ -471,7 +538,7 @@ mod tests {
         let count = LOG_BYTES / 1000 + 10;
         for n in 0..count {
             let time = Timestamp { time: 100, increment: 2 + n as u32 };
-            log.push(time, DateTime::now(), namespace.clone(), insert(n as i32), None);
+            log.push(time, DateTime::now(), namespace.clone(), None, insert(n as i32), None);
         }
         assert_eq!(log.next(), count as u64);
         assert!(log.first() > 0, "older entries are dropped");

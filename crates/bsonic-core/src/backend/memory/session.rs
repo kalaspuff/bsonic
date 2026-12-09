@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::oplog::{Txn, session_id};
+use super::oplog::{Txn, random_uuid};
 use super::state::{Aborted, Reader, State, Writer, no_such_transaction};
 use super::{Shared, Topology};
 use crate::backend::{SessionOptions, SessionPort, TransactionOptions};
@@ -80,7 +80,7 @@ impl MemorySession {
 
     /// The session and number of its transaction, as its change events carry them.
     fn txn(&mut self) -> Txn {
-        let id = *self.id.get_or_insert_with(session_id);
+        let id = *self.id.get_or_insert_with(random_uuid);
         Txn::new(id, self.number)
     }
 
