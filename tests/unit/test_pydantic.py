@@ -1712,12 +1712,21 @@ def test_a_plain_field_whose_default_is_none_must_allow_none() -> None:
 
     class Embedded(BaseModel):
         street: str = None  # type: ignore[assignment]
-        at: AwareDatetime = None  # type: ignore[assignment]
 
     with pytest.raises(TypeError, match=r"Embedded\.street: the default is None, .*declare it str \| None"):
 
         class Holder(bsonic.PydanticModel, collection="pydantic_none_default"):
             address: Embedded | None = None
+
+
+def test_the_refusal_of_a_default_of_none_shows_a_declared_aware_datetime() -> None:
+    class At(BaseModel):  # embedded: bsonic leaves its annotations as they are
+        at: AwareDatetime = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"At\.at: the default is None, .*declare it AwareDatetime \| None"):
+
+        class Holder(bsonic.PydanticModel, collection="pydantic_none_default"):
+            when: At | None = None
 
 
 def test_a_plain_field_that_allows_none_may_default_to_none() -> None:
