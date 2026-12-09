@@ -1093,6 +1093,9 @@ fn insert(
             state.check_writer(writer)?;
             return Err(Failure::Refused(error));
         }
+        if let Some(stored) = timeseries::stored(series, document) {
+            return state.write(namespace, None, Some(Arc::new(stored)), writer);
+        }
     }
     state.write(namespace, None, Some(Arc::clone(document)), writer)
 }
