@@ -864,6 +864,10 @@ async def test_unsaved_refs_refuses_a_write_that_leaves_a_fetched_reference_chan
             tx.save(found)
         assert (await strict.model(Product).get_or_raise("pen")).name == "Ink pen"
         await found.save()  # nothing changed: nothing refused
+        # A referenced instance deleted since: nothing to save, nothing refused.
+        await product.delete()
+        found.tags = [Ref(Tag, 7)]
+        await found.save()
         assert order.id == found.id
     async with memory_client(unsaved_refs="warn") as lenient:
         ada = await Customer.create(lenient, name="Ada")

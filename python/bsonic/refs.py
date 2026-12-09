@@ -262,9 +262,18 @@ def find_unwritten(
 
 
 def _changed(instance: Any) -> frozenset[str]:
-    """``bsonic.changed(instance)``, or nothing for an instance read with ``read_only()`` (no copy to compare)."""
+    """``bsonic.changed(instance)`` of an instance that holds its stored document, else nothing.
+
+    An instance deleted since it was read holds none (a save of it would create it again), and one
+    read with ``read_only()`` keeps no copy to compare with: neither is reported.
+    """
+    from bsonic.attributes import MISSING
+    from bsonic.models import _get
     from bsonic.repository import changed
 
+    raw = _get(instance, "_bsonic_raw")
+    if raw is MISSING or raw is None:
+        return frozenset()
     try:
         return changed(instance)
     except ValueError:
