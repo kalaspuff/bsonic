@@ -1741,6 +1741,54 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
     return plans
 
 
+#: The collation that compares strings by their bytes, the only one a view's reads take (bsonic
+#: creates views without a collation of their own).
+SIMPLE_COLLATION: Final = {"locale": "simple"}
+
+#: What MongoDB does with a text search of a view.
+VIEW_TEXT_SEARCH: Final = (
+    "refuses text_search() on a view (27 in a find, 17313 in an aggregation after the view's stages), whose text "
+    "index is its source's"
+)
+
+#: What MongoDB does with a read of a view in another collation.
+VIEW_COLLATION: Final = "refuses a read in another collation than the view's (167), which is the simple one"
+
+
+def view_refusal(model: type, what: str) -> str | None:
+    """Why a read of ``model`` cannot take ``what``, if ``model`` is a view's (``view_on=``); else ``None``.
+
+    ``what`` says what MongoDB does: ``"refuses a collation other than the view's (167)"``. The
+    refusal names the collection model the view reads in the end, through views of views.
+    """
+    options = type.__getattribute__(model, "__bsonic_options__")
+    if options.view_on is None:
+        return None
+    source = options.view_on
+    while (further := type.__getattribute__(source, "__bsonic_options__").view_on) is not None:
+        source = further
+    return (
+        f"{model.__name__} is a view of {options.view_on.__name__}'s collection, and MongoDB {what}: query "
+        f"{source.__name__} (client.model({source.__name__}).find(...)) with it"
+    )
+
+
+#: The stages that write, which MongoDB refuses in a view's pipeline (167).
+_WRITING_STAGES: Final = ("$out", "$merge")
+
+
+def refuse_writing_stages(where: str, source: str, stages: Sequence[Mapping[str, Any]]) -> None:
+    """Refuses a view's pipeline with a stage that writes (``$out``, ``$merge``), which MongoDB refuses (167)."""
+    for stage in stages:
+        written = next((name for name in _WRITING_STAGES if name in stage), None)
+        if written is not None:
+            raise TypeError(
+                f"{where}: the view's pipeline has a {written} stage, which writes, and MongoDB refuses a view whose "
+                f"pipeline writes (167): leave it out of the view, and write with an aggregation of {source} "
+                f"(client.model({source}).aggregate().stage(bsonic.raw_pipeline([...])))"
+            )
+
+
 def _declared_view(client: Client, collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:
     """The view that the models of one collection declare (``create``'s ``viewOn`` and ``pipeline``), if any.
 
@@ -1796,7 +1844,9 @@ def _declared_view(client: Client, collection: Collection, group: Sequence[type]
                 "its stages only): give the values in the stages"
             )
         aggregation = built
-    return {"viewOn": source.collection.name, "pipeline": aggregation._pipeline()}
+    pipeline = aggregation._pipeline()
+    refuse_writing_stages(root.__name__, options.view_on.__name__, pipeline)
+    return {"viewOn": source.collection.name, "pipeline": pipeline}
 
 
 def _declared_timeseries(collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:

@@ -63,7 +63,7 @@ from bsonic.expressions import (
     and_,
     searches,
 )
-from bsonic.indexes import Index, declared_index
+from bsonic.indexes import SIMPLE_COLLATION, VIEW_COLLATION, VIEW_TEXT_SEARCH, Index, declared_index, view_refusal
 from bsonic.query import DecodeErrorPolicy, _check_policy, _ReadAhead
 
 if TYPE_CHECKING:
@@ -951,6 +951,10 @@ class Aggregation[R]:
             )
         if text and self._hint is not None:
             raise TypeError(_TEXT_HINTED)
+        if text:
+            refused = view_refusal(self._repository.model_class, VIEW_TEXT_SEARCH)
+            if refused is not None:
+                raise TypeError(refused)
         context = self._context()
         compiled = _compile(condition, context)
         if self._preserved:
@@ -1405,6 +1409,10 @@ class Aggregation[R]:
         """Language-aware string comparison for the pipeline's matches, sorts and groups (``{"locale": "sv"}``)."""
         if not isinstance(collation, Mapping):
             raise TypeError(f"collation() takes a mapping, got {type(collation).__name__}")
+        if dict(collation) != SIMPLE_COLLATION:
+            refused = view_refusal(self._repository.model_class, VIEW_COLLATION)
+            if refused is not None:
+                raise TypeError(refused)
         return cast("Self", self._replace(_collation=dict(collation)))
 
     def timeout(self, timeout: float | timedelta) -> Self:

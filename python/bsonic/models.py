@@ -61,7 +61,7 @@ from bsonic.client import Client
 from bsonic.client import _current as _current_client
 from bsonic.errors import DocumentDecodeError, FieldError, FieldNotLoadedError
 from bsonic.expressions import Attr, Condition, Path, RawPipeline, UpdateAction, _unwrap
-from bsonic.indexes import ShardKey, check_declarations, model_indexes
+from bsonic.indexes import ShardKey, check_declarations, model_indexes, refuse_writing_stages
 from bsonic.session import Session
 from bsonic.types import ObjectId
 
@@ -261,7 +261,7 @@ def resolve_options(
     if view_on is not None or pipeline is not None:
         if is_model and base_collection is not None:
             raise TypeError(f"{where}: view_on= and pipeline= are declared where the collection is")
-        _check_view(where, view_on, pipeline, is_model=is_model, declares=collection is not None, abstract=abstract)
+        _check_view(where, view_on, pipeline, is_model=is_model, collection=collection, abstract=abstract)
         if change_stream_images:
             raise TypeError(
                 f"{where}: a view has no change streams (MongoDB refuses them on views, 166), so no "
@@ -348,8 +348,11 @@ def _check_timeseries(
         raise TypeError(_NO_TIMESERIES_STREAMS.format(where=where))
 
 
-def _check_view(where: str, view_on: Any, pipeline: Any, *, is_model: bool, declares: bool, abstract: bool) -> None:
+def _check_view(
+    where: str, view_on: Any, pipeline: Any, *, is_model: bool, collection: str | None, abstract: bool
+) -> None:
     """Refuses ``view_on=`` and ``pipeline=`` out of place, or what they do not take."""
+    declares = collection is not None
     if not is_model:
         raise TypeError(f"{where}: view_on= and pipeline= are for models")
     if view_on is None:
@@ -374,6 +377,20 @@ def _check_view(where: str, view_on: Any, pipeline: Any, *, is_model: bool, decl
             "(pipeline=lambda products: products.match(...)) or a bsonic.raw_pipeline([...]), got "
             f"{type(pipeline).__name__}"
         )
+    source: type | None = view_on
+    while source is not None:
+        # The view would read itself: MongoDB refuses it (48 where the collection exists, 5 a view cycle).
+        source_options = type.__getattribute__(source, "__bsonic_options__")
+        if source_options.collection == collection:
+            through = "" if source is view_on else f", which {view_on.__name__} reads"
+            raise TypeError(
+                f"{where}: collection={collection!r} is the collection of {source.__name__}{through}, and a view "
+                "reads its source: MongoDB refuses a view of that name (a collection exists there, or the view "
+                "would read itself); give the view a name of its own (collection=...)"
+            )
+        source = source_options.view_on
+    if isinstance(pipeline, RawPipeline):
+        refuse_writing_stages(where, view_on.__name__, pipeline.stages)
 
 
 def check_concrete_bases(name: str, bases: Sequence[type]) -> None:
