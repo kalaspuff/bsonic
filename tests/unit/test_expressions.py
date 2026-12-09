@@ -1137,6 +1137,12 @@ def test_geo_conditions_compile_to_geojson_operands() -> None:
         (lambda: Venue.location.near(CENTER, max_distance=True), TypeError, "takes a number of meters, got bool"),
         (lambda: Venue.location.near(CENTER, min_distance=5, max_distance=1), ValueError, "is above max_distance"),
         (lambda: Venue.location.within_distance(CENTER, float("nan")), ValueError, "distance= is a distance"),
+        # An int beyond any double (a JSON body may hold one of 400 digits) is refused like an infinite one.
+        (lambda: Venue.location.near(CENTER, max_distance=10**400), ValueError, "max_distance= is a distance"),
+        (lambda: Venue.location.near(CENTER, min_distance=10**400), ValueError, "too large for a float"),
+        (lambda: Venue.location.near(CENTER, max_distance=-(10**400)), ValueError, "0 or more, got an int"),
+        (lambda: Venue.location.within_distance(CENTER, 10**400), ValueError, "distance= is a distance"),
+        (lambda: Venue.location.within_distance(CENTER, 10**5000), ValueError, "too large for a float"),
     ],
 )
 def test_geo_conditions_refuse_misuse_when_built(make: Any, error: type[Exception], message: str) -> None:
