@@ -242,7 +242,30 @@ def _shown(value: object) -> str:
     return repr(value) if isinstance(value, (Path, Expression)) else f"{type(value).__name__} {value!r}"
 
 
-def _constant(value: object, form: str, what: str) -> _Literal:
+class _Text:
+    """The text of a message, made when it is first shown: what an error names, never needed otherwise.
+
+    The ``what`` of checks and of ``TypeSpec.encode()`` (which takes an object whose ``repr()`` is
+    the text): an operand's ``repr()`` compiles it, which an expression built in a hot path must
+    not pay for unless it fails.
+    """
+
+    __slots__ = ("_make", "_text")
+
+    def __init__(self, make: Callable[[], str]) -> None:
+        self._make = make
+        self._text: str | None = None
+
+    @override
+    def __repr__(self) -> str:
+        if self._text is None:
+            self._text = self._make()
+        return self._text
+
+    __str__ = __repr__
+
+
+def _constant(value: object, form: str, what: str | _Text) -> _Literal:
     """A constant of form ``form``, checked and encoded by the type of that form."""
     spec = _spec(form, False)
     try:
@@ -252,7 +275,7 @@ def _constant(value: object, form: str, what: str) -> _Literal:
     return _Literal(spec.encode(checked, what))
 
 
-def _like(value: object, spec: TypeSpec | None, what: str) -> _Literal:
+def _like(value: object, spec: TypeSpec | None, what: str | _Text) -> _Literal:
     """A constant encoded as values of ``spec`` are stored (``None``: any value, keys checked)."""
     base = _unwrap(spec)
     if base is None or base.form == "any":
@@ -274,7 +297,7 @@ def _operand(value: object, what: str) -> Path[Any] | Expression[Any]:
     )
 
 
-def _refuse_forms(info: _Info, operand: object, what: str) -> None:
+def _refuse_forms(info: _Info, operand: object, what: str | _Text) -> None:
     if info.form == "codec":
         raise TypeError(
             f"{what}: {operand!r} has a codec, and bsonic knows its stored values only as BSON: compute with fields of "
@@ -533,7 +556,7 @@ def _arithmetic(symbol: str, self: object, other: object) -> Expression[Any]:
     reflected = symbol.startswith("r")
     symbol = symbol[-1]
     left, right = (other, self) if reflected else (self, other)
-    shown = f"{_shown(left)} {symbol} {_shown(right)}"
+    shown = _Text(lambda: f"{_shown(left)} {symbol} {_shown(right)}")  # made only for a message
     infos: list[_Info] = []
     for value in (left, right):
         info = _info(value)
@@ -618,7 +641,7 @@ def _spec_like(base: TypeSpec, form: str, nullable: bool) -> TypeSpec:
     return base  # a type of its own (an enum, a document): its optional form is not needed to encode
 
 
-def _check_alike(first: _Info, second: _Info, what: str) -> None:
+def _check_alike(first: _Info, second: _Info, what: str | _Text) -> None:
     """Refuses two operands whose values are of different types (numbers are alike)."""
     if {"any", "union"} & {first.form, second.form} or first.form == second.form:
         return  # values of a union are of several types, which MongoDB orders by type
@@ -695,7 +718,7 @@ class _Comparison(Condition):
 def _comparison(operator: str, left: object, right: object) -> Condition:
     """``left operator right`` where ``right`` (or both) is a path or an expression: the operators call it."""
     symbol = _SYMBOLS[operator]
-    shown = f"{_shown(left)} {symbol} {_shown(right)}"
+    shown = _Text(lambda: f"{_shown(left)} {symbol} {_shown(right)}")  # made only for a message
     info = _info(left)
     assert info is not None
     _refuse_forms(info, left, shown)

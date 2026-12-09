@@ -247,7 +247,9 @@ function returns an instance in its place
 
 Typed expressions ([Expressions](queries.md#expressions)) compute values from the documents:
 `project()` takes one for a field of its result model, `group()` takes one to group by (alone or
-in a mapping), and the accumulators take one where they take a path.
+in a mapping), and the accumulators take one where they take a path. A sum over the elements of an
+array (`bsonic.sum(expr.sum_of(Order.lines, Line.qty))`) needs no `unwind()`
+([sums over the elements of arrays](queries.md#sums-over-the-elements-of-arrays)).
 
 <!-- check -->
 ```python
