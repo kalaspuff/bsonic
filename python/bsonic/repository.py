@@ -254,6 +254,9 @@ class _Kind:
     branches: bool
     #: Whether its writes store the client's time (``created_at`` or ``updated_at``).
     timed: bool
+    #: Whether its documents hold a union told apart by a function (``Discriminator(function)``),
+    #: which a save checks in the fields it changes.
+    chooses: bool
 
 
 class _WrittenIds:
@@ -900,6 +903,7 @@ class Repository[M: _Persistence]:
                 immutable={spec.stored: spec.name for spec in fields if spec.info.immutable and spec.role != "id"},
                 branches=bool(type.__subclasses__(cls)),
                 timed="created_at" in schema.auto or "updated_at" in schema.auto,
+                chooses=_chooses(schema),
             )
             self._kinds[cls] = kind
         return kind
@@ -1530,7 +1534,7 @@ class Repository[M: _Persistence]:
         stamps = _stamps(kind, now, created=now)
         # What the encoding takes besides the slots: a model without stored properties needs no call.
         values = stored_values(schema, instance, stamps or None) if schema.computed else stamps or None
-        document = _core.encode_model(schema.plan, instance, values)
+        document = _core.encode_model(schema.plan, instance, values, True, True)
         return _Prepared(
             "create", self, cls, kind, instance, _get(instance, self._id_name), document=document, stamps=stamps
         )
@@ -1615,7 +1619,7 @@ class Repository[M: _Persistence]:
         schema = kind.schema
         values = stored_values(schema, instance, stamps or None) if schema.computed else stamps or None
         stored = raw if isinstance(raw, bytes) else None
-        document = _encode_values(schema, instance, values, stored)
+        document = _encode_values(schema, instance, values, stored, checked=True)
         id_value = _get(instance, self._id_name)
         filter = self._id_filter(id_value)
         if self._shard:
@@ -1705,6 +1709,10 @@ class Repository[M: _Persistence]:
         if kind.immutable:
             # Against the instance as read: a field moved from an old key, or upgraded, is no change.
             _refuse_immutable(cls, kind, *_core.diff_documents(current, as_read))
+        if kind.chooses:
+            # The unions told apart by a function in what the save changes read back as written.
+            keys = {key.split(".", 1)[0] for part in (changes, removals) if part is not None for key in part.decode()}
+            _core.encode_model(schema.plan, instance, computed, False, keys)
         stamps = _stamps(kind, _now(), created=None)
         if stamps:
             current = _encode_values(schema, instance, {**computed, **stamps} if computed else stamps, raw)
@@ -3982,20 +3990,54 @@ def _encode(
 
 
 def _encode_values(
-    schema: Schema, instance: Any, values: dict[str, Any] | None, stored: bytes | None, strict: bool = True
+    schema: Schema,
+    instance: Any,
+    values: dict[str, Any] | None,
+    stored: bytes | None,
+    strict: bool = True,
+    *,
+    checked: bool = False,
 ) -> RawDocument:
-    """:func:`_encode` with the values to write in place of some fields' (the stored properties, the stamps)."""
+    """:func:`_encode` with the values to write in place of some fields' (the stored properties, the stamps).
+
+    ``checked``: the document is stored whole, so its unions told apart by a function are checked.
+    """
     if not strict:
-        return _core.encode_model(schema.plan, instance, values, False)
+        return _core.encode_model(schema.plan, instance, values, False, checked)
     try:
-        return _core.encode_model(schema.plan, instance, values)
+        return _core.encode_model(schema.plan, instance, values, True, checked)
     except InvalidDocumentError:
         if stored is None:
             raise
-        document = _core.encode_model(schema.plan, instance, values, False)
+        document = _core.encode_model(schema.plan, instance, values, False, checked)
         if _odd_keys(document.decode()) - _odd_keys(_core.decode(stored)):
             raise  # a key that the stored document does not hold: a write may not add it
         return document
+
+
+def _chooses(schema: Schema) -> bool:
+    """Whether the documents of ``schema`` hold a union told apart by a function, at any depth."""
+    seen: set[type] = set()
+
+    def kind_chooses(kind: Any) -> bool:
+        if isinstance(kind, tuple | list):
+            if len(kind) > 4 and kind[0] == "tagged":
+                return True
+            return any(kind_chooses(item) for item in kind)
+        return False
+
+    def walk(found: Schema) -> bool:
+        for spec in (*found.fields.values(), *found.computed):
+            if kind_chooses(spec.type.kind):
+                return True
+            for cls in spec.type.documents:
+                if cls not in seen:
+                    seen.add(cls)
+                    if walk(schema_of(cls)):
+                        return True
+        return False
+
+    return walk(schema)
 
 
 def _stored_bytes(instance: Any) -> bytes | None:

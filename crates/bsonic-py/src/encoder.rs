@@ -108,6 +108,15 @@ impl<'py> Encoder<'py> {
             if let Some(value) = value
                 && !(field.omit_none && value.is_none())
             {
+                if depth == 1 {
+                    self.checking = match &self.check {
+                        None => false,
+                        Some(crate::codec::Check::All) => true,
+                        Some(crate::codec::Check::Keys(keys)) => {
+                            keys.contains(PyString::from_bytes(py, &field.key).map_err(python)?).map_err(python)?
+                        }
+                    };
+                }
                 let tag_at = self.buffer.len();
                 self.buffer.push(0);
                 self.buffer.extend_from_slice(&field.key);
@@ -491,7 +500,9 @@ impl<'py> Encoder<'py> {
                 }
                 let start = self.buffer.len();
                 self.instance(&own, value, depth + 1, None)?;
-                if let Some(choose) = &tagged.choose {
+                if let Some(choose) = &tagged.choose
+                    && self.checking
+                {
                     self.check_chosen(tagged, choose.bind(py), &own, start, depth + 1)?;
                 }
                 Ok(reader::DOCUMENT)
@@ -979,18 +990,31 @@ impl PyEncodedValue {
 /// MongoDB reads as operators or paths: for the document as another writer stored it, which a
 /// write compares with and whose keys it does not send again.
 ///
+/// `checked` (what a write stores) has the discriminator functions of the unions in the document
+/// checked against what it holds: `True` in every field, a set of stored keys in those top-level
+/// fields only (what a save changes); `None` in none (a document to compare with).
+///
 /// Raises `InvalidDocumentError` (a `ValidationError`) naming the field whose value is not of its
-/// type or cannot be stored.
+/// type or cannot be stored, or that a discriminator function would read back as another member.
 #[pyfunction]
-#[pyo3(signature = (plan, instance, overrides = None, strict = true))]
-pub fn encode_model(
-    plan: &Bound<'_, DocumentPlan>,
-    instance: &Bound<'_, PyAny>,
-    overrides: Option<&Bound<'_, PyDict>>,
+#[pyo3(signature = (plan, instance, overrides = None, strict = true, checked = None))]
+pub fn encode_model<'py>(
+    plan: &Bound<'py, DocumentPlan>,
+    instance: &Bound<'py, PyAny>,
+    overrides: Option<&Bound<'py, PyDict>>,
     strict: bool,
+    checked: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<PyRawDocument> {
     let py = plan.py();
     let mut encoder = Encoder::new(py, strict)?;
+    encoder.check = match checked {
+        None => None,
+        Some(keys) => match keys.cast::<pyo3::types::PySet>() {
+            Ok(keys) => Some(crate::codec::Check::Keys(keys.clone())),
+            Err(_) if keys.is_truthy()? => Some(crate::codec::Check::All),
+            Err(_) => None,
+        },
+    };
     encoder.instance(plan, instance, 1, overrides).map_err(|error| error.into_py(py, &plan.get().name))?;
     Ok(PyRawDocument::of(encoder.buffer))
 }

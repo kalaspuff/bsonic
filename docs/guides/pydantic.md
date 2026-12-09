@@ -145,10 +145,11 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   function with each stored document as a dict of its stored keys, as pydantic calls it with a
   dict of input, and reads the document as the member whose tag it returns. Nothing more is
   stored; a document the function gives no member's tag of fails the read, naming the field. A
-  write calls the function too, with the document it is about to store, and refuses an instance
-  that would read back as another member or as none (`ValidationError`, naming the field: a `Grid`
-  whose fields are all left out is stored as `{}`, which the `shape()` below gives no tag of), so
-  what bsonic writes reads back as the member written. The
+  write of an instance calls the function too, with the document it is about to store (`create()`
+  and `put()` the whole document, `save()` the fields it changes), and refuses one that would read
+  back as another member or as none (`ValidationError`, naming the field: a `Grid` whose fields are
+  all left out is stored as `{}`, which the `shape()` below gives no tag of). Values of conditions
+  and update actions are not checked. The
   function sees the embedded document alone: a member that another field of the holder chooses
   (`layout`) needs a tag field in the members, or a function that tells them apart by their own
   keys. In a list, a dict or a tuple, the function goes in an inner `Annotated`, as a bare

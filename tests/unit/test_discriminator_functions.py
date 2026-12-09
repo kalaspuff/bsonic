@@ -270,8 +270,6 @@ async def test_a_write_refuses_a_member_that_the_function_reads_back_as_another(
         sheet.body = Sparse()
         with pytest.raises(bsonic.ValidationError, match=r"body: the discriminator function"):
             await sheet.save()
-        with pytest.raises(bsonic.ValidationError, match=r"body: the discriminator function"):
-            await Sheet.find(client).update(Sheet.body.set(Sparse()))  # type: ignore[arg-type]
 
         async def in_transaction() -> None:
             async with client.transaction() as tx:
@@ -284,6 +282,31 @@ async def test_a_write_refuses_a_member_that_the_function_reads_back_as_another(
         with pytest.raises(bsonic.ValidationError, match=r"body: the discriminator function"):
             await batch.flush()
         assert (await client.model(Sheet).get_or_raise(sheet.id)).body == Sparse(columns=2)  # nothing was written
+
+
+async def test_only_what_a_write_stores_is_checked() -> None:
+    async with memory_client() as client:
+        # Stored by another writer as {"columns": null}: it reads as a Sparse, which bsonic would store
+        # as {} (read back as Dense). A save that leaves it as it is stores nothing of it: not refused.
+        await client.collection("fn_sheets").insert_one({"_id": bsonic.ObjectId(), "body": {"columns": None}})
+        sheet = await Sheet.find(client).one()
+        assert sheet.body == Sparse()
+        sheet.pages = [Dense(rows=3)]
+        await sheet.save()
+        # A filter stores nothing: it finds the documents stored as {} (here, none).
+        assert await Sheet.find(client, Sheet.body == Sparse()).count() == 0  # type: ignore[arg-type]
+        assert sheet.to_document()["body"] == {}  # what a write would store, unchecked
+        # What a save changes (and put() and create(), which store it whole) is checked.
+        await sheet.refresh()
+        sheet.pages = [Sparse()]
+        with pytest.raises(bsonic.ValidationError, match=r"pages\[0\]: the discriminator function"):
+            await sheet.save()
+        sheet.pages = []
+        with pytest.raises(bsonic.ValidationError, match=r"body: the discriminator function"):
+            await client.model(Sheet).put(sheet)
+        sheet.body = Dense()
+        await sheet.save()  # the old member is replaced: repaired
+        assert (await client.model(Sheet).get_or_raise(sheet.id)).body == Dense()
 
 
 async def test_a_write_refuses_a_member_whose_document_the_function_cannot_tell() -> None:
