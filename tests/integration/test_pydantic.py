@@ -477,7 +477,8 @@ async def test_a_write_refuses_a_member_that_its_discriminator_function_reads_ba
         await Sheet.create(models, body=Sparse())
     assert await models.model(Sheet).collection.count_documents({}) == 0
     sheet = await Sheet.create(models, body=Sparse(columns=2))
+    sheet.body = Sparse()
     with pytest.raises(bsonic.ValidationError, match=r"Sheet\.body: .*would read back as Dense"):
-        await sheet.update(Sheet.body.set(Sparse()))  # type: ignore[attr-defined]
+        await sheet.save()
     read = await models.model(Sheet).get_or_raise(sheet.id)
     assert read.body == Sparse(columns=2)

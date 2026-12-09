@@ -207,6 +207,19 @@ pub(crate) struct Encoder<'py> {
     pub(crate) builder: Option<crate::instance::Builder<'py>>,
     /// Reads back what a discriminator function is given (created on first use: models without one never need it).
     pub(crate) decoder: Option<crate::decoder::Decoder<'py>>,
+    /// Which top-level fields of a model's document have their discriminator functions checked
+    /// (what a write stores, never a filter or a document to compare with): `None` none.
+    pub(crate) check: Option<Check<'py>>,
+    /// Whether the field being encoded is checked (set for each top-level field).
+    pub(crate) checking: bool,
+}
+
+/// The top-level fields whose unions told apart by a function a write checks.
+pub(crate) enum Check<'py> {
+    /// Every field: a document stored whole.
+    All,
+    /// The fields stored under these keys: those a save changes.
+    Keys(Bound<'py, pyo3::types::PySet>),
 }
 
 /// Encodes `value` (a mapping) as a BSON document; `what` names it in messages (`"filter"`).
@@ -237,7 +250,16 @@ impl<'py> Encoder<'py> {
     /// An encoder with an empty buffer; `strict` refuses keys that MongoDB reads as operators or
     /// paths.
     pub(crate) fn new(py: Python<'py>, strict: bool) -> PyResult<Self> {
-        Ok(Self { py, types: types(py)?, buffer: Vec::with_capacity(256), strict, builder: None, decoder: None })
+        Ok(Self {
+            py,
+            types: types(py)?,
+            buffer: Vec::with_capacity(256),
+            strict,
+            builder: None,
+            decoder: None,
+            check: None,
+            checking: false,
+        })
     }
 
     pub(crate) fn document(&mut self, value: &Bound<'py, PyAny>, depth: usize, add_id: bool) -> Encoded {
