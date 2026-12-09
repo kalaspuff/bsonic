@@ -257,10 +257,14 @@ async def test_unsaved_refs_counts_only_a_write_that_stores_the_referenced_insta
             await batch.flush()
         assert await stored(strict, Customer, ada.id) is not None  # nothing was sent
         if topology != "standalone":
-            with pytest.raises(bsonic.ValidationError, match=r"customer: .*unsaved changes \(name\)"):
+
+            async def in_transaction() -> None:
                 async with strict.transaction() as tx:
                     tx.save(order)
                     tx.delete(customer)
+
+            with pytest.raises(bsonic.ValidationError, match=r"customer: .*unsaved changes \(name\)"):
+                await in_transaction()
             assert await stored(strict, Customer, ada.id) is not None
         batch = strict.batch_writer()
         batch.save(order)

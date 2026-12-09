@@ -8,7 +8,7 @@ import json
 import pickle
 import re
 import warnings
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any
 
 import pytest
@@ -988,14 +988,16 @@ async def test_unsaved_refs_counts_only_a_write_that_stores_the_referenced_insta
     async with memory_client(unsaved_refs="raise") as strict:
         ticket, member = await _changed_member(strict)
         ticket.note = "changed"
-        with pytest.raises(ValidationError, match=unsaved):
+
+        async def in_transaction(also: Callable[[bsonic.Transaction], None]) -> None:
             async with strict.transaction() as tx:
                 tx.save(ticket)
-                tx.update(member, Member.visits.increment())
+                also(tx)
+
         with pytest.raises(ValidationError, match=unsaved):
-            async with strict.transaction() as tx:
-                tx.save(ticket)
-                tx.delete(member)
+            await in_transaction(lambda tx: tx.update(member, Member.visits.increment()))
+        with pytest.raises(ValidationError, match=unsaved):
+            await in_transaction(lambda tx: tx.delete(member))
         batch = strict.batch_writer()
         batch.put(ticket)
         batch.update(member, Member.visits.increment())
