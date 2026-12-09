@@ -482,3 +482,28 @@ async def test_a_write_refuses_a_member_that_its_discriminator_function_reads_ba
         await sheet.save()
     read = await models.model(Sheet).get_or_raise(sheet.id)
     assert read.body == Sparse(columns=2)
+
+
+class Counted(bsonic.PydanticModel, collection="pydantic_counted"):
+    """A default of None that pydantic validates (validate_default), and a validator turns into a value."""
+
+    n: int = Field(None, validate_default=True)  # type: ignore[assignment]
+    note: str | None = None
+
+    @field_validator("n", mode="before")
+    @classmethod
+    def zero(cls, value: object) -> object:
+        return 0 if value is None else value
+
+
+async def test_a_default_of_none_that_pydantic_validates_is_stored_as_its_validators_make_it(
+    models: bsonic.Client,
+) -> None:
+    created = await Counted.create(models)
+    assert created.n == 0
+    read = await Counted.get(models, created.id)
+    assert read is not None
+    assert read.n == 0
+    raw = await models.model(Counted).collection.find_one({"_id": created.id})
+    assert raw is not None
+    assert raw["n"] == 0

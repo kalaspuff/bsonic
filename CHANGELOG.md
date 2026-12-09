@@ -8,8 +8,34 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.5.** Check these (details below, under "Changes in behaviour"):
+
+- **A pydantic field that defaults to `None` declares `None` in its type**: `n: int = None`,
+  `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
+  model it embeds) is refused when the class is created; write `int | None` (or give the field
+  pydantic's `validate_default=True` and a validator that turns `None` into a value).
+
+### Changes in behaviour
+
+- **A pydantic field whose default is `None` while its type does not allow `None` is refused when
+  the class is created**, as native models and codec fields (0.5.0) already were: pydantic checks no
+  default, so the instance held `None` and the write failed far from the declaration
+  (`InvalidDocumentError: Order.n: expected int, got NoneType`). A type that allows `None`
+  (`int | None`, `Optional[int]`, a union or a type alias with `None`, `Any`) takes it, and a field
+  whose default pydantic validates (`validate_default=True`, of the field or the model) is left to
+  its validators. An id that defaults to `None` (`id: str = None`) is refused too: an id cannot be
+  `None` ([#348](https://github.com/kalaspuff/bsonic/issues/348)).
+
 ### Bug fixes
 
+- **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
+  fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
+  transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each
+  write as it is made, and cannot count a save that comes after the one it checks. It now says
+  "save it first (in the same transaction when they must change together), or both in
+  `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
+  docstring, the configuration reference and the guide say the same
+  ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
   `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
   field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of
@@ -17,15 +43,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   for March 1), and `date_diff()` counted weeks and months across the wrong boundaries. They now raise
   `TypeError` when the expression is built: leave out `timezone=`, whose parts in UTC are the date's
   own, or store a `datetime` to compute in a time zone ([#359](https://github.com/kalaspuff/bsonic/pull/359)).
+- **`text_search()` under `|` is refused when the query is built beside a condition that no index
+  answers**: MongoDB takes `$text` under `$or` only where an index answers each other condition, and
+  refused `bsonic.text_search("cake") | (Cafe.rating * 2 > 9)` when it was sent, whatever the
+  indexes. A comparison of two fields or of a computed value (`bsonic.expr`) and an array's size, which no
+  index answers, now raise `TypeError` when the query is built; the queries guide says which
+  conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362)).
 - **A write checks a union told apart by a function against what it stores**: with
   `Discriminator(function)`, bsonic stored a member without asking the function how it would read
   the document back, so an instance whose document the function reads as another member (or as
   none) was written, and read back as that member, or not at all. A write of an instance now calls
   the function with the document it is about to store, as a read does (`create()` and `put()` the
-  whole document, `save()` the fields it changes; in repositories, batches and transactions), and
-  refuses such an instance with a `ValidationError` that names the field and the member it would
-  read back as. Values of update actions are not checked yet. Models without a function
-  discriminator do no more work ([#353](https://github.com/kalaspuff/bsonic/issues/353)).
+  whole document, `save()` where it sets or unsets a path; in repositories, batches and
+  transactions), and refuses such an instance with a `ValidationError` that names the field and the
+  member it would read back as. Values of update actions are not checked yet. Models without a
+  function discriminator do no more work ([#353](https://github.com/kalaspuff/bsonic/issues/353)).
 
 ## [0.5.0] - 2026-12-09
 

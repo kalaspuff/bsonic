@@ -1268,13 +1268,24 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
     for decorator in cls.__pydantic_decorators__.field_validators.values():  # pyrefly: ignore[missing-attribute]
         validated.update(decorator.info.fields)
     changed = False
+    inherited: dict[str, Any] = getattr(cls, "__bsonic_declared__", {})
+    if "__bsonic_declared__" in type.__getattribute__(cls, "__dict__"):
+        declared = dict(inherited)  # this class's own record, of an earlier call (rebuild=False)
+    else:
+        # A base class's record holds for the fields it declares, not for those this class declares anew.
+        own = _own_annotations(cls)
+        declared = {name: annotation for name, annotation in inherited.items() if name not in own}
     for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
         if field.metadata or field.validate_default or name in validated or "*" in validated:
             continue
         annotation = _aware(field.annotation)
         if annotation is not field.annotation:
+            declared[name] = field.annotation
             field.annotation = annotation
             changed = True
+    # The annotations as the class declares them, for messages (``build_schema``): a record of its
+    # own, which a later call (the class completed) keeps.
+    type.__setattr__(cls, "__bsonic_declared__", declared)
     if changed and rebuild:
         cls.model_rebuild(force=True)
 
@@ -1350,8 +1361,12 @@ def build_schema(cls: type) -> Schema:
             stored_names[key] = attr
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
-        _check_role(where, role, spec, info, field)
-        refuse_none_default(where, spec, field.default, field.annotation, "{}")
+        _check_role(cls, where, role, spec, info, field)
+        # pydantic checks a default only with validate_default, whose validators may turn None into a value.
+        # The id and the automatic fields have checks of their own (_check_role), as in native models.
+        unchecked = role not in ("id", "created_at", "updated_at", "version") and not _validates_default(cls, field)
+        declared = getattr(cls, "__bsonic_declared__", {}).get(attr, field.annotation)  # not bsonic's AwareDatetime
+        refuse_none_default(where, spec, field.default, declared, "{}", unchecked=unchecked)
         missing = _missing(role, field)
         made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
         made.omit_none = omits_none(where, spec, info, options, missing, role)
@@ -1465,7 +1480,16 @@ def _refuse_model_markers(name: str, attr: str, info: FieldInfo) -> None:
         )
 
 
-def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, field: PydanticFieldInfo) -> None:
+def _validates_default(cls: type, field: PydanticFieldInfo) -> bool:
+    """Whether pydantic validates the field's default (``validate_default``, of the field or the model)."""
+    if field.validate_default is not None:
+        return field.validate_default
+    return bool(cls.model_config.get("validate_default"))  # pyrefly: ignore[missing-attribute]
+
+
+def _check_role(
+    cls: type, where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, field: PydanticFieldInfo
+) -> None:
     if role == "id":
         if spec.nullable or spec.form in ("list", "tuple", "set", "frozenset") or spec.kind == "any":
             raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
@@ -1476,6 +1500,11 @@ def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, 
             )
         if info.read_names:
             raise TypeError(f"{where}: the id cannot have read_names")
+        if field.default is None and not _validates_default(cls, field):  # (pydantic checks no default)
+            raise TypeError(
+                f"{where}: the id cannot be None, so it cannot default to None: leave it without a default "
+                "(required), or give it a default_factory"
+            )
     elif role in ("created_at", "updated_at", "version"):
         expected = "str | None" if role == "version" else "datetime | None"
         if role != "version":
