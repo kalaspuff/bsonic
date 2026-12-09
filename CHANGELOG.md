@@ -193,15 +193,6 @@ are listed first.
   declare alike is one index, and one name declared with other keys or options, a second text index, a
   second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
   refused before anything is created ([#313](https://github.com/kalaspuff/bsonic/pull/313)).
-- **A changed text index is refused before anything is created**: a collection has one text index,
-  and a model whose text index changed (a field added, or a key before or after it, which changes its
-  default name) was planned as a new index beside the old, undeclared one: `verify_indexes()` passed
-  and `ensure_indexes()` failed at the create with a raw `CommandError` 67, after it had built the
-  indexes of the collections before it. A changed weight or language was refused with advice to
-  declare it under another name, which MongoDB refuses as well. `plan_indexes()`, `verify_indexes()`
-  and `ensure_indexes()` now raise `IndexConflictError` before anything is created on any collection
-  when a declared text index differs from the collection's, under its name or another, saying to drop
-  the old one first.
 
 ## [0.4.0] - 2026-12-08
 
