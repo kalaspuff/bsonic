@@ -26,6 +26,7 @@ mod index;
 mod namespaces;
 mod session;
 mod state;
+mod views;
 
 use std::fmt;
 use std::sync::Arc;
@@ -624,7 +625,16 @@ impl MemoryBackend {
             let (mut notified, owner, deadline) = {
                 let mut state = self.store.state.lock();
                 self.expire(&mut state);
-                match attempt(&mut state, session.as_deref_mut()) {
+                let refused = command
+                    .namespace
+                    .into_iter()
+                    .chain(command.namespaces.iter().copied())
+                    .find_map(|namespace| views::refusal(&state, command.name, namespace, command.bulk));
+                let step = match refused {
+                    Some(error) => Step::Done(Err(error)),
+                    None => attempt(&mut state, session.as_deref_mut()),
+                };
+                match step {
                     Step::Done(result) => {
                         if let Err(error) = &result
                             && let Some(session) = session.as_deref_mut()
@@ -755,6 +765,18 @@ impl MemoryBackend {
         query: Query,
     ) -> Result<Vec<(u64, Stored)>> {
         let Some(collection) = state.collection(namespace) else { return Ok(Vec::new()) };
+        if collection.view.is_some() {
+            // A view: the find runs on what its pipeline returns (MongoDB makes it an aggregation
+            // of the source), in that order, and a hint is the source's.
+            let documents = views::documents(state, namespace, reader, self.engine()).map_err(engine_error)?;
+            let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
+            let positions =
+                find.select_with(&docs, &|error| self.query_error(error, query, namespace)).map_err(engine_error)?;
+            return Ok(positions
+                .into_iter()
+                .map(|position| (position as u64, Arc::clone(&documents[position])))
+                .collect());
+        }
         let order = read_order(collection, namespace, find, hint)?;
         // Without a hint, the server reads through an index that bounds the values of an equality
         // or a `$in`, and the filter never runs on the documents outside them: nor does it here.
@@ -765,17 +787,19 @@ impl MemoryBackend {
         };
         let documents = Self::documents(collection, reader, &order, candidates.as_deref());
         let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
-        let name = namespace.to_string();
-        let version = self.store.engine.version;
-        let positions = find
-            .select_with(&docs, &|error| match query {
-                Query::Find => mql::find::executor_error(error, &name, version),
-                Query::FindAndModify => find_and_modify_error(error),
-                Query::Distinct => mql::distinct::executor_error(error),
-                Query::Other => error,
-            })
-            .map_err(engine_error)?;
+        let positions =
+            find.select_with(&docs, &|error| self.query_error(error, query, namespace)).map_err(engine_error)?;
         Ok(positions.into_iter().map(|position| documents[position].clone()).collect())
+    }
+
+    /// An error of running a query as the server reports it for `query`.
+    fn query_error(&self, error: mql::Error, query: Query, namespace: &Namespace) -> mql::Error {
+        match query {
+            Query::Find => mql::find::executor_error(error, &namespace.to_string(), self.store.engine.version),
+            Query::FindAndModify => find_and_modify_error(error),
+            Query::Distinct => mql::distinct::executor_error(error),
+            Query::Other => error,
+        }
     }
 
     /// The values a distinct returns, as `reader` sees the collection.
@@ -948,12 +972,14 @@ struct StateCatalog<'s> {
     state: &'s State,
     database: &'s str,
     reader: Reader,
+    options: &'s mql::Options,
 }
 
 impl Catalog for StateCatalog<'_> {
     fn read(&self, collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> mql::Result<()>) -> mql::Result<()> {
-        let documents = self.state.scan(&Namespace::new(self.database, collection), self.reader);
-        let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
+        let documents =
+            views::documents(self.state, &Namespace::new(self.database, collection), self.reader, self.options)?;
+        let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
         read(&docs)
     }
 }
@@ -2212,6 +2238,15 @@ impl Backend for MemoryBackend {
                 };
                 let documents = match state.collection(namespace) {
                     None => Vec::new(),
+                    // A view: what its pipeline returns from its source.
+                    Some(collection) if collection.view.is_some() => {
+                        match views::documents(state, namespace, reader, self.engine()) {
+                            Ok(documents) => {
+                                documents.into_iter().enumerate().map(|(at, document)| (at as u64, document)).collect()
+                            }
+                            Err(error) => return Step::Done(Err(engine_error(error))),
+                        }
+                    }
                     Some(collection) => {
                         let order = match request.options.hint.as_ref() {
                             Some(hint) => match hinted(collection, namespace, hint) {
@@ -2231,7 +2266,7 @@ impl Backend for MemoryBackend {
                     }
                 };
                 let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
-                let catalog = StateCatalog { state, database: &namespace.database, reader };
+                let catalog = StateCatalog { state, database: &namespace.database, reader, options: self.engine() };
                 // The server reports an error of running the pipeline in the batch that would
                 // hold the next document: this command's or a getMore's.
                 let (results, error) = pipeline.run_until_error(&docs, &catalog, &context);
