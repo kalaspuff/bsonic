@@ -10,6 +10,14 @@ import bsonic
 from bsonic import Attr, Expression, expr, field
 
 
+class Line(bsonic.Document):
+    qty: Attr[int]
+    unit_price: Attr[float]
+    cost: Attr[Decimal] = field(default=Decimal(0))
+    discount: Attr[float | None] = field(default=None)
+    sku: Attr[str] = field(default="")
+
+
 class Order(bsonic.Model, collection="orders"):
     price: Attr[float]
     qty: Attr[int]
@@ -24,6 +32,10 @@ class Order(bsonic.Model, collection="orders"):
     window: Attr[timedelta] = field(default=timedelta(0))
     tags: Attr[list[str]] = field(default_factory=list)
     labels: Attr[set[str] | None] = field(default=None)
+    lines: Attr[list[Line]] = field(default_factory=list)
+    scores: Attr[list[int]] = field(default_factory=list)
+    weights: Attr[list[float | None] | None] = field(default=None)
+    amounts: Attr[frozenset[Decimal]] = field(default_factory=frozenset)
 
 
 def arithmetic() -> None:
@@ -99,6 +111,25 @@ def functions() -> None:
     expr.date_trunc(Order.day, "day")  # type: ignore[call-overload]
     expr.size(Order.name)  # type: ignore[arg-type]
     expr.abs(Order.name)  # type: ignore[arg-type]
+
+
+def sums_of_elements() -> None:
+    # The element's paths are typed by its class; a function's element is the list's element type.
+    assert_type(expr.sum_of(Order.lines, Line.qty * Line.unit_price), Expression[float])
+    assert_type(expr.sum_of(Order.lines, Line.qty * Line.unit_price) + Order.price, Expression[float])
+    assert_type(expr.sum_of(Order.lines, Line.qty), Expression[int])
+    assert_type(expr.sum_of(Order.lines, Line.cost * Line.qty), Expression[Decimal])
+    assert_type(expr.sum_of(Order.lines, Line.discount), Expression[float])  # null counts nothing
+    assert_type(expr.sum_of(Order.scores), Expression[int])
+    assert_type(expr.sum_of(Order.weights), Expression[float])
+    assert_type(expr.sum_of(Order.amounts), Expression[Decimal])
+    expr.sum_of(Order.scores, lambda score: score * 2)  # Expression[int] to pyright; Any to mypy and pyrefly
+    assert_type(Order.total.set(expr.sum_of(Order.lines, Line.qty * Line.unit_price) + 1.5), bsonic.UpdateAction)
+    assert_type(expr.sum_of(Order.lines, Line.qty) > 10, bsonic.Condition)
+    expr.sum_of(Order.tags)  # type: ignore[arg-type]
+    expr.sum_of(Order.price)  # type: ignore[arg-type]
+    expr.sum_of(Order.lines, Line.sku)  # type: ignore[arg-type]
+    Order.qty.set(expr.sum_of(Order.lines, Line.unit_price))  # type: ignore[arg-type]
 
 
 def comparisons() -> None:

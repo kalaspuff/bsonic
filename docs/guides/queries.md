@@ -369,6 +369,7 @@ expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
 | `expr.abs(n)`, `expr.floor(n)`, `expr.ceil(n)`, `expr.round(n, places)` | `$abs`, `$floor`, `$ceil`, `$round` | the number's type |
 | `expr.mod(a, b)` | `$mod`: the sign of the dividend (`-7` mod `3` is `-1`, unlike Python's `%`) | the numbers' type |
 | `expr.size(Order.lines)` | `$size`, 0 where the array is null or missing | `int` |
+| `expr.sum_of(Order.lines, Line.qty * Line.price)`, `expr.sum_of(Order.scores)` | `$sum` of `$map` (each element as `$$this`), `$sum` of an array of numbers: 0 where the array is null, missing or empty | the values' number type, never `None` |
 
 * **Null spreads, and the type says so.** A null or missing operand makes `$add`, `$subtract` and
   most operators give null, so `Order.price - Order.discount` is an `Expression[float | None]`;
@@ -393,12 +394,13 @@ expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
   patterns, `elem_match()`) raise `TypeError`.
 * **Paths through arrays are refused** (`Order.lines.qty + 1`): an expression reads them as the
   list of the elements' values. So are positions (`Order.tags[0]`) and paths relative to an
-  embedded document class.
+  embedded document class, except in the value of `expr.sum_of()`
+  ([sums over the elements of arrays](#sums-over-the-elements-of-arrays)).
 * **Aggregations take them too**: `project()`, `group()` and the accumulators
   ([Computed values](aggregation.md#computed-values)).
 * **The in-memory MongoDB** evaluates arithmetic, `if_null()`, `cond()`, the comparisons,
-  `concat()`, `lower()`, `upper()`, `str_len()`, `abs()`, `floor()`, `ceil()`, `mod()`, `size()`
-  and `now()`. It refuses the date functions, `trim()`, `substr()` and `round()` by name, as it
+  `concat()`, `lower()`, `upper()`, `str_len()`, `abs()`, `floor()`, `ceil()`, `mod()`, `size()`,
+  `sum_of()` and `now()`. It refuses the date functions, `trim()`, `substr()` and `round()` by name, as it
   refuses what it does not implement: tests of them run on a server.
 
 ### Comparing fields
@@ -597,10 +599,14 @@ await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
   and an instance, `update_many()`, a query's `update()`, `BatchWriter.update()` and a
   transaction's `update()`. The in-memory MongoDB runs these pipelines too.
 
-A value computed from the elements of an array (an order's total, the sum of its lines' quantity
-times price) has no typed expression yet: write the stage with `bsonic.raw_pipeline()`, whose
-paths and values bsonic does not check, so a value from input goes in a `$literal`, and the
-field's bounds are not guards. It goes wherever a `set()` of an expression goes:
+### Sums over the elements of arrays
+
+`expr.sum_of(array, value)` sums a value computed from each element of an array: an order's total
+from its lines (`$sum` of a `$map`). The value reads the element's fields, with the paths of the
+element's document class (`CartLine.qty`, as `elem_match()` reads them) or of the element a
+function receives (`lambda line: line.qty * line.price`); MongoDB reads them from each element
+(`$$this`). `expr.sum_of(array)` sums a list of numbers. It is an expression like the others: it
+goes in `set()`, comparisons, `project()`, `group()` and the accumulators.
 
 <!-- check -->
 ```python
@@ -611,12 +617,31 @@ class CartLine(bsonic.Document):
 
 class Cart(bsonic.Model, collection="carts"):
     lines: Attr[list[CartLine]]
-    total: Attr[float] = field(default=0.0)
+    fee: Attr[float] = field(default=0.0)
+    total: Attr[float] = field(default=0.0, ge=0)
 
 
-cart = await Cart.create(client, lines=[CartLine(qty=2, price=2.5), CartLine(qty=1, price=4.0)])
-fee = 1.5  # from input: a $literal, never read as a path or an operator
-line_totals = {"$map": {"input": "$lines", "as": "line", "in": {"$multiply": ["$$line.qty", "$$line.price"]}}}
-await cart.update(bsonic.raw_pipeline([{"$set": {"total": {"$add": [{"$sum": line_totals}, {"$literal": fee}]}}}]))
+total = expr.sum_of(Cart.lines, CartLine.qty * CartLine.price) + Cart.fee  # Expression[float]
+total.to_expression()
+# {"$add": [{"$sum": {"$map": {"input": "$lines", "in": {"$multiply": ["$$this.qty", "$$this.price"]}}}}, "$fee"]}
+
+cart = await Cart.create(client, lines=[CartLine(qty=2, price=2.5), CartLine(qty=1, price=4.0)], fee=1.5)
+await cart.update(Cart.total.set(total))
 assert cart.total == 10.5  # the instance holds the stored result
+assert await Cart.find(client, expr.sum_of(Cart.lines, lambda line: line.qty) > 2).count() == 1
 ```
+
+* **The value reads the element, and only it.** A field of the document that holds the array is
+  refused inside it (`sum_of(Cart.lines, CartLine.qty * Cart.fee)`): compute with it outside
+  (`expr.sum_of(Cart.lines, CartLine.qty) * Cart.fee`). So are paths of another class, through an
+  array inside the element (sum it with a `sum_of()` of its own:
+  `expr.sum_of(Order.lines, expr.sum_of(Line.parts, Part.qty))`), and a field that two classes of a
+  union of documents declare with different types, since MongoDB reads it from every element.
+* **Numbers, never `None`.** The values are `int`, `float` or `Decimal`, and the sum is of their
+  type. Elements whose value is null or missing count nothing, as `$sum` (and SQL's `SUM`) has it,
+  and a null, missing or empty array sums to 0: the sum is never `None`, and a field that takes no
+  `None` holds it without `if_null()`. A field's bounds are guards, as for any `set()` of an
+  expression.
+* **Constants stay values** (`{"$literal": ...}`), as everywhere in expressions.
+* **In aggregations**, an array that `unwind()` made one element in each document is refused: sum
+  it before the `unwind()`, or accumulate its elements with `group()`.
