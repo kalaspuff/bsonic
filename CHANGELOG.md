@@ -16,6 +16,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
   (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
   `Moment | None` (`HttpUrl | None`).
+- **`to_pydantic()` of a `bsonic.strawberry` type returns the stored instance it came from**
+  ([#324](https://github.com/kalaspuff/bsonic/issues/324)): code that used it to copy a stored
+  instance (and changed the copy without wanting the original changed) makes the copy itself,
+  `instance.model_copy()`.
 - **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
   `id`** ([#317](https://github.com/kalaspuff/bsonic/issues/317)): read `ref.key` for the stored
   `_id`, or `ref.value.id` for the field once fetched.
@@ -28,6 +32,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   override and `await order.save(session)` raises `TypeError` from it; and `put` is a name of the
   model API, which a field cannot take (keep its stored name with `bsonic.StoredName("put")` on a
   field of another name).
+- **`find_one` is a name of the model API** ([#323](https://github.com/kalaspuff/bsonic/issues/323)):
+  a field named `find_one` is refused when the class is created; keep its stored name with
+  `bsonic.StoredName("find_one")` on a field of another name.
 
 ### Features
 
@@ -106,6 +113,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   keeps in the request's context: one query per model for every reference a request asks for, and
   none for references `fetch()` loaded. Without `refs=`, a reference stays its `ID`. See [With
   references](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
+- **`Model.find_one(client, *conditions)`** and `client.model(Model).find_one(*conditions)`: the
+  first document that meets the conditions, or `None`, in one call, as `find(...).first()` (and on
+  `PydanticModel`), through the repository's `find()`
+  ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
 - **Unions of embedded models told apart by a function** ([#325](https://github.com/kalaspuff/bsonic/issues/325)):
   a pydantic field `Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")],
   Discriminator(shape)]` was refused when the class was created; bsonic now calls the function
@@ -113,6 +124,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   more. See [Pydantic models](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md).
 
 ### Changes in behaviour
+
+- **`to_pydantic()` of an object made by `from_pydantic()` of a stored instance returns that
+  instance** ([#324](https://github.com/kalaspuff/bsonic/issues/324)), with the object's values
+  that differ validated together with the instance's others, as the model validates a new instance
+  (a refused value changes nothing), and stored in it, so a mutation that edits a `bsonic.strawberry`
+  object type and saves the model behind it updates its document, and writes the changed fields
+  alone; before, it made a new instance, whose
+  `save()` wrote another document. An instance never stored still gives a new one. See [GraphQL
+  with Strawberry](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
 
 - **A codec field whose default is `None` must allow `None`**: a field stored by a codec (its own,
   or its type's) whose default was `None` while its type did not allow `None` was accepted when the
@@ -135,6 +155,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   call with a session raises `TypeError` from it), and a field named `put` is refused when the class
   is created, as other names of the model API are
   ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
+- **`find_one` is reserved**: a field named `find_one` is refused when the class is created, as
+  other names of the model API are ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
 
 ### Bug fixes
 

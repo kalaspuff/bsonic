@@ -34,8 +34,8 @@ testing · recipes of a web application · limits of this release.
    client:` or `await client.close()`). Creating it sends nothing; the first operation waits up to
    `server_selection_timeout` (30 s) for a server.
 2. **Declare models, and reach them through the client.** `User.create(client, ...)`,
-   `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)` and
-   `User.aggregate(client)`, or `client.model(User)` (a `bsonic.Repository[User]`) for every
+   `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)`,
+   `User.find_one(client, ...)` (`find(...).first()`) and `User.aggregate(client)`, or `client.model(User)` (a `bsonic.Repository[User]`) for every
    typed operation, deletes by id included (section 5 has a table of which is where). Collect an
    aggregate's queries in a `bsonic.Repository[User]` subclass rather than scattering raw calls.
    Instances a repository read or wrote write themselves: `await user.save()`,
@@ -362,7 +362,8 @@ adas = await (
   `type(model=Order, refs={"customer": CustomerType})` makes `customer: strawberry.auto` the
   `CustomerType` (nullable; a list leaves deleted targets out), resolved through a `ref_loader()`
   kept in the request's context (`context_value={}`; FastAPI's router gives one). Without `refs=`
-  it is the `ID`.
+  it is the `ID`. `to_pydantic()` of an object made by `from_pydantic(stored)` returns `stored` with
+  the changed fields assigned (then `save()` updates it); of a never-stored instance, a new one.
 
 ### Polymorphic models
 
@@ -531,7 +532,7 @@ What is on the class, what on the repository and what on an instance:
 
 | On the class: `User.x(client, ...)` (the client optional) | On the repository: `client.model(User).x(...)` | On an instance a repository read or wrote |
 | --- | --- | --- |
-| `get(id)`, `get_or_raise(id)`, `find(*conditions)`, `aggregate()`, `create(**values)` (field values) | the same, but `create(instance)` (an instance, never values); and every other operation: `exists`, `refresh`, `batch_get`, `estimated_count`, `put`, `save`, `update(instance or id, ...)`, `delete(instance or id)` (by id: no hooks), `get_or_create`, `find_one_and_update`, `find_one_and_delete`, `update_many`, `delete_many`, `batch_create`/`batch_put`/`batch_delete`, `without_hooks()`, `with_options()`, `watch()` | `save()`, `put()`, `update(*actions)`, `increment()`, `decrement()`, `add()`, `refresh()`, `delete()` (its hooks run), `create([client])` for a new one; `save`, `put`, `update`, `delete` and `refresh` take a client or a session first (`await user.save(session)`) |
+| `get(id)`, `get_or_raise(id)`, `find(*conditions)`, `find_one(*conditions)` (`find(...).first()`), `aggregate()`, `create(**values)` (field values) | the same, but `create(instance)` (an instance, never values); and every other operation: `exists`, `refresh`, `batch_get`, `estimated_count`, `put`, `save`, `update(instance or id, ...)`, `delete(instance or id)` (by id: no hooks), `get_or_create`, `find_one_and_update`, `find_one_and_delete`, `update_many`, `delete_many`, `batch_create`/`batch_put`/`batch_delete`, `without_hooks()`, `with_options()`, `watch()` | `save()`, `put()`, `update(*actions)`, `increment()`, `decrement()`, `add()`, `refresh()`, `delete()` (its hooks run), `create([client])` for a new one; `save`, `put`, `update`, `delete` and `refresh` take a client or a session first (`await user.save(session)`) |
 
 A model's own `delete()` (a soft delete that sets `deleted_at` and saves) overrides the instance
 method as any method: with its two overloads (`returning: Literal[True]` gives `Self | None`,

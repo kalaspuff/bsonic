@@ -815,7 +815,7 @@ async def read_customer(customer_id: bsonic.ObjectId) -> Customer:  # malformed 
 
 ### 3.15 Names the model API reserves
 
-Fields cannot be named `create`, `get`, `find`, `aggregate`, `save`, `put`, `delete`, `update`, `add`,
+Fields cannot be named `create`, `get`, `get_or_raise`, `find`, `find_one`, `aggregate`, `save`, `put`, `delete`, `update`, `add`,
 `increment`, `decrement`, `refresh`, `to_document`, `from_document`, `copy`, `validate`,
 `to_dict` or `is_loaded`. The class is refused with a `TypeError` that suggests `stored_name=`. Documents
 reserve only `to_document`, `from_document`, `copy`, `validate` and `to_dict`. Pydantic models
