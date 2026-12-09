@@ -1134,7 +1134,7 @@ def test_text_search_in_or_is_left_to_mongodb() -> None:
         lambda: ~(Venue.rating * 2 > 5),
         lambda: (Venue.rating * 2 > 5) & (Venue.stops.size() == 0),
         lambda: (Venue.rating > 1) | (Venue.rating * 2 > 5),
-        # != of an expression, and ~ of an expression's comparison other than ==, of several conditions
+        # != of an expression, and ~ of an expression's comparison other than ==, of an | of several conditions
         # (MongoDB answers the negation of one condition at most), or of one that holds what none answers
         lambda: Venue.opened != expr.now(),
         lambda: Venue.limit != Venue.rating * 2,

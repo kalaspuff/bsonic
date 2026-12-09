@@ -2916,9 +2916,9 @@ class _Or(Condition):
                     raise TypeError(
                         "MongoDB takes bsonic.text_search() under | only where an index answers each other condition, "
                         f"and none answers {part!r}: a comparison of two fields or of a computed value (bsonic.expr), "
-                        "!= of an expression, an array's size, and ~ of several conditions or of such a comparison "
-                        "never are. Combine it with & instead, or find the documents of each side in a query of its "
-                        "own"
+                        "!= of an expression, an array's size, and ~ of an | of several conditions or of such a "
+                        "comparison never are. Combine it with & instead, or find the documents of each side in a "
+                        "query of its own"
                     )
         return {"$or": parts}
 
@@ -3073,8 +3073,8 @@ def text_search(
     or with ``hint()``; in an aggregation, its ``match()`` is the first stage. Under ``|``, an
     index must answer each other condition (``_id``, or a field with an index of its own), else
     MongoDB refuses the query when it is sent; a comparison of two fields or of a computed value,
-    ``!=`` of an expression, an array's size, and ``~`` of several conditions or of such a
-    comparison, which no index answers, are refused when the query is built.
+    ``!=`` of an expression, an array's size, and ``~`` of an ``|`` of several conditions or of
+    such a comparison, which no index answers, are refused when the query is built.
 
     Args:
         text: What to search for.

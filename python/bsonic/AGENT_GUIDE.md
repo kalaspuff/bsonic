@@ -546,7 +546,7 @@ A condition is not a `bool`: `and`, `or`, `not` and `if condition` raise `TypeEr
 Text search and places follow MongoDB's rules, checked when built: one `text_search()` per query,
 never under `~` (use `-word` in the search), with `hint()` or beside `near()`, and under `|` never
 beside a comparison of two fields or of a computed value, `!=` of an expression, an array's size, or
-`~` of several conditions or of such a comparison (an index must answer
+`~` of an `|` of several conditions or of such a comparison (an index must answer
 each other condition of the `|`: `_id`, or a field with an index; MongoDB refuses the rest when sent);
 `sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
 `match(bsonic.text_search(...))` comes first, `sort(bsonic.text_score())` ranks the matches (an
