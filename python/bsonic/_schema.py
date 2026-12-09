@@ -698,7 +698,7 @@ def _union_spec(members: list[TypeSpec], where: str, *, pydantic: bool = False) 
                     f"{where}: {name}: {other.name} and {member.name} are both stored as BSON {bson}, so a stored "
                     "value cannot tell them apart"
                 )
-                if not (other.documents and member.documents):
+                if other.form != "document" or member.form != "document":  # list[A] | list[B] takes none
                     raise TypeError(f"{base}: store one of them differently ({codec})")
                 if pydantic:
                     advice = (
@@ -1159,7 +1159,7 @@ def _pydantic_discriminator(item: object) -> str | Callable[[Any], Any] | None:
 
 
 def _foreign_discriminator(annotation: Any) -> str | Callable[[Any], Any] | None:
-    """The discriminator that pydantic's ``Annotated`` metadata gives a union, which native models do not read."""
+    """The discriminator that pydantic's ``Annotated`` metadata gives a union (which native models do not read)."""
     return next(
         (found for item in typing.get_args(annotation)[1:] if (found := _pydantic_discriminator(item)) is not None),
         None,
@@ -1225,14 +1225,7 @@ def resolve_type(
             if fallback is not None and discriminator is None:
                 # pydantic: `Annotated[Card | Invoice, Field(discriminator="kind")]` in a list, or
                 # `Annotated[Annotated[Grid, Tag("grid")] | ..., Discriminator(function)]`
-                discriminator = next(
-                    (
-                        found
-                        for item in typing.get_args(annotation)[1:]
-                        if (found := _pydantic_discriminator(item)) is not None
-                    ),
-                    None,
-                )
+                discriminator = _foreign_discriminator(annotation)
             annotation = typing.get_args(annotation)[0]
         elif isinstance(annotation, typing.NewType):
             annotation = annotation.__supertype__

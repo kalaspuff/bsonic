@@ -753,6 +753,11 @@ def test_a_union_of_values_stored_alike_is_refused_without_naming_a_discriminato
         class Bad(bsonic.Document):
             span: Attr[int | timedelta]
 
+    # Members that hold documents without being documents take no discriminator either.
+    for annotation in ("list[Point] | list[Line]", "Point | dict[str, Point]"):
+        with pytest.raises(TypeError, match=r"so a stored value cannot tell them apart: store one of them differently"):
+            exec(f"class Bad2(bsonic.Document):\n    item: Attr[{annotation}]\n", globals())
+
 
 def test_pydantics_discriminator_in_a_native_model_is_named_in_the_refusal() -> None:
     # A trial agent wrote pydantic's form in a native model, which reads no Discriminator (#371).
