@@ -164,7 +164,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
 | `bsonic.Ref[Customer]` (lists, `\| None`) | the referenced document's id, in the type of its id (see References) |
-| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called with each stored document as a dict) |
+| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`; pydantic: or `Discriminator(function)` with `Tag`ged members, called with each stored document as a dict, and with what a write of an instance stores, which is refused when it would read back as another member) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
 | other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins). A codec never sees `None` but on a field of `Any` or `object`: a field that defaults to `None` is `Attr[X | None]` (pydantic: `X | None = None`), and `X = None` is refused when the class is created |
@@ -516,7 +516,7 @@ beside a comparison of two fields or of a computed value or an array's size (an 
 each other condition of the `|`: `_id`, or a field with an index; MongoDB refuses the rest when sent);
 `sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
 `match(bsonic.text_search(...))` comes first and `project(Hit, score=bsonic.text_score())` reads the
-score. One `near()` per query, never under `|`/`~`, in `count()`, `join()`, an aggregation or pages
+score, which no stage after `group()` can (project it into a field before `group()`). One `near()` per query, never under `|`/`~`, in `count()`, `join()`, an aggregation or pages
 without a `sort()`: on a field of points use `within_distance(center, meters)` there (the same
 documents); on lines and polygons it finds only shapes entirely inside the circle, so use a
 `$geoNear` stage (`aggregate().stage(bsonic.raw_pipeline([{"$geoNear": ...}]))`).

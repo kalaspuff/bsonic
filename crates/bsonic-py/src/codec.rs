@@ -205,6 +205,38 @@ pub(crate) struct Encoder<'py> {
     pub(crate) strict: bool,
     /// Reads the slots of model instances (created on first use).
     pub(crate) builder: Option<crate::instance::Builder<'py>>,
+    /// Reads back what a discriminator function is given (created on first use: models without one never need it).
+    pub(crate) decoder: Option<crate::decoder::Decoder<'py>>,
+    /// Where the discriminator functions of unions are checked against what is encoded (what a
+    /// write stores, never a filter or a document to compare with): `None` nowhere.
+    pub(crate) check: Option<Check>,
+    /// The keys of the documents being encoded down to the value being encoded (kept only for
+    /// `Check::Paths`); an array's elements add [`ELEMENTS`].
+    pub(crate) path: Vec<String>,
+}
+
+/// Where a write checks the unions told apart by a function.
+pub(crate) enum Check {
+    /// Everywhere: a document stored whole.
+    All,
+    /// Where these paths (keys, from the top of the document) meet: what a save sets or unsets.
+    Paths(Vec<Vec<String>>),
+}
+
+/// The path segment of an array's elements: no key holds a NUL.
+pub(crate) const ELEMENTS: &str = "\0";
+
+impl Check {
+    /// Whether a union at `path` is checked: a changed path leads to it, or into it.
+    pub(crate) fn covers(&self, path: &[String]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Paths(paths) => paths.iter().any(|changed| {
+                let shared = changed.len().min(path.len());
+                changed[..shared] == path[..shared]
+            }),
+        }
+    }
 }
 
 /// Encodes `value` (a mapping) as a BSON document; `what` names it in messages (`"filter"`).
@@ -235,7 +267,16 @@ impl<'py> Encoder<'py> {
     /// An encoder with an empty buffer; `strict` refuses keys that MongoDB reads as operators or
     /// paths.
     pub(crate) fn new(py: Python<'py>, strict: bool) -> PyResult<Self> {
-        Ok(Self { py, types: types(py)?, buffer: Vec::with_capacity(256), strict, builder: None })
+        Ok(Self {
+            py,
+            types: types(py)?,
+            buffer: Vec::with_capacity(256),
+            strict,
+            builder: None,
+            decoder: None,
+            check: None,
+            path: Vec::new(),
+        })
     }
 
     pub(crate) fn document(&mut self, value: &Bound<'py, PyAny>, depth: usize, add_id: bool) -> Encoded {
