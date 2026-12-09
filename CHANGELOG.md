@@ -193,6 +193,14 @@ are listed first.
   declare alike is one index, and one name declared with other keys or options, a second text index, a
   second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
   refused before anything is created ([#313](https://github.com/kalaspuff/bsonic/pull/313)).
+- **A union's discriminator given as `Field(discriminator=Discriminator(...))` inside a list, a dict, a
+  tuple or `| None` picks the member, as at the top level of a field**: in an inner `Annotated`
+  (`list[Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")],
+  Field(discriminator=Discriminator(shape))]]`), the `Discriminator` that pydantic's `Field` holds was
+  not unwrapped, so the class was refused with an error that asked for the discriminator it had been
+  given; `Field(discriminator=Discriminator("kind"))` there was skipped alike. The function or the
+  field it names is now used, as for a bare `Discriminator(...)`, and documents round-trip through a
+  write and a read.
 
 ## [0.4.0] - 2026-12-08
 

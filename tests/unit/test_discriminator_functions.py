@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pydantic
 import pytest
@@ -106,3 +106,107 @@ def test_schema_of_a_function_given_as_the_fields_discriminator_names_no_field()
     assert field.discriminator is None
     assert field.type.discriminator is None
     assert field.type.classes == (Card, Invoice)
+
+
+type Tagged = Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")]
+
+
+class Board(bsonic.PydanticModel, collection="fn_boards"):
+    # Inside lists, dicts, tuples and `| None`, the union's discriminator given as
+    # Field(discriminator=Discriminator(function)) in an inner Annotated, as pydantic takes it.
+    blocks: list[Annotated[Tagged, pydantic.Field(discriminator=Discriminator(shape))]] = pydantic.Field(
+        default_factory=list
+    )
+    named: dict[str, Annotated[Tagged, pydantic.Field(discriminator=Discriminator(shape))]] = pydantic.Field(
+        default_factory=dict
+    )
+    pair: tuple[Annotated[Tagged, pydantic.Field(discriminator=Discriminator(shape))], int] | None = None
+    maybe: list[Annotated[Tagged, pydantic.Field(discriminator=Discriminator(shape))] | None] = pydantic.Field(
+        default_factory=list
+    )
+
+
+async def test_a_function_given_as_field_discriminator_inside_containers() -> None:
+    async with memory_client() as client:
+        board = await Board.create(
+            client,
+            blocks=[Grid(columns=2), Rows(rows=3)],
+            named={"a": Rows(rows=4), "b": Grid()},
+            pair=(Rows(rows=5), 1),
+            maybe=[None, Grid(columns=6)],
+        )
+        read = await client.model(Board).get_or_raise(board.id)
+        assert read == board
+        assert [type(block) for block in read.blocks] == [Grid, Rows]
+        assert {key: type(value) for key, value in read.named.items()} == {"a": Rows, "b": Grid}
+        assert read.pair is not None
+        assert type(read.pair[0]) is Rows
+        assert read.maybe == [None, Grid(columns=6)]
+        stored = await client.collection("fn_boards").find_one({"_id": board.id})
+        assert stored is not None
+        assert stored["blocks"] == [{"columns": 2}, {"rows": 3}]
+
+
+class Square(BaseModel):
+    kind: Literal["square"] = "square"
+    side: int = 1
+
+
+class Circle(BaseModel):
+    kind: Literal["circle"] = "circle"
+    radius: int = 1
+
+
+def figure(value: Any) -> str:
+    if isinstance(value, dict):
+        return "square" if "side" in value else "circle"
+    return "square" if isinstance(value, Square) else "circle"
+
+
+type Figure = Annotated[Square, Tag("square")] | Annotated[Circle, Tag("circle")]
+
+
+class Drawing(bsonic.PydanticModel, collection="fn_drawings"):
+    # The members share a Literal field, which bsonic would infer as the discriminator: the
+    # function given in the inner Annotated is used instead.
+    by_function: list[Annotated[Figure, pydantic.Field(discriminator=Discriminator(figure))]] = pydantic.Field(
+        default_factory=list
+    )
+    # A field name inside Discriminator(...), and a bare Discriminator(...), in a container.
+    by_name: list[Annotated[Square | Circle, pydantic.Field(discriminator=Discriminator("kind"))]] = pydantic.Field(
+        default_factory=list
+    )
+    bare: dict[str, Annotated[Square | Circle, Discriminator("kind")]] = pydantic.Field(default_factory=dict)
+
+
+def test_schema_of_a_discriminator_inside_containers() -> None:
+    fields = bsonic.schema_of(Drawing).fields
+    by_function = fields["by_function"].type.element
+    assert by_function is not None
+    assert by_function.kind == "tagged"
+    assert by_function.discriminator is None  # the function, not the inferred "kind"
+    by_name = fields["by_name"].type.element
+    assert by_name is not None
+    assert by_name.discriminator == "kind"
+    bare = fields["bare"].type.element
+    assert bare is not None
+    assert bare.discriminator == "kind"
+    blocks = bsonic.schema_of(Board).fields["blocks"].type.element
+    assert blocks is not None
+    assert blocks.kind == "tagged"
+    assert blocks.classes == (Grid, Rows)
+
+
+async def test_a_discriminator_inside_containers_round_trips() -> None:
+    async with memory_client() as client:
+        drawing = await Drawing.create(
+            client,
+            by_function=[Circle(radius=2), Square(side=3)],
+            by_name=[Square(side=4), Circle()],
+            bare={"x": Circle(radius=5)},
+        )
+        read = await client.model(Drawing).get_or_raise(drawing.id)
+        assert read == drawing
+        assert [type(item) for item in read.by_function] == [Circle, Square]
+        assert [type(item) for item in read.by_name] == [Square, Circle]
+        assert type(read.bare["x"]) is Circle

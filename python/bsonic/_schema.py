@@ -1055,6 +1055,21 @@ class Fallback(Protocol):
         ...
 
 
+def _pydantic_discriminator(item: object) -> str | Callable[[Any], Any] | None:
+    """The discriminator that an item of pydantic's ``Annotated`` metadata gives a union, if any.
+
+    ``Field(discriminator="kind")``, ``Field(discriminator=Discriminator("kind" or function))``
+    and a bare ``Discriminator("kind" or function)``, unwrapped as ``_pydantic._field_info`` unwraps
+    a field's own: the field name or the function. (By name: this module never imports pydantic.)
+    """
+    found = getattr(item, "discriminator", None)
+    if type(found).__name__ == "Discriminator":  # Field(discriminator=Discriminator(...))
+        found = getattr(found, "discriminator", None)
+    elif type(item).__name__ != "Discriminator" and not isinstance(found, str):
+        return None
+    return found if isinstance(found, str) or callable(found) else None
+
+
 def resolve_type(
     annotation: Any,
     where: str,
@@ -1090,8 +1105,7 @@ def resolve_type(
                     (
                         found
                         for item in typing.get_args(annotation)[1:]
-                        if isinstance(found := getattr(item, "discriminator", None), str)
-                        or (callable(found) and type(item).__name__ == "Discriminator")
+                        if (found := _pydantic_discriminator(item)) is not None
                     ),
                     None,
                 )
