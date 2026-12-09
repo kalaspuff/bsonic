@@ -212,7 +212,9 @@ asyncio.run(main())
   stored; reads, writes and update actions keep the two in agreement). Validation builds the
   member that the field chooses from a dict of input, such as a request's JSON, where pydantic
   alone would take the first member that validates; an instance of a member is kept as it is, and
-  a write refuses one that the field does not choose:
+  a write refuses one that the field does not choose. An update action's `set()` of a dict of
+  input to the union builds it the same way when the update sets the field too, and an update
+  that sets such a dict without the field is refused, asking for an instance of a member:
 
 <!-- check: script -->
 ```python

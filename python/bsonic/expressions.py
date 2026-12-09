@@ -1414,6 +1414,8 @@ class Path[T](_Operand[T]):
         field = self._field  # resolved by _validated()
         if field is not None and field.paired:
             action._given = value  # a union whose member a field chooses, or that field: compile_update() pairs them
+            if field.chosen is not None and isinstance(value, Mapping):
+                action._value = _Unchosen(value, action._value)
         return action
 
     @overload
@@ -1436,6 +1438,8 @@ class Path[T](_Operand[T]):
         field = self._field
         if field is not None and field.paired:
             action._given = value
+            if field.chosen is not None and isinstance(value, Mapping):
+                action._value = _Unchosen(value, action._value)
         return action
 
     def remove(self) -> UpdateAction:
@@ -3186,6 +3190,21 @@ class _Computed:
         self.value = value
 
 
+class _Unchosen:
+    """The value of a ``set()`` of a dict to a union whose member another field chooses (``chosen_by=``).
+
+    The member it builds is the one that the value the update sets that field to chooses, as
+    validation of an instance builds it: :func:`compile_update` builds it (:func:`_chosen_members`).
+    """
+
+    __slots__ = ("given", "picked")
+
+    def __init__(self, given: Mapping[str, Any], picked: Any) -> None:
+        self.given = given
+        #: What the first member that takes it stores (shown by ``repr()`` of the action alone).
+        self.picked = picked
+
+
 class _Pull:
     """The condition of a ``pull()``, compiled relative to the elements."""
 
@@ -3329,12 +3348,15 @@ def compile_update(
     """
     if not isinstance(actions, (tuple, list)):
         actions = tuple(actions)
-    if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
-        # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
-        chosen = _chosen_guards(actions)
-        compiled = _compile_pipeline(actions, model, lenient)
-        compiled.guards.extend(chosen)
-        return compiled
+    if any(isinstance(action, UpdateAction) and type(action._value) in _LATER for action in actions):
+        if any(isinstance(action, UpdateAction) and type(action._value) is _Unchosen for action in actions):
+            actions = _chosen_members(actions, lenient)
+        if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
+            # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
+            chosen = _chosen_guards(actions)
+            compiled = _compile_pipeline(actions, model, lenient)
+            compiled.guards.extend(chosen)
+            return compiled
     filters: dict[_Matching, tuple[str, dict[str, Any]]] = {}
     context = _Context(model, update=True, lenient=lenient, filters=filters)
     update: dict[str, dict[str, Any]] = {}
@@ -3390,6 +3412,64 @@ def compile_update(
     guards.extend(_chosen_guards(actions))
     array_filters = [compiled for _, compiled in filters.values()]
     return CompiledUpdate(update, array_filters, guards)
+
+
+#: The values of update actions that :func:`compile_update` completes with the other actions.
+_LATER: Final = (_Computed, _Unchosen)
+
+
+def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[UpdateAction]:
+    """``actions``, where a union whose member a field chooses is set to a dict, set to that member.
+
+    The member is the one that the value the update sets the field to chooses, built from the
+    dict as validation of an instance builds it.
+
+    Raises:
+        ValueError: The update does not set the field to a value.
+        ValidationError: The member refuses the dict.
+    """
+    built = list(actions)
+    for index, action in enumerate(built):
+        value = action._value if isinstance(action, UpdateAction) else None
+        if type(value) is not _Unchosen:
+            continue
+        path = action.path
+        assert path is not None
+        field = path._field_spec()
+        assert field is not None
+        chosen = field.chosen
+        assert chosen is not None
+        sibling = chosen.sibling
+        given: Any = _UNRESOLVED
+        for other in actions:
+            other_path = other.path if isinstance(other, UpdateAction) else None
+            if (
+                other_path is not None
+                and other_path._stored[:-1] == path._stored[:-1]
+                and other_path._field_spec() is sibling
+                and hasattr(other, "_given")
+            ):
+                given = other._given
+        if given is _UNRESOLVED:
+            if lenient:  # repr() of the action alone
+                built[index] = UpdateAction(action.operator, path, value.picked)
+                continue
+            members = " or ".join(dict.fromkeys(member.__name__ for member in chosen.by_tag.values()))
+            what, verb = ("set", "set") if action.operator == "$set" else ("set_on_insert", "set_on_insert()")
+            raise ValueError(
+                f"{path!r}.{what}() of a dict: {sibling.name} chooses which member of {field.type.name} it builds, and "
+                f"the update does not {verb} {sibling.name}: {verb} {path!r} to an instance of {members}, or {verb} "
+                f"{sibling.name} with it"
+            )
+        member = chosen.member(given)
+        validate = getattr(member, "model_validate", None)  # dicts are pydantic's: native members refuse them
+        assert validate is not None
+        try:
+            instance = validate(value.given)
+        except ValueError as error:
+            raise _invalid(path, error, value.given) from None
+        built[index] = path.set(instance) if action.operator == "$set" else path.set_on_insert(instance)
+    return built
 
 
 def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, FieldError]]:
