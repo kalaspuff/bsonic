@@ -46,6 +46,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   one as a plain collection with its options and refuses what MongoDB refuses, with its codes
   ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
   [#155](https://github.com/kalaspuff/bsonic/issues/155)).
+- **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
+  (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
+  Strawberry type written by hand and the function that builds it from the document, read through
+  the request's loaders as pydantic targets are (one query per model for the request). The refusal
+  of a native target without a function says so ([#370](https://github.com/kalaspuff/bsonic/issues/370)).
 - **`field(discriminator=function)` on native models**: a union of embedded documents stored
   without a tag field is told apart by a function that returns the class of a stored document,
   given it as a dict of its stored names and values, as pydantic models do with

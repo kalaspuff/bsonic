@@ -54,8 +54,9 @@ each command).
 5. On a `PydanticModel` a class attribute is a plain value to type checkers: write
    `bsonic.attr(Task.status) == "done"` and `bsonic.Ref(Project, project_id)` (a bare id runs and
    pyright refuses it), and `bsonic.attr()` wherever a path goes (`fetch()`, `through=`,
-   `lookup()`, `group()`, `bsonic.sum(...)`, `sort()`). `bsonic.strawberry` takes `PydanticModel`s,
-   and `refs=` targets that are: a reference to a native model gets a resolver over `ref_loader()`. Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
+   `lookup()`, `group()`, `bsonic.sum(...)`, `sort()`). `bsonic.strawberry` takes `PydanticModel`s;
+   `refs=` makes references objects, a native target with a type written by hand and its builder
+   (`refs={"venue": (VenueType, VenueType.of)}`). Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
    Values from requests go into typed conditions and actions, which check them by the field and
    compare with `$eq`; with collections of dicts, `{"$eq": value}` and `{"$literal": value}`.
    Sort or filter keys chosen by API clients go through `bsonic.path(Model, name, allow=(...))`.

@@ -1610,12 +1610,12 @@ async def test_missing_task_is_404(api: httpx.AsyncClient) -> None:
 
 ### GraphQL: tasks with their projects, one query for all of the projects
 
-`bsonic.strawberry.type()` and `input()` take `PydanticModel`s only, and so do the targets of
-`refs=`, which writes the resolver of a reference field for you
-(`type(model=Task, refs={"project": ProjectType})` with `ProjectType` made by
-`type(model=Project)`; `bsonic guide web-applications#with-references`). The target here,
-`Project`, is a native model: its Strawberry type is written by hand, and so is the resolver, as
-below (or declare the target a `PydanticModel` and use `refs=`).
+`bsonic.strawberry.type()` and `input()` take `PydanticModel`s only. `refs=` writes the resolver
+of a reference field for you (`type(model=Task, refs={"project": ProjectType})` with `ProjectType`
+made by `type(model=Project)`; `bsonic guide web-applications#with-references`), and a native
+target takes a Strawberry type written by hand and the function that builds it from the document
+(`refs={"project": (ProjectType, project_type)}`). Below, the resolver is written by hand, which
+shows what `refs=` does.
 
 In Strawberry, give the type the reference as a private field and a resolver under another name
 (a resolver called like the private field fails with `PrivateStrawberryFieldError: Field project
