@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 import pydantic
 import pytest
-from pydantic import BaseModel, Discriminator, Tag
+from pydantic import BaseModel, Discriminator, Tag, computed_field
 
 import bsonic
 from bsonic import expr
@@ -453,6 +453,8 @@ _READS_AS_DENSE = (
         (lambda: A(Sheet.pages).append([Sparse()]), "pages"),
         (lambda: A(Sheet.pages).prepend([Sparse()]), "pages"),
         (lambda: A(Sheet.pages).add_to_set([Sparse()]), "pages"),
+        (lambda: A(Sheet.body).min(Sparse()), "body"),
+        (lambda: A(Sheet.body).max(Sparse()), "body"),
         (lambda: A(Shelf.holder).set(Holder(a=Sparse())), r"holder\.a"),
         (lambda: A(Shelf.holder).a.set(Sparse()), r"holder\.a"),
         (lambda: A(Shelf.holder).named.set({"x": Sparse()}), r"holder\.named"),
@@ -521,3 +523,28 @@ async def test_an_upserts_defaults_are_checked() -> None:
                 A(Defaulted.key) == "a", A(Defaulted.key).set_on_insert("a"), upsert=True
             )
         assert await client.collection("fn_defaulted").count_documents({}) == 0
+
+
+class Summarized(bsonic.PydanticModel, collection="fn_summarized"):
+    rows: int | None = None
+    label: str = ""
+
+    @computed_field
+    @bsonic.stored
+    def summary(self) -> Lenient:
+        """A Sparse() (stored as {}, which lenient() reads as Dense) while rows is None."""
+        return Sparse() if self.rows is None else Dense(rows=self.rows)
+
+
+async def test_a_stored_propertys_value_is_checked_when_an_update_computes_it() -> None:
+    async with memory_client() as client:
+        written = await Summarized.create(client, rows=2)
+        with pytest.raises(bsonic.ValidationError, match=rf"summary.*{_READS_AS_DENSE}"):
+            await client.model(Summarized).update(written, A(Summarized.rows).set(None))
+        # An upsert of an instance stores it on insert, though the update leaves what it reads alone.
+        with pytest.raises(bsonic.ValidationError, match=rf"summary.*{_READS_AS_DENSE}"):
+            await client.model(Summarized).update(Summarized(rows=None), A(Summarized.label).set("x"), upsert=True)
+        await client.model(Summarized).update(written, A(Summarized.rows).set(3))
+        stored = await client.collection("fn_summarized").find_one({"_id": written.id})
+        assert stored is not None
+        assert stored["summary"] == {"rows": 3}

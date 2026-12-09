@@ -155,9 +155,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   whole document, `save()` where it sets or unsets a path; in repositories, batches and
   transactions), and refuses such an instance with a `ValidationError` that names the field and the
   member it would read back as. So does an update action that stores such a value, when it is built
-  (`set()`, `set_on_insert()`, `push()`, `append()`, `prepend()`, `add_to_set()`, a set's `add()`,
-  `min()`, `max()`, and the constants a pipeline `set()` stores: a branch of `expr.cond()`, the
-  default of `if_null()`), and an upsert's defaults. Conditions are not checked, so a filter still
+  (`set()`, `set_on_insert()`, `push()`, `append()`, `prepend()`, `add_to_set()`, `min()`,
+  `max()`, and the constants a pipeline `set()` stores: a branch of `expr.cond()`, the default of
+  `if_null()`), and so do an upsert's defaults and the stored properties an update computes. Conditions are not checked, so a filter still
   finds the documents stored in a form to repair (`Sheet.body == Sparse()`), and `pull()` removes
   them. Models without a function discriminator do no more work
   ([#353](https://github.com/kalaspuff/bsonic/issues/353), [#364](https://github.com/kalaspuff/bsonic/issues/364)).
