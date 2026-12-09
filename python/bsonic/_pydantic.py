@@ -1234,15 +1234,18 @@ def _document_holds_times(cls: type, seen: set[type]) -> bool:
     return any(_holds_times(spec.type.kind, seen) for spec in schema_of(cls).fields.values())
 
 
-def _aware(annotation: Any) -> Any:
-    """``annotation`` with its plain ``datetime`` made ``AwareDatetime``, in unions, lists, sets, tuples and dicts."""
-    if annotation is _dt.datetime:
-        return AwareDatetime
+def _aware(annotation: Any, plain: Any = _dt.datetime, aware: Any = AwareDatetime) -> Any:
+    """``annotation`` with its plain ``datetime`` made ``AwareDatetime``, in unions, lists, sets, tuples and dicts.
+
+    ``_aware(annotation, AwareDatetime, datetime)`` undoes it: the annotation as the class declares it.
+    """
+    if annotation is plain:
+        return aware
     origin = typing.get_origin(annotation)
     arguments = typing.get_args(annotation)
     if not arguments:
         return annotation
-    changed = tuple(_aware(argument) for argument in arguments)
+    changed = tuple(_aware(argument, plain, aware) for argument in arguments)
     if all(new is old for new, old in zip(changed, arguments, strict=True)):
         return annotation
     if origin is typing.Union or origin is types.UnionType:
@@ -1351,7 +1354,10 @@ def build_schema(cls: type) -> Schema:
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
         _check_role(where, role, spec, info, field)
-        refuse_none_default(where, spec, field.default, field.annotation, "{}")
+        # pydantic checks a default only with validate_default, whose validators may turn None into a value.
+        unchecked = role not in ("created_at", "updated_at", "version") and not _validates_default(cls, field)
+        declared = _aware(field.annotation, AwareDatetime, _dt.datetime)  # as the class declares it
+        refuse_none_default(where, spec, field.default, declared, "{}", unchecked=unchecked)
         missing = _missing(role, field)
         made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
         made.omit_none = omits_none(where, spec, info, options, missing, role)
@@ -1463,6 +1469,13 @@ def _refuse_model_markers(name: str, attr: str, info: FieldInfo) -> None:
             f"{where}: the marker declares an index, and {name} is an embedded document: declare "
             f'bsonic.Index("<field>.{attr}"{keywords}) on the models that embed {name}'
         )
+
+
+def _validates_default(cls: type, field: PydanticFieldInfo) -> bool:
+    """Whether pydantic validates the field's default (``validate_default``, of the field or the model)."""
+    if field.validate_default is not None:
+        return field.validate_default
+    return bool(cls.model_config.get("validate_default"))  # pyrefly: ignore[missing-attribute]
 
 
 def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, field: PydanticFieldInfo) -> None:

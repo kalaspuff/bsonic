@@ -439,3 +439,27 @@ async def test_validators_that_read_references_keep_reads_and_writes_working(mod
     old.qty = 5
     await old.save()
     assert old.label == ""
+
+
+class Counted(bsonic.PydanticModel, collection="pydantic_counted"):
+    """A default of None that pydantic validates (validate_default), and a validator turns into a value."""
+
+    n: int = Field(None, validate_default=True)  # type: ignore[assignment]
+    note: str | None = None
+
+    @field_validator("n", mode="before")
+    @classmethod
+    def zero(cls, value: object) -> object:
+        return 0 if value is None else value
+
+
+async def test_a_default_of_none_that_pydantic_validates_is_stored_as_its_validators_make_it(
+    models: bsonic.Client,
+) -> None:
+    created = await Counted.create(models)
+    assert created.n == 0
+    read = await Counted.get(models, created.id)
+    assert read.n == 0
+    raw = await models.model(Counted).collection.find_one({"_id": created.id})
+    assert raw is not None
+    assert raw["n"] == 0

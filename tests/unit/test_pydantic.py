@@ -1659,3 +1659,78 @@ async def test_a_pydantic_models_binary_fields_keep_their_subtypes() -> None:
 def test_a_pydantic_models_binary_options_are_validated(values: dict[str, Any], message: str) -> None:
     with pytest.raises(pydantic.ValidationError, match=message):
         Blob(**values)
+
+
+type _MaybeInt = int | None
+
+
+def test_a_plain_field_whose_default_is_none_must_allow_none() -> None:
+    # The class was accepted, and a write failed with InvalidDocumentError (expected int, got NoneType).
+    with pytest.raises(
+        TypeError, match=r"Late\.n: the default is None, but the field does not allow None: declare it int \| None"
+    ):
+
+        class Late(bsonic.PydanticModel, collection="pydantic_none_default"):
+            n: int = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Late2\.tags: the default is None, .*declare it list\[str\] \| None"):
+
+        class Late2(bsonic.PydanticModel, collection="pydantic_none_default"):
+            tags: list[str] = Field(default=None)  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Late3\.due: the default is None, .*declare it datetime \| None"):
+
+        class Late3(bsonic.PydanticModel, collection="pydantic_none_default"):
+            due: Annotated[datetime, Field(description="when")] = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Late4\.n: the default is None, .*declare it int \| None"):
+
+        class Late4(bsonic.PydanticModel, collection="pydantic_none_default"):
+            n: int = Field(None, validate_default=False)  # type: ignore[assignment]
+
+    class Embedded(BaseModel):
+        street: str = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Embedded\.street: the default is None, .*declare it str \| None"):
+
+        class Holder(bsonic.PydanticModel, collection="pydantic_none_default"):
+            address: Embedded | None = None
+
+
+def test_a_plain_field_that_allows_none_may_default_to_none() -> None:
+    import typing
+
+    class Fine(bsonic.PydanticModel, collection="pydantic_none_default"):
+        a: int | None = None
+        b: typing.Optional[int] = None  # noqa: UP045
+        c: typing.Union[int, str, None] = None  # noqa: UP007
+        d: _MaybeInt = None
+        e: Annotated[int | None, Field(ge=0)] = None
+        f: Any = None
+        g: Literal["x"] | None = None
+        h: list[int] | None = Field(default=None)
+
+    document = Fine().to_document()
+    assert all(document[key] is None for key in "abcdefgh")
+
+
+def test_a_default_of_none_that_pydantic_validates_is_left_to_the_validators() -> None:
+    # validate_default=True runs the default through the field's validators: one may turn None into a value.
+    class Counted(bsonic.PydanticModel, collection="pydantic_none_default"):
+        n: int = Field(None, validate_default=True)  # type: ignore[assignment]
+
+        @field_validator("n", mode="before")
+        @classmethod
+        def _zero(cls, value: object) -> object:
+            return 0 if value is None else value
+
+    assert Counted().n == 0
+    assert Counted().to_document()["n"] == 0
+
+    class Configured(bsonic.PydanticModel, collection="pydantic_none_default"):
+        model_config = ConfigDict(validate_default=True)
+        n: int = None  # type: ignore[assignment]
+
+    # Without a validator that takes None, pydantic refuses the instance, not the class.
+    with pytest.raises(pydantic.ValidationError):
+        Configured()
