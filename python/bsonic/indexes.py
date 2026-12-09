@@ -1340,7 +1340,7 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
                     plan.unchanged.append(_entry(collection, index.name, index.keys))
                     continue
                 fixed = [option for option in differ if option not in _MODIFIABLE]
-                if index.text and fixed:
+                if index.text and fixed and _is_text(found):
                     raise _text_conflict(collection, index, f"exists with other {', '.join(differ)}", index.name)
                 if fixed or not modify:
                     how = (

@@ -1330,3 +1330,21 @@ async def test_unrelated_models_on_one_collection_share_its_shard_key() -> None:
         message = "Audit.shard_key: test.shared_sharded has one shard key, and Event.shard_key declares another"
         with pytest.raises(TypeError, match=re.escape(message)):
             await client.plan_indexes(Event, Audit)
+
+
+async def test_a_text_index_named_as_an_existing_index_of_another_kind_gets_the_general_advice() -> None:
+    # The existing index of that name is no text index: declaring the text index under another name works.
+    class Plain(bsonic.Model, collection="named_like_a_text_index"):
+        title: Attr[str]
+        search = bsonic.Index("title", name="search")
+
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Plain)
+
+        class Searched(bsonic.Model, collection="named_like_a_text_index"):
+            title: Attr[str]
+            search = bsonic.Index(bsonic.text("title"), name="search")
+
+        with pytest.raises(bsonic.IndexConflictError, match="declare it under another name") as raised:
+            await client.plan_indexes(Searched)
+        assert "one text index" not in str(raised.value)
