@@ -1364,7 +1364,10 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
         declared = {name: annotation for name, annotation in inherited.items() if name not in own}
     for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
         # A union of references validates and dumps as one (ADR 0056), whatever else the field says.
-        annotation = ref_union(field.annotation)
+        try:
+            annotation = ref_union(field.annotation)
+        except TypeError as error:
+            raise TypeError(f"{cls.__name__}.{name}: {error}") from None
         original = field.annotation
         if annotation is not original:
             field.annotation = annotation

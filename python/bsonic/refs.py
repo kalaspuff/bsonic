@@ -25,6 +25,8 @@ Example::
 
 from __future__ import annotations
 
+import collections
+import collections.abc
 import decimal
 import functools
 import operator
@@ -229,27 +231,67 @@ class RefUnion:
                 "id": core_schema.typed_dict_field(core_schema.union_schema(ids)),
             }
         )
+        # What `dump` returns has the id as JSON has it already: a union of the ids would dump it
+        # with the first member's serializer (an int id as an ObjectId's text).
+        dumped = core_schema.typed_dict_schema(
+            {
+                "model": core_schema.typed_dict_field(core_schema.literal_schema(names)),
+                "id": core_schema.typed_dict_field(
+                    core_schema.union_schema(ids, serialization=core_schema.plain_serializer_function_ser_schema(_same))
+                ),
+            }
+        )
+        adapters: dict[type, Any] = {}
+
+        def dump(ref: Any, info: Any) -> Any:
+            if not isinstance(ref, Ref):
+                return ref
+            key = ref.key
+            if info.mode_is_json():
+                adapter = adapters.get(ref.model)
+                if adapter is None:
+                    from pydantic import TypeAdapter
+
+                    adapter = adapters[ref.model] = TypeAdapter(_id_annotation(ref.model))
+                key = adapter.dump_python(key, mode="json")
+            return {"model": ref_name(ref.model), "id": key}
+
         validator = core_schema.no_info_plain_validator_function(check)
         return core_schema.json_or_python_schema(
             json_schema=core_schema.chain_schema([stored, validator]),
             python_schema=validator,
-            serialization=core_schema.plain_serializer_function_ser_schema(_stored_of, return_schema=stored),
+            serialization=core_schema.plain_serializer_function_ser_schema(dump, info_arg=True, return_schema=dumped),
         )
 
 
-def _stored_of(ref: Any) -> Any:
-    """``{"model": name, "id": id}`` of a reference of a union (what it stores)."""
-    if not isinstance(ref, Ref):
-        return ref
-    from bsonic._schema import ref_name
+def _same(value: Any) -> Any:
+    return value
 
-    return {"model": ref_name(ref.model), "id": ref.key}
+
+#: The containers whose elements :func:`ref_union` marks: ``origin[elements]`` gives the container again.
+_CONTAINERS: Final = (
+    list,
+    set,
+    frozenset,
+    dict,
+    tuple,
+    collections.deque,
+    collections.abc.Sequence,
+    collections.abc.MutableSequence,
+    collections.abc.Set,
+    collections.abc.MutableSet,
+    collections.abc.Mapping,
+    collections.abc.MutableMapping,
+    collections.abc.Collection,
+)
 
 
 def ref_union(annotation: Any) -> Any:
     """``annotation`` with each union of references in it marked :class:`RefUnion`.
 
-    In ``| None``, lists, sets, tuples and dicts too; other annotations are returned as they are.
+    In ``| None``, ``Annotated`` (its metadata kept, after the mark), lists, sets, tuples, dicts and
+    their abstract forms (``Sequence``, ``Mapping``, ...) too; other annotations are returned as
+    they are.
     """
     origin = typing.get_origin(annotation)
     arguments = typing.get_args(annotation)
@@ -260,16 +302,41 @@ def ref_union(annotation: Any) -> Any:
         if len(members) > 1 and all(typing.get_origin(member) is Ref for member in members):
             marked = typing.Annotated[functools.reduce(operator.or_, members), RefUnion()]  # pyrefly: ignore[invalid-annotation]
             return marked | None if len(members) != len(arguments) else marked
+        if len(members) > 1 and all(typing.get_origin(_bare(member)) is Ref for member in members):
+            shown = " | ".join(_shown(member) for member in members)
+            raise TypeError(
+                f"{shown}: a union of references is validated as one value, so a member takes no Annotated metadata "
+                f"of its own: put it on the whole union (Annotated[{shown}, ...])"
+            )
     if origin is typing.Annotated:
-        return annotation
+        metadata = annotation.__metadata__
+        if any(isinstance(item, RefUnion) for item in metadata):
+            return annotation  # marked already
+        inner = ref_union(arguments[0])
+        if inner is arguments[0]:
+            return annotation
+        return typing.Annotated[(inner, *metadata)]  # pyrefly: ignore[invalid-annotation]
     changed = tuple(ref_union(argument) for argument in arguments)
     if all(new is old for new, old in zip(changed, arguments, strict=True)):
         return annotation
     if origin is typing.Union or origin is types.UnionType:
         return functools.reduce(operator.or_, changed)
-    if origin in (list, set, frozenset, dict, tuple):
+    if origin in _CONTAINERS:
         return typing.cast("Any", origin)[changed]
     return annotation
+
+
+def _bare(annotation: Any) -> Any:
+    """``annotation`` without its ``Annotated`` metadata."""
+    while typing.get_origin(annotation) is typing.Annotated:
+        annotation = typing.get_args(annotation)[0]
+    return annotation
+
+
+def _shown(member: Any) -> str:
+    """``Ref[Post]`` of a member of a union of references, as its model's name shows it."""
+    target = typing.get_args(_bare(member))[0]
+    return f"Ref[{getattr(target, '__name__', target)}]"
 
 
 def _id_of(ref: Any) -> Any:

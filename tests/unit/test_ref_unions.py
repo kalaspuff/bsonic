@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Annotated
 
 import pydantic
@@ -252,6 +252,7 @@ def test_pydantic_models_validate_and_dump_the_union() -> None:
     assert dumped["also"] == [{"model": "Article", "id": article.id}]
     data = json.loads(reaction.model_dump_json())
     assert data["maybe"] == {"model": "Article", "id": str(article.id)}
+    assert data["on"] == {"model": "Video", "id": 4}  # the id as JSON has the model's id: an int
     assert Reaction.model_validate_json(reaction.model_dump_json()) == reaction
     stored = reaction.to_document()
     assert stored["on"] == {"model": "Video", "id": 4}
@@ -264,6 +265,55 @@ def test_pydantic_models_validate_and_dump_the_union() -> None:
     assert on["type"] == "object"
     assert on["properties"]["model"]["enum"] == ["Article", "Video"]
     assert on["required"] == ["model", "id"]
+
+
+def _keep[T](value: T) -> T:
+    return value
+
+
+class Annotation(bsonic.PydanticModel, collection="union_annotations"):
+    on: list[Annotated[Ref[Article] | Ref[Video], pydantic.AfterValidator(_keep)]] = pydantic.Field(
+        default_factory=list
+    )
+    maybe: Annotated[Ref[Article] | Ref[Video], pydantic.AfterValidator(_keep)] | None = None
+    seq: Sequence[Ref[Article] | Ref[Video]] = ()
+    by_name: Mapping[str, Ref[Article] | Ref[Video]] = pydantic.Field(default_factory=dict)
+
+
+def test_unions_in_annotated_and_abstract_containers_validate_as_one() -> None:
+    # Pydantic validates them as the plan stores them: never an id alone, as {"model", "id"} in JSON.
+    article = Article()
+    for field_name, value in (("on", [article.id]), ("maybe", article.id), ("seq", [article.id])):
+        with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+            Annotation.model_validate({field_name: value})
+    video = Ref(Video, 4)
+    stored = {"model": "Article", "id": str(article.id)}  # in JSON
+    read = Annotation.model_validate_json(
+        json.dumps({"on": [stored], "maybe": stored, "seq": [stored], "by_name": {"a": stored}})
+    )
+    assert read.on == [Ref(article)]
+    assert read.maybe == Ref(article)
+    assert list(read.seq) == [Ref(article)]
+    assert dict(read.by_name) == {"a": Ref(article)}
+    dumped = read.model_dump(mode="json")
+    assert dumped["on"] == [stored]
+    assert dumped["maybe"] == stored
+    assert list(dumped["seq"]) == [stored]
+    assert dumped["by_name"] == {"a": stored}
+    assert Annotation.model_validate_json(read.model_dump_json()) == read
+    written = Annotation(on=[video], maybe=video, seq=[video], by_name={"a": video})
+    document = written.to_document()
+    assert document["on"] == [{"model": "Video", "id": 4}]
+    assert document["maybe"] == {"model": "Video", "id": 4}
+    assert Annotation.from_document(document) == written
+    assert json.loads(written.model_dump_json())["seq"] == [{"model": "Video", "id": 4}]
+
+
+def test_a_member_of_a_union_of_references_takes_no_metadata_of_its_own() -> None:
+    with pytest.raises(TypeError, match=r"Odd\.on: Ref\[Article\] \| Ref\[Video\]: .* put it on the whole union"):
+
+        class Odd(bsonic.PydanticModel, collection="union_odd"):
+            on: Annotated[Ref[Article], pydantic.AfterValidator(_keep)] | Ref[Video]
 
 
 class Embedded(pydantic.BaseModel):
