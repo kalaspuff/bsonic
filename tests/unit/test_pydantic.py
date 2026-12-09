@@ -1719,6 +1719,30 @@ def test_a_plain_field_whose_default_is_none_must_allow_none() -> None:
             address: Embedded | None = None
 
 
+def test_the_refusal_of_a_default_of_none_shows_the_type_a_subclass_declares() -> None:
+    class Dated(bsonic.PydanticModel, collection="pydantic_none_default"):
+        x: datetime | None = None
+
+    with pytest.raises(TypeError, match=r"Counted\.x: the default is None, .*declare it int \| None"):
+
+        class Counted(Dated, entity="counted"):
+            x: int = None  # type: ignore[assignment]
+
+
+def test_an_id_whose_default_of_none_pydantic_validates_is_left_to_its_validators() -> None:
+    import uuid
+
+    class Keyed(bsonic.PydanticModel, collection="pydantic_none_default"):
+        id: str = Field(None, validate_default=True)  # type: ignore[assignment]
+
+        @field_validator("id", mode="before")
+        @classmethod
+        def _new(cls, value: object) -> object:
+            return str(uuid.uuid4()) if value is None else value
+
+    assert len(Keyed().id) == 36
+
+
 def test_the_refusal_of_a_default_of_none_shows_a_declared_aware_datetime() -> None:
     class At(BaseModel):  # embedded: bsonic leaves its annotations as they are
         at: AwareDatetime = None  # type: ignore[assignment]

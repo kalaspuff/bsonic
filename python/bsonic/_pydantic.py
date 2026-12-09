@@ -1355,11 +1355,14 @@ def build_schema(cls: type) -> Schema:
             stored_names[key] = attr
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
-        _check_role(where, role, spec, info, field)
+        _check_role(cls, where, role, spec, info, field)
         # pydantic checks a default only with validate_default, whose validators may turn None into a value.
         # The id and the automatic fields have checks of their own (_check_role), as in native models.
         unchecked = role not in ("id", "created_at", "updated_at", "version") and not _validates_default(cls, field)
-        declared = getattr(cls, "__bsonic_declared__", {}).get(attr, field.annotation)  # not bsonic's AwareDatetime
+        # As the class declares it, not bsonic's AwareDatetime (a subclass may declare the field anew).
+        declared = getattr(cls, "__bsonic_declared__", {}).get(attr, field.annotation)
+        if _aware(declared) != field.annotation:
+            declared = field.annotation
         refuse_none_default(where, spec, field.default, declared, "{}", unchecked=unchecked)
         missing = _missing(role, field)
         made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
@@ -1481,7 +1484,9 @@ def _validates_default(cls: type, field: PydanticFieldInfo) -> bool:
     return bool(cls.model_config.get("validate_default"))  # pyrefly: ignore[missing-attribute]
 
 
-def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, field: PydanticFieldInfo) -> None:
+def _check_role(
+    cls: type, where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, field: PydanticFieldInfo
+) -> None:
     if role == "id":
         if spec.nullable or spec.form in ("list", "tuple", "set", "frozenset") or spec.kind == "any":
             raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
@@ -1492,7 +1497,7 @@ def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, 
             )
         if info.read_names:
             raise TypeError(f"{where}: the id cannot have read_names")
-        if field.default is None:  # (pydantic checks no default: the write failed)
+        if field.default is None and not _validates_default(cls, field):  # (pydantic checks no default)
             raise TypeError(
                 f"{where}: the id cannot be None, so it cannot default to None: leave it without a default "
                 "(required), or give it a default_factory"
