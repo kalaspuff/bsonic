@@ -510,7 +510,9 @@ A condition is not a `bool`: `and`, `or`, `not` and `if condition` raise `TypeEr
 `condition.to_filter()` shows the filter (and passes it to a `Collection`).
 
 Text search and places follow MongoDB's rules, checked when built: one `text_search()` per query,
-never under `~` (use `-word` in the search), with `hint()` or beside `near()`;
+never under `~` (use `-word` in the search), with `hint()` or beside `near()`, and under `|` never
+beside a comparison of two fields or of a computed value or an array's size (an index must answer
+each other condition of the `|`: `_id`, or a field with an index; MongoDB refuses the rest when sent);
 `sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
 `match(bsonic.text_search(...))` comes first and `project(Hit, score=bsonic.text_score())` reads the
 score. One `near()` per query, never under `|`/`~`, in `count()`, `join()`, an aggregation or pages
