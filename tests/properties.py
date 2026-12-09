@@ -185,6 +185,12 @@ class Target(bsonic.Model, collection="property_targets"):
     name: Attr[str] = field(default="")
 
 
+class OtherTarget(bsonic.Model, collection="property_other_targets"):
+    """What a union of references refers to besides :class:`Target`: a model whose id is an int."""
+
+    id: Attr[int] = bsonic.id_field()
+
+
 # ---- values -------------------------------------------------------------------------------------
 
 INT32 = 2**31
@@ -525,6 +531,19 @@ def _pshapes() -> st.SearchStrategy[dict[str, Any]]:
     )
 
 
+def _ref_unions() -> st.SearchStrategy[Any]:
+    """References to one of two models, instances, their stored form, and what the field refuses (an id alone)."""
+    names = st.one_of(st.sampled_from(["Target", "OtherTarget"]), texts())
+    ids = st.one_of(st.builds(ObjectId), integers(), texts())
+    return st.one_of(
+        st.builds(ObjectId).map(lambda oid: bsonic.Ref(Target, oid)),
+        st.integers(-(2**63), 2**63 - 1).map(lambda value: bsonic.Ref(OtherTarget, value)),
+        st.builds(Target, name=texts()),
+        st.builds(lambda model, id: {"model": model, "id": id}, names, ids),
+        ids,
+    )
+
+
 def _refs() -> st.SearchStrategy[Any]:
     return st.one_of(
         st.builds(ObjectId), st.builds(ObjectId).map(lambda oid: str(oid)), st.builds(Target, name=texts())
@@ -617,6 +636,12 @@ KINDS: list[Kind] = [
     Kind("optional", int | None, st.one_of(st.none(), integers()), pydantic=int | None),
     Kind("int_or_str", int | str, st.one_of(integers(), texts()), pydantic=int | str),
     Kind("ref", bsonic.Ref[Target], _refs(), pydantic=bsonic.Ref[Target]),
+    Kind(
+        "ref_union",
+        bsonic.Ref[Target] | bsonic.Ref[OtherTarget],
+        _ref_unions(),
+        pydantic=bsonic.Ref[Target] | bsonic.Ref[OtherTarget],
+    ),
     Kind("any", Any, bson_values().filter(lambda value: value != EMPTY_TIMESTAMP), read=as_read),
     Kind("field_codec", Money, st.builds(Money, integers(), texts()), options={"codec": MoneyCodec()}),
     Kind(

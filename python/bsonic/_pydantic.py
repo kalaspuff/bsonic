@@ -87,6 +87,7 @@ from bsonic._schema import (
     _ALL_BSON,
     _BUILD_LOCK,
     _TAG_TYPES,
+    Chosen,
     Declared,
     FieldSpec,
     Invalid,
@@ -99,6 +100,8 @@ from bsonic._schema import (
     check_key,
     check_same_id,
     check_time_codec,
+    choose,
+    chosen_union,
     epoch_millis,
     finish,
     omits_none,
@@ -115,6 +118,7 @@ from bsonic.attributes import (
     MISSING,
     TTL,
     BinaryOptions,
+    ChosenBy,
     CreatedAt,
     FieldInfo,
     Id,
@@ -149,6 +153,7 @@ from bsonic.models import (
     refuse_ref_id,
     resolve_options,
 )
+from bsonic.refs import ref_union
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
@@ -447,6 +452,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             options["on_delete"] = marker.rule
         elif isinstance(marker, StoreNone):
             options["store_none"] = marker.store
+        elif isinstance(marker, ChosenBy):
+            options["chosen_by"] = (marker.field, marker.members)
         elif isinstance(marker, BinaryOptions):
             options["subtype"] = marker.subtype
         elif isinstance(marker, _MARKERS):
@@ -1356,18 +1363,35 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
         own = _own_annotations(cls)
         declared = {name: annotation for name, annotation in inherited.items() if name not in own}
     for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
-        if field.metadata or field.validate_default or name in validated or "*" in validated:
-            continue
-        annotation = _aware(field.annotation)
-        if annotation is not field.annotation:
-            declared[name] = field.annotation
+        # A union of references validates and dumps as one (ADR 0056), whatever else the field says.
+        annotation = ref_union(field.annotation)
+        original = field.annotation
+        if annotation is not original:
             field.annotation = annotation
             changed = True
+        if not (field.metadata or field.validate_default or name in validated or "*" in validated):
+            annotation = _aware(field.annotation)
+            if annotation is not field.annotation:
+                field.annotation = annotation
+                changed = True
+        if field.annotation is not original:
+            declared[name] = original
     # The annotations as the class declares them, for messages (``build_schema``): a record of its
     # own, which a later call (the class completed) keeps.
     type.__setattr__(cls, "__bsonic_declared__", declared)
     if changed and rebuild:
         cls.model_rebuild(force=True)
+
+
+def _kind_holds(kind: Any, form: str) -> bool:
+    """Whether a plan kind is of ``form``, or holds one (in ``| None``, lists, sets, tuples, dicts and unions)."""
+    if not isinstance(kind, tuple):
+        return False
+    if kind[0] == form:
+        return True
+    if kind[0] in ("optional", "list", "tuple", "set", "frozenset", "dict"):
+        return _kind_holds(kind[1], form)
+    return kind[0] == "union" and any(_kind_holds(member, form) for member in kind[2])
 
 
 def build_schema(cls: type) -> Schema:
@@ -1428,7 +1452,11 @@ def build_schema(cls: type) -> Schema:
         if field.metadata:
             annotation = Annotated[(annotation, *field.metadata)]  # pyrefly: ignore[invalid-annotation]
         fallback.secret = False
-        spec = resolve_type(annotation, where, info, fallback=fallback)
+        chosen: Chosen | None = None
+        if info.chosen_by is not None:
+            spec, chosen = chosen_union(annotation, where, info, specs, pydantic=True)
+        else:
+            spec = resolve_type(annotation, where, info, fallback=fallback)
         if fallback.secret:
             info.secret = True
         stored = "_id" if role == "id" else (info.stored_name or attr)
@@ -1442,6 +1470,12 @@ def build_schema(cls: type) -> Schema:
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
         _check_role(cls, where, role, spec, info, field)
+        if not issubclass(cls, PydanticModel) and _kind_holds(spec.kind, "refs"):
+            raise TypeError(
+                f"{where}: a union of references ({spec.name}) in a plain pydantic model, which pydantic validates "
+                "member by member (an id would be taken as the first model's) and dumps as ids: declare the field on "
+                "the bsonic.PydanticModel that holds the document, or embed a reference to one model"
+            )
         # pydantic checks a default only with validate_default, whose validators may turn None into a value.
         # The id and the automatic fields have checks of their own (_check_role), as in native models.
         unchecked = role not in ("id", "created_at", "updated_at", "version") and not _validates_default(cls, field)
@@ -1450,6 +1484,8 @@ def build_schema(cls: type) -> Schema:
         missing = _missing(role, field)
         made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
         made.omit_none = omits_none(where, spec, info, options, missing, role)
+        if chosen is not None:
+            choose(made, chosen)
         specs.append(made)
         nested.extend(spec.documents)
     if is_model and (not specs or specs[0].role != "id"):
@@ -1573,7 +1609,7 @@ def _check_role(
     if role == "id":
         if spec.nullable or spec.form in ("list", "tuple", "set", "frozenset") or spec.kind == "any":
             raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
-        if spec.form == "ref":
+        if spec.form in ("ref", "refs"):
             raise TypeError(
                 f"{where}: the id cannot be a reference: declare it the referenced model's id type, and the "
                 "reference as a field of its own"

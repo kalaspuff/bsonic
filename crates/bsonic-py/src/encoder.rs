@@ -121,6 +121,13 @@ impl<'py> Encoder<'py> {
                 if tracking {
                     self.path.pop();
                 }
+                if let Some(chosen) = &field.chosen_by
+                    && !value.is_none()
+                    && self.pair_checked(&field.key, &body.fields[chosen.position].key)
+                {
+                    self.check_sibling(body, field, chosen, instance, overrides, &value)
+                        .at(|| Segment::Key(field.label.clone()))?;
+                }
             }
             if position == 0 && id_first {
                 self.entity(body)?;
@@ -531,13 +538,9 @@ impl<'py> Encoder<'py> {
                 self.typed(&codec.inner, &stored, depth)
             }
             Kind::Ref(reference) => match value.cast::<crate::reference::PyReference>() {
-                Ok(found) if refers_to(found.get(), reference, py).map_err(python)? => match &found.get().id {
-                    crate::reference::Id::ObjectId(bytes) if matches!(reference.inner, Kind::ObjectId) => {
-                        self.buffer.extend_from_slice(bytes);
-                        Ok(reader::OBJECT_ID)
-                    }
-                    id => self.typed(&reference.inner, &id.object(py).map_err(python)?, depth),
-                },
+                Ok(found) if refers_to(found.get(), reference, py).map_err(python)? => {
+                    self.reference_id(reference, found.get(), depth)
+                }
                 Ok(found) => {
                     let model =
                         found.get().model.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string());
@@ -545,12 +548,130 @@ impl<'py> Encoder<'py> {
                 }
                 Err(_) => Err(expected(kind, value)),
             },
+            Kind::Refs(references) => {
+                let Ok(found) = value.cast::<crate::reference::PyReference>() else {
+                    return Err(expected(kind, value));
+                };
+                let mut chosen = None;
+                for (name, reference) in &references.members {
+                    if refers_to(found.get(), reference, py).map_err(python)? {
+                        chosen = Some((name, reference));
+                        break;
+                    }
+                }
+                let Some((name, reference)) = chosen else {
+                    let model =
+                        found.get().model.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string());
+                    return Err(refuse(format!("expected {}, got Ref[{model}]", kind.describe())));
+                };
+                // `{"model": name, "id": id}`, in that order.
+                let start = self.buffer.len();
+                self.buffer.extend_from_slice(&[0; 4]);
+                self.buffer.push(reader::STRING);
+                self.buffer.extend_from_slice(b"model\0");
+                self.buffer.extend_from_slice(&(name.len() as i32 + 1).to_le_bytes());
+                self.buffer.extend_from_slice(name);
+                self.buffer.push(0);
+                let tag_at = self.buffer.len();
+                self.buffer.push(0);
+                self.buffer.extend_from_slice(b"id\0");
+                self.buffer[tag_at] = self.reference_id(reference, found.get(), depth)?;
+                self.buffer.push(0);
+                self.patch_length(start)?;
+                Ok(reader::DOCUMENT)
+            }
             _ => Err(expected(kind, value)),
+        }
+    }
+
+    /// Writes the id of `found`, a reference to a document of `reference.model`, and returns its BSON type.
+    fn reference_id(
+        &mut self,
+        reference: &crate::plan::Reference,
+        found: &crate::reference::PyReference,
+        depth: usize,
+    ) -> Encoded<u8> {
+        match &found.id {
+            crate::reference::Id::ObjectId(bytes) if matches!(reference.inner, Kind::ObjectId) => {
+                self.buffer.extend_from_slice(bytes);
+                Ok(reader::OBJECT_ID)
+            }
+            id => self.typed(&reference.inner, &id.object(self.py).map_err(python)?, depth),
         }
     }
 }
 
 impl<'py> Encoder<'py> {
+    /// Whether a write checks the union stored as `key` against the field stored as `sibling`
+    /// that chooses its member (both in the document being encoded): it stores either.
+    fn pair_checked(&self, key: &[u8], sibling: &[u8]) -> bool {
+        match &self.check {
+            None => false,
+            Some(crate::codec::Check::All) => true,
+            Some(check) => [key, sibling].iter().any(|key| {
+                let mut path = self.path.clone();
+                path.push(String::from_utf8_lossy(key).into_owned());
+                check.covers(&path)
+            }),
+        }
+    }
+
+    /// Refuses a member of a union (`value`, in `field`) other than the one that the field of the
+    /// same document which chooses it (`field(chosen_by=...)`) names: the document would read back
+    /// as that member.
+    fn check_sibling(
+        &mut self,
+        body: &crate::plan::Body,
+        field: &crate::plan::Field,
+        chosen: &crate::plan::ChosenBy,
+        instance: &Bound<'py, PyAny>,
+        overrides: Option<&Bound<'py, PyDict>>,
+        value: &Bound<'py, PyAny>,
+    ) -> Encoded {
+        let py = self.py;
+        let Some(tagged) = field.kind.chosen_by_sibling() else {
+            return Ok(());
+        };
+        let sibling = &body.fields[chosen.position];
+        let name = sibling.name.bind(py);
+        let found = match overrides.map(|overrides| overrides.get_item(name)).transpose().map_err(python)?.flatten() {
+            Some(found) => Some(found),
+            None => get_field(instance, name).map_err(python)?,
+        };
+        let Some(found) = found else {
+            return Ok(()); // a field that a partial read left out, which the write leaves as stored
+        };
+        let class = |plan: &Bound<'py, DocumentPlan>| {
+            plan.get().cls.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
+        };
+        let shown = found.repr().map_or_else(|_| "?".to_owned(), |shown| shown.to_string());
+        let Some(own) = plan_of(value).map_err(python)? else {
+            return Ok(()); // refused already, as a value of another type
+        };
+        match literal_tag(py, &found).map_err(python)?.and_then(|tag| tagged.plans.get(&tag)) {
+            Some(plan) if plan.bind(py).is(&own) => Ok(()),
+            Some(plan) => {
+                let (chosen, given) = (class(plan.bind(py)), class(&own));
+                let mut values: Vec<String> = tagged
+                    .plans
+                    .iter()
+                    .filter(|(_, plan)| plan.bind(py).is(&own))
+                    .map(|(tag, _)| tag.shown())
+                    .collect();
+                values.sort();
+                Err(refuse(format!(
+                    "a {given}, but {} is {shown}, which chooses {chosen}: it would read back as {chosen}; set {} to \
+                     {}, or {} to a {chosen}",
+                    sibling.label,
+                    sibling.label,
+                    values.join(" or "),
+                    field.label
+                )))
+            }
+            None => Err(refuse(format!("{} is {shown}, which chooses no member of {}", sibling.label, tagged.name))),
+        }
+    }
+
     /// Refuses a member of a union told apart by a function (`Discriminator(function)`) whose
     /// document, just written at `start`, the function would read back as another member, or as
     /// none: it is called with the document as a read gives it (a dict of the stored names and
@@ -620,7 +741,7 @@ impl<'py> Encoder<'py> {
 
 /// The tag a `Literal` field stores `value` as: a str, int or bool is its own, and an enum member
 /// stands for its value (`Literal[Color.RED]` holds the member, and stores `"red"`).
-fn literal_tag(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Tag>> {
+pub(crate) fn literal_tag(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Tag>> {
     if let Some(tag) = Tag::of(value)? {
         return Ok(Some(tag));
     }
@@ -675,6 +796,19 @@ fn accepts(py: Python<'_>, kind: &Kind, value: &Bound<'_, PyAny>, strict: bool) 
         Kind::Codec(_) => false,
         Kind::Ref(reference) => match value.cast::<crate::reference::PyReference>() {
             Ok(found) => refers_to(found.get(), reference, py)?,
+            Err(_) => false,
+        },
+        Kind::Refs(references) => match value.cast::<crate::reference::PyReference>() {
+            Ok(found) => {
+                let mut any = false;
+                for (_, reference) in &references.members {
+                    if refers_to(found.get(), reference, py)? {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            }
             Err(_) => false,
         },
     })

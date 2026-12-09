@@ -95,6 +95,15 @@ impl Tag {
         }
     }
 
+    /// The tag as messages show it, as Python would (`'grid'`, `2`, `True`).
+    pub fn shown(&self) -> String {
+        match self {
+            Self::Str(text) => format!("'{text}'"),
+            Self::Int(number) => number.to_string(),
+            Self::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
+        }
+    }
+
     /// The BSON types a value of this tag may be stored as.
     fn bson_types(&self) -> &'static [u8] {
         match self {
@@ -125,13 +134,17 @@ pub struct Union {
     pub name: String,
 }
 
-/// Documents of several classes in one field, told apart by a discriminator field or a function.
+/// Documents of several classes in one field, told apart by a discriminator field, a function,
+/// or a field of the document that holds them.
 pub struct Tagged {
-    /// The discriminator's stored key (empty when `choose` tells them apart).
+    /// The discriminator's stored key (empty when `choose` or `sibling` tells them apart).
     pub key: Box<[u8]>,
     /// A function (pydantic's `Discriminator(function)`) called with the stored document as a
     /// dict, which returns the tag of the class it is.
     pub choose: Option<Py<PyAny>>,
+    /// The stored key of a field of the document that holds the union (`field(chosen_by=...)`),
+    /// whose value is the tag of the class: the plan's [`Field::chosen_by`] finds it.
+    pub sibling: Option<Box<[u8]>>,
     /// Each discriminator value's plan.
     pub plans: FxMap<Tag, Py<DocumentPlan>>,
     /// How messages name the union.
@@ -155,6 +168,15 @@ pub struct Reference {
     /// The target model.
     pub model: Py<PyType>,
     /// How messages name the type (`Ref[Customer]`).
+    pub name: String,
+}
+
+/// A reference to a document of one of several models (`bsonic.Ref[Post] | bsonic.Ref[Photo]`),
+/// stored as `{"model": name, "id": id}`.
+pub struct References {
+    /// Each member: the name its references store, and the model and its id's kind.
+    pub members: Vec<(Box<[u8]>, Reference)>,
+    /// How messages name the type (`Ref[Post] | Ref[Photo]`).
     pub name: String,
 }
 
@@ -212,6 +234,8 @@ pub enum Kind {
     Codec(Box<Codec>),
     /// A reference to a document of another model, stored as its id.
     Ref(Box<Reference>),
+    /// A reference to a document of one of several models, stored with the model's name.
+    Refs(Box<References>),
 }
 
 impl Kind {
@@ -299,8 +323,19 @@ impl Kind {
                     })?;
                     plans.insert(tag, plan.cast::<DocumentPlan>()?.clone().unbind());
                 }
-                let choose = if tuple.len() > 4 { Some(item(4)?.unbind()) } else { None };
-                Self::Tagged(Box::new(Tagged { key: key.into_bytes().into_boxed_slice(), choose, plans, name }))
+                let choose = if tuple.len() > 4 { Some(item(4)?).filter(|found| !found.is_none()) } else { None };
+                let sibling = if tuple.len() > 5 {
+                    Some(item(5)?.extract::<String>()?.into_bytes().into_boxed_slice())
+                } else {
+                    None
+                };
+                Self::Tagged(Box::new(Tagged {
+                    key: key.into_bytes().into_boxed_slice(),
+                    choose: choose.map(Bound::unbind),
+                    sibling,
+                    plans,
+                    name,
+                }))
             }
             "codec" => {
                 let name: String = item(1)?.extract()?;
@@ -311,6 +346,18 @@ impl Kind {
                 let inner = Kind::parse(&item(2)?)?;
                 let model = item(3)?.cast_into::<PyType>()?.unbind();
                 Self::Ref(Box::new(Reference { inner, model, name }))
+            }
+            "refs" => {
+                let name: String = item(1)?.extract()?;
+                let mut members = Vec::new();
+                for member in item(2)?.try_iter()? {
+                    let (stored, id, model): (String, Bound<'_, PyAny>, Bound<'_, PyAny>) = member?.extract()?;
+                    let model = model.cast_into::<PyType>()?.unbind();
+                    let shown = format!("Ref[{}]", model.bind(spec.py()).name()?);
+                    let reference = Reference { inner: Kind::parse(&id)?, model, name: shown };
+                    members.push((stored.into_bytes().into_boxed_slice(), reference));
+                }
+                Self::Refs(Box::new(References { members, name }))
             }
             other => return Err(PyValueError::new_err(format!("unknown kind {other:?}"))),
         })
@@ -346,6 +393,7 @@ impl Kind {
             Self::Union(union) => union.members.iter().flat_map(Kind::bson_types).collect(),
             Self::Codec(codec) => codec.inner.bson_types(),
             Self::Ref(reference) => reference.inner.bson_types(),
+            Self::Refs(_) => vec![DOCUMENT],
         }
     }
 
@@ -377,6 +425,7 @@ impl Kind {
             Self::Tagged(tagged) => tagged.name.clone(),
             Self::Codec(codec) => codec.name.clone(),
             Self::Ref(reference) => reference.name.clone(),
+            Self::Refs(references) => references.name.clone(),
         }
     }
 }
@@ -419,6 +468,30 @@ pub struct Field {
     pub read_names: Vec<Box<[u8]>>,
     /// A `None` value writes no key (`store_none=False`).
     pub omit_none: bool,
+    /// For a union whose member another field of the document chooses (`field(chosen_by=...)`):
+    /// that field.
+    pub chosen_by: Option<ChosenBy>,
+}
+
+/// The field of a document that chooses the member of a union in another of its fields.
+pub struct ChosenBy {
+    /// The field's position in the plan.
+    pub position: usize,
+    /// The tag of the field's default (an immutable one), which chooses the member of a document
+    /// without the field.
+    pub default: Option<Tag>,
+}
+
+impl Kind {
+    /// The union of documents whose member a field of the holder chooses: the kind itself, or
+    /// what an optional kind holds.
+    pub fn chosen_by_sibling(&self) -> Option<&Tagged> {
+        match self {
+            Self::Tagged(tagged) if tagged.sibling.is_some() => Some(tagged),
+            Self::Optional(inner) => inner.chosen_by_sibling(),
+            _ => None,
+        }
+    }
 }
 
 /// Whether documents may hold keys that no field declares.
@@ -556,6 +629,10 @@ impl Kind {
                 visit.call(&reference.model)?;
                 reference.inner.traverse(visit)
             }
+            Self::Refs(references) => references.members.iter().try_for_each(|(_, reference)| {
+                visit.call(&reference.model)?;
+                reference.inner.traverse(visit)
+            }),
         }
     }
 }
@@ -694,7 +771,29 @@ impl DocumentPlan {
                 missing,
                 read_names: read_names.iter().map(|old| old.as_bytes().into()).collect(),
                 omit_none,
+                chosen_by: None,
             });
+        }
+        let mut chosen = Vec::new();
+        for (position, field) in parsed.iter().enumerate() {
+            if let Some(sibling) = field.kind.chosen_by_sibling().and_then(|tagged| tagged.sibling.as_ref()) {
+                let found = parsed.iter().position(|other| other.key == *sibling).ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "{}.{}: no field is stored as {:?}, which chooses its member",
+                        self.name,
+                        field.label,
+                        String::from_utf8_lossy(sibling)
+                    ))
+                })?;
+                let default = match &parsed[found].missing {
+                    Missing::Value(value) => crate::encoder::literal_tag(py, value.bind(py))?,
+                    _ => None,
+                };
+                chosen.push((position, ChosenBy { position: found, default }));
+            }
+        }
+        for (position, chosen_by) in chosen {
+            parsed[position].chosen_by = Some(chosen_by);
         }
         for (position, field) in parsed.iter().enumerate() {
             for old in &field.read_names {

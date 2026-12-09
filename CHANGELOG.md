@@ -17,6 +17,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **A reference to one of several models** (#156): `target: Attr[bsonic.Ref[Post] |
+  bsonic.Ref[Photo]]` (pydantic: `bsonic.Ref[Post] | bsonic.Ref[Photo]`), alone, optional or in
+  lists, stores `{"model": "Post", "id": ...}` and reads back the `Ref` of its model. Conditions and
+  updates compare the model and the id at once, `Comment.target.refers_to(Photo)` filters by model,
+  `fetch()`, `fetch_refs()` and `Query.fetch()` read one query per model, delete rules apply to
+  every model of the union, and `schema_of()` shows the kind `"refs"` with its `models`. An id alone
+  is refused (it does not say which model), and so are `join()` and `lookup()` of such a path, which
+  read one collection ([ADR 0056](docs/adr/0056-a-reference-to-one-of-several-models.md)).
+- **A union of documents whose member another field chooses**: `content: Attr[Grid | Stack] =
+  field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))` (pydantic: `Annotated[Grid | Stack,
+  bsonic.ChosenBy("layout", {...})]`) reads a stored document as the member that the `layout`
+  field of the same document names, wherever it is stored, with nothing more stored. The field is
+  declared before the union, as a `Literal` or an enum, and each of its values names a member;
+  the class is refused when it is created otherwise. Writes of instances and update actions that
+  store a holder whole refuse a member the field does not choose; an update sets both together
+  (checked) or one alone, guarded by the stored field. pydantic validation builds the chosen member
+  from a dict of input. `schema_of()` shows it as `FieldSchema.chosen_by`
+  ([#325](https://github.com/kalaspuff/bsonic/issues/325)).
 - **Views declared on models, created by `ensure_indexes()`**: `class ActiveProduct(bsonic.Model,
   collection="active_products", view_on=Product, pipeline=lambda products:
   products.match(Product.active == True))` declares a view, whose pipeline is built with the
@@ -161,6 +179,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   finds the documents stored in a form to repair (`Sheet.body == Sparse()`), and `pull()` removes
   them. Models without a function discriminator do no more work
   ([#353](https://github.com/kalaspuff/bsonic/issues/353), [#364](https://github.com/kalaspuff/bsonic/issues/364)).
+
+### Performance
+
+- **Batches of documents that refer to stored instances no longer look each one up among their
+  writes**: since 0.5.0's `unsaved_refs`, each write of a document with a fetched reference asked
+  whether the batch or transaction also writes the referenced instance before looking whether it is
+  stored, which built a set of the ids of everything the batch writes and looked each document up in
+  it. It now asks only where the answer counts (an instance never written, or one with unsaved
+  changes under `unsaved_refs`): preparing a `batch_create()` of 1,000 documents that refer to a
+  stored instance takes 2.64 µs of client CPU per document rather than 2.76 µs (native models;
+  pydantic models 3.81 rather than 3.97, 0.4.0: 2.54 and 3.73). Every refusal stays as it was.
 
 ### Documentation
 

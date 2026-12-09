@@ -26,6 +26,9 @@ Example::
 from __future__ import annotations
 
 import decimal
+import functools
+import operator
+import types
 import typing
 from typing import TYPE_CHECKING, Any, Final, overload
 
@@ -186,6 +189,89 @@ def _pydantic_schema(source: Any, handler: Any) -> Any:
     )
 
 
+class RefUnion:
+    """The pydantic schema of a union of references (``Ref[Post] | Ref[Photo]``), which bsonic puts on such fields.
+
+    Pydantic would validate each member alone, taking an id as the first member's, and dump the id
+    alone: this validates the union as a native model's field does (a reference, an instance, or
+    ``{"model": name, "id": id}``; never an id alone) and dumps ``{"model": name, "id": id}``, in
+    JSON with the id as its model's id has it (ADR 0056).
+    """
+
+    __slots__ = ()
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
+        from pydantic_core import core_schema
+
+        targets = [typing.get_args(member)[0] for member in typing.get_args(source)]
+        spec: list[Any] = []
+
+        def check(value: Any) -> Any:
+            if not spec:  # resolved on first use: a model may not be complete when pydantic builds the schema
+                from bsonic._schema import resolve_type
+
+                spec.append(resolve_type(source, " | ".join(f"Ref[{target.__name__}]" for target in targets)))
+            return spec[0].check(value)
+
+        def id_schema(target: Any) -> Any:
+            try:
+                return handler.generate_schema(_id_annotation(target))
+            except Exception:  # noqa: BLE001 - an id pydantic has no schema of: any value
+                return core_schema.any_schema()
+
+        from bsonic._schema import ref_name
+
+        names = [ref_name(target) for target in targets]
+        ids = [id_schema(target) for target in targets]
+        stored = core_schema.typed_dict_schema(
+            {
+                "model": core_schema.typed_dict_field(core_schema.literal_schema(names)),
+                "id": core_schema.typed_dict_field(core_schema.union_schema(ids)),
+            }
+        )
+        validator = core_schema.no_info_plain_validator_function(check)
+        return core_schema.json_or_python_schema(
+            json_schema=core_schema.chain_schema([stored, validator]),
+            python_schema=validator,
+            serialization=core_schema.plain_serializer_function_ser_schema(_stored_of, return_schema=stored),
+        )
+
+
+def _stored_of(ref: Any) -> Any:
+    """``{"model": name, "id": id}`` of a reference of a union (what it stores)."""
+    if not isinstance(ref, Ref):
+        return ref
+    from bsonic._schema import ref_name
+
+    return {"model": ref_name(ref.model), "id": ref.key}
+
+
+def ref_union(annotation: Any) -> Any:
+    """``annotation`` with each union of references in it marked :class:`RefUnion`.
+
+    In ``| None``, lists, sets, tuples and dicts too; other annotations are returned as they are.
+    """
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if not arguments:
+        return annotation
+    if origin is typing.Union or origin is types.UnionType:
+        members = [argument for argument in arguments if argument is not type(None)]
+        if len(members) > 1 and all(typing.get_origin(member) is Ref for member in members):
+            marked = typing.Annotated[functools.reduce(operator.or_, members), RefUnion()]  # pyrefly: ignore[invalid-annotation]
+            return marked | None if len(members) != len(arguments) else marked
+    if origin is typing.Annotated:
+        return annotation
+    changed = tuple(ref_union(argument) for argument in arguments)
+    if all(new is old for new, old in zip(changed, arguments, strict=True)):
+        return annotation
+    if origin is typing.Union or origin is types.UnionType:
+        return functools.reduce(operator.or_, changed)
+    if origin in (list, set, frozenset, dict, tuple):
+        return typing.cast("Any", origin)[changed]
+    return annotation
+
+
 def _id_of(ref: Any) -> Any:
     return ref.key if isinstance(ref, Ref) else ref
 
@@ -244,10 +330,14 @@ def find_unwritten(
     if kind is Ref:
         if value.fetched:
             held = value.value
-            if held is not writing and isinstance(held, _Persistence) and (queued is None or id(held) not in queued):
+            # `queued` is asked last, and only when the answer counts: a batch builds its set of ids
+            # on the first question, which a batch of documents that refer to stored instances
+            # (without `unsaved_refs`) never needs.
+            if held is not writing and isinstance(held, _Persistence):
                 if not is_bound(held):
-                    found.append((path, held))
-                elif unsaved is not None:
+                    if queued is None or id(held) not in queued:
+                        found.append((path, held))
+                elif unsaved is not None and (queued is None or id(held) not in queued):
                     fields = _changed(held)
                     if fields:
                         unsaved.append((path, held, fields))
@@ -369,6 +459,60 @@ async def fetch_refs(
     refs: Iterable[Ref[Any] | None], /, *, client: Client | Session | None = None, through: Sequence[_RefPath] = ()
 ) -> dict[Ref[Any], Any]: ...
 @overload
+async def fetch_refs[A, B](
+    instances: Iterable[object],
+    path: Path[Ref[A] | Ref[B]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[A] | Ref[B], A | B]: ...
+@overload
+async def fetch_refs[A, B](
+    instances: Iterable[object],
+    path: Path[Ref[A] | Ref[B] | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[A] | Ref[B], A | B]: ...
+@overload
+async def fetch_refs[A, B](
+    instances: Iterable[object],
+    path: Path[list[Ref[A] | Ref[B]]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[A] | Ref[B], A | B]: ...
+@overload
+async def fetch_refs[A, B, C](
+    instances: Iterable[object],
+    path: Path[Ref[A] | Ref[B] | Ref[C]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[A] | Ref[B] | Ref[C], A | B | C]: ...
+@overload
+async def fetch_refs[A, B, C](
+    instances: Iterable[object],
+    path: Path[Ref[A] | Ref[B] | Ref[C] | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[A] | Ref[B] | Ref[C], A | B | C]: ...
+@overload
+async def fetch_refs[A, B, C](
+    instances: Iterable[object],
+    path: Path[list[Ref[A] | Ref[B] | Ref[C]]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[A] | Ref[B] | Ref[C], A | B | C]: ...
+@overload
 async def fetch_refs[M](
     instances: Iterable[object],
     path: Path[Ref[M]],
@@ -422,6 +566,33 @@ async def fetch_refs[M](
     client: Client | Session | None = None,
     through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
+@overload
+async def fetch_refs[R: Ref[Any]](
+    instances: Iterable[object],
+    path: Path[R],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[R, Any]: ...
+@overload
+async def fetch_refs[R: Ref[Any]](
+    instances: Iterable[object],
+    path: Path[R | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[R, Any]: ...
+@overload
+async def fetch_refs[R: Ref[Any]](
+    instances: Iterable[object],
+    path: Path[list[R]],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[R, Any]: ...
 async def fetch_refs(
     items: Iterable[Any],
     path: Path[Any] | None = None,
@@ -570,6 +741,24 @@ def _target(path: Path[Any], call: str) -> type[_Persistence]:
     """The model that the references at ``path`` point to (one, optional, or a list, tuple or set of them).
 
     Raises:
+        TypeError: ``path`` does not hold references, or holds references to one of several models
+            (``Ref[Post] | Ref[Photo]``), which ``call`` does not take.
+    """
+    targets = _targets(path, call)
+    if len(targets) > 1:
+        shown = " or ".join(target.__name__ for target in targets)
+        raise TypeError(
+            f"{call}: {path!r} holds references to one of several models ({shown}), and {call} reads one collection: "
+            f"filter by model first ({path!r}.refers_to(...)), or load them with fetch() or bsonic.fetch_refs(), which "
+            "read each model's"
+        )
+    return targets[0]
+
+
+def _targets(path: Path[Any], call: str) -> tuple[type[_Persistence], ...]:
+    """The models that the references at ``path`` point to: one, or the members of ``Ref[Post] | Ref[Photo]``.
+
+    Raises:
         TypeError: ``path`` does not hold references.
     """
     from bsonic.expressions import _unwrap
@@ -577,10 +766,14 @@ def _target(path: Path[Any], call: str) -> type[_Persistence]:
     spec = _unwrap(path._type())
     if spec is not None and spec.form in ("list", "tuple", "set", "frozenset"):
         spec = _unwrap(spec.element)
+    if spec is not None and spec.form == "refs":
+        return tuple(
+            typing.cast("type[_Persistence]", model) for _, _, model in spec.kind[2]
+        )  # ("refs", name, [(stored name, id kind, model), ...])
     if spec is None or spec.form != "ref":
         shown = "an untyped value" if spec is None else spec.name
         raise TypeError(f"{call}: {path!r} holds {shown}, not references (Attr[bsonic.Ref[Model]])")
-    return typing.cast("type[_Persistence]", spec.kind[3])  # ("ref", name, the id's kind, the model)
+    return (typing.cast("type[_Persistence]", spec.kind[3]),)  # ("ref", name, the id's kind, the model)
 
 
 def _refs_at(instances: Iterable[Any], path: Path[Any]) -> tuple[list[Ref[Any]], _joins.Reference]:

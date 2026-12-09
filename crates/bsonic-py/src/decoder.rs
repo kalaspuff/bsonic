@@ -217,6 +217,17 @@ pub struct Top<'a, 'py> {
     pub target: Option<&'a Bound<'py, PyAny>>,
 }
 
+/// The value of `field` (the one that chooses the member of a union) in `doc`: under its key or
+/// an old name, else its default's tag.
+fn sibling_of(doc: &[u8], field: &crate::plan::Field, default: Option<&Tag>) -> Decoded<Sibling> {
+    for key in std::iter::once(&field.key).chain(&field.read_names) {
+        if let Some(element) = reader::find(doc, key)? {
+            return Ok(Sibling::Found(Tag::read(element.tag, element.value)));
+        }
+    }
+    Ok(default.map_or(Sibling::Missing, |tag| Sibling::Found(Some(tag.clone()))))
+}
+
 /// Turns raw BSON into Python objects, for one call: it shares the key strings of the dicts it
 /// builds.
 pub struct Decoder<'py> {
@@ -232,6 +243,19 @@ pub struct Decoder<'py> {
     validating: bool,
     /// The repository reading the documents: the references they hold fetch through it.
     pub source: Option<Bound<'py, PyAny>>,
+    /// What the field that chooses the member of the union being decoded holds (its holder's
+    /// field, `field(chosen_by=...)`), set by [`Decoder::instance`] for that union alone.
+    sibling: Sibling,
+}
+
+/// The value of the field that chooses the member of a union in another field of its document.
+enum Sibling {
+    /// No document is being read around the union (a value decoded alone).
+    Unknown,
+    /// The document has no such field, and the field has no default to read it as.
+    Missing,
+    /// The stored value (`None`: one that is not a str, an int or a bool).
+    Found(Option<Tag>),
 }
 
 impl<'py> Decoder<'py> {
@@ -246,6 +270,7 @@ impl<'py> Decoder<'py> {
             values: Vec::with_capacity(64),
             validating: false,
             source: None,
+            sibling: Sibling::Unknown,
         })
     }
 
@@ -472,6 +497,28 @@ impl<'py> Decoder<'py> {
         if problems.is_empty() { Ok(items) } else { Err(Problem::Fields(problems)) }
     }
 
+    /// A `bsonic.Ref` of the stored id `value` (of BSON type `tag`) of a document of `reference.model`.
+    fn reference(
+        &mut self,
+        reference: &crate::plan::Reference,
+        tag: u8,
+        value: &[u8],
+        depth: usize,
+    ) -> Decoded<Bound<'py, PyAny>> {
+        let py = self.py;
+        let id = match (&reference.inner, tag) {
+            // The bytes, without an ObjectId object (built when `ref.id` is read).
+            (Kind::ObjectId, reader::OBJECT_ID) => {
+                let mut bytes = [0u8; 12];
+                bytes.copy_from_slice(&value[..12]);
+                Id::ObjectId(bytes)
+            }
+            (inner, _) => Id::of(self.value(inner, tag, value, depth)?),
+        };
+        let source = self.source.as_ref().map(|source| source.clone().unbind());
+        Ok(Bound::new(py, PyReference::read(reference.model.clone_ref(py), id, source))?.into_any())
+    }
+
     /// A value of a field of kind `kind`, checked against it.
     pub fn value(&mut self, kind: &Kind, tag: u8, value: &[u8], depth: usize) -> Decoded<Bound<'py, PyAny>> {
         let py = self.py;
@@ -632,6 +679,44 @@ impl<'py> Decoder<'py> {
                 if tag != reader::DOCUMENT {
                     return mismatch(kind, tag);
                 }
+                if let Some(sibling) = &tagged.sibling {
+                    let name = String::from_utf8_lossy(sibling);
+                    let plan = match std::mem::replace(&mut self.sibling, Sibling::Unknown) {
+                        Sibling::Found(Some(found)) => match tagged.plans.get(&found) {
+                            Some(plan) => plan,
+                            None => {
+                                return problem(format!(
+                                    "the document's {name} is {}, which chooses no member of {}",
+                                    found.shown(),
+                                    tagged.name
+                                ));
+                            }
+                        },
+                        Sibling::Found(None) => {
+                            return problem(format!(
+                                "the document's {name} is not a value that chooses a member of {}",
+                                tagged.name
+                            ));
+                        }
+                        Sibling::Missing => {
+                            return problem(format!(
+                                "a document without {name}, which chooses the member of {}",
+                                tagged.name
+                            ));
+                        }
+                        Sibling::Unknown => {
+                            return problem(format!(
+                                "{} is chosen by {name}, a field of the document that holds it, and was read without \
+                                 that document",
+                                tagged.name
+                            ));
+                        }
+                    };
+                    if depth > MAX_DEPTH {
+                        return Err(Invalid("documents and arrays nest too deep").into());
+                    }
+                    return self.instance(plan.bind(py), value, None, depth + 1, false);
+                }
                 if let Some(choose) = &tagged.choose {
                     let stored = self.dict(value, depth + 1, None)?;
                     let chosen = match choose.bind(py).call1((stored,)) {
@@ -684,18 +769,46 @@ impl<'py> Decoder<'py> {
                     None => problem(format!("a discriminator value that {} does not declare", tagged.name)),
                 }
             }
-            Kind::Ref(reference) => {
-                let id = match (&reference.inner, tag) {
-                    // The bytes, without an ObjectId object (built when `ref.id` is read).
-                    (Kind::ObjectId, reader::OBJECT_ID) => {
-                        let mut bytes = [0u8; 12];
-                        bytes.copy_from_slice(&value[..12]);
-                        Id::ObjectId(bytes)
-                    }
-                    (inner, _) => Id::of(self.value(inner, tag, value, depth)?),
+            Kind::Ref(reference) => self.reference(reference, tag, value, depth),
+            Kind::Refs(references) => {
+                if tag != reader::DOCUMENT {
+                    return mismatch(kind, tag);
+                }
+                // Exactly `{"model": name, "id": id}`, in that order: what conditions compare.
+                let mut elements = reader::Elements::new(value);
+                let first = elements.next()?;
+                let second = elements.next()?;
+                let (Some(model), Some(id), None) = (first, second, elements.next()?) else {
+                    return problem(format!(
+                        "{} is stored as {{\"model\": name, \"id\": id}}, got a document of other keys",
+                        references.name
+                    ));
                 };
-                let source = self.source.as_ref().map(|source| source.clone().unbind());
-                Ok(Bound::new(py, PyReference::read(reference.model.clone_ref(py), id, source))?.into_any())
+                if model.key != b"model" || id.key != b"id" {
+                    return problem(format!(
+                        "{} is stored as {{\"model\": name, \"id\": id}}, in that order, got a document of the keys {:?} \
+                         and {:?}",
+                        references.name,
+                        String::from_utf8_lossy(model.key),
+                        String::from_utf8_lossy(id.key)
+                    ));
+                }
+                if model.tag != reader::STRING {
+                    return problem(format!(
+                        "{} names its model with a string, got {}",
+                        references.name,
+                        reader::type_name(model.tag)
+                    ));
+                }
+                let name = reader::string_value(model.value);
+                match references.members.iter().find(|(stored, _)| **stored == *name) {
+                    Some((_, reference)) => self.reference(reference, id.tag, id.value, depth),
+                    None => problem(format!(
+                        "a reference to {:?}, a model that {} does not declare",
+                        String::from_utf8_lossy(name),
+                        references.name
+                    )),
+                }
             }
             Kind::Codec(codec) => {
                 let stored = self.value(&codec.inner, tag, value, depth)?;
@@ -831,7 +944,12 @@ impl<'py> Decoder<'py> {
                 if matches!(field.missing, Missing::Computed) {
                     continue; // computed again by the instance's property
                 }
-                match at(self.value(&field.kind, tag, value, depth), || Segment::Field(field.label.clone())) {
+                if let Some(chosen) = &field.chosen_by {
+                    self.sibling = sibling_of(doc, &fields[chosen.position], chosen.default.as_ref())?;
+                }
+                let decoded = self.value(&field.kind, tag, value, depth);
+                self.sibling = Sibling::Unknown;
+                match at(decoded, || Segment::Field(field.label.clone())) {
                     Ok(decoded) => {
                         self.values[slot] = Some(decoded);
                         if old && position < 64 {

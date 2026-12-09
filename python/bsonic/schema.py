@@ -60,6 +60,7 @@ type TypeKind = Literal[
     "union",
     "tagged",
     "ref",
+    "refs",
     "codec",
 ]
 
@@ -87,6 +88,8 @@ class TypeSchema:
             of documents (its members, told apart by ``discriminator``).
         discriminator: For ``"tagged"``: the stored key whose value tells the classes apart.
         model: For ``"ref"``: the model that the reference points to.
+        models: For ``"refs"`` (a reference to one of several models, ``Ref[Post] | Ref[Photo]``):
+            each model, by the name its references store (``{"Post": Post, "Photo": Photo}``).
         enum: For ``"enum"``: the enum class.
         values: For ``"enum"`` and ``"literal"``: the stored values, in order.
         codec: For ``"codec"``: the :class:`~bsonic.Codec` that stores the values (``None`` when
@@ -102,6 +105,7 @@ class TypeSchema:
     classes: tuple[type, ...] = ()
     discriminator: str | None = None
     model: type | None = None
+    models: Mapping[str, type] | None = None
     enum: type | None = None
     values: tuple[Any, ...] = ()
     codec: Codec[Any] | None = None
@@ -145,6 +149,8 @@ class FieldSchema:
         read_names: Keys it was stored under before a rename.
         discriminator: The stored key that tells the documents of a union apart, when declared
             (``None`` when a function does: pydantic's ``Discriminator(function)``).
+        chosen_by: For a union of documents whose member another field of the document chooses
+            (``field(chosen_by=...)``): that field's name and the member of each of its values.
         on_delete: What a delete of a referenced document does to this field's documents (``"ignore"``
             unless declared).
         store_none: ``False`` when a ``None`` leaves the key out of the stored document (``store_none=False``
@@ -181,6 +187,7 @@ class FieldSchema:
     repr: bool = True
     read_names: tuple[str, ...] = ()
     discriminator: str | None = None
+    chosen_by: tuple[str, Mapping[Any, type]] | None = None
     on_delete: OnDeleteRule = "ignore"
     store_none: bool = True
     description: str | None = None
@@ -430,6 +437,14 @@ def _frozen(value: Any) -> Any:
     return value
 
 
+def _chosen_by(spec: FieldSpec) -> tuple[str, Mapping[Any, type]] | None:
+    chosen = spec.chosen
+    if chosen is None:
+        return None
+    values = chosen.sibling.type.kind[3]  # {stored tag: value}
+    return chosen.sibling.name, MappingProxyType({values[tag]: member for tag, member in chosen.by_tag.items()})
+
+
 def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
     info = spec.info
     declared = infos.get(spec.name)
@@ -468,6 +483,7 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
         read_names=tuple(info.read_names),
         # A field name; None when a function tells the documents apart (pydantic's Discriminator(function)).
         discriminator=info.discriminator if isinstance(info.discriminator, str) else None,
+        chosen_by=_chosen_by(spec),
         on_delete=info.on_delete,
         store_none=not spec.omit_none,
         description=info.description,
@@ -498,6 +514,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
             classes=inner.classes,
             discriminator=inner.discriminator,
             model=inner.model,
+            models=inner.models,
             enum=inner.enum,
             values=inner.values,
             codec=inner.codec,
@@ -510,6 +527,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
     classes: tuple[type, ...] = ()
     discriminator: str | None = None
     model: type | None = None
+    models: Mapping[str, type] | None = None
     enum: type | None = None
     values: tuple[Any, ...] = ()
     codec: Codec[Any] | None = None
@@ -521,6 +539,8 @@ def _type(spec: TypeSpec) -> TypeSchema:
             discriminator = kind_tuple[2] or None  # None: a function tells the classes apart
     elif kind == "ref":
         model = kind_tuple[3]
+    elif kind == "refs":
+        models = MappingProxyType({stored: target for stored, _, target in kind_tuple[2]})
     elif kind == "enum":
         enum = kind_tuple[2]
         values = tuple(kind_tuple[3])
@@ -540,6 +560,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
         classes=classes,
         discriminator=discriminator,
         model=model,
+        models=models,
         enum=enum,
         values=values,
         codec=codec,
@@ -585,6 +606,11 @@ def _field_line(spec: FieldSchema) -> str:
         extras.append(f"on_delete={spec.on_delete!r}")
     if spec.type.codec is not None:
         extras.append(f"codec={type(spec.type.codec).__name__}")
+    if spec.chosen_by is not None:
+        name, members = spec.chosen_by
+        extras.append(
+            f"chosen by {name}: " + ", ".join(f"{value!r} -> {member.__name__}" for value, member in members.items())
+        )
     return f"{spec.name}: {spec.type.name}{stored}" + (f"  [{', '.join(extras)}]" if extras else "")
 
 

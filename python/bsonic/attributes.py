@@ -18,7 +18,9 @@ Type checkers then know the constructor (``User(email=..., name=...)``), the val
 
 from __future__ import annotations
 
+import enum
 import inspect
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload
 
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
 __all__ = [
     "MISSING",
     "TTL",
+    "ChosenBy",
     "CreatedAt",
     "FieldInfo",
     "Id",
@@ -156,6 +159,7 @@ class FieldInfo:
     """
 
     __slots__ = (
+        "chosen_by",
         "codec",
         "default",
         "default_factory",
@@ -206,6 +210,7 @@ class FieldInfo:
         immutable: bool = False,
         secret: bool = False,
         discriminator: str | Callable[[dict[str, Any]], type | None] | None = None,
+        chosen_by: tuple[str, Mapping[Any, type]] | None = None,
         description: str | None = None,
         repr: bool = True,
         role: Role | None = None,
@@ -230,6 +235,8 @@ class FieldInfo:
                 raise TypeError(f"{name} must be a non-negative int, got {bound!r}")
         if pattern is not None and not isinstance(pattern, str):
             raise TypeError(f"pattern must be a str, got {type(pattern).__name__}")
+        if chosen_by is not None:
+            chosen_by = check_chosen_by(chosen_by, "chosen_by=")
         self.default = default
         self.default_factory = default_factory
         #: Whether the factory takes the values of the fields before the field (one parameter).
@@ -251,6 +258,8 @@ class FieldInfo:
         self.immutable = immutable
         self.secret = secret
         self.discriminator = discriminator
+        #: The field of the document that chooses the union's member, and the member of each of its values.
+        self.chosen_by = chosen_by
         self.description = description
         self.repr = repr
         self.role: Role | None = role
@@ -294,6 +303,7 @@ def field(
     immutable: bool = False,
     secret: bool = False,
     discriminator: str | Callable[[dict[str, Any]], type | None] | None = None,
+    chosen_by: tuple[str, Mapping[Any, type]] | None = None,
     description: str | None = None,
     repr: bool = True,
     on_delete: OnDeleteRule = "ignore",
@@ -345,6 +355,13 @@ def field(
             a write refuses an instance whose document it would read back as another class).
             Without it, the one field that every member declares as a ``Literal`` of a value of
             its own is.
+        chosen_by: For a union of embedded documents (``Grid | Stack``, or ``| None``) whose
+            member another field of the same document chooses: that field's name and the member
+            of each of its values (``field(chosen_by=("layout", {"grid": Grid, "stack":
+            Stack}))``). The field is declared before this one, as a ``Literal`` or an enum, and
+            each of its values names a member. Nothing is stored to tell the members apart: a read
+            decodes the document as the member the field's stored value names, and a write
+            refuses a member that the field's value does not name.
         description: Documentation of the field.
         repr: Show the field in ``repr()``.
         on_delete: For a field of references (``Ref[Author]``, optional, or a list, tuple or set of
@@ -383,6 +400,7 @@ def field(
         immutable=immutable,
         secret=secret,
         discriminator=discriminator,
+        chosen_by=chosen_by,
         description=description,
         repr=repr,
         on_delete=on_delete,
@@ -799,6 +817,80 @@ class OnDelete:
 
     def __post_init__(self) -> None:
         check_on_delete(self.rule, "bsonic.OnDelete()")
+
+
+def check_chosen_by(chosen_by: object, spelled: str) -> tuple[str, Mapping[Any, type]]:
+    """``chosen_by``, a field's name and a mapping of its values to classes, as given to ``spelled``.
+
+    Raises:
+        TypeError: It is not a name and a non-empty mapping of values to classes.
+    """
+    if (
+        not isinstance(chosen_by, tuple)
+        or len(chosen_by) != 2  # pyrefly: ignore[bad-argument-type]
+        or not isinstance(chosen_by[0], str)
+        or not isinstance(chosen_by[1], Mapping)
+    ):
+        raise TypeError(
+            f'{spelled} takes the name of a field and the member of each of its values: ("layout", {{"grid": Grid, '
+            f'"stack": Stack}}), got {chosen_by!r}'
+        )
+    name, members = cast("tuple[str, Mapping[Any, Any]]", chosen_by)
+    if not members:
+        raise TypeError(f"{spelled} gives the member of each value of {name}, and gives none")
+    for value, member in members.items():
+        if not isinstance(member, type):
+            raise TypeError(f"{spelled} gives {member!r} for {value!r}, which is not a class of the union")
+    return name, dict(members)
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ChosenBy:
+    """The member of a pydantic model's union of embedded models, chosen by another field of the model.
+
+    The marker of ``field(chosen_by=...)``::
+
+        class Page(bsonic.PydanticModel, collection="pages"):
+            layout: Literal["grid", "stack"]
+            content: Annotated[Grid | Stack, bsonic.ChosenBy("layout", {"grid": Grid, "stack": Stack})]
+
+    The field (``layout``) is declared before the union, as a ``Literal`` or an enum, and each of
+    its values names a member. Nothing is stored to tell the members apart: a read decodes the
+    document as the member that the field's stored value names, validation builds that member from
+    a dict of input (a request's JSON), and a write refuses a member that the field's value does
+    not name.
+
+    Attributes:
+        field: The name of the field whose value chooses the member.
+        members: The member of each of its values.
+    """
+
+    field: str
+    members: Mapping[Any, type]
+
+    def __init__(self, field: str, members: Mapping[Any, type], /) -> None:
+        name, checked = check_chosen_by((field, members), "bsonic.ChosenBy()")
+        object.__setattr__(self, "field", name)
+        object.__setattr__(self, "members", checked)
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
+        """Builds the member that the field names from a dict of input, before pydantic validates the union."""
+        from pydantic_core import core_schema
+
+        return core_schema.with_info_before_validator_function(self._member_of_input, handler(source))
+
+    def _member_of_input(self, value: Any, info: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value  # an instance (a write checks it), or what pydantic refuses
+        data = getattr(info, "data", None) or {}
+        if self.field not in data:
+            return value  # the field failed validation: pydantic reports it
+        chosen = data[self.field]
+        member = self.members.get(chosen)
+        if member is None and isinstance(chosen, enum.Enum):
+            member = self.members.get(chosen.value)
+        validate = getattr(member, "model_validate", None)
+        return value if validate is None else validate(value)
 
 
 @dataclass(frozen=True, slots=True)

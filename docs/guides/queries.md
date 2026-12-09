@@ -55,6 +55,7 @@ Repositories take conditions, sort keys and update actions
 | `User.roles == {"a", "b"}` (a set field) | `{"roles": {"$size": 2, "$all": ["a", "b"]}}`: in any order |
 | `User.tags.contains("admin")` | `{"tags": {"$eq": "admin"}}`: an element equals it |
 | `User.tags.contains_all([...])`, `.contains_any([...])` | `$all`, `$in` |
+| `Comment.target.refers_to(Post, ...)` (a union of references, `Ref[Post] \| Ref[Photo]`) | `$eq`/`$in` of `target.model` |
 | `User.tags[0] == "admin"` | `{"tags.0": {"$eq": "admin"}}` |
 | `User.labels["de"] > 1` (a dict field) | `{"labels.de": {"$gt": 1}}` |
 | `User.tags.size() == 2` | `{"tags": {"$size": 2}}` ([sizes](#sizes)) |

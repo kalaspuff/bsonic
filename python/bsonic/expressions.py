@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     import uuid
     from datetime import datetime, timedelta
 
-    from bsonic._schema import FieldSpec, TypeSpec
+    from bsonic._schema import Chosen, FieldSpec, TypeSpec
     from bsonic.errors import ValidationError
     from bsonic.expr import Expression
 
@@ -821,6 +821,14 @@ class Path[T](_Operand[T]):
             target = _ref_target(base)
             if target is not None:
                 raise AttributeError(_through_reference(self, spec.name, target, name, base.form in _ARRAYS))
+            element = _unwrap(base.element) if base.form in _ARRAYS else base
+            if element is not None and element.form == "refs":
+                raise AttributeError(
+                    f"{self!r} is {spec.name}, which has no fields: {self!r}.refers_to(Model) keeps the documents "
+                    f"whose references point to a model, {self!r} == document (or is_in()) compares the model and "
+                    "the id, "
+                    "and fetch() loads what they point to"
+                )
             raise AttributeError(f"{self!r} is {spec.name}, which has no fields{hint}")
         found = []
         for cls in classes:
@@ -1087,6 +1095,57 @@ class Path[T](_Operand[T]):
         """``{path: {"$exists": false}}``: the document has no such field."""
         return _Field(self, (("$exists", False),))
 
+    def refers_to(self, *models: type) -> Condition:
+        """``{path.model: {"$in": [...]}}``: the reference points to a document of one of ``models``.
+
+        For a field of references to one of several models (``Ref[Post] | Ref[Photo]``, optional, or
+        a list, tuple or set of them: any of its references), by the names they store
+        (``Comment.target.refers_to(Post)``). Compare the references themselves (``==``,
+        ``is_in()``) for the model and the id at once.
+
+        Raises:
+            TypeError: The path does not hold references to one of several models, or a model is
+                not one of its union's.
+        """
+        from bsonic._schema import _literal_spec
+
+        spec = _unwrap(self._type())
+        many = spec is not None and spec.form in _ARRAYS
+        if many:
+            assert spec is not None
+            spec = _unwrap(spec.element)
+        if spec is None or spec.form != "refs":
+            shown = "an untyped value" if spec is None else spec.name
+            raise TypeError(
+                f"{self!r}.refers_to() is for references to one of several models (Attr[Ref[Post] | Ref[Photo]]), and "
+                f"{self!r} holds {shown}"
+            )
+        if not models:
+            raise TypeError(f"{self!r}.refers_to() takes the models to keep the references of ({spec.name})")
+        names: dict[type, str] = {cast("type", model): cast("str", stored) for stored, _, model in spec.kind[2]}
+        wanted: list[str] = []
+        for model in models:
+            stored = names.get(model) if isinstance(model, type) else None
+            if stored is None:
+                shown = model.__name__ if isinstance(model, type) else repr(model)
+                raise TypeError(
+                    f"{self!r}.refers_to({shown}): {self!r} holds {spec.name}, whose references point to "
+                    f"{' or '.join(model.__name__ for model in names)}"
+                )
+            if stored not in wanted:
+                wanted.append(stored)
+        kind = _literal_spec(tuple(wanted), f"{self!r}.refers_to()")
+        model_path = Path._make(
+            self._model,
+            self._root,
+            f"{self._python}.model",
+            (*self._stored, "model"),
+            None,
+            kind,
+            self._array or many,
+        )
+        return model_path == wanted[0] if len(wanted) == 1 else model_path.is_in(wanted)
+
     def contains[E](self: _Elements[E], value: E) -> Condition:
         """``{path: {"$eq": value}}`` on an array: an element equals ``value``."""
         path = _path(self)
@@ -1349,9 +1408,13 @@ class Path[T](_Operand[T]):
             if field is not None and field.omit_none:
                 self._validated(value, "set")
                 return self.remove()
-        return UpdateAction(
+        action = UpdateAction(
             "$set", self, self._validated(value, "set"), self._parent_guard(), self._unwritten_in([value], False)
         )
+        field = self._field  # resolved by _validated()
+        if field is not None and field.paired:
+            action._given = value  # a union whose member a field chooses, or that field: compile_update() pairs them
+        return action
 
     @overload
     def set_on_insert(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
@@ -1367,9 +1430,13 @@ class Path[T](_Operand[T]):
                     "set_on_insert(None) of a field that leaves None out of the document (store_none=False) has "
                     "nothing to insert: an upsert leaves the field out, and reads give None",
                 )
-        return UpdateAction(
+        action = UpdateAction(
             "$setOnInsert", self, self._validated(value, "set_on_insert"), None, self._unwritten_in([value], False)
         )
+        field = self._field
+        if field is not None and field.paired:
+            action._given = value
+        return action
 
     def remove(self) -> UpdateAction:
         """``$unset``: removes the field; reads give its default (or ``None``) then.
@@ -3137,7 +3204,11 @@ class UpdateAction:
         path: The path it changes (``None`` for :func:`raw_update`).
     """
 
-    __slots__ = ("_guard", "_unwritten", "_value", "operator", "path")
+    __slots__ = ("_given", "_guard", "_unwritten", "_value", "operator", "path")
+
+    #: The value a ``set()`` or ``set_on_insert()`` stores, kept (as an instance attribute) only where
+    #: a field chooses the member of a union in another (``chosen_by=``), for :func:`_chosen_guards`.
+    _given: Any
 
     def __init__(
         self,
@@ -3259,7 +3330,11 @@ def compile_update(
     if not isinstance(actions, (tuple, list)):
         actions = tuple(actions)
     if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
-        return _compile_pipeline(actions, model, lenient)
+        # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
+        chosen = _chosen_guards(actions)
+        compiled = _compile_pipeline(actions, model, lenient)
+        compiled.guards.extend(chosen)
+        return compiled
     filters: dict[_Matching, tuple[str, dict[str, Any]]] = {}
     context = _Context(model, update=True, lenient=lenient, filters=filters)
     update: dict[str, dict[str, Any]] = {}
@@ -3312,8 +3387,139 @@ def compile_update(
             guards.append((action._guard.condition, action._guard.error))
     if not update:
         raise ValueError("an update needs at least one action")
+    guards.extend(_chosen_guards(actions))
     array_filters = [compiled for _, compiled in filters.values()]
     return CompiledUpdate(update, array_filters, guards)
+
+
+def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, FieldError]]:
+    """The guards that keep a union and the field that chooses its member (``chosen_by=``) in agreement.
+
+    Setting both checks that the field's value chooses the union's member; setting one alone
+    guards it with the document's stored field (the stored member stays the one it chooses): a
+    document that disagrees is not changed, and an update of one document raises ``ValidationError``.
+
+    Raises:
+        ValueError: Both are set, to values that disagree; or one is changed otherwise than by
+            ``set()`` alone (a computed value, ``remove()``, a rename, ``set_on_insert()`` of one
+            without the other, or through ``$[]``/``$[x]`` without the other).
+    """
+    pairs: dict[tuple[tuple[_Segment, ...], int], tuple[Chosen, dict[str, UpdateAction]]] = {}
+    for action in actions:
+        path = action.path
+        if path is None or isinstance(action, _RawUpdate) or (path._field is _UNRESOLVED and path._model is None):
+            continue
+        field = path._field_spec()
+        if field is None or (field.chosen is None and not field.chooses):
+            continue
+        roles = [(field.chosen, "union")] if field.chosen is not None else []
+        roles.extend((chosen, "sibling") for chosen in field.chooses)
+        for chosen, role in roles:
+            pairs.setdefault((path._stored[:-1], id(chosen)), (chosen, {}))[1][role] = action
+    guards: list[tuple[Condition, FieldError]] = []
+    for chosen, found in pairs.values():
+        union = chosen.union
+        assert union is not None
+        sibling = chosen.sibling
+        pair = f"{sibling.name} chooses the member of {union.name} ({union.type.name})"
+        for action in found.values():
+            assert action.path is not None
+            fine = action.operator in ("$set", "$setOnInsert") and type(action._value) is not _Computed
+            if action.operator == "$unset" and action is found.get("union") and union.type.nullable:
+                fine = True  # reads None, which any value of the field takes
+            if not fine:
+                raise ValueError(
+                    f"{action!r}: {pair}, and an update changes them with set() of values, which bsonic checks agree"
+                )
+        union_action = found.get("union")
+        sibling_action = found.get("sibling")
+        if union_action is not None and sibling_action is not None:
+            if union_action.operator != sibling_action.operator and "$setOnInsert" in (
+                union_action.operator,
+                sibling_action.operator,
+            ):
+                raise ValueError(f"{union_action!r} and {sibling_action!r}: {pair}: set both, or set_on_insert() both")
+            member = getattr(union_action, "_given", None)
+            if member is None:
+                continue
+            value = sibling_action._given
+            chosen_member = chosen.member(value)
+            if chosen_member is not type(member):
+                given = type(member).__name__
+                raise ValueError(
+                    f"{union_action.path!r} is set to a {given}, and {sibling_action.path!r} to {value!r}, which "
+                    f"chooses {chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
+                    f"{' or '.join(repr(value) for value in chosen.values_of(type(member)))}"
+                )
+            continue
+        action = union_action or sibling_action
+        assert action is not None
+        path = action.path
+        assert path is not None
+        alone = "union" if union_action is not None else "sibling"
+        other = sibling.name if alone == "union" else union.name
+        if action.operator == "$setOnInsert":
+            raise ValueError(
+                f"{action!r}: {pair}, and an insert would store {path._python} without {other} to agree with: "
+                f"set_on_insert() {other} too"
+            )
+        if path._positional():
+            raise ValueError(
+                f"{action!r}: {pair}, which bsonic checks in the one document it changes, and cannot check in "
+                f"several elements at once: set {other} with it"
+            )
+        parent = path._stored[:-1]
+        prefix = path._python.rpartition(".")[0]
+        sibling_path = Path._make(
+            path._model,
+            path._root,
+            f"{prefix}.{sibling.name}" if prefix else sibling.name,
+            (*parent, sibling.stored),
+            sibling,
+            sibling.type,
+            path._array,
+        )
+        if alone == "union":
+            member = getattr(action, "_given", None)
+            if action.operator == "$unset" or member is None:
+                continue  # None: any value of the field takes it
+            values = chosen.values_of(type(member))
+            condition: Condition = sibling_path.is_in(values)
+            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is type(member):
+                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
+            error = FieldError(
+                path._python,
+                f"the document's {sibling.name} chooses another member than {type(member).__name__}: set "
+                f"{sibling.name} to {' or '.join(repr(value) for value in values)} with it",
+                member,
+            )
+        else:
+            value = action._given
+            member = chosen.member(value)
+            assert member is not None
+            values = chosen.values_of(member)
+            condition = sibling_path.is_in(values)
+            if sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member:
+                condition = condition | sibling_path.not_exists()  # a document without it reads as its default
+            if union.type.nullable:
+                union_path = Path._make(
+                    path._model,
+                    path._root,
+                    f"{prefix}.{union.name}" if prefix else union.name,
+                    (*parent, union.stored),
+                    union,
+                    union.type,
+                    path._array,
+                )
+                condition = condition | (union_path == None)  # noqa: E711 - a condition, not a comparison
+            error = FieldError(
+                path._python,
+                f"the document's {union.name} is a member that {value!r} does not choose ({member.__name__}): set "
+                f"{union.name} with it",
+                value,
+            )
+        guards.append((condition, error))
+    return guards
 
 
 def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:

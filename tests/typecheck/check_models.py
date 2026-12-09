@@ -377,6 +377,23 @@ def function_discriminators(refund: Refund) -> None:
     field(discriminator=1)  # type: ignore[arg-type]
 
 
+# ---- a union of documents whose member another field chooses (chosen_by=) ----------------------------
+
+
+class Payout(bsonic.Model, collection="payouts"):
+    via: Attr[Literal["card", "transfer"]]
+    method: Attr[CardMethod | TransferMethod] = field(
+        chosen_by=("via", {"card": CardMethod, "transfer": TransferMethod})
+    )
+
+
+def chosen_by_a_field(payout: Payout) -> None:
+    assert_type(payout.method, CardMethod | TransferMethod)
+    assert_type(Payout(via="card", method=CardMethod(last4="4242")), Payout)
+    assert_type(Payout.method.set(TransferMethod(iban="x")), bsonic.UpdateAction)
+    field(chosen_by="via")  # type: ignore[arg-type]
+
+
 class Essay(bsonic.Model, collection="essays"):
     title: Attr[str]
     tags: Attr[list[str]] = field(default_factory=list)

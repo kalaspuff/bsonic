@@ -43,7 +43,8 @@ class Reference:
         path: The path (``House.owner``, ``House.address.landlord``, ``Post.comments.author``).
         names: The attributes from the instance to the references (``("address", "landlord")``).
         key: The stored path (``"address.landlord_id"``).
-        target: The model the references point to.
+        targets: The models the references point to: one, or the members of a union
+            (``Ref[Post] | Ref[Photo]``, ADR 0056).
         model: The model that declares the path's first field (the query's model, a base or a
             subclass): instances of other classes of the hierarchy hold none.
     """
@@ -51,8 +52,20 @@ class Reference:
     path: Path[Any]
     names: tuple[str, ...]
     key: str
-    target: type
+    targets: tuple[type, ...]
     model: type
+
+    @property
+    def target(self) -> type:
+        """The model the references point to, of a path of references to one model.
+
+        Raises:
+            TypeError: The references point to one of several models: a ``$lookup`` of them is refused
+                before (:func:`looked_up`, ``join()``).
+        """
+        if len(self.targets) != 1:
+            raise TypeError(f"{self.path!r} holds references to one of several models")
+        return self.targets[0]
 
     def refs(self, instances: Iterable[Any]) -> list[Ref[Any]]:
         """The references the path holds in each instance (an instance of another class holds none)."""
@@ -92,7 +105,7 @@ def reference(model: type, path: object, method: str) -> Reference:
             (one, optional, or lists, tuples and sets of them), through embedded documents and
             lists of them; or it names elements or keys (``Post.tags[0]``).
     """
-    from bsonic.refs import _target
+    from bsonic.refs import _targets
 
     name = model.__name__
     if not isinstance(path, Path):
@@ -104,9 +117,9 @@ def reference(model: type, path: object, method: str) -> Reference:
             f"of them ({name}.field, {name}.items.field), not {typed!r}, which names elements or keys"
         )
     key = _Context(model).key(typed)  # a path of this model, a base or a subclass
-    target = _target(typed, f"{method}()")
+    targets = _targets(typed, f"{method}()")
     names = tuple(typed._python.split("."))
-    return Reference(typed, names, key, target, _declaring(typed._model, names[0]))
+    return Reference(typed, names, key, targets, _declaring(typed._model, names[0]))
 
 
 def _declaring(model: type, name: str) -> type:
@@ -312,7 +325,7 @@ def through_paths(
             found.append(reference_)
     _check_cycles(found)
     if starts is None:
-        starts = [known.target for known in references]
+        starts = [target for known in references for target in known.targets]
         shown = " or ".join(repr(known.path) for known in references)
     else:
         starts = list(starts)
@@ -331,7 +344,7 @@ def through_paths(
                 f"{first.model.__name__} too"
             )
         left = [known for known in left if not any(known is other for other in reachable)]
-        reached.extend(known.target for known in reachable)
+        reached.extend(target for known in reachable for target in known.targets)
     return tuple(found)
 
 
@@ -348,7 +361,7 @@ def _check_cycles(references: Sequence[Reference]) -> None:
 
     def visit(current: Reference, trail: list[Reference]) -> None:
         for after in references:
-            if not _related(current.target, after.model):
+            if not any(_related(target, after.model) for target in current.targets):
                 continue
             if any(after is known for known in trail):  # (a Path's == is a condition)
                 raise TypeError(
@@ -499,8 +512,11 @@ def fetched_apart(query: Query[Any]) -> tuple[Reference, ...]:
 
 
 def looked_up(query: Query[Any], reference: Reference) -> bool:
-    """Whether a ``$lookup`` reads what ``fetch()`` would read for ``reference``."""
-    return joinable(query, (reference,)) and finds_all(query, (reference,))
+    """Whether a ``$lookup`` reads what ``fetch()`` would read for ``reference``.
+
+    Not for references to one of several models: a ``$lookup`` reads one collection.
+    """
+    return len(reference.targets) == 1 and joinable(query, (reference,)) and finds_all(query, (reference,))
 
 
 def decode(query: Query[Any], batch: RawBatch, policy: DecodeErrorPolicy) -> list[Any]:
