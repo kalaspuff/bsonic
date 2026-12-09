@@ -2703,6 +2703,25 @@ mod tests {
         assert_eq!((all, ids.len()), (None, 40));
     }
 
+    /// Dropping every index (`"*"`) of a collection without indexes (a time series collection
+    /// without a meta field) drops none.
+    #[test]
+    fn dropping_every_index_of_a_collection_without_indexes_drops_none() {
+        let mut state = State::default();
+        let namespace = Namespace::new("test", "series");
+        let series = timeseries::TimeSeries {
+            time_field: "t".to_owned(),
+            meta_field: None,
+            granularity: Some("seconds"),
+            span: 3600,
+            expire_after: None,
+        };
+        state.insert_collection(&namespace, state::Collection::of_timeseries(series));
+        state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
+        assert_eq!(commands::drop_indexes(&mut state, &namespace, "*").expect("dropped"), 0);
+        assert_eq!(state.oplog.next(), 0);
+    }
+
     /// A transaction that began before the oplog recorded writes reports each document it changed
     /// once, at its commit: those it wrote before the oplog started and after.
     #[test]

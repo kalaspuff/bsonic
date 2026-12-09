@@ -901,7 +901,8 @@ pub(super) fn drop_indexes(state: &mut State, namespace: &Namespace, name: &str)
     let count = collection.indexes.len();
     let uuid = collection.logged_uuid().filter(|_| recording);
     let dropped: Vec<Index> = if name == "*" {
-        collection.indexes.drain(1..).collect()
+        // Every index but the first (that of `_id`; a time series collection may have none).
+        collection.indexes.drain(1.min(collection.indexes.len())..).collect()
     } else {
         if name == "_id_" {
             return Err(Error::server(72, Some("InvalidOptions".to_owned()), "cannot drop _id index"));

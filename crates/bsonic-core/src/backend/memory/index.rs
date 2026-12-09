@@ -685,7 +685,6 @@ fn array_at(document: &RawDocument, path: &str) -> Option<String> {
     None
 }
 
-/// `spec` with `field` set to `value` (or removed), the others kept in order.
 /// An index specification in the order of the server's catalog: `v`, then `unique` and `hidden`
 /// when they are true, `key`, `name`, and the rest as they are.
 fn catalog_order(spec: &RawDocument) -> RawDocumentBuf {
@@ -704,6 +703,7 @@ fn catalog_order(spec: &RawDocument) -> RawDocumentBuf {
     ordered
 }
 
+/// `spec` with `field` set to `value` (or removed), the others kept in order.
 fn rebuilt(spec: &RawDocument, field: &str, value: Option<Bson>) -> RawDocumentBuf {
     let mut rebuilt = RawDocumentBuf::new();
     let mut placed = false;
