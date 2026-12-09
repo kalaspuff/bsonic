@@ -25,6 +25,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **`ref.key`**: the stored `_id` of the document a `bsonic.Ref` refers to, whatever its model names
   its id field; code that handles references to any model reads it
   ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
+- **`bsonic.is_stored_validation(info)`**: tells a pydantic validator whether bsonic validates its own
+  values (a read of a validated model, or the revalidation of an instance before a write) rather
+  than input (construction, `model_validate()`, an assignment). A validator that derives a value
+  from referenced documents, which reads and writes do not fetch, computes it only when this is
+  `False` ([pydantic guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md#validators-that-read-referenced-documents),
+  [#318](https://github.com/kalaspuff/bsonic/issues/318)).
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
   bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
   compared and planned by `ensure_indexes()`, `plan_indexes()` and `bsonic ensure-indexes` like other
@@ -73,6 +79,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `project(Model, field=expression)`, `group(expression)` and the accumulators
   (`bsonic.sum(Order.price * Order.qty)`) take typed expressions; a projected field's type must hold
   the expression's values. See [Computed values](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/aggregation.md#computed-values).
+- **References of references** ([#315](https://github.com/kalaspuff/bsonic/issues/315)):
+  `Query.fetch(Order.customer, through=(Customer.region,))` and `bsonic.fetch_refs(orders,
+  Order.customer, through=(Customer.region,))` go on through the documents they load, level by
+  level, with one `find` per model and level (never a `$lookup`); `order.customer.value.region.value`
+  is then the `Region`, typed. A path of a model that no level loads, and paths that lead back to
+  their own model, are refused when the query is built. See [References loaded with the read](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md#references-loaded-with-the-read).
 - **Reference fields as GraphQL object types** ([#320](https://github.com/kalaspuff/bsonic/issues/320)):
   `bsonic.strawberry.type(model=Order, refs={"customer": CustomerType})` makes `customer:
   strawberry.auto` of a `Ref[Customer]` the `CustomerType` (and a list of references a list of

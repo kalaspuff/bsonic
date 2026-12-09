@@ -325,7 +325,9 @@ adas = await (
 
 - A reference loads only when asked, and the query that reads asks best: `.fetch(Order.customer,
   Order.lines.product)` loads the paths (one `$in` per target model per batch; `first()`/`one()`
-  one aggregate), then `order.customer.value` is the `Customer` (no cast). `Order.customer.name`
+  one aggregate), then `order.customer.value` is the `Customer` (no cast). References of references:
+  `.fetch(Order.customer, through=(Customer.region,))` (one more `find` per model and level, never a
+  `$lookup`; `fetch_refs(orders, Order.customer, through=...)` too). `Order.customer.name`
   is no path: filter with `.join(Order.customer, Customer.name == "Ada")` (one aggregate, typed
   results, the joined reference loaded: `fetch()` the others in the same query, or reading their
   `.value` raises `RefNotFetchedError`; sort and pages by `Order`'s fields only). For instances read
@@ -457,6 +459,14 @@ stored as that text without an error: give it a codec of its type if other progr
 a number. A
 `PydanticModel` has every repository operation of a `bsonic.Model`; bsonic imports pydantic only
 when it is used. pydantic 2.11 or later.
+
+A model with validators validates each document it reads, before any reference is fetched, and
+validates an instance again before each write: a validator that derives a value from referenced
+documents (`self.customer.value`) computes it only when `not bsonic.is_stored_validation(info)`
+(construction; `True` for bsonic's reads and revalidations) and `self.customer.fetched` (an
+assignment to an instance read without its references runs the validators with the predicate
+`False`), and only while the field is unset (assigning runs the validators again), else reads fail
+with `DocumentDecodeError` and saves and assignments with `RefNotFetchedError`.
 
 ### Describing a model
 

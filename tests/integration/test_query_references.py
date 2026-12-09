@@ -623,3 +623,123 @@ async def test_fetch_loads_targets_whose_ids_are_stored_in_another_form(models: 
         assert read.price is not None
         assert (read.day.value, read.price.value) == (day, price)
         assert [ref.value for ref in read.digests] == [digest, None]
+
+
+class Country(bsonic.Model, collection="qr_countries"):
+    name: Attr[str] = field(default="")
+
+
+class Region(bsonic.Model, collection="qr_regions"):
+    name: Attr[str] = field(default="")
+    country: Attr[Ref[Country] | None] = field(default=None)
+
+
+class Shopper(bsonic.Model, collection="qr_shoppers"):
+    name: Attr[str] = field(default="")
+    region: Attr[Ref[Region] | None] = field(default=None)
+    favourites: Attr[list[Ref[Region]]] = field(default_factory=list)
+
+
+class Purchase(bsonic.Model, collection="qr_purchases"):
+    number: Attr[int] = field(default=0)
+    shopper: Attr[Ref[Shopper]]
+    payer: Attr[Ref[Shopper] | None] = field(default=None)
+
+
+async def _purchases(client: bsonic.Client) -> tuple[list[Shopper], list[Region], Country]:
+    """Purchases 0-5 of shoppers Ann, Bob and Cy (Cy has no region), regions North and South of one country."""
+    norway = await Country.create(client, name="Norway")
+    regions = [
+        await Region.create(client, name="North", country=Ref(norway)),
+        await Region.create(client, name="South"),
+    ]
+    shoppers = [
+        await Shopper.create(client, name="Ann", region=Ref(regions[0]), favourites=[Ref(regions[1])]),
+        await Shopper.create(client, name="Bob", region=Ref(regions[1])),
+        await Shopper.create(client, name="Cy"),
+    ]
+    await client.model(Purchase).batch_create(
+        Purchase(number=number, shopper=Ref(shoppers[number % 3]), payer=Ref(shoppers[0]) if number == 4 else None)
+        for number in range(6)
+    )
+    return shoppers, regions, norway
+
+
+def _regions(purchases: list[Purchase]) -> list[str | None]:
+    found: list[str | None] = []
+    for purchase in purchases:
+        shopper = purchase.shopper.value
+        assert shopper is not None
+        region = shopper.region.value if shopper.region is not None else None
+        found.append(region.name if region is not None else None)
+    return found
+
+
+async def test_fetch_through_loads_references_of_references_level_by_level(models: bsonic.Client) -> None:
+    await _purchases(models)
+    query = Purchase.find(models).sort(Purchase.number)
+    with bsonic.collect() as calls:
+        purchases = await query.fetch(Purchase.shopper, Purchase.payer, through=(Shopper.region,)).all()
+    # The purchases; the shoppers of both fields (one read); the regions of every shopper loaded (one read).
+    assert _commands(calls) == ["find", "find", "find"]
+    assert _regions(purchases) == ["North", "South", None, "North", "South", None]
+    payer = purchases[4].payer
+    assert payer is not None
+    assert payer.value is purchases[0].shopper.value  # one instance of each shopper, across fields
+    ann = purchases[0].shopper.value
+    assert ann is not None
+    assert ann.region is not None
+    assert not ann.favourites[0].fetched  # only the paths named
+    assert ann.region.value is not None
+    assert ann.region.value.country is not None
+    assert not ann.region.value.country.fetched
+    # A third level: one more read, of the countries.
+    with bsonic.collect() as calls:
+        deep = await query.fetch(Purchase.shopper, through=(Shopper.region, Shopper.favourites, Region.country)).all()
+    assert _commands(calls) == ["find", "find", "find", "find"]
+    shopper = deep[0].shopper.value
+    assert shopper is not None
+    assert shopper.region is not None
+    region = shopper.region.value
+    assert region is not None
+    assert region.country is not None
+    assert region.country.value is not None
+    assert region.country.value.name == "Norway"
+    assert [favourite.value.name for favourite in shopper.favourites if favourite.value] == ["South"]
+    # first() and one(): the first level in the aggregate, the next ones after it.
+    with bsonic.collect() as calls:
+        first = await query.fetch(Purchase.shopper, through=(Shopper.region,)).first()
+        only = await query.filter(Purchase.number == 1).fetch(Purchase.shopper, through=(Shopper.region,)).one()
+    assert _commands(calls) == ["aggregate", "find", "aggregate", "find"]
+    assert first is not None
+    assert only is not None
+    assert _regions([first, only]) == ["North", "South"]
+    # Batch by batch, and with join().
+    with bsonic.collect() as calls:
+        iterated = [
+            purchase
+            async for purchase in query.fetch(Purchase.shopper, through=(Shopper.region,)).batch_size(4).prefetch(0)
+        ]
+    assert _regions(iterated) == _regions(purchases)
+    assert _commands(calls) == ["find", "find", "find", "getMore", "find", "find"]
+    joined = (
+        await query.join(Purchase.shopper, Shopper.name == "Bob")
+        .fetch(Purchase.shopper, through=(Shopper.region,))
+        .all()
+    )
+    assert _regions(joined) == ["South", "South"]
+
+
+async def test_fetch_refs_through_loads_references_of_references(models: bsonic.Client) -> None:
+    await _purchases(models)
+    purchases = await Purchase.find(models).sort(Purchase.number).all()
+    with bsonic.collect() as calls:
+        found = await bsonic.fetch_refs(purchases, Purchase.shopper, through=(Shopper.region, Region.country))
+    assert _commands(calls) == ["find", "find", "find"]
+    assert sorted(shopper.name for shopper in found.values()) == ["Ann", "Bob", "Cy"]  # the first level's
+    assert _regions(purchases) == ["North", "South", None, "North", "South", None]
+    refs = [purchase.shopper for purchase in purchases[:2]]
+    with bsonic.collect() as calls:
+        await bsonic.fetch_refs(refs, through=[Shopper.region])
+    assert _commands(calls) == ["find", "find"]
+    assert _regions(purchases[:2]) == ["North", "South"]
