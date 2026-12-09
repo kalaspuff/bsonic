@@ -37,6 +37,7 @@ CONFIGURATION: dict[str, Any] = {
     "`Telemetry(...)`": bsonic.Telemetry,
     "`Index(...)`": bsonic.Index,
     "`ShardKey(...)`": bsonic.ShardKey,
+    "`bsonic.OwnsFiles(...)`": bsonic.OwnsFiles,
     "`Client.ensure_indexes(...)`": bsonic.Client.ensure_indexes,
     "`bsonic.declared_models(...)`": bsonic.declared_models,
     "`bsonic.import_models(...)`": bsonic.import_models,
