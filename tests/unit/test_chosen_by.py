@@ -342,6 +342,17 @@ async def test_partial_reads_read_the_field_that_chooses_with_the_union() -> Non
         assert partial.title == "t"
         with pytest.raises(ValueError, match=r"cannot leave out Page.layout, which chooses the member of Page.content"):
             Page.find(client).exclude(Page.layout)
+        # The field that chooses read alone reads the union too: a save() of it is checked against the union.
+        partial = await Page.find(client).only(Page.layout).one()
+        assert type(partial.content) is Stack
+        partial.layout = "grid"
+        with pytest.raises(bsonic.ValidationError, match=r"content: a Stack, but layout is 'grid'"):
+            await partial.save()
+        with pytest.raises(ValueError, match=r"cannot leave out Page.content, whose member Page.layout chooses"):
+            Page.find(client).exclude(Page.content)
+        stored = await client.collection("chosen_pages").find_one({})
+        assert stored is not None
+        assert stored["layout"] == "stack"
 
 
 async def test_distinct_values_of_the_union_are_refused() -> None:

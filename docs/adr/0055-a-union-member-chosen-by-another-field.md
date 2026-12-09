@@ -47,8 +47,9 @@ until now such a union was declared as one member, or rewritten with a tag field
   pydantic's own union would take the first member that validates. An instance of a member is kept
   as it is, and a write checks it: checking it at construction, with `validate_assignment`, would
   refuse changing the two one at a time.
-* **Partial reads**: `only()` of the union reads the field with it; `exclude()` of the field alone
-  is refused. `schema_of()` gives `FieldSchema.chosen_by`.
+* **Partial reads** read both or neither: `only()` of either reads the other with it, and
+  `exclude()` of one alone is refused, so that a `save()` of a partial instance never writes one
+  without the other to check it against. `schema_of()` gives `FieldSchema.chosen_by`.
 
 ## Consequences
 

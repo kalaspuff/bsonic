@@ -469,13 +469,19 @@ class Query[M: _Persistence]:
                 or the model is a pydantic model, whose instances are whole.
         """
         keys = self._stored_keys(paths, "only")
-        # The field that chooses the member of a union read (field(chosen_by=...)) is read with it.
-        siblings = [
-            key
-            for path in paths
-            if (field := path._field_spec()) is not None and field.chosen is not None
-            for key in (field.chosen.sibling.stored, *field.chosen.sibling.info.read_names)
-        ]
+        # A union whose member another field chooses (field(chosen_by=...)) and that field are read
+        # together: a save() of one alone would store it without the other to agree with.
+        siblings: list[str] = []
+        for path in paths:
+            field = path._field_spec()
+            if field is None:
+                continue
+            pairs = [field.chosen] if field.chosen is not None else []
+            pairs.extend(field.chooses)
+            for chosen in pairs:
+                siblings.extend((chosen.sibling.stored, *chosen.sibling.info.read_names))
+                if chosen.union is not None:
+                    siblings.extend((chosen.union.stored, *chosen.union.info.read_names))
         fields = (True, keys | frozenset(siblings))
         self._check_fields(fields)
         return self._replace(_fields=fields)
@@ -499,14 +505,21 @@ class Query[M: _Persistence]:
             field = path._field_spec()
             if field is None:
                 continue
+            model = self._repository.model_class.__name__
             for chosen in field.chooses:
                 union = chosen.union
                 if union is not None and union.stored not in keys:
-                    model = self._repository.model_class.__name__
                     raise ValueError(
                         f"exclude() cannot leave out {model}.{field.name}, which chooses the member of "
                         f"{model}.{union.name}: leave out {model}.{union.name} too"
                     )
+            chosen = field.chosen
+            if chosen is not None and chosen.sibling.stored not in keys:
+                raise ValueError(
+                    f"exclude() cannot leave out {model}.{field.name}, whose member {model}.{chosen.sibling.name} "
+                    f"chooses: a save() would store {chosen.sibling.name} without it to agree with; leave out "
+                    f"{model}.{chosen.sibling.name} too"
+                )
         always = self._always_read()
         kept = [path._python for path in paths if str(path) in always]
         if kept:
