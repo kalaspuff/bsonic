@@ -160,7 +160,10 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   all left out is stored as `{}`, which the `shape()` below gives no tag of). An update action
   checks the value it stores the same way when it is built (`Page.content.set(Grid())`,
   `push()`, `add_to_set()`, the branches of an `expr.cond()` that `set()` stores); values of
-  conditions are not checked, so a filter still finds documents stored in a form to repair. The
+  conditions are not checked, so a filter still finds documents stored in a form to repair. An
+  update action of a part of a member (`Page.content.columns.set(2)`) is refused when it is built,
+  since the function could read the changed document as another member: set the member whole, or
+  change the instance and `save()` it; conditions on the parts are fine. The
   function sees the embedded document alone: a member that another field of the holder chooses
   (`layout`) takes `bsonic.ChosenBy(...)`, below. In a list, a dict or a tuple, the function goes in an inner `Annotated`, as a bare
   `Discriminator(shape)` or as `Field(discriminator=Discriminator(shape))`
@@ -209,10 +212,16 @@ asyncio.run(main())
   `Annotated[Grid | Stack, bsonic.ChosenBy("layout", {"grid": Grid, "stack": Stack})]`, the marker
   of `field(chosen_by=...)`, whose rules the [modeling guide](modeling.md#a-member-chosen-by-another-field)
   gives (the field is declared before the union, as a `Literal` or an enum; nothing more is
-  stored; reads, writes and update actions keep the two in agreement). Validation builds the
+  stored; reads, writes and update actions keep the two in agreement). The marker goes at the top
+  of the field's annotation (or of a type alias that the field names), around the whole union: an
+  optional field's `None` goes inside it, `Annotated[Grid | Stack | None, bsonic.ChosenBy(...)]`,
+  since in `Annotated[Grid | Stack, bsonic.ChosenBy(...)] | None` it would mark one arm. Elsewhere,
+  in a list or a dict, it is refused when the class is created. Validation builds the
   member that the field chooses from a dict of input, such as a request's JSON, where pydantic
   alone would take the first member that validates; an instance of a member is kept as it is, and
-  a write refuses one that the field does not choose:
+  a write refuses one that the field does not choose. An update action's `set()` of a dict of
+  input to the union builds it the same way when the update sets the field too, and an update
+  that sets such a dict without the field is refused, asking for an instance of a member:
 
 <!-- check: script -->
 ```python
@@ -265,7 +274,13 @@ asyncio.run(main())
   validated and dumped as one value: a reference, an instance of one of the models, or
   `{"model": "Post", "id": ...}` (in JSON the id as its model's id has it), never an id alone; the
   JSON schema is that object ([a reference to one of several models](modeling.md#a-reference-to-one-of-several-models)).
-  A plain pydantic model that a model embeds refuses such a union.
+  So it is in `| None`, lists, sets, tuples and dicts, and under `Annotated`
+  (`list[Annotated[Ref[Post] | Ref[Photo], AfterValidator(check)]]`), whose metadata goes on the
+  whole union, not on a member.
+  In `Sequence[...]`, `Mapping[...]`, `OrderedDict[...]` or another container of `collections`, types
+  bsonic does not know, it is stored as pydantic dumps
+  it to JSON (the id as text), as a single reference there is: declare a `list` or a `dict` to
+  store the ids as they are. A plain pydantic model that a model embeds refuses such a union.
 - **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
   `dict[int, str]`, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON
   (`TypeAdapter(T).dump_python(value, mode="json")`), and validated back when read. Conditions on

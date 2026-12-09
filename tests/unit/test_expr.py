@@ -763,10 +763,20 @@ class Ticket(bsonic.Document):
     qty: Attr[int] = field(default=1)
 
 
+class Animal(bsonic.Document):
+    name: Attr[str] = field(default="")
+
+
+class Kitten(Animal):
+    lives: Attr[int] = field(default=9)
+
+
 class Basket(bsonic.Model, collection="baskets"):
     lines: Attr[list[Priced]] = field(default_factory=list)
     maybe: Attr[list[Priced] | None] = field(default=None)
     mixed: Attr[list[Coupon | Ticket]] = field(default_factory=list)
+    gaps: Attr[list[Priced | None]] = field(default_factory=list)
+    animals: Attr[list[Animal]] = field(default_factory=list)
     scores: Attr[list[int]] = field(default_factory=list)
     weights: Attr[list[float | None]] = field(default_factory=list)
     amounts: Attr[frozenset[Decimal]] = field(default_factory=frozenset)
@@ -885,6 +895,63 @@ def test_sum_of_refuses_what_it_cannot_read_when_it_is_built() -> None:
         compiled(Priced.qty + 1)
     with pytest.raises(TypeError, match=r"relative to Priced documents"):
         compiled(expr.cond(Priced.qty > 1, then=1, otherwise=0))
+
+
+def test_sum_of_guards_the_values_that_an_element_may_lack() -> None:
+    def tested(array: Any, value: Any) -> Any:
+        return compiled(expr.sum_of(array, expr.cond(value, then=1, otherwise=0)))["$sum"]["$map"]["in"]["$cond"]["if"]
+
+    # An element that is None, or of a member of a union without the field, has no value there,
+    # which < and <= would count (missing orders before every value), as at the top level.
+    guarded = {"$and": [{"$gt": ["$$this.qty", None]}, {"$lt": ["$$this.qty", {"$literal": 2}]}]}
+    assert tested(Basket.gaps, Priced.qty < 2) == guarded
+    assert tested(Basket.gaps, Priced.qty * 1 < 2)["$and"][0] == {
+        "$gt": [{"$multiply": ["$$this.qty", {"$literal": 1}]}, None]
+    }
+    assert tested(Basket.mixed, Ticket.seats <= 2)["$and"][0] == {"$gt": ["$$this.seats", None]}
+    assert compiled(expr.sum_of(Basket.gaps, lambda line: expr.cond(line.qty < 2, then=1, otherwise=0))) == compiled(
+        expr.sum_of(Basket.gaps, expr.cond(Priced.qty < 2, then=1, otherwise=0))
+    )
+    assert tested(Basket.gaps, Priced.qty == None) == {"$eq": [{"$ifNull": ["$$this.qty", None]}, None]}  # noqa: E711
+    # A default of if_null() covers it; elements that always hold the field need no guard.
+    assert tested(Basket.gaps, Priced.qty.if_null(0) < 2) == {
+        "$lt": [{"$ifNull": ["$$this.qty", {"$literal": 0}]}, {"$literal": 2}]
+    }
+    assert tested(Basket.lines, Priced.qty < 2) == {"$lt": ["$$this.qty", {"$literal": 2}]}
+    assert tested(Basket.mixed, Ticket.unit_price < 2) == {"$lt": ["$$this.unit_price", {"$literal": 2.0}]}
+    # size() counts 0 for a missing array, which $size alone refuses; str_len() asks for a default.
+    assert compiled(expr.sum_of(Basket.gaps, expr.size(Priced.parts)))["$sum"]["$map"]["in"] == {
+        "$size": {"$ifNull": ["$$this.parts", {"$literal": []}]}
+    }
+    assert compiled(expr.sum_of(Basket.lines, expr.size(Priced.parts)))["$sum"]["$map"]["in"] == {
+        "$size": "$$this.parts"
+    }
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "expr.sum_of(): expr.str_len(): Priced.sku may be missing here, which $strLenCP refuses: give it a "
+            'default with Priced.sku.if_null("")'
+        ),
+    ):
+        expr.sum_of(Basket.gaps, expr.str_len(Priced.sku))
+    assert compiled(expr.sum_of(Basket.gaps, expr.str_len(Priced.sku.if_null(""))))["$sum"]["$map"]["in"] == {
+        "$strLenCP": {"$ifNull": ["$$this.sku", {"$literal": ""}]}
+    }
+    assert compiled(expr.sum_of(Basket.lines, expr.str_len(Priced.sku)))["$sum"]["$map"]["in"] == {
+        "$strLenCP": "$$this.sku"
+    }
+    # A field of a subclass of the elements' class: an element of another subclass may store it with
+    # another type, which no guard tells apart.
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "expr.sum_of(): Kitten.lives is a field of Kitten, not of Animal, which the elements of Basket.animals "
+            "are, and an element of another subclass may store 'lives' with another type: declare the field on "
+            "Animal, or make the elements a union of the classes they are (Kitten | ...)"
+        ),
+    ):
+        expr.sum_of(Basket.animals, Kitten.lives * 2)
+    expr.sum_of(Basket.animals, expr.str_len(Kitten.name))  # a field of the elements' class
 
 
 def test_sum_of_in_set_takes_the_fields_type_and_bounds() -> None:

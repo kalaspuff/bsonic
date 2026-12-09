@@ -4,10 +4,9 @@ First a model's changes, typed (``client.model(Order).watch()``): the documents 
 each change as ``Order`` instances, and an update's changed fields. Then a collection's change
 events as dicts (``collection.watch()``).
 
-This example needs a server: the in-memory MongoDB has no change streams, so without a client
-or ``BSONIC_TEST_URI`` it stops with a message that says so. Change streams need a replica set
-or a sharded cluster; on a standalone server this example shows the error that says so. Run it
-against a replica set:
+Change streams need a replica set or a sharded cluster; on a standalone server this example
+shows the error that says so. Run it: uv run python examples/change_streams.py (the in-memory
+MongoDB it uses is a replica set, so it needs no server), or against a replica set:
 ``python scripts/mongodb.py run --topology replset -- uv run python examples/change_streams.py``.
 """
 
@@ -17,7 +16,7 @@ import asyncio
 import os
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, field, testing
 
 
 class Order(bsonic.Model, collection="orders", change_stream_images=True):
@@ -28,20 +27,15 @@ class Order(bsonic.Model, collection="orders", change_stream_images=True):
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> list[str] | None:
-    """Runs on the server of ``BSONIC_TEST_URI`` unless a client is given (there is no in-memory default).
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server.
 
     Models are stored in the client's default database: ``Client(default_database=...)``.
     Returns what the streams reported, or ``None`` on a standalone server.
     """
     uri = os.environ.get("BSONIC_TEST_URI")
-    if client is None:
-        if not uri:
-            raise RuntimeError(
-                "this example needs a server (the in-memory MongoDB has no change streams): set BSONIC_TEST_URI, "
-                "or run python scripts/mongodb.py run --topology replset -- uv run python examples/change_streams.py"
-            )
-        client = bsonic.Client(uri, default_database=database)
-    async with client as app:
+    async with client or (
+        bsonic.Client(uri, default_database=database) if uri else testing.memory_client(default_database=database)
+    ) as app:
         reported: list[str] = []
         await app.ensure_indexes(Order)  # creates the collection, keeping images as Order declares
         orders = app.model(Order)

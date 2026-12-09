@@ -96,6 +96,28 @@ class Repiped(
     price: Attr[float]
 
 
+class Priced(
+    bsonic.Model,
+    collection="priced_products",
+    view_on=Product,
+    pipeline=bsonic.raw_pipeline([{"$match": {"price": {"$gt": bsonic.Int64(5)}}}]),
+):
+    """A view whose pipeline holds a long that fits in 32 bits, which a reply decodes as an int."""
+
+    name: Attr[str]
+
+
+class Named(
+    bsonic.Model,
+    collection="named_products",
+    view_on=Product,
+    pipeline=lambda products: products.match(Product.name.is_in({"desk", "lamp", "chair", "sofa", "pen"})),
+):
+    """A view whose pipeline takes a set of values, whose order changes from one process to the next."""
+
+    name: Attr[str]
+
+
 VIEWS = (ActiveProduct, SupplierListing, InactiveProduct, CheapActive, FoodView)
 
 
@@ -134,6 +156,17 @@ async def test_ensure_indexes_creates_the_views_once(models: bsonic.Client) -> N
     }
 
 
+async def test_a_view_compares_with_its_declaration_as_the_server_stores_it(models: bsonic.Client) -> None:
+    created = await models.ensure_indexes(Priced, Named)
+    assert len(created.created_collections) == 2
+    await models.verify_indexes(Priced, Named)
+    again = await models.ensure_indexes(Priced, Named, modify=True)
+    assert (again.created_collections, again.modified_collections) == ((), ())
+    await stock(models)
+    assert sorted(item.name for item in await Named.find(models).all()) == ["desk", "pen"]
+    assert sorted(item.name for item in await Priced.find(models).all()) == ["desk"]
+
+
 async def test_view_models_read_what_their_pipeline_returns(models: bsonic.Client) -> None:
     await models.ensure_indexes(*VIEWS)
     supplier, products = await stock(models)
@@ -155,6 +188,40 @@ async def test_view_models_read_what_their_pipeline_returns(models: bsonic.Clien
     # The documents are the source's: a write through it shows in the view.
     await models.model(Product).update_many(Product.name == "pen", Product.active.set(False))
     assert [item.name for item in await ActiveProduct.find(models).all()] == ["desk", "apple"]
+
+
+class Book(bsonic.Model, collection="books"):
+    title: Attr[str]
+    pages: Attr[int]
+
+    by_title = bsonic.Index("title")
+
+
+class LongBook(
+    bsonic.Model, collection="long_books", view_on=Book, pipeline=lambda books: books.match(Book.pages > 100)
+):
+    title: Attr[str]
+
+
+class LongBookTitle(bsonic.Model, collection="long_book_titles", view_on=LongBook):
+    """A view of a view."""
+
+    title: Attr[str]
+
+
+async def test_a_view_reads_with_the_hint_of_an_index_of_its_source(models: bsonic.Client, backend: str) -> None:
+    await models.ensure_indexes(Book, LongBook, LongBookTitle)
+    for title, pages in (("b", 300), ("a", 50), ("c", 120)):
+        await Book.create(models, title=title, pages=pages)
+    for view in (LongBook, LongBookTitle):
+        assert [item.title for item in await view.find(models).hint(Book.by_title).all()] == ["b", "c"]
+        assert await view.find(models).hint(Book.by_title).count() == 2
+        assert [item["title"] for item in await view.aggregate(models).hint(Book.by_title).all()] == ["b", "c"]
+    if backend == "mongodb":
+        # MongoDB refuses a hint of no index of the source (2 BadValue), as any query's; the in-memory
+        # MongoDB reads a view without its hint.
+        with pytest.raises(bsonic.ServerError):
+            await LongBook.find(models).hint("pages_1").all()
 
 
 async def test_writes_through_a_view_model_are_refused_before_any_request(models: bsonic.Client) -> None:

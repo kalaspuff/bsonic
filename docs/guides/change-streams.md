@@ -183,7 +183,7 @@ A pipeline after the change stream stage filters and reshapes the events: `$matc
 `$addFields`, `$replaceRoot`, `$set`, `$unset`. It must keep `_id`, the resume token. Values from
 user input go in `{"$eq": value}`, as in any filter:
 
-<!-- check: server -->
+<!-- check -->
 ```python
 pipeline = [{"$match": {"operationType": "insert", "fullDocument.region": {"$eq": region}}}]
 async with orders.watch(pipeline) as stream:
@@ -210,12 +210,25 @@ Post- and pre-images are kept only for collections that ask for them (for models
 <!-- check-setup
 await orders.insert_one({"region": region})
 -->
-<!-- check: server -->
+<!-- check -->
 ```python
 await database.command({"collMod": "orders", "changeStreamPreAndPostImages": {"enabled": True}})
 ```
 
-`show_expanded_events=True` also reports DDL events (`create`, `createIndexes`, `modify`, ...).
+`show_expanded_events=True` also reports the changes of collections themselves: `create` (of a
+collection, a view or a time series collection, also by a first write), `createIndexes` and
+`dropIndexes` (one event for each index, with its specification), `modify` (`collMod`, with
+`stateBeforeChange`), and the drops of views and time series collections. Each event then carries
+the collection's `collectionUUID`, and update descriptions carry `disambiguatedPaths`:
+
+<!-- check -->
+```python
+async with database.watch(show_expanded_events=True, max_await_time=0.1) as stream:
+    await database["audit"].create_indexes([bsonic.Index("at")])
+    created, indexed = await anext(stream), await anext(stream)
+    assert created["operationType"] == "create"
+    assert indexed["operationDescription"]["indexes"][0]["name"] == "at_1"
+```
 
 ## Resuming
 
@@ -293,10 +306,44 @@ when the client already knows it is connected to a standalone server.
 
 ## Testing
 
-The in-memory MongoDB of `bsonic.testing.memory_client()` has no change streams: `watch()` raises
-`UnsupportedFeatureError` ([What it refuses](testing.md#what-it-refuses)). Tests of change streams
-need a replica set, even a single-node one. In a checkout of bsonic, `scripts/mongodb.py` starts
-one for a command, or one to try things on:
+The in-memory MongoDB of `bsonic.testing.memory_client()` answers change streams as a replica set
+of its release (7.0 or 8.0) does, so tests of them need no server:
+
+<!-- check: script -->
+```python
+import asyncio
+
+from bsonic.testing import memory_client
+
+
+async def main() -> None:
+    client = memory_client()
+    orders = client["shop"]["orders"]
+    async with orders.watch(max_await_time=0.1) as stream:
+        await orders.insert_one({"_id": 1, "status": "new"})
+        change = await stream.try_next()
+        assert change is not None
+        assert change["operationType"] == "insert"
+        assert change["fullDocument"] == {"_id": 1, "status": "new"}
+
+
+asyncio.run(main())
+```
+
+The events, their order and cluster times, the documents and images, pipelines, resuming and the
+errors are the server's, checked against 7.0 and 8.0 replica sets
+([ADR 0057](../adr/0057-change-streams-in-the-in-memory-mongodb.md)). What differs:
+
+- Resume tokens are its own: a token of a server means nothing to it, nor one of it to a server.
+- It keeps what the writes changed from the first stream opened on the store on, the most recent
+  64 MiB of it: an older resume point, or a cluster time from before the first stream, fails with
+  `ChangeStreamHistoryLost` (286), as on a server whose oplog rolled over. `reset()` of the store
+  forgets it too.
+- `renameCollection` raises `UnsupportedFeatureError`: it does not run it.
+- A store created with `topology="standalone"` refuses change streams as a standalone server does.
+
+The failover tests of bsonic, and a sharded cluster's delays, need servers. In a checkout of
+bsonic, `scripts/mongodb.py` starts a replica set for a command, or one to try things on:
 
 ```sh
 python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration

@@ -41,7 +41,7 @@ from bsonic._utils import seconds, slot_copier
 from bsonic.concerns import read_concern_argument, read_preference_argument
 from bsonic.errors import DocumentDecodeError, DocumentNotFoundError, InvalidResponseError
 from bsonic.events import EventKind
-from bsonic.expr import Expression, _check_holds, _info, _info_of_spec, _refuse_forms, _Test
+from bsonic.expr import _NEVER_NULL, Expression, _check_holds, _info, _info_of_spec, _refuse_forms, _Test
 from bsonic.expressions import (
     _ABSOLUTE,
     _ANY,
@@ -63,7 +63,7 @@ from bsonic.expressions import (
     and_,
     searches,
 )
-from bsonic.indexes import Index, declared_index
+from bsonic.indexes import Index, declared_index, undeclared_hint
 from bsonic.query import DecodeErrorPolicy, _check_policy, _ReadAhead
 
 if TYPE_CHECKING:
@@ -527,11 +527,6 @@ def _refuse_failing(value: object, context: _Shape, what: str) -> None:
             _refuse_failing(part, context, what)
     for part in getattr(value, "parts", ()) or ():
         _refuse_failing(part, context, what)
-
-
-#: Operators whose value is never null, whatever their operands: "" for a null or missing string, 0 for an
-#: array's sum (``expr.sum_of()``).
-_NEVER_NULL: Final = frozenset({"$toUpper", "$toLower", "$substrCP", "$sum"})
 
 
 def _null_where(value: object, context: _Shape, preserved: frozenset[str]) -> str | None:
@@ -1387,6 +1382,8 @@ class Aggregation[R]:
     def hint(self, index: Index | str | dict[str, Any]) -> Self:
         """The index of the model's collection to use: one declared on the model, its name or its keys.
 
+        A view's model takes the indexes of its source.
+
         Raises:
             TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
         """
@@ -1396,9 +1393,7 @@ class Aggregation[R]:
         if isinstance(index, Index):
             declared = declared_index(model, index)
             if declared is None:
-                raise TypeError(
-                    f"hint() takes an index declared on {model.__name__} (or a base), its name, or its keys"
-                )
+                raise TypeError(undeclared_hint(model))
             return cast("Self", self._replace(_hint=declared.name))
         if not isinstance(index, (str, dict)):
             raise TypeError(f"hint() takes an index declared on the model, its name or its keys, got {index!r}")
