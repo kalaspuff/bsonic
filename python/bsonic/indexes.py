@@ -1575,6 +1575,63 @@ async def _collection_info(collection: Collection) -> Mapping[str, Any] | None:
     return batch[0] if batch else None
 
 
+async def _collection_infos(collections: Sequence[Collection]) -> dict[str, Mapping[str, Any]]:
+    """The entries of ``listCollections`` of ``collections`` that exist, by full name.
+
+    One command for each database: the kind of each (a view, a time series collection, a plain
+    one) and its options, which are read before its indexes (``listIndexes`` refuses a view).
+    """
+    databases: dict[str, tuple[Collection, list[str]]] = {}
+    for collection in collections:
+        databases.setdefault(collection.database.name, (collection, []))[1].append(collection.name)
+    found: dict[str, Mapping[str, Any]] = {}
+    for first, names in databases.values():
+        database = first.database
+        reply = await database.command({"listCollections": 1, "filter": {"name": {"$in": names}}, "nameOnly": False})
+        cursor = reply.get("cursor") or {}
+        for entry in cursor.get("firstBatch") or []:
+            found[f"{database.name}.{entry['name']}"] = entry
+        if cursor.get("id"):  # never seen (servers answer it in one batch): read the rest one by one
+            for collection in collections:
+                if collection.database.name == database.name and collection.full_name not in found:
+                    info = await _collection_info(collection)
+                    if info is not None:
+                        found[collection.full_name] = info
+    return found
+
+
+def _kind_of(info: Mapping[str, Any]) -> str:
+    """What a ``listCollections`` entry is, for messages: ``"a view"``, ``"a time series collection"``."""
+    kind = info.get("type", "collection")
+    return {"view": "a view", "timeseries": "a time series collection"}.get(kind, f"a {kind}")
+
+
+def _not_plain(collection: Collection, group: Sequence[type], info: Mapping[str, Any]) -> Exception:
+    """The refusal of models that declare a plain collection where a view or a time series collection exists."""
+    from bsonic.errors import CollectionMismatchError
+
+    name = collection.full_name
+    model = collection_root(group[0]).__name__
+    options = info.get("options") or {}
+    if info.get("type") == "view":
+        what = (
+            f"{name} is a view of {collection.database.name}.{options.get('viewOn')}, and {model} declares a "
+            "collection: MongoDB keeps no indexes of a view and writes none of its documents; declare the model a "
+            "view (view_on= and pipeline=) to read it, or give it another collection="
+        )
+    else:
+        series = options.get("timeseries") or {}
+        fields = f"its time field stored as {series.get('timeField')!r}"
+        if series.get("metaField") is not None:
+            fields += f" and its meta field as {series.get('metaField')!r}"
+        what = (
+            f"{name} is a time series collection, and {model} declares a plain collection: MongoDB refuses most "
+            f"writes of a plain model there; declare timeseries=bsonic.TimeSeries(...) on the model ({fields}), "
+            "or give it another collection="
+        )
+    return CollectionMismatchError(what, collection=name, options=("type",))
+
+
 def _entry(collection: Collection, name: str, keys: Any) -> IndexEntry:
     return IndexEntry(collection.full_name, name, dict(keys))
 
@@ -1601,27 +1658,32 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
     declarations = [(collection, group, _merged(collection.full_name, group)) for collection, group in groups.values()]
     views = {collection.full_name: _declared_view(client, collection, group) for collection, group, _ in declarations}
     series = {collection.full_name: _declared_timeseries(collection, group) for collection, group, _ in declarations}
+    # What exists under each name, and of which kind, before any index is listed: listIndexes refuses
+    # a view, and a time series collection's indexes are no plain model's.
+    infos = await _collection_infos([collection for collection, _, _ in declarations])
     plans: list[_CollectionPlan] = []
     for collection, group, declared in declarations:
+        info = infos.get(collection.full_name)
         view = views[collection.full_name]
         if view is not None:
             # A view has no indexes (listIndexes refuses it): its kind and its options are all there is.
             plan = _CollectionPlan(collection, [], [], [], [], [], view=view)
-            await _plan_view(plan, modify=modify)
+            _plan_view(plan, info, modify=modify)
             plans.append(plan)
             continue
-        existing = {index["name"]: index for index in await collection.list_indexes()}
-        shard_keys = next((keys for model in group if (keys := _shard_keys(model))), ())
-        lint = lint_indexes(collection.full_name, declared, shard_keys)
-        for model in group:
-            lint.extend(lint_rules(collection.full_name, model, declared))
-        plan = _CollectionPlan(collection, [], [], [], [], [], lint, timeseries=series[collection.full_name])
+        plan = _CollectionPlan(collection, [], [], [], [], [], timeseries=series[collection.full_name])
         if plan.timeseries is not None:
             # Before its indexes: createIndexes would create a plain collection.
-            await _plan_timeseries(plan, modify=modify)
+            _plan_timeseries(plan, info, modify=modify)
+        elif info is not None and info.get("type", "collection") != "collection":
+            raise _not_plain(collection, group, info)
+        plan.exists = info is not None
+        existing = {index["name"]: index for index in await collection.list_indexes()} if plan.exists else {}
+        shard_keys = next((keys for model in group if (keys := _shard_keys(model))), ())
+        plan.lint = lint_indexes(collection.full_name, declared, shard_keys)
+        for model in group:
+            plan.lint.extend(lint_rules(collection.full_name, model, declared))
         if any(type.__getattribute__(model, "__bsonic_options__").change_stream_images for model in group):
-            info = await _collection_info(collection)
-            plan.exists = info is not None
             options = (info or {}).get("options") or {}
             plan.images = (options.get(_IMAGES) or {}).get("enabled") is not True
         claimed: set[str] = {"_id_"}
@@ -1779,8 +1841,8 @@ def _timeseries_options(root: type) -> dict[str, Any] | None:
     return create
 
 
-async def _plan_timeseries(plan: _CollectionPlan, *, modify: bool) -> None:
-    """Compares the time series collection that ``plan`` declares with what exists of its collection.
+def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, modify: bool) -> None:
+    """Compares the time series collection that ``plan`` declares with ``info``, what exists of its collection.
 
     Raises:
         CollectionMismatchError: The name holds a collection of another kind, or a time series
@@ -1792,17 +1854,20 @@ async def _plan_timeseries(plan: _CollectionPlan, *, modify: bool) -> None:
 
     collection, declared = plan.collection, plan.timeseries
     assert declared is not None
-    info = await _collection_info(collection)
     if info is None:
         plan.exists = False
         plan.create_collection = True
         return
     name = collection.full_name
     if info.get("type") != "timeseries":
+        what = (
+            "drop or rename it"
+            if info.get("type") == "view"
+            else "copy its documents into a new time series collection and drop or rename this one"
+        )
         raise CollectionMismatchError(
-            f"{name} is declared a time series collection, and a {info.get('type', 'collection')} of that name "
-            "exists: MongoDB cannot turn it into one; copy its documents into a new time series collection and "
-            "drop or rename this one, or give the model another collection=",
+            f"{name} is declared a time series collection, and {_kind_of(info)} of that name exists: MongoDB "
+            f"cannot turn it into one; {what}, or give the model another collection=",
             collection=name,
             options=("type",),
         )
@@ -1857,8 +1922,8 @@ async def _plan_timeseries(plan: _CollectionPlan, *, modify: bool) -> None:
 _GRANULARITIES: Final = ("seconds", "minutes", "hours")
 
 
-async def _plan_view(plan: _CollectionPlan, *, modify: bool) -> None:
-    """Compares the view that ``plan`` declares with what exists of its collection.
+def _plan_view(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, modify: bool) -> None:
+    """Compares the view that ``plan`` declares with ``info``, what exists of its collection.
 
     Raises:
         CollectionMismatchError: The name holds a collection that is not a view, or the view reads
@@ -1868,15 +1933,14 @@ async def _plan_view(plan: _CollectionPlan, *, modify: bool) -> None:
 
     collection, view = plan.collection, plan.view
     assert view is not None
-    info = await _collection_info(collection)
     if info is None:
         plan.exists = False
         plan.create_collection = True
         return
     if info.get("type") != "view":
         raise CollectionMismatchError(
-            f"{collection.full_name} is declared a view of {collection.database.name}.{view['viewOn']}, and a "
-            f"{info.get('type', 'collection')} of that name exists: MongoDB cannot turn it into a view; rename or "
+            f"{collection.full_name} is declared a view of {collection.database.name}.{view['viewOn']}, and "
+            f"{_kind_of(info)} of that name exists: MongoDB cannot turn it into a view; rename or "
             "drop it (its documents with it), or give the view another collection=",
             collection=collection.full_name,
             options=("type",),
@@ -2212,7 +2276,7 @@ async def _ensure_view(plan: _CollectionPlan, *, modify: bool) -> None:
             if error.code != 48:  # NamespaceExists: created meanwhile, compared again
                 raise
             plan.create_collection = False
-            await _plan_view(plan, modify=modify)
+            _plan_view(plan, await _collection_info(collection), modify=modify)
             if not plan.modify_collection:
                 return
         else:
@@ -2234,7 +2298,7 @@ async def _ensure_timeseries(plan: _CollectionPlan, *, modify: bool) -> None:
             if error.code != 48:  # NamespaceExists: created meanwhile, compared again
                 raise
             plan.create_collection = False
-            await _plan_timeseries(plan, modify=modify)
+            _plan_timeseries(plan, await _collection_info(collection), modify=modify)
         else:
             return
     if plan.change:
