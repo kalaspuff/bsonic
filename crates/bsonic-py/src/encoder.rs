@@ -537,7 +537,10 @@ impl<'py> Encoder<'py> {
         let class = |plan: &Bound<'py, DocumentPlan>| {
             plan.get().cls.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
         };
-        let mut decoder = crate::decoder::Decoder::new(py).map_err(python)?;
+        if self.decoder.is_none() {
+            self.decoder = Some(crate::decoder::Decoder::new(py).map_err(python)?);
+        }
+        let decoder = self.decoder.as_mut().expect("set above");
         let Some(stored) = decoder.stored(&self.buffer[start..], depth).map_err(python)? else {
             return Ok(()); // what has no Python form fails the read anyway, naming the value
         };
