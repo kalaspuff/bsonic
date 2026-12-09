@@ -373,6 +373,75 @@ def test_refs_makes_a_reference_field_the_object_type_of_its_target() -> None:
     assert "type NoteIds {\n  writer: ID!\n}" in str(schema)  # without refs=, the id as before
 
 
+class Order(bsonic.PydanticModel, collection="gql_orders"):
+    order_no: str = pydantic.Field(alias="orderNo")
+    buyer: bsonic.Ref[Writer] = pydantic.Field(alias="customer", description="Who placed the order.")
+    helpers: list[bsonic.Ref[Writer]] = pydantic.Field(default_factory=list, alias="assistants")
+
+
+@bsonic_strawberry.type(model=Order, name="OrderIds")
+class OrderIdsType:
+    order_no: strawberry.auto
+    buyer: strawberry.auto
+    helpers: strawberry.auto
+
+
+@bsonic_strawberry.type(model=Order, name="OrderObjects", refs={"buyer": WriterType, "helpers": WriterType})
+class OrderObjectsType:
+    order_no: strawberry.auto
+    buyer: strawberry.auto
+    helpers: strawberry.auto
+
+
+@bsonic_strawberry.type(model=Order, name="OrderEverything", all_fields=True, refs={"buyer": WriterType})
+class OrderEverythingType:
+    pass
+
+
+@bsonic_strawberry.type(model=Order, name="OrderNames", use_pydantic_alias=False, refs={"buyer": WriterType})
+class OrderNamesType:
+    order_no: strawberry.auto
+    buyer: strawberry.auto
+
+
+@strawberry.type
+class OrdersQuery:
+    ids: OrderIdsType | None = None
+    everything: OrderEverythingType | None = None
+    names: OrderNamesType | None = None
+
+    @strawberry.field
+    async def orders(self) -> list[OrderObjectsType]:
+        return [OrderObjectsType.from_pydantic(order) for order in await Order.find().all()]
+
+
+def test_refs_keeps_the_graphql_name_and_description_strawberry_gives_the_field() -> None:
+    printed = str(strawberry.Schema(OrdersQuery))
+    # Without refs=, the field is named by its pydantic alias, as Strawberry names every field.
+    assert 'type OrderIds {\n  orderNo: String!\n\n  """Who placed the order."""\n  customer: ID!\n' in printed
+    assert "  assistants: [ID!]!\n}" in printed
+    # refs= makes it the target's type under the same name, with the same description.
+    described = '  """Who placed the order."""\n'
+    assert f"type OrderObjects {{\n  orderNo: String!\n\n{described}  customer: WriterType\n" in printed
+    assert "  assistants: [WriterType!]!\n}" in printed
+    assert '  """Who placed the order."""\n  customer: WriterType\n  assistants: [ID!]!\n}' in printed  # all_fields
+    # use_pydantic_alias=False names it by its Python name (in camel case), like the other fields.
+    assert 'type OrderNames {\n  orderNo: String!\n\n  """Who placed the order."""\n  buyer: WriterType\n}' in printed
+
+
+@in_memory_client
+async def test_a_reference_field_named_by_its_alias_resolves_its_documents(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    grace = await Writer.create(name="Grace")
+    await Order.model_validate({"orderNo": "o1", "customer": bsonic.Ref(ada), "assistants": [bsonic.Ref(grace)]}).save()
+    result = await strawberry.Schema(OrdersQuery).execute(
+        "{ orders { orderNo customer { name } assistants { name } } }", context_value={}
+    )
+    assert result.errors is None
+    order = {"orderNo": "o1", "customer": {"name": "Ada"}, "assistants": [{"name": "Grace"}]}
+    assert result.data == {"orders": [order]}
+
+
 @in_memory_client
 async def test_reference_objects_load_through_one_loader_per_request(client: bsonic.Client) -> None:
     ada = await Writer.create(name="Ada")
