@@ -1166,6 +1166,69 @@ async def test_ensure_indexes_creates_text_and_2dsphere_indexes_once() -> None:
         assert len(again.unchanged) == 4
 
 
+async def test_a_changed_text_index_is_refused_before_anything_is_created() -> None:
+    # A collection has one text index: a declared one beside an existing one of another name (a key
+    # added before it changes its name) or of other weights cannot be built, nor declared under another name.
+    class Post(bsonic.Model, collection="changed_texts"):
+        title: Attr[str]
+        kind: Attr[str]
+        search = bsonic.Index(bsonic.text("title"))
+
+    class Earlier(bsonic.Model, collection="changed_texts_earlier"):
+        code: Attr[str]
+        by_code = bsonic.Index("code")
+
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Post)
+
+        class Kinded(bsonic.Model, collection="changed_texts"):
+            title: Attr[str]
+            kind: Attr[str]
+            search = bsonic.Index("kind", bsonic.text("title"))
+
+        class Weighted(bsonic.Model, collection="changed_texts"):
+            title: Attr[str]
+            kind: Attr[str]
+            search = bsonic.Index(bsonic.text("title"), bsonic.text("kind"), name="search")
+
+        class Languaged(bsonic.Model, collection="changed_texts"):
+            title: Attr[str]
+            search = bsonic.Index(bsonic.text("title"), default_language="french")
+
+        other = "differs from the text index title_text that exists"
+        cases = [
+            (Kinded, "kind_1_title_text", "Kinded.search", f"{other} (other key)"),
+            (Weighted, "search", "Weighted.search", f"{other} (other weights)"),
+            (Languaged, "title_text", "Languaged.search", "exists with other default_language"),
+        ]
+        for model, name, declared_by, what in cases:
+            message = f"test.changed_texts: the text index {name} ({declared_by}) {what}"
+            for check in (client.plan_indexes, client.verify_indexes, client.ensure_indexes):
+                with pytest.raises(bsonic.IndexConflictError, match=re.escape(message)) as raised:
+                    await check(Earlier, model)
+                assert "a collection has one text index: drop title_text first" in str(raised.value)
+                assert "under another name" not in str(raised.value)
+                assert (raised.value.collection, raised.value.index) == ("test.changed_texts", name)
+        # Refused before anything is created, on the collections planned before it too.
+        assert {index["name"] for index in await client.model(Post).collection.list_indexes()} == {"_id_", "title_text"}
+        assert {index["name"] for index in await client.model(Earlier).collection.list_indexes()} <= {"_id_"}
+
+        # The way to change it: drop the old one first.
+        await client.model(Post).collection.drop_index("title_text")
+        report = await client.ensure_indexes(Kinded)
+        assert [entry.name for entry in report.created] == ["kind_1_title_text"]
+        # An existing text index of another name with the declared keys and options is adopted.
+        adopted = await client.ensure_indexes(Kinded)
+        assert [entry.name for entry in adopted.unchanged] == ["kind_1_title_text"]
+
+        class Renamed(bsonic.Model, collection="changed_texts"):
+            title: Attr[str]
+            kind: Attr[str]
+            search = bsonic.Index("kind", bsonic.text("title"), name="by_kind_text")
+
+        assert [entry.name for entry in (await client.plan_indexes(Renamed)).adopted] == ["kind_1_title_text"]
+
+
 async def test_unrelated_models_on_one_collection_have_all_their_indexes_ensured() -> None:
     # Issue #308: the second model of a collection was skipped, its indexes neither planned nor created.
     class Order(bsonic.Model, collection="shared_records"):
@@ -1267,3 +1330,21 @@ async def test_unrelated_models_on_one_collection_share_its_shard_key() -> None:
         message = "Audit.shard_key: test.shared_sharded has one shard key, and Event.shard_key declares another"
         with pytest.raises(TypeError, match=re.escape(message)):
             await client.plan_indexes(Event, Audit)
+
+
+async def test_a_text_index_named_as_an_existing_index_of_another_kind_gets_the_general_advice() -> None:
+    # The existing index of that name is no text index: declaring the text index under another name works.
+    class Plain(bsonic.Model, collection="named_like_a_text_index"):
+        title: Attr[str]
+        search = bsonic.Index("title", name="search")
+
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Plain)
+
+        class Searched(bsonic.Model, collection="named_like_a_text_index"):
+            title: Attr[str]
+            search = bsonic.Index(bsonic.text("title"), name="search")
+
+        with pytest.raises(bsonic.IndexConflictError, match="declare it under another name") as raised:
+            await client.plan_indexes(Searched)
+        assert "one text index" not in str(raised.value)
