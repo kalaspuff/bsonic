@@ -379,6 +379,13 @@ def test_a_dict_set_without_the_field_that_chooses_is_refused() -> None:
         compile_update([A(Sheet.extra).set_on_insert(_input(count=5))], Sheet)
     assert repr(action) == "UpdateAction({'$set': {'body': {'count': 5}}})"  # alone too
     compile_update([action, A(Sheet.layout).set("rows")], Sheet)
+    # layout set to an expression: the update sets it, to a value bsonic does not know.
+    with pytest.raises(
+        ValueError,
+        match=r"^Sheet\.layout\.set\(\): layout chooses the member of body \(Columns \| Rows\), and an update changes "
+        r"them with set\(\) of values, which bsonic checks agree$",
+    ):
+        compile_update([action, A(Sheet.layout).set(A(Sheet.layout))], Sheet)
 
 
 def test_a_pydantic_declaration_is_checked_when_the_class_is_created() -> None:
