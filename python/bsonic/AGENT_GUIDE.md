@@ -1234,6 +1234,7 @@ FastAPI and Strawberry glue around it is shown as the shape to follow.
 | Fields | `name: Attr[str] = field(min_length=1)` | `name: str = Field(min_length=1)`; bsonic's options are markers in `Annotated[...]`: `bsonic.Unique()`, `Indexed()`, `CreatedAt()`, `UpdatedAt()`, `Version()`, `OnDelete("cascade")` |
 | Paths in queries, updates, `fetch()`, aggregations | `User.age > 18`, `User.visits.increment()`, `fetch(Task.project)` | `bsonic.attr(User.age) > 18`, `fetch(bsonic.attr(Task.project))`, `bsonic.sum(bsonic.attr(Order.total))`: a class attribute is a plain `int` to type checkers (pyright refuses it where a path goes), and `User.deleted_at == None` is a `bool` |
 | References | `Attr[bsonic.Ref[Org]]` with `field(on_delete="cascade")` | `bsonic.Ref[Org]` with `OnDelete("cascade")` |
+| Embedded documents | `class Line(bsonic.Document)` with `Attr[...]` fields | `class Line(pydantic.BaseModel)` with plain fields (`qty: int`); a `bsonic.Document` or `Attr[...]` in a pydantic model is refused |
 | Server-set fields | `Attr[datetime] = bsonic.created_at()` | `Annotated[datetime \| None, bsonic.CreatedAt()] = None` (`None` until the first write) |
 | In an API | convert by hand (`{"id": str(user.id), ...}`) | a response model and request body as it is; `model_dump_json()` writes a `Ref` as its id |
 

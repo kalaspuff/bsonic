@@ -67,6 +67,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A native `bsonic.Document` or `Attr[...]` in a pydantic model is refused with what to write**:
+  `lines: list[Line]` of a native document in a `PydanticModel` (or a plain pydantic model), and
+  `qty: Attr[int]` in a pydantic model, failed with pydantic's `PydanticSchemaGenerationError`, which
+  advised `arbitrary_types_allowed=True`. They now raise `TypeError` when the class is created,
+  naming the field: embed a pydantic model (`class Line(pydantic.BaseModel)`) with fields of plain
+  types (`qty: int`), refer to a native `bsonic.Model` with `bsonic.Ref[...]`, or declare the model
+  that holds it a native one throughout. A model with `arbitrary_types_allowed=True` still holds
+  native documents as they are ([#372](https://github.com/kalaspuff/bsonic/issues/372)).
 - **`bsonic.strawberry` says what to do with a native model**: `refs={"customer": CustomerType}`
   whose target is a native `bsonic.Model` advised `@bsonic.strawberry.type(model=Customer)`, which
   refuses native models, so the two messages sent the reader in a circle. Both now say that

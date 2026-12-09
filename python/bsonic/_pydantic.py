@@ -58,6 +58,7 @@ from pydantic import (
     Field,
     FutureDate,
     FutureDatetime,
+    GetCoreSchemaHandler,
     NaiveDatetime,
     PastDate,
     PastDatetime,
@@ -78,7 +79,7 @@ from pydantic.fields import FieldInfo as PydanticFieldInfo
 from pydantic.functional_serializers import PlainSerializer, WrapSerializer
 from pydantic.json_schema import Examples, SkipJsonSchema, WithJsonSchema
 from pydantic.types import AllowInfNan, Discriminator, FailFast, Strict, Tag
-from pydantic_core import PydanticCustomError, PydanticUndefined, SchemaValidator
+from pydantic_core import CoreSchema, PydanticCustomError, PydanticUndefined, SchemaValidator
 
 from bsonic import _core
 from bsonic._delete_rules import check_fields, model_created
@@ -246,6 +247,82 @@ class _ModelMetaclass(ModelMetaclass):
         if name == "id":
             _hidden_id(cls)
         return super().__getattr__(name)  # pyrefly: ignore[missing-attribute]
+
+
+def _where(handler: Any) -> str:
+    """The field whose type pydantic is building a schema of (``Order.lines``), as far as it says.
+
+    ``handler.field_name`` is pydantic's; the model it belongs to is read from pydantic's schema
+    generation, which keeps it in a private stack: left out where a pydantic release has none.
+    """
+    field_name = getattr(handler, "field_name", None)
+    stack = getattr(getattr(handler, "_generate_schema", None), "model_type_stack", None)
+    owner = stack.get() if stack is not None and callable(getattr(stack, "get", None)) else None
+    if not isinstance(field_name, str):
+        return ""
+    return f"{owner.__name__}.{field_name}: " if isinstance(owner, type) else f"{field_name}: "
+
+
+class _NativeTypeError(TypeError):
+    """A native document or ``Attr[...]`` in a pydantic schema: refused, with what to write instead."""
+
+
+def native_schema(source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+    """Pydantic's schema of a native document class (``bsonic.Document.__get_pydantic_core_schema__``).
+
+    Pydantic validates no native document: a model with ``arbitrary_types_allowed=True`` holds
+    instances as they are (an ``isinstance`` check), as pydantic would without this method, and
+    any other is refused with what to write instead of pydantic's advice to allow arbitrary types.
+
+    Raises:
+        TypeError: The pydantic model does not allow arbitrary types.
+    """
+    try:
+        return handler(source)
+    except PydanticSchemaGenerationError:
+        pass
+    name = source.__name__
+    where = _where(handler)
+    if getattr(source, "__bsonic_options__", None) is not None and source.__bsonic_options__.is_model:
+        raise _NativeTypeError(
+            f"{where}{name} is a native bsonic.Model, which a pydantic model cannot hold: refer to it with "
+            f"bsonic.Ref[{name}], embed a pydantic model of its fields (class {name}Data(pydantic.BaseModel)), or "
+            "declare the model that holds it a native bsonic.Model with Attr[...] fields throughout"
+        ) from None
+    plain = ""
+    with contextlib.suppress(TypeError, NameError):  # a class whose fields cannot be resolved yet
+        spec = next(iter(schema_of(source).fields.values()), None)
+        plain = f" ({spec.name}: {spec.type.name})" if spec is not None else ""
+    raise _NativeTypeError(
+        f"{where}{name} is a native bsonic.Document, which a pydantic model cannot hold: embed a pydantic model "
+        f"(class {name}(pydantic.BaseModel)) with fields of plain types{plain}, or declare the model that holds "
+        "it a native bsonic.Model with Attr[...] fields throughout"
+    ) from None
+
+
+def attr_schema(source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+    """Pydantic's schema of ``Attr[X]`` (``Attr.__get_pydantic_core_schema__``): refused with what to write.
+
+    Raises:
+        TypeError: Always: ``Attr[X]`` declares a field of a native model, and a pydantic model's
+            field is the type ``X`` alone.
+    """
+    arguments = typing.get_args(source)
+    inner = _type_text(arguments[0]) if arguments else "X"
+    field_name = getattr(handler, "field_name", None)
+    example = field_name if isinstance(field_name, str) else "name"
+    raise _NativeTypeError(
+        f"{_where(handler)}{_type_text(source)} declares a field of a native model (bsonic.Model, bsonic.Document); "
+        f"a pydantic model's field is the type alone ({example}: {inner}), with Annotated[{inner}, ...] for "
+        "constraints and bsonic's markers"
+    )
+
+
+def _type_text(annotation: Any) -> str:
+    """An annotation as it is written (``float | None``, ``Attr[int]``)."""
+    if isinstance(annotation, type) and not typing.get_args(annotation):
+        return annotation.__name__
+    return repr(annotation).replace("bsonic.expressions.", "").replace("typing.", "")
 
 
 def _hidden_id(cls: type) -> None:
@@ -930,7 +1007,7 @@ class _Fallback:
         )
         try:
             adapter: TypeAdapter[Any] = TypeAdapter(annotation)
-        except PydanticSchemaGenerationError:
+        except (PydanticSchemaGenerationError, _NativeTypeError):  # the adapter allows no arbitrary types
             raise TypeError(refusal) from None
         if adapter.core_schema.get("type") == "is-instance":
             raise TypeError(refusal)

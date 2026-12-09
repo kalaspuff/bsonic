@@ -1973,6 +1973,13 @@ class Attr[T](Path[T]):
 
     __slots__ = ()
 
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any, /) -> Any:
+        """Refuses ``Attr[X]`` in a pydantic model, whose field is ``X`` alone (``bsonic._pydantic.attr_schema``)."""
+        from bsonic._pydantic import attr_schema
+
+        return attr_schema(source, handler)
+
     if TYPE_CHECKING:
 
         @overload
