@@ -644,6 +644,10 @@ class Query[M: _Persistence]:
         path); a model that none loads, and paths that lead back to their own model
         (``Region.parent``, which would read level after level), are refused.
 
+        Two fields of references to one of several models (``Ref[Post] | Ref[Photo]``) that name
+        different models go in calls of their own for pyright, which solves one pair of models
+        per call: ``.fetch(Note.about).fetch(Note.filed)``.
+
         Raises:
             TypeError: A path is not a field of references of the model, or names elements
                 (``House.tags[0]``); or :meth:`only` or :meth:`exclude` leaves out its field; or a

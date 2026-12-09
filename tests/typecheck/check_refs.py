@@ -189,6 +189,8 @@ class Note(bsonic.Model, collection="notes"):
     about: Attr[bsonic.Ref[Customer] | bsonic.Ref[Product]] = field(on_delete="cascade")
     seen: Attr[list[bsonic.Ref[Customer] | bsonic.Ref[Product]]] = field(default_factory=list, on_delete="pull")
     pinned: Attr[bsonic.Ref[Customer] | bsonic.Ref[Product] | None] = field(default=None)
+    filed: Attr[bsonic.Ref[Tag] | bsonic.Ref[Region] | None] = field(default=None)
+    kept: Attr[list[bsonic.Ref[Tag] | bsonic.Ref[Region]]] = field(default_factory=list)
 
 
 class Mention(bsonic.PydanticModel, collection="mentions"):
@@ -220,6 +222,9 @@ async def unions(client: bsonic.Client, notes: list[Note], ada: Customer, produc
     # An optional union, and an instance of a member, as the runtime takes them.
     assert_type(await Note.find(client).fetch(Note.pinned).all(), list[Note])
     assert_type(await Note.find(client).fetch(Note.about, Note.pinned, Note.seen).all(), list[Note])
+    # pyright solves one pair of models per call (mypy and pyrefly take several): unions of other
+    # models go in a call of their own.
+    assert_type(await Note.find(client).fetch(Note.about, Note.pinned).fetch(Note.filed, Note.kept).all(), list[Note])
     pinned: dict[bsonic.Ref[Customer] | bsonic.Ref[Product], Customer | Product] = await bsonic.fetch_refs(
         notes, Note.pinned
     )
