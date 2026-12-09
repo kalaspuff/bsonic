@@ -1,0 +1,334 @@
+"""Delete rules that run the hooks of the documents they reach (``field(on_delete=..., hooks=True)``, ADR 0059)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Annotated
+
+import pytest
+
+import bsonic
+from bsonic import Attr, Ref, field
+from bsonic.testing import capture_events
+
+#: What the hooks of the tests' models did, in order (cleared before each test).
+LOG: list[str] = []
+
+
+class Board(bsonic.Model, collection="ch_boards"):
+    name: Attr[str] = field(default="")
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        LOG.append(f"after_delete board {self.name}")
+
+
+class Card(bsonic.Model, collection="ch_cards"):
+    board: Attr[Ref[Board]] = field(on_delete="cascade", hooks=True, index=True)
+    title: Attr[str] = field(default="")
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append(f"before_delete card {self.title}")
+        if self.title == "locked":
+            raise PermissionError(f"the card {self.title} is locked")
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        LOG.append(f"after_delete card {self.title}")
+        if self.title == "loud":
+            raise RuntimeError("a loud card")
+
+
+class Comment(bsonic.Model, collection="ch_comments"):
+    """A level below the cards."""
+
+    card: Attr[Ref[Card]] = field(on_delete="cascade", hooks=True, index=True)
+    text: Attr[str] = field(default="")
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append(f"before_delete comment {self.text}")
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        LOG.append(f"after_delete comment {self.text}")
+
+
+class Pin(bsonic.Model, collection="ch_pins"):
+    board: Attr[Ref[Board] | None] = field(default=None, on_delete="nullify", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+    @bsonic.before_update
+    def changing(self) -> None:
+        LOG.append(f"before_update pin {self.label} board={self.board is not None}")
+
+    @bsonic.after_update
+    def changed(self) -> None:
+        LOG.append(f"after_update pin {self.label} board={self.board is not None}")
+
+
+class Shelf(bsonic.Model, collection="ch_shelves"):
+    boards: Attr[list[Ref[Board]]] = field(default_factory=list, on_delete="pull", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+    @bsonic.before_update
+    def changing(self) -> None:
+        LOG.append(f"before_update shelf {self.label} boards={len(self.boards)}")
+
+    @bsonic.after_update
+    def changed(self) -> None:
+        LOG.append(f"after_update shelf {self.label} boards={len(self.boards)}")
+
+
+class Sticker(bsonic.Model, collection="ch_stickers"):
+    """A cascade without ``hooks=True``: its documents' hooks never run."""
+
+    board: Attr[Ref[Board]] = field(on_delete="cascade", index=True)
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append("before_delete sticker")
+
+
+class Sheet(bsonic.Model, collection="ch_sheets"):
+    """A cascade with hooks to documents that own files."""
+
+    board: Attr[Ref[Board]] = field(on_delete="cascade", hooks=True, index=True)
+    file_id: Attr[bsonic.ObjectId] = field(owns_files="ch_sheets")
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        LOG.append("after_delete sheet")
+
+
+class Badge(bsonic.PydanticModel, collection="ch_badges"):
+    board: Annotated[Ref[Board], bsonic.OnDelete("cascade", hooks=True), bsonic.Indexed()]
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append("before_delete badge")
+
+
+MODELS = (Board, Card, Comment, Pin, Shelf, Sticker, Sheet, Badge)
+
+
+@pytest.fixture(autouse=True)
+def log() -> Iterator[list[str]]:
+    LOG.clear()
+    yield LOG
+    LOG.clear()
+
+
+@pytest.fixture
+def replicated(topology: str) -> None:
+    if topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+
+
+@pytest.fixture
+async def ready(models: bsonic.Client) -> bsonic.Client:
+    """The models' client, with their collections and indexes created (before any transaction)."""
+    for model in MODELS:
+        collection = models.model(model).collection
+        await collection.database.command({"create": collection.name})
+    await models.ensure_indexes(*MODELS)
+    await models.gridfs("ch_sheets").ensure_indexes()
+    return models
+
+
+@pytest.fixture
+async def library(ready: bsonic.Client, replicated: None) -> bsonic.Client:
+    return ready
+
+
+async def board_with_cards(client: bsonic.Client, name: str = "b", *titles: str) -> Board:
+    board = await client.model(Board).create(Board(name=name))
+    for title in titles or ("one", "two"):
+        card = await client.model(Card).create(Card(board=board, title=title))
+        await client.model(Comment).create(Comment(card=card, text=f"on {title}"))
+    return board
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_a_cascade_with_hooks_runs_the_hooks_of_the_documents_it_deletes(
+    ready: bsonic.Client, topology: str, atomic: bool, log: list[str]
+) -> None:
+    if atomic and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    board = await board_with_cards(ready)
+    await ready.model(Sticker).create(Sticker(board=board))
+    log.clear()
+    assert await board.delete(atomic=atomic) is not None
+    # Every before_* hook ran before anything was deleted, level by level;
+    # the after_* hooks once the delete applied, the deleted document's own first.
+    assert sorted(log[:2]) == ["before_delete card one", "before_delete card two"]
+    assert sorted(log[2:4]) == ["before_delete comment on one", "before_delete comment on two"]
+    assert log[4] == "after_delete board b"
+    assert sorted(log[5:7]) == ["after_delete card one", "after_delete card two"]
+    assert sorted(log[7:]) == ["after_delete comment on one", "after_delete comment on two"]
+    assert await ready.model(Card).find().count() == 0
+    assert await ready.model(Comment).find().count() == 0
+    assert await ready.model(Sticker).find().count() == 0  # cascaded, without its hooks
+
+
+async def test_a_before_hook_that_raises_stops_the_delete(library: bsonic.Client, log: list[str]) -> None:
+    board = await board_with_cards(library, "b", "one", "locked")
+    with pytest.raises(PermissionError, match="locked"):
+        await board.delete()
+    assert await library.model(Board).find().count() == 1  # the transaction was aborted
+    assert await library.model(Card).find().count() == 2
+    assert await library.model(Comment).find().count() == 2
+    assert not [entry for entry in log if entry.startswith("after_")]
+
+
+async def test_a_before_hook_that_raises_stops_a_delete_without_a_transaction_before_it_writes(
+    ready: bsonic.Client, log: list[str]
+) -> None:
+    board = await board_with_cards(ready, "b", "one", "locked")
+    with pytest.raises(PermissionError, match="locked"):
+        await board.delete(atomic=False)
+    assert await ready.model(Board).find().count() == 1  # nothing was written
+    assert await ready.model(Card).find().count() == 2
+
+
+async def test_an_after_hook_that_raises_does_not_keep_the_others_from_running(
+    library: bsonic.Client, log: list[str]
+) -> None:
+    board = await board_with_cards(library, "b", "loud", "quiet")
+    with pytest.raises(RuntimeError, match="a loud card"):
+        await board.delete()
+    assert await library.model(Card).find().count() == 0  # applied
+    assert "after_delete card quiet" in log
+    assert sorted(entry for entry in log if entry.startswith("after_delete comment")) == [
+        "after_delete comment on loud",
+        "after_delete comment on quiet",
+    ]
+
+
+async def test_nullify_and_pull_with_hooks_run_the_update_hooks(library: bsonic.Client, log: list[str]) -> None:
+    board = await library.model(Board).create(Board(name="b"))
+    other = await library.model(Board).create(Board(name="other"))
+    await library.model(Pin).create(Pin(board=board, label="p"))
+    await library.model(Shelf).create(Shelf(boards=[board, other], label="s"))
+    log.clear()
+    await board.delete()
+    assert sorted(log) == [
+        "after_delete board b",
+        "after_update pin p board=False",  # as stored after the rule's update
+        "after_update shelf s boards=1",
+        "before_update pin p board=True",  # as stored before it
+        "before_update shelf s boards=2",
+    ]
+    assert log.index("before_update pin p board=True") < log.index("after_delete board b")
+    pin = await library.model(Pin).find().one()
+    assert pin.board is None
+
+
+async def test_the_hooks_of_a_delete_by_filter_and_of_find_one_and_delete_run(
+    library: bsonic.Client, log: list[str]
+) -> None:
+    await board_with_cards(library, "a", "one")
+    await board_with_cards(library, "b", "two")
+    log.clear()
+    assert await library.model(Board).delete_many(Board.name == "a") == 1
+    assert sorted(log) == [
+        "after_delete card one",
+        "after_delete comment on one",
+        "before_delete card one",
+        "before_delete comment on one",
+    ]
+    log.clear()
+    assert await library.model(Board).find_one_and_delete(Board.name == "b") is not None
+    assert sorted(log) == [
+        "after_delete card two",
+        "after_delete comment on two",
+        "before_delete card two",
+        "before_delete comment on two",
+    ]
+
+
+async def test_in_a_transaction_the_after_hooks_run_once_it_committed(library: bsonic.Client, log: list[str]) -> None:
+    board = await board_with_cards(library, "b", "one")
+    log.clear()
+    async with library.transaction() as tx:
+        tx.delete(board)
+        assert log == []  # nothing is sent before the transaction runs
+    assert log[:2] == ["before_delete card one", "before_delete comment on one"]
+    assert sorted(log[2:]) == ["after_delete board b", "after_delete card one", "after_delete comment on one"]
+
+
+async def test_in_a_transaction_a_before_hook_that_raises_aborts_it(library: bsonic.Client, log: list[str]) -> None:
+    board = await board_with_cards(library, "b", "locked")
+    with pytest.raises(PermissionError, match="locked"):
+        async with library.transaction() as tx:
+            tx.delete(board)
+    assert await library.model(Board).find().count() == 1
+    assert await library.model(Card).find().count() == 1
+
+
+async def test_in_a_session_transaction_the_hooks_run_with_the_delete(library: bsonic.Client, log: list[str]) -> None:
+    board = await board_with_cards(library, "b", "one")
+    log.clear()
+
+    async def work(session: bsonic.Session) -> None:
+        await session.model(Board).delete(board.id)
+        assert sorted(log) == [
+            "after_delete card one",
+            "after_delete comment on one",
+            "before_delete card one",
+            "before_delete comment on one",
+        ]
+
+    await library.run_transaction(work)
+    assert await library.model(Card).find().count() == 0
+
+
+async def test_without_hooks_skips_the_hooks_of_what_the_rules_reach_too(
+    library: bsonic.Client, log: list[str]
+) -> None:
+    board = await board_with_cards(library, "b", "locked")
+    await library.model(Board).without_hooks().delete(board.id)  # (its before_delete would raise)
+    assert log == []
+    assert await library.model(Card).find().count() == 0
+
+
+async def test_without_rules_no_hook_of_what_they_reach_runs(library: bsonic.Client, log: list[str]) -> None:
+    board = await board_with_cards(library, "b", "one")
+    log.clear()
+    await library.model(Board).delete(board.id, rules=False)
+    assert log == []
+    assert await library.model(Card).find().count() == 1
+
+
+async def test_the_client_hooks_of_the_documents_a_rule_reaches_run(library: bsonic.Client, log: list[str]) -> None:
+    board = await board_with_cards(library, "b", "one")
+    log.clear()
+    seen: list[tuple[str, str]] = []
+    remove = library.hook("before_delete", Card, lambda card, context: seen.append((card.title, context.operation)))
+    try:
+        await board.delete()
+    finally:
+        remove()
+    assert seen == [("one", "delete")]
+
+
+async def test_a_cascade_with_hooks_deletes_the_files_its_documents_own(library: bsonic.Client, log: list[str]) -> None:
+    board = await library.model(Board).create(Board(name="b"))
+    sheets = library.gridfs("ch_sheets")
+    file_id = await sheets.upload("sheet.txt", b"text")
+    await library.model(Sheet).create(Sheet(board=board, file_id=file_id))
+    with capture_events(library, "gridfs.*") as events:
+        await board.delete()
+    assert "after_delete sheet" in log
+    assert [file async for file in sheets.find()] == []
+    assert not [event for event in events if event.kind == "gridfs.files_left"]
+
+
+async def test_pydantic_models_run_the_hooks_of_their_rules(library: bsonic.Client, log: list[str]) -> None:
+    board = await library.model(Board).create(Board(name="b"))
+    await library.model(Badge).create(Badge(board=board))
+    log.clear()
+    await board.delete()
+    assert log == ["before_delete badge", "after_delete board b"]
+    assert await library.model(Badge).find().count() == 0

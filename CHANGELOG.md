@@ -54,6 +54,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   its files deletes without a transaction. A file that cannot be deleted then is left behind and
   reported with a `gridfs.files_left` event; `rules=False` leaves the files
   ([ADR 0058](docs/adr/0058-files-that-documents-own.md)).
+- **Delete rules that run the hooks of the documents they reach** (#287):
+  `field(on_delete="cascade", hooks=True)` (pydantic: `bsonic.OnDelete("cascade", hooks=True)`)
+  runs the `before_delete` and `after_delete` hooks of the documents a cascade deletes, and with
+  `"nullify"` or `"pull"` the `before_update` and `after_update` hooks of the documents the rule
+  changes, the model's and the client's. The rule reads those documents whole, in the delete's
+  transaction; `before_*` hooks run before the rule writes anything of theirs (one that raises
+  aborts the delete), `after_*` hooks once the delete applied (after bsonic's transaction commits),
+  for the documents deleted only. `without_hooks()` and `rules=False` skip them, `schema_of()`
+  shows `FieldSchema.on_delete_hooks`, and `hooks=True` with `"deny"` or without a rule is refused
+  when the class is created
+  ([ADR 0059](docs/adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md)).
 - **Views declared on models, created by `ensure_indexes()`**: `class ActiveProduct(bsonic.Model,
   collection="active_products", view_on=Product, pipeline=lambda products:
   products.match(Product.active == True))` declares a view, whose pipeline is built with the

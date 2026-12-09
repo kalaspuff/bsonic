@@ -1170,9 +1170,11 @@ They run where the model's own hooks run, after them: around the writes of insta
 `put`, `save`, `update`, `delete`, the `batch_*` methods, [batch writers](#batches) and
 [transactions](transactions-and-sessions.md)), and on every instance a read builds or refills
 (`after_load`). Writes by id or filter run none, nor do the documents that a delete rule deletes or
-changes: an audit log sees `await doc.delete()` and `docs.delete(doc)`, never `docs.delete(doc_id)`,
-so the code that deletes reads the instance first (`await (await docs.get_or_raise(doc_id)).delete()`)
-and, before a cascade, the ids of the documents it will delete. (The GridFS files the documents of a
+changes unless the rule says `hooks=True`: an audit log sees `await doc.delete()` and `docs.delete(doc)`,
+never `docs.delete(doc_id)`, so the code that deletes reads the instance first
+(`await (await docs.get_or_raise(doc_id)).delete()`). A rule with
+[`hooks=True`](modeling.md#hooks-of-the-documents-a-rule-reaches) runs the hooks of the documents
+it reaches, at the cost of reading them whole. (The GridFS files the documents of a
 cascade name need no hook: [`owns_files=`](modeling.md#files-that-documents-own) deletes them.) A `before_*` hook that raises aborts the write
 (in a batch or a transaction, before anything is sent), and an `after_*` one raises after the
 other `after_*` hooks ran, the model's and the client's. Hooks

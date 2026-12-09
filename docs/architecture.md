@@ -433,7 +433,10 @@ repository an instance is bound to.
   Fields that own GridFS files (`owns_files=`) are rules of their own model: a delete reads the
   ids of the files with those of the documents it deletes, and deletes the files once the delete
   is applied, after the commit of its transaction (`Session._on_commit`), reporting a failure
-  with an event rather than raising ([ADR 0058](adr/0058-files-that-documents-own.md)).
+  with an event rather than raising ([ADR 0058](adr/0058-files-that-documents-own.md)). A rule
+  with `hooks=True` reads the documents it reaches whole, runs their `before_*` hooks as it is
+  planned and keeps their `after_*` hooks for when the delete applied (`Applying.run_after`)
+  ([ADR 0059](adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md)).
 * **Batches and transactions** (`batch.py`, `transactions.py`) take the same prepared writes
   (`_Prepared`: the request and what its answer means) and send many in one `bulk_write`: a
   batch outside any session, each write with its outcome; a transaction in its session, where

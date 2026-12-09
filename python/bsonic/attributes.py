@@ -245,7 +245,7 @@ class FieldInfo:
         store_none: bool | None = None,
     ) -> None:
         if not isinstance(hooks, bool):
-            raise TypeError(f"hooks must be a bool, got {hooks!r}")
+            raise TypeError(f"hooks= takes True or False, not {hooks!r}")
         if store_none is not None and not isinstance(store_none, bool):
             raise TypeError(f"store_none must be a bool, got {store_none!r}")
         if default is not MISSING and default_factory is not None:
@@ -869,7 +869,7 @@ class OnDelete:
     def __post_init__(self) -> None:
         check_on_delete(self.rule, "bsonic.OnDelete()")
         if not isinstance(self.hooks, bool):
-            raise TypeError(f"bsonic.OnDelete(hooks=...) must be a bool, got {self.hooks!r}")
+            raise TypeError(f"bsonic.OnDelete() takes hooks=True or False, not {self.hooks!r}")
 
 
 @dataclass(frozen=True, slots=True)
