@@ -6,6 +6,7 @@ with its options, and refuses the writes that MongoDB refuses on one.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -60,6 +61,22 @@ class Longer(bsonic.Model, collection="spans", timeseries=bsonic.TimeSeries("at"
     at: Attr[datetime]
 
 
+class HourSpan(bsonic.Model, collection="spans", timeseries=bsonic.TimeSeries("at", bucket_max_span=3_600)):
+    at: Attr[datetime]
+
+
+class Seconds(bsonic.Model, collection="spans", timeseries=bsonic.TimeSeries("at")):
+    """A collection of the default granularity, seconds: a bucket span of 3600 s, rounded to 60 s."""
+
+    at: Attr[datetime]
+
+
+class Minutes(bsonic.Model, collection="spans", timeseries=bsonic.TimeSeries("at", granularity="minutes")):
+    """A collection of granularity minutes: a bucket span of 86400 s, rounded to 3600 s."""
+
+    at: Attr[datetime]
+
+
 class OtherTime(bsonic.Model, collection="readings", timeseries=bsonic.TimeSeries("at", meta_field="sensor")):
     at: Attr[datetime]
     sensor: Attr[Sensor]
@@ -69,6 +86,18 @@ class Plain(bsonic.Model, collection="readings"):
     taken_at: Attr[datetime]
 
     by_time = bsonic.Index("taken_at")
+
+
+class Event(bsonic.Model, collection="events", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+    at: Attr[datetime]
+    source: Attr[str]
+    value: Attr[float] = field(default=0.0)
+
+
+class Alert(bsonic.Model, collection="alerts"):
+    """A reference to a time series document, deleted with it."""
+
+    event: Attr[bsonic.Ref[Event]] = field(on_delete="cascade", index=True)
 
 
 async def listed(models: bsonic.Client, name: str) -> dict[str, Any]:
@@ -183,6 +212,36 @@ async def test_a_longer_bucket_span_is_changed_in_place(models: bsonic.Client) -
     assert (await listed(models, "spans"))["options"]["timeseries"]["bucketMaxSpanSeconds"] == 10_800
 
 
+async def test_a_bucket_span_becomes_a_granularity_only_if_its_rounding_is_as_long(models: bsonic.Client) -> None:
+    # MongoDB takes a granularity in place of a bucket span of its own only if the granularity's
+    # span and rounding are at least the collection's: minutes (86400 s, rounded to 3600 s) is
+    # refused for a span of two hours, rounded to two hours.
+    await models.ensure_indexes(Spanned)
+    with pytest.raises(bsonic.CollectionMismatchError, match="which MongoDB cannot change") as raised:
+        await models.plan_indexes(Minutes)
+    assert raised.value.options == ("granularity",)
+    assert "bucketRoundingSeconds 7200" in str(raised.value)
+    with pytest.raises(bsonic.CollectionMismatchError, match="which MongoDB cannot change"):
+        await models.ensure_indexes(Minutes, modify=True)
+    database = models.model(Spanned).collection.database
+    with pytest.raises(bsonic.CommandError, match="'bucketRoundingSeconds' needs to be equal or greater") as refused:
+        await database.command({"collMod": "spans", "timeseries": {"granularity": "minutes"}})
+    assert refused.value.code == 72
+    assert (await listed(models, "spans"))["options"]["timeseries"]["bucketRoundingSeconds"] == 7_200
+
+
+async def test_a_bucket_span_becomes_a_granularity_whose_span_and_rounding_are_as_long(models: bsonic.Client) -> None:
+    await models.ensure_indexes(HourSpan)
+    # seconds: a span of 3600 s as long as the collection's, and a rounding of 60 s shorter.
+    with pytest.raises(bsonic.CollectionMismatchError, match="which MongoDB cannot change") as raised:
+        await models.ensure_indexes(Seconds, modify=True)
+    assert raised.value.options == ("granularity",)
+    report = await models.ensure_indexes(Minutes, modify=True)
+    assert report.modified_collections[0].options == ("granularity",)
+    assert (await listed(models, "spans"))["options"]["timeseries"]["granularity"] == "minutes"
+    await models.verify_indexes(Minutes)
+
+
 async def test_a_plain_collection_under_the_name_is_refused(models: bsonic.Client) -> None:
     await models.model(Plain).create(Plain(taken_at=START))  # the insert made a plain collection
     with pytest.raises(bsonic.CollectionMismatchError, match="cannot turn it into one") as raised:
@@ -239,6 +298,52 @@ async def test_the_server_refuses_what_bsonic_refuses_first(models: bsonic.Clien
     assert unique.value.code == 72
 
 
+@pytest.mark.parametrize(
+    ("keys", "options", "code", "message"),
+    [
+        ("seen", {"expire_after": 60, "partial_filter": {"sensor.site": "roof"}}, 72, "TTL indexes on non-time fields"),
+        (
+            "taken_at",
+            {"expire_after": 60, "partial_filter": {"sensor.site": "roof", "celsius": {"$gt": 1}}},
+            72,
+            "require a partialFilterExpression on the metaField",
+        ),
+        (
+            "taken_at",
+            {"expire_after": 60, "partial_filter": {"$or": [{"sensor.site": "roof"}, {"celsius": 1}]}},
+            72,
+            "require a partialFilterExpression on the metaField",
+        ),
+        (
+            [("celsius", "hashed")],
+            {},
+            67,
+            "Indexes on measurement fields must be ascending or descending (numbers only), or '2dsphere'",
+        ),
+        ([("taken_at", "hashed")], {}, 67, "Indexes on the time field must be ascending or descending (numbers only)"),
+        ([("sensor.site", 1), ("celsius", 1)], {"sparse": True}, 72, "Sparse indexes are not supported"),
+    ],
+)
+async def test_the_server_refuses_the_indexes_bsonic_refuses_on_a_time_series_collection(
+    models: bsonic.Client, keys: Any, options: dict[str, Any], code: int, message: str
+) -> None:
+    await models.ensure_indexes(Reading)
+    collection = models.model(Reading).collection
+    with pytest.raises(bsonic.CommandError, match=re.escape(message)) as refused:
+        await collection.create_index(keys, **options)
+    assert refused.value.code == code
+
+
+async def test_the_server_takes_the_indexes_bsonic_takes_on_a_time_series_collection(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Reading)
+    collection = models.model(Reading).collection
+    partial = {"$and": [{"sensor.site": "roof"}, {"$or": [{"sensor.name": "a"}, {"sensor.name": "b"}]}]}
+    await collection.create_index("taken_at", expire_after=60, partial_filter=partial)
+    await collection.create_index([("sensor.site", "hashed")])
+    await collection.create_index([("celsius", -1), ("sensor.name", "hashed")])
+    await collection.create_index([("sensor.site", 1), ("taken_at", 1)], sparse=True)
+
+
 async def test_find_one_and_delete_is_refused_where_mongodb_refuses_it(models: bsonic.Client, topology: str) -> None:
     await models.ensure_indexes(Reading)
     collection = models.model(Reading).collection
@@ -274,6 +379,33 @@ async def test_a_transaction_deletes_one_document_of_a_time_series_collection(
         # A command error (263) of a replica set; a write error of mongos, which wraps it.
         with pytest.raises((bsonic.CommandError, bsonic.WriteError), match="in a multi-document transaction"):
             await collection.insert_one({"taken_at": START, "sensor": {"name": "a"}}, session=session)
+
+
+async def test_a_delete_of_many_documents_applies_their_rules_without_a_transaction(
+    models: bsonic.Client, topology: str
+) -> None:
+    await models.ensure_indexes(Event, Alert)
+    events, alerts = models.model(Event), models.model(Alert)
+    first, second, third = (Event(at=START, source="a", value=value) for value in (1.0, 2.0, 3.0))
+    await events.batch_create([first, second, third])
+    await alerts.batch_create([Alert(event=bsonic.Ref(first)), Alert(event=bsonic.Ref(second))])
+    # MongoDB deletes many documents of a time series collection in no transaction (263), where the rules run.
+    for call in (
+        lambda: events.delete_many(Event.value < 2.5),
+        lambda: events.find(Event.value < 2.5).delete(),
+        lambda: events.delete_many(Event.value > 100),  # nothing to delete: refused all the same
+    ):
+        with pytest.raises(TypeError, match=r"Alert\.event \(on_delete='cascade'\) .* say atomic=False"):
+            await call()
+    assert (await events.find().count(), await alerts.find().count()) == (3, 2)
+    assert await events.delete_many(Event.value < 1.5, atomic=False) == 1
+    assert [alert.event.key for alert in await alerts.find().all()] == [second.id]
+    assert await events.find(Event.value < 2.5).delete(rules=False) == 1
+    assert await alerts.find().count() == 1  # left dangling, as rules=False says
+    if topology != "standalone":
+        await alerts.create(Alert(event=bsonic.Ref(third)))
+        assert await events.delete(third, returning=False)  # one document: its rules in its transaction
+        assert await alerts.find(Alert.event == third.id).count() == 0
 
 
 async def test_the_command_line_creates_and_changes_time_series_collections(
