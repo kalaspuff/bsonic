@@ -55,6 +55,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
   projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
   project the score into a field before it and group by or accumulate that field ([#365](https://github.com/kalaspuff/bsonic/pull/365)).
+- **A union of documents that reads cannot tell apart names both forms of the discriminator**: the
+  refusal said only "give documents a discriminator (`field(discriminator=...)`)". It now names a
+  `Literal` field that each member declares (`field(discriminator="kind")`, pydantic's
+  `Field(discriminator="kind")`) and a function of the stored document
+  (`field(discriminator=function)`, pydantic's `Discriminator(function)` with `Tag`ged members); a
+  union of other values stored alike (`int | timedelta`) names no discriminator. Where a native
+  model's annotation holds pydantic's `Discriminator`, which native models do not read, it says to
+  move it to `field(discriminator=...)` or to declare the model a `PydanticModel`
+  ([#371](https://github.com/kalaspuff/bsonic/issues/371)).
 - **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
   fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
   transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each

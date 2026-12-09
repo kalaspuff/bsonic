@@ -720,8 +720,16 @@ class Line(bsonic.Document):
 
 
 def test_ambiguous_unions_of_documents_are_refused() -> None:
+    # Both forms of the discriminator are named (#371).
     with pytest.raises(
-        TypeError, match=r"Point and Line are both stored as BSON object.*field\(discriminator=\.\.\.\)"
+        TypeError,
+        match=(
+            r"^Bad\.item: Point \| Line: Point and Line are both stored as BSON object, so a stored value cannot tell "
+            r"them apart\. Give the field a discriminator: field\(discriminator=\"kind\"\) names a Literal field that "
+            r"each member declares with a value of its own, and field\(discriminator=function\) takes a function that "
+            r"returns the class of a stored document, given it as a dict; or store one of them differently "
+            r"\(codec=\)$"
+        ),
     ):
 
         class Bad(bsonic.Document):
@@ -731,6 +739,50 @@ def test_ambiguous_unions_of_documents_are_refused() -> None:
 
         class Bad2(bsonic.Document):
             item: Attr[Circle | Line]  # Line has no kind
+
+
+def test_a_union_of_values_stored_alike_is_refused_without_naming_a_discriminator() -> None:
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"^Bad\.span: int \| timedelta: int and timedelta are both stored as BSON int, so a stored value cannot "
+            r"tell them apart: store one of them differently \(codec=\)$"
+        ),
+    ):
+
+        class Bad(bsonic.Document):
+            span: Attr[int | timedelta]
+
+
+def test_pydantics_discriminator_in_a_native_model_is_named_in_the_refusal() -> None:
+    # A trial agent wrote pydantic's form in a native model, which reads no Discriminator (#371).
+    pydantic = pytest.importorskip("pydantic")
+    from typing import Annotated
+
+    def kind(document: dict[str, Any]) -> str:
+        return "point" if "x" in document else "line"
+
+    tagged = Annotated[
+        Annotated[Point, pydantic.Tag("point")] | Annotated[Line, pydantic.Tag("line")],
+        pydantic.Discriminator(kind),
+    ]
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"^Bad\.item: Point \| Line: Point and Line are both stored as BSON object, so a stored value cannot tell "
+            r"them apart\. A native model reads no pydantic Discriminator: give the field "
+            r"field\(discriminator=function\) with a function that returns the member's class \(Point\), not its tag, "
+            r"or declare the model a bsonic\.PydanticModel$"
+        ),
+    ):
+
+        class Bad(bsonic.Document):
+            item: Attr[tagged]  # pyright: ignore[reportInvalidTypeForm]  # pyrefly: ignore[not-a-type]
+
+    with pytest.raises(TypeError, match=r'no pydantic Discriminator: give the field field\(discriminator="kind"\) or'):
+
+        class Bad2(bsonic.Document):
+            item: Attr[Annotated[Point | Line, pydantic.Field(discriminator="kind")]]
 
 
 # ---- discriminators inferred from Literal tags ------------------------------------------------

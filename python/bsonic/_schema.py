@@ -668,25 +668,54 @@ def _optional_spec(inner: TypeSpec) -> TypeSpec:
     )
 
 
+class _IndistinguishableError(TypeError):
+    """A union whose documents are stored alike, refused with how to give it a discriminator.
+
+    ``base`` is what is wrong, without the advice: ``resolve_type`` advises otherwise where the
+    annotation holds pydantic's ``Discriminator``, which native models do not read.
+    """
+
+    def __init__(self, base: str, advice: str, first: str) -> None:
+        super().__init__(f"{base}. {advice}")
+        self.base = base
+        self.first = first
+
+
 def _union_spec(members: list[TypeSpec], where: str, *, pydantic: bool = False) -> TypeSpec:
     name = " | ".join(member.name for member in members)
     codec = "bsonic.UseCodec(...)" if pydantic else "codec="
-    seen: dict[str, str] = {}
+    seen: dict[str, TypeSpec] = {}
     for member in members:
         if member.bson == _ALL_BSON:
             raise TypeError(
                 f"{where}: {name}: {member.name} takes any stored value, so a stored value cannot tell the members "
                 f"apart; declare the field Any, or use {codec}"
             )
-        for bson in member.bson:
+        for bson in sorted(member.bson):
             if bson in seen:
-                discriminator = "Field(discriminator=...)" if pydantic else "field(discriminator=...)"
-                raise TypeError(
-                    f"{where}: {name}: {seen[bson]} and {member.name} are both stored as BSON {bson}, so a stored "
-                    f"value cannot tell them apart. Give documents a discriminator ({discriminator}), or store one "
-                    f"of them differently ({codec})"
+                other = seen[bson]
+                base = (
+                    f"{where}: {name}: {other.name} and {member.name} are both stored as BSON {bson}, so a stored "
+                    "value cannot tell them apart"
                 )
-            seen[bson] = member.name
+                if not (other.documents and member.documents):
+                    raise TypeError(f"{base}: store one of them differently ({codec})")
+                if pydantic:
+                    advice = (
+                        'Give the union a discriminator: Field(discriminator="kind") names a Literal field that each '
+                        "member declares with a value of its own, and Discriminator(function) takes a function that "
+                        "returns the tag of a stored document, given it as a dict, with each member "
+                        f"Annotated[{other.name}, Tag(...)]; or store one of them differently ({codec})"
+                    )
+                else:
+                    advice = (
+                        'Give the field a discriminator: field(discriminator="kind") names a Literal field that each '
+                        "member declares with a value of its own, and field(discriminator=function) takes a function "
+                        "that returns the class of a stored document, given it as a dict; or store one of them "
+                        f"differently ({codec})"
+                    )
+                raise _IndistinguishableError(base, advice, other.name)
+            seen[bson] = member
 
     def check(value: Any) -> Any:
         for member in members:
@@ -1129,6 +1158,40 @@ def _pydantic_discriminator(item: object) -> str | Callable[[Any], Any] | None:
     return found if isinstance(found, str) or callable(found) else None
 
 
+def _foreign_discriminator(annotation: Any) -> str | Callable[[Any], Any] | None:
+    """The discriminator that pydantic's ``Annotated`` metadata gives a union, which native models do not read."""
+    return next(
+        (found for item in typing.get_args(annotation)[1:] if (found := _pydantic_discriminator(item)) is not None),
+        None,
+    )
+
+
+def _without_foreign_discriminator(
+    annotation: Any, where: str, info: FieldInfo | None, foreign: str | Callable[[Any], Any]
+) -> TypeSpec:
+    """A native field's type whose ``Annotated`` metadata holds pydantic's discriminator, which it does not read.
+
+    The union is resolved as if the discriminator were not there; when its documents cannot be
+    told apart, the refusal says to move the discriminator to ``field(discriminator=...)``.
+
+    Raises:
+        TypeError: As :func:`resolve_type`.
+    """
+    try:
+        return resolve_type(typing.get_args(annotation)[0], where, info)
+    except _IndistinguishableError as error:
+        given = f'"{foreign}"' if isinstance(foreign, str) else "function"
+        returns = (
+            ""
+            if isinstance(foreign, str)
+            else f" with a function that returns the member's class ({error.first}), not its tag,"
+        )
+        raise TypeError(
+            f"{error.base}. A native model reads no pydantic Discriminator: give the field "
+            f"field(discriminator={given}){returns} or declare the model a bsonic.PydanticModel"
+        ) from None
+
+
 def resolve_type(
     annotation: Any,
     where: str,
@@ -1157,6 +1220,8 @@ def resolve_type(
                 return ANY
             annotation = annotation.__value__
         elif typing.get_origin(annotation) is typing.Annotated:
+            if fallback is None and discriminator is None and (foreign := _foreign_discriminator(annotation)):
+                return _without_foreign_discriminator(annotation, where, info, foreign)
             if fallback is not None and discriminator is None:
                 # pydantic: `Annotated[Card | Invoice, Field(discriminator="kind")]` in a list, or
                 # `Annotated[Annotated[Grid, Tag("grid")] | ..., Discriminator(function)]`
