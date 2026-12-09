@@ -435,8 +435,8 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
     fields of ``ID`` s, which become the model's references and ids), validates those that differ
     with the instance's other values as the model validates a new instance (its validators see the
     new values together; when only fields the edit leaves alone are refused, stored before a bound
-    was added, the changes are assigned one by one, as plain assignments), and stores them in that
-    instance (``save()`` then writes the
+    was added, the changes are assigned one by one to a copy, as plain assignments are), and stores
+    them in that instance (``save()`` then writes the
     fields whose values differ from the stored document). A value the model refuses raises, and
     the instance keeps the values it had. An instance never stored gives a new one, as Strawberry
     makes it.
@@ -487,10 +487,11 @@ def _keep_source(cls: builtins.type[Any], model: builtins.type[Any], ids: Mappin
             if any(not found["loc"] or found["loc"][0] in changed for found in error.errors()):
                 raise
             # Only fields the edit leaves alone are refused (stored before a bound was added): the
-            # changes are assigned as plain assignments are, each validated alone.
+            # changes are assigned as plain assignments are, in order, each validated alone, to a
+            # copy first, so that a refused one changes nothing.
+            fresh = source.model_copy()
             for name, value in changed.items():
-                setattr(source, name, value)
-            return source
+                setattr(fresh, name, value)
         finally:
             _ASSIGNING.reset(token)
         stored = source.__dict__
