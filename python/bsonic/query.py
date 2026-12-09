@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload, ove
 from bsonic import _core, _joins
 from bsonic._delete_rules import MAX_CASCADE, check_max_cascade
 from bsonic._schema import epoch_millis, is_pydantic, schema_of, subclasses
-from bsonic._utils import count, seconds
+from bsonic._utils import count, seconds, slot_copier
 from bsonic.concerns import read_preference_argument
 from bsonic.errors import (
     BsonicError,
@@ -45,7 +45,7 @@ from bsonic.expressions import (
     _type_at,
     _unwrap,
     and_,
-    compile_filter,
+    compile_searched,
     compile_sort,
     searches,
 )
@@ -209,9 +209,9 @@ class Query[M: _Persistence]:
         self._lookup = False
 
     def _replace(self, **changes: Any) -> Self:
-        query = object.__new__(type(self))
-        for name in Query.__slots__:
-            object.__setattr__(query, name, changes.get(name, getattr(self, name)))
+        query = cast("Self", _copy_query(self))  # (a copy of its own class)
+        for name, value in changes.items():
+            object.__setattr__(query, name, value)
         return query
 
     @override
@@ -245,9 +245,10 @@ class Query[M: _Persistence]:
         if not conditions:
             return self
         condition = and_(*conditions)
-        compiled = compile_filter(condition, self._repository.model_class)
+        compiled, text, near = compile_searched(condition, self._repository.model_class)
         given = (*self._given, condition)
-        text, near = searches(given)
+        if self._given:  # (the first filter's searches are the condition's)
+            text, near = searches(given)
         if text and self._hint is not None:
             raise TypeError("MongoDB takes no hint() in a query with bsonic.text_search(), which uses the text index")
         if near and self._joins:
@@ -1596,6 +1597,10 @@ class Query[M: _Persistence]:
             if ahead is not None:
                 ahead.cancel()
             await raw.close()
+
+
+#: A copy of a query with the same values, which ``_replace()`` changes.
+_copy_query = slot_copier(Query)
 
 
 class ProjectedQuery[R]:

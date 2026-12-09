@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, Final, LiteralString, Self, cast, overloa
 from bsonic import _core
 from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_keys, plan_of, raise_invalid, schema_of
 from bsonic._utils import count as _count
-from bsonic._utils import seconds
+from bsonic._utils import seconds, slot_copier
 from bsonic.concerns import read_concern_argument, read_preference_argument
 from bsonic.errors import DocumentDecodeError, DocumentNotFoundError, InvalidResponseError
 from bsonic.events import EventKind
@@ -903,9 +903,9 @@ class Aggregation[R]:
         self._on_decode_error: DecodeErrorPolicy | None = None
 
     def _replace(self, **changes: Any) -> Any:
-        aggregation = object.__new__(Aggregation)
-        for name in Aggregation.__slots__:
-            object.__setattr__(aggregation, name, changes.get(name, getattr(self, name)))
+        aggregation = _copy_aggregation(self)
+        for name, value in changes.items():
+            object.__setattr__(aggregation, name, value)
         return aggregation
 
     def _then(self, stage: dict[str, Any], **changes: Any) -> Any:
@@ -1595,6 +1595,10 @@ class Aggregation[R]:
                 if len(documents) >= limit:
                     break
         return documents[:limit]
+
+
+#: A copy of a aggregation with the same values, which ``_replace()`` changes.
+_copy_aggregation = slot_copier(Aggregation)
 
 
 def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type, preserved: frozenset[str]) -> Any:
