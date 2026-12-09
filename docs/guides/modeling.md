@@ -681,6 +681,10 @@ asyncio.run(main())
   `set_on_insert()` inserts the union as the instance or its default has it (`None` takes any
   value), checked against the field's value; one that sets it alone with `set()` is refused, since
   a document that its guard skips would be inserted again.
+  An upsert's filter may give either by an equality, which MongoDB copies into the document it
+  inserts (`update_many(Page.layout == "stack", Page.content.set(Stack()), upsert=True)`, where
+  `set_on_insert()` of the other alone is fine too): the values must agree, or the call is refused
+  before anything is sent.
 - **Partial reads** read both or neither: `only(Page.content)` reads `layout` with it and
   `only(Page.layout)` reads `content`, and the unions that `layout` also chooses (so that a `save()`
   checks them together), and `exclude()` of

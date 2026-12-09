@@ -978,6 +978,9 @@ class Path[T](_Operand[T]):
             # So that the query planner can use the field's partial unique index (of an array, its
             # elements' types: an array value has none of them).
             return _Field(self, (("$eq", self._encode(other)), ("$type", typed)))
+        if base is not None and base.form == "tagged" and self._field is not None and self._field.chosen is not None:
+            # Its stored form cannot tell the member: an upsert's insert checks it as given (pinned_values()).
+            return _Equal(self, (("$eq", self._encode(other)),), other)
         return _Field(self, (("$eq", self._encode(other)),))
 
     @overload  # type: ignore[override]
@@ -2664,6 +2667,60 @@ class _Field(Condition):
         return {key: document} if key else document
 
 
+class _Equal(_Field):
+    """An equality that keeps the value given (of a union whose member a field chooses, ``chosen_by=``)."""
+
+    __slots__ = ("given",)
+
+    def __init__(self, path: Path[Any], operators: tuple[tuple[str, Any], ...], given: Any) -> None:
+        super().__init__(path, operators)
+        self.given = given
+
+
+def pinned_values(condition: Condition) -> dict[str, Any]:
+    """What an upsert's insert takes from a filter's equalities on the fields of a ``chosen_by=`` pair.
+
+    MongoDB copies a filter's top-level equalities (and those of its top-level ``&``) into the
+    document an upsert inserts. This gives them by stored name, for top-level fields that choose
+    the member of a union (their values, as the field's type holds them) and for such unions (as
+    given, so that their member is known; left out where the given value is no member, and so
+    cannot be told).
+    """
+    found: dict[str, Any] = {}
+    pending = [condition]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, _And):
+            pending.extend(part.parts)
+            continue
+        if not isinstance(part, _Field):
+            continue
+        path = part.path
+        if len(path._stored) != 1 or path._root != _ABSOLUTE:
+            continue
+        if path._field is _UNRESOLVED and path._model is None:
+            continue
+        field = path._field_spec()
+        if field is None or not field.paired:
+            continue
+        equal = dict(part.operators).get("$eq", _UNRESOLVED)
+        if equal is _UNRESOLVED:
+            continue
+        if field.chosen is not None:
+            if isinstance(part, _Equal):
+                if type(part.given) not in field.chosen.by_tag.values():
+                    continue
+                equal = part.given
+            elif equal is not None:
+                continue
+        else:
+            tag = _plain(equal)
+            stored = cast("dict[Any, Any]", field.type.kind[3])  # {tag: value}, of an enum's or a literal's kind
+            equal = stored.get(tag, tag)
+        found[field.stored] = equal
+    return found
+
+
 class _Near(_Field):
     """``$near``: a query has one, at its top level or under ``&`` (MongoDB's rule)."""
 
@@ -3399,9 +3456,16 @@ def _overlap(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
 
 
 def compile_update(
-    actions: Iterable[UpdateAction], model: type | None = None, *, lenient: bool = False
+    actions: Iterable[UpdateAction],
+    model: type | None = None,
+    *,
+    lenient: bool = False,
+    pinned: Mapping[str, Any] | None = None,
 ) -> CompiledUpdate:
     """The update document, array filters and guards of ``actions``, for documents of ``model``.
+
+    ``pinned`` are the values that an upsert's filter gives the fields of ``chosen_by=`` pairs
+    (:func:`pinned_values`): what one of a pair set alone is checked against, rather than guarded with.
 
     Raises:
         ValueError: Two actions change the same field, or one changes a field inside another's.
@@ -3413,7 +3477,7 @@ def compile_update(
             actions = _chosen_members(actions, lenient)
         if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
             # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
-            chosen = _chosen_guards(actions) if not lenient else []
+            chosen = _chosen_guards(actions, pinned) if not lenient else []
             compiled = _compile_pipeline(actions, model, lenient)
             compiled.guards.extend(chosen)
             return compiled
@@ -3470,7 +3534,7 @@ def compile_update(
     if not update:
         raise ValueError("an update needs at least one action")
     if not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
-        guards.extend(_chosen_guards(actions))
+        guards.extend(_chosen_guards(actions, pinned))
     array_filters = [compiled for _, compiled in filters.values()]
     return CompiledUpdate(update, array_filters, guards)
 
@@ -3541,7 +3605,9 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
     return built
 
 
-def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, FieldError]]:
+def _chosen_guards(
+    actions: Sequence[UpdateAction], pinned: Mapping[str, Any] | None = None
+) -> list[tuple[Condition, FieldError]]:
     """The guards that keep a union and the field that chooses its member (``chosen_by=``) in agreement.
 
     Setting both checks that the field's value chooses the union's member; setting one alone
@@ -3549,12 +3615,17 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
     as reads take it (an old name of ``read_names`` too, or its default): a document that disagrees
     is not changed, and an update of one document raises ``ValidationError``.
 
+    In an upsert whose filter gives the other one by an equality (``pinned``), the one set alone
+    is checked against that value instead: the filter already holds every document it changes to
+    it (no guard repeats the equality, which MongoDB refuses in an upsert), and its insert gets it.
+
     Raises:
         ValueError: Both are set, to values that disagree; or one is changed otherwise than by
             ``set()`` alone (a computed value, ``remove()``, a rename, ``set_on_insert()`` of the
             union without the field, or of the field alone inside an embedded document, or through
-            ``$[]``/``$[x]`` without the other); ``set_on_insert()`` of the field alone at the top
-            level is taken, and the upsert checks the union it inserts.
+            ``$[]``/``$[x]`` without the other); or one is set alone to a value that disagrees with
+            the other's in ``pinned``. ``set_on_insert()`` of the field alone at the top level is
+            taken, and the upsert checks the union it inserts.
     """
     pairs: dict[tuple[tuple[_Segment, ...], int], tuple[Chosen, dict[str, UpdateAction]]] = {}
     for action in actions:
@@ -3613,6 +3684,34 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
         assert path is not None
         alone = "union" if union_action is not None else "sibling"
         other = sibling.name if alone == "union" else union.name
+        if pinned and len(path._stored) == 1 and (sibling.stored if alone == "union" else union.stored) in pinned:
+            if alone == "union":
+                # The filter holds the documents it changes (and its insert) to its value of the field.
+                value = pinned[sibling.stored]
+                member = getattr(action, "_given", None)
+                chosen_member = chosen.member(value)
+                if member is not None and chosen_member is not type(member):
+                    raise ValueError(
+                        f"{path!r} is set to a {type(member).__name__}, and the filter's equality gives {sibling.name} "
+                        f"{value!r}, which chooses {chosen_member.__name__ if chosen_member else 'no member'}: set "
+                        f"{union.name} to a {chosen_member.__name__ if chosen_member else 'member it chooses'}, or "
+                        f"put {sibling.name} == "
+                        f"{' or '.join(repr(value) for value in chosen.values_of(type(member)))} in the filter"
+                    )
+                continue
+            # The insert gets the filter's union: the value set must choose its member.
+            given = pinned[union.stored]
+            value = action._given
+            chosen_member = chosen.member(value)
+            if given is not None and chosen_member is not type(given):
+                raise ValueError(
+                    f"the filter's equality gives {path._owner()}{union.name} a {type(given).__name__}, and {path!r} "
+                    f"is set to {value!r}, which chooses "
+                    f"{chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
+                    f"{' or '.join(repr(value) for value in chosen.values_of(type(given)))}"
+                )
+            if action.operator == "$setOnInsert":
+                continue  # documents that exist keep their pair
         if action.operator == "$setOnInsert":
             if alone == "sibling" and len(path._stored) == 1:
                 # Documents that exist keep their pair, and an upsert's insert checks the union it gets
