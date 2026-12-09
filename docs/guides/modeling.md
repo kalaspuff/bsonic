@@ -1589,8 +1589,10 @@ await readings.delete(latest, returning=False)  # deleteOne
   only, so when rules apply, `delete_many()` and `find(...).delete()` raise `TypeError` before any
   request unless they say `atomic=False` (the rules are written after the delete, and a failure
   part way leaves what was written) or `rules=False` (the documents are deleted without them).
-- **What the class may declare**: unique and text indexes are refused, and TTL indexes unless their
-  partial filter reads the meta field (`expire_after=` expires documents); so are `version()` and
+- **What the class may declare**: unique and text indexes are refused, hashed keys of the time
+  field and of measurement fields (a field of the meta field may be hashed), and TTL indexes but
+  those of the time field whose partial filter reads the meta field alone, through `$and` and
+  `$or` too (`expire_after=` expires documents); so are `version()` and
   `updated_at()`, which change on each update of one document, a shard key (sharded time series
   collections are left to the dict-level API), and delete rules other than `"deny"`, whose writes
   run in the delete's transaction.

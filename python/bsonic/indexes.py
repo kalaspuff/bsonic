@@ -758,10 +758,12 @@ def _check_timeseries(
     """Refuses what a time series model declares that MongoDB refuses on a time series collection.
 
     The time field must hold a datetime in every document (MongoDB refuses a document without one,
-    2), the meta field cannot be the id; unique and text indexes are refused (72), and TTL indexes
-    unless filtered on the meta field; ``version()`` and ``updated_at()`` need updates of one
-    document, which MongoDB refuses, and so do the delete rules other than ``"deny"`` in the
-    delete's transaction (263). Sharded time series collections are left out.
+    2), the meta field cannot be the id; unique and text indexes are refused (72), keys of the time
+    field but ascending and descending ones and hashed keys of measurement fields (67), and TTL
+    indexes unless they are of the time field and their partial filter reads the meta field alone;
+    ``version()`` and ``updated_at()`` need updates of one document, which MongoDB refuses, and so
+    do the delete rules other than ``"deny"`` in the delete's transaction (263). Sharded time series
+    collections are left out.
     """
     from bsonic.models import schema_of
 
@@ -787,23 +789,41 @@ def _check_timeseries(
             f"(MongoDB refuses a document without one), and {time.name} is {time.type.name}: declare it "
             f"{time.name}: Attr[datetime]"
         )
+    stored_time, meta = timeseries_fields(root)
     for index in declared:
-        problem = (
-            "unique indexes"
-            if index.unique
-            else "text indexes"
-            if index.text
-            else "TTL indexes that are not filtered on the meta field"
-            if index.expire_after is not None and not _on_meta(index, root, timeseries)
-            else None
-        )
-        if problem is not None:
-            how = (
-                "expire documents with TimeSeries(expire_after=...)" if index.expire_after is not None else "remove it"
+        refused = f"{index.declared_by}: {name}'s collection is a time series collection, and MongoDB refuses"
+        if index.text:
+            raise TypeError(f"{refused} text indexes on one (72): remove it")
+        for (path, kind), field_name in zip(index.keys, index.fields, strict=True):
+            if path == stored_time and kind not in (1, -1):
+                raise TypeError(
+                    f"{refused} keys of its time field but ascending and descending ones (67): index "
+                    f"{field_name} ascending (bsonic.Index({field_name!r})) or descending"
+                )
+            if path != stored_time and not _under(path, meta) and kind == "hashed":
+                raise TypeError(
+                    f"{refused} hashed keys of its measurement fields (all but the time and meta fields) (67): "
+                    f"index {field_name} ascending (bsonic.Index({field_name!r})) or descending, or hash a field "
+                    "of the meta field"
+                )
+        if index.unique:
+            raise TypeError(f"{refused} unique indexes on one (72): remove it")
+        if index.expire_after is None:
+            continue
+        expire = "expire documents with TimeSeries(expire_after=...)"
+        if meta is not None:
+            expire = (
+                f"declare it on {timeseries.time_field} with a partial filter on {timeseries.meta_field} alone, "
+                f"or {expire}"
             )
+        if index.keys[0][0] != stored_time:
             raise TypeError(
-                f"{index.declared_by}: {name}'s collection is a time series collection, and MongoDB refuses "
-                f"{problem} on one (72): {how}"
+                f"{refused} TTL indexes of fields other than the time field ({timeseries.time_field}) on one (72): "
+                f"{expire}"
+            )
+        if not _on_meta(index, meta):
+            raise TypeError(
+                f"{refused} TTL indexes unless their partial filter reads the meta field alone on one (72): {expire}"
             )
     if key is not None:
         raise TypeError(
@@ -830,12 +850,29 @@ def _check_timeseries(
                 )
 
 
-def _on_meta(index: DeclaredIndex, root: type, timeseries: TimeSeries) -> bool:
-    """Whether a TTL index's partial filter reads the meta field, as MongoDB requires on a time series collection."""
-    if timeseries.meta_field is None or not index.partial_filter:
-        return False
-    _, meta = timeseries_fields(root)
-    return any(key == meta or key.startswith(f"{meta}.") for key in index.partial_filter)
+def _on_meta(index: DeclaredIndex, meta: str | None) -> bool:
+    """Whether a TTL index's partial filter reads the meta field alone, as MongoDB requires on a time series collection.
+
+    Every field it reads, through ``$and`` and ``$or``, must be the meta field or inside it.
+    """
+    read: list[str] = []
+    _filter_fields(index.partial_filter or {}, read)
+    return bool(read) and all(_under(path, meta) for path in read)
+
+
+def _filter_fields(filter: Mapping[str, Any], into: list[str]) -> None:
+    """The fields a partial filter reads, through ``$and`` and ``$or``."""
+    for key, value in filter.items():
+        if key in ("$and", "$or"):
+            for part in value:
+                _filter_fields(part, into)
+        else:
+            into.append(key)
+
+
+def _under(path: str, meta: str | None) -> bool:
+    """Whether a stored path is the meta field ``meta`` or inside it."""
+    return meta is not None and (path == meta or path.startswith(f"{meta}."))
 
 
 def _abstract(cls: type) -> bool:
