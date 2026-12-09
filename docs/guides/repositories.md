@@ -415,6 +415,41 @@ for house in houses:
 first = await House.find(client).sort(House.city).fetch(House.owner, House.address.landlord).first()
 ```
 
+A path of `through=` goes on through the documents a path loads, one more read per model and
+level, and the values stay typed by their fields:
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Region(bsonic.Model, collection="regions"):
+    name: Attr[str]
+
+
+class Customer(bsonic.Model, collection="customers"):
+    name: Attr[str]
+    region: Attr[bsonic.Ref[Region] | None] = field(default=None)
+
+
+class Order(bsonic.Model, collection="orders"):
+    number: Attr[int]
+    customer: Attr[bsonic.Ref[Customer]]
+
+
+north = await Region.create(client, name="North")
+ada = await Customer.create(client, name="Ada", region=bsonic.Ref(north))
+await Order.create(client, number=1, customer=bsonic.Ref(ada))
+
+with bsonic.collect() as calls:
+    orders = await Order.find(client).fetch(Order.customer, through=(Customer.region,)).all()
+assert [record.command for record in calls.records] == ["find", "find", "find"]  # orders, customers, regions
+customer = orders[0].customer.value  # Customer | None
+region = customer.region.value if customer is not None and customer.region is not None else None  # Region | None
+assert region is not None and region.name == "North"
+```
+
 A path is a field of references (one, optional, or a list, tuple or set of them), or one inside
 embedded documents and lists of them (`House.address.landlord`, `Post.comments.author`). Type
 checkers see the instances as the query's model, and `house.owner.value` as `Owner | None`, so no
@@ -439,6 +474,15 @@ checkers see the instances as the query's model, and `house.owner.value` as `Own
   `repository=` class leaves documents out of its `find()` (soft deletes) is read through it, so
   such a document loads as `None`; these paths are read with `find`s after the read, also in
   `first()`, `one()` and a query with `join()`, which look up the others with their `aggregate`.
+- **References of references.** `through=` goes on through what the paths load, level by level:
+  `Order.find(client).fetch(Order.customer, through=(Customer.region,))` reads the orders, then
+  their customers, then the customers' regions, one `find` per model and level (the first level
+  of `first()` and `one()` in their `aggregate`, the next ones after it; never a `$lookup`). A
+  path of `through=` is read in every document of its model that a level loads, so
+  `through=(Customer.region, Region.country)` is a third level; a path of a model that no level
+  loads, and paths that lead back to a model before them (`Region.parent`, which would read level
+  after level without end), are refused when `fetch()` is called. `bsonic.fetch_refs(orders,
+  Order.customer, through=(Customer.region,))` does the same for instances read before.
 - **Filtering by the referenced document** is `join()`: `House.find(client).join(House.owner,
   Owner.name == "Ann")` finds the houses whose owner is named Ann, and loads their owners, in one
   `aggregate` ([Queries](queries.md#through-a-reference)). `join(House.owner)` without conditions
@@ -604,15 +648,16 @@ user_id = user.id
 await users.update(user, User.visits.increment(), User.tags.append(["vip"]))  # user is refreshed
 user = await users.update(user_id, User.name.set("Bob"))  # by id: the stored result
 await users.update(user, User.visits.increment(), condition=User.visits < 100)
+await users.update_many(User.visits > User.age, User.tags.append(["regular"]))  # compares two fields: $expr
 await users.update(user_id, User.visits.increment(), returning=False)  # updateOne: no document back
 await user.refresh()  # user still had the version before that update: refresh() it before writing it
 await users.update(user, User.visits.increment())
 ```
 
-An update can also be a pipeline in MongoDB's own language (servers run it; the in-memory MongoDB
-refuses it):
+An update can also be a pipeline in MongoDB's own language, or of values that MongoDB computes
+from the document ([Computed updates](queries.md#computed-updates)):
 
-<!-- check: server -->
+<!-- check -->
 ```python
 await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$name"}}}]))
 ```
@@ -649,7 +694,10 @@ changes part of a field (`address.city`, but not a key of a dict field) is refus
 would create the field with that part only; both raise `ValueError` before any I/O. MongoDB makes
 the inserted document of the filter's equalities, so an equality on part of a field
 (`User.address.city == ...`, or `User.tags.contains(...)`, which MongoDB would store as the whole
-array) is refused in the same way, unless an action sets the field whole.
+array) is refused in the same way, unless an action sets the field whole. MongoDB refuses `$expr`
+in the query of an upsert, so a condition that compares fields (`Order.shipped_at > Order.paid_at`,
+[Comparing fields](queries.md#comparing-fields)) raises `TypeError` there, before any I/O; so does
+it in the filter of `update_many(upsert=True)` and `find_one_and_update(upsert=True)`.
 
 ## Unique fields
 
@@ -975,6 +1023,17 @@ would, which binds them: `save()` creates, `delete()` deletes by id, `refresh()`
 Without a current client they raise `RuntimeError` before any I/O, naming the call to use.
 An instance that a session's repository read or wrote writes itself in that session (and its
 transaction) until the session ends, and through the client's repository of its model afterwards.
+
+Each write of an instance takes a client or a session first, as the classmethods do:
+`await user.save(session)`, `await user.put(session)`, `await user.update(session, User.visits.increment())`,
+`await user.delete(session)` and `await user.refresh(session)` go through `session.model(User)`,
+in the session and its transaction, and bind the instance to it, exactly as
+`session.model(User).save(user)` does. That is how an instance read before a transaction is
+written in it: without the session, its write runs outside the transaction, with no error. A
+model's own `delete()`, `save()` or `refresh()` that overrides the instance method keeps the client
+first, passes it on, and adds its own keywords after the `*`:
+`async def delete(self, client=None, /, *, soft=False, **options)`; an override of `update()` takes
+it as the first of its positional arguments (`async def update(self, *args, **options)`).
 
 ## Hooks
 

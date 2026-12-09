@@ -8,8 +8,43 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.4.0.** Check these (details below, under "Changes in behaviour"):
+
+- **A codec field that defaults to `None` declares `None` in its type**
+  ([#319](https://github.com/kalaspuff/bsonic/issues/319)): `due: Moment = None` (pydantic) or
+  `due: Attr[Moment] = field(default=None)` of a type stored by a codec is refused when the class is
+  created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
+  (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
+  `Moment | None` (`HttpUrl | None`).
+- **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
+  `id`** ([#317](https://github.com/kalaspuff/bsonic/issues/317)): read `ref.key` for the stored
+  `_id`, or `ref.value.id` for the field once fetched.
+- **Instance writes take a client or a session first**
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)): a model's own `delete()`, `save()`,
+  `update()` or `refresh()` that overrides the instance method adds `client: bsonic.Client |
+  bsonic.Session | None = None, /` before its other parameters (`async def delete(self, client=None,
+  /, *, soft=False, **options)`; an `update()` override takes the client as its first positional
+  argument, `async def update(self, *args, **options)`) and passes it on, or type checkers refuse the
+  override and `await order.save(session)` raises `TypeError` from it; and `put` is a name of the
+  model API, which a field cannot take (keep its stored name with `bsonic.StoredName("put")` on a
+  field of another name).
+
 ### Features
 
+- **Instance writes in a session**: `await order.save(session)`, `put(session)` (new on instances),
+  `update(session, ...)`, `delete(session)` and `refresh(session)` take a client or a session first,
+  as the classmethods do, and write through `session.model(Order)`: in the session and its
+  transaction, binding the instance to it. Without it, an instance read outside a transaction wrote
+  outside it, with no error ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
+- **`ref.key`**: the stored `_id` of the document a `bsonic.Ref` refers to, whatever its model names
+  its id field; code that handles references to any model reads it
+  ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
+- **`bsonic.is_stored_validation(info)`**: tells a pydantic validator whether bsonic validates its own
+  values (a read of a validated model, or the revalidation of an instance before a write) rather
+  than input (construction, `model_validate()`, an assignment). A validator that derives a value
+  from referenced documents, which reads and writes do not fetch, computes it only when this is
+  `False` ([pydantic guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md#validators-that-read-referenced-documents),
+  [#318](https://github.com/kalaspuff/bsonic/issues/318)).
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
   bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
   compared and planned by `ensure_indexes()`, `plan_indexes()` and `bsonic ensure-indexes` like other
@@ -40,6 +75,61 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   pyright, mypy and pyrefly follow the value types (numbers stay numbers, `str + int` is refused,
   a nullable operand makes a nullable result), every constant is a `$literal`, and
   `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
+- **Comparisons of fields** ([ADR 0050](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0050-comparisons-of-fields-as-expr-conditions.md)):
+  a comparison of a path or an expression with another (`Order.shipped_at > Order.paid_at`,
+  `Order.price * Order.qty > 100`) is a `$expr` condition for `find()`, `count()`, `update_many()`,
+  `delete_many()`, `update(condition=...)` and `Aggregation.match()`, with the meaning of a filter:
+  a null or missing side matches no `<`, `<=`, `>` or `>=`, and `==`/`!=` treat null and missing
+  alike. bsonic refuses `$expr` where MongoDB does (`elem_match()`, `pull()`, `where()`, partial
+  index filters, upserts) before anything is sent. See [Comparing fields](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#comparing-fields).
+- **Computed updates** ([ADR 0051](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0051-pipeline-updates-of-computed-values.md)):
+  `path.set(expression)` (`Order.total.set(Order.price * Order.qty)`) has MongoDB compute the
+  value from the document, in a pipeline update, through every write that takes update actions
+  (repositories, models, instances, queries, batches and transactions). The field's type must hold
+  the values (type checkers and bsonic refuse a float into an `int` field, or a value that may be
+  `None` into a required one), and its bounds become guards. The in-memory MongoDB runs
+  pipeline-style updates. See [Computed updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#computed-updates).
+- **Expressions in aggregations** ([ADR 0052](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0052-expressions-in-aggregation-stages.md)):
+  `project(Model, field=expression)`, `group(expression)` and the accumulators
+  (`bsonic.sum(Order.price * Order.qty)`) take typed expressions; a projected field's type must hold
+  the expression's values. See [Computed values](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/aggregation.md#computed-values).
+- **References of references** ([#315](https://github.com/kalaspuff/bsonic/issues/315)):
+  `Query.fetch(Order.customer, through=(Customer.region,))` and `bsonic.fetch_refs(orders,
+  Order.customer, through=(Customer.region,))` go on through the documents they load, level by
+  level, with one `find` per model and level (never a `$lookup`); `order.customer.value.region.value`
+  is then the `Region`, typed. A path of a model that no level loads, and paths that lead back to
+  their own model, are refused when the query is built. See [References loaded with the read](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md#references-loaded-with-the-read).
+- **Reference fields as GraphQL object types** ([#320](https://github.com/kalaspuff/bsonic/issues/320)):
+  `bsonic.strawberry.type(model=Order, refs={"customer": CustomerType})` makes `customer:
+  strawberry.auto` of a `Ref[Customer]` the `CustomerType` (and a list of references a list of
+  them), resolved through the request's `ref_loader()`, which the field makes when first needed and
+  keeps in the request's context: one query per model for every reference a request asks for, and
+  none for references `fetch()` loaded. Without `refs=`, a reference stays its `ID`. See [With
+  references](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md#with-references).
+
+### Changes in behaviour
+
+- **A codec field whose default is `None` must allow `None`**: a field stored by a codec (its own,
+  or its type's) whose default was `None` while its type did not allow `None` was accepted when the
+  codec's `validate()` or the type's pydantic schema took `None`, and a write then handed `None` to
+  the codec's `encode()`, which failed with whatever it raised (`'NoneType' object has no attribute
+  ...`), far from the declaration; a pydantic field of a type bsonic stores as pydantic dumps it
+  (`website: HttpUrl = None`, `EmailStr`, `SecretStr`) failed the same way (`expected str, got
+  NoneType`). Such a class is now refused when it is created, with a message that says to declare
+  `X | None`, which stores `None` as `null`
+  ([#319](https://github.com/kalaspuff/bsonic/issues/319)).
+- **`ref.id` on a target with a field named `id` raises `AttributeError`**: a model that keeps its
+  `_id` in a field of another name (`pk: Attr[ObjectId] = bsonic.id_field(...)`) and declares a field
+  named `id` (the id its API shows) gave its `_id` as `ref.id` of a reference to it, so code that read
+  it as the application's id ran on with the wrong value. It now raises `AttributeError` naming
+  `ref.key` (the stored `_id`) and `ref.value.id` (the field, once fetched); other targets keep
+  `ref.id` ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
+- **A model's override of an instance write keeps the client first, and `put` is reserved**: since
+  instance writes take a client or a session as their first argument, an override of `delete()`,
+  `save()`, `update()` or `refresh()` written without it no longer type-checks as an override (and a
+  call with a session raises `TypeError` from it), and a field named `put` is refused when the class
+  is created, as other names of the model API are
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
 
 ### Documentation
 

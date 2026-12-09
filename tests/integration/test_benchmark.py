@@ -37,7 +37,16 @@ async def test_the_benchmark_measures_each_call_and_prints_the_readme_table(
     assert "Client CPU per call, in the README's format:" in output
     readme = output.split("Client CPU per call, in the README's format:")[1].split("Every variant")[0]
     rows = [line.split("|")[1].strip() for line in readme.splitlines() if line.startswith("| ") and "---" not in line]
-    assert rows == ["", "get one by id", "find 10", "find 30", "insert one", "insert 1,000 in one call"]
+    assert rows == [
+        "",
+        "get one by id",
+        "find 10",
+        "find 30",
+        "update one by id",
+        "update one by id, computed",
+        "insert one",
+        "insert 1,000 in one call",
+    ]
     assert "bsonic models" in readme
     assert "| bsonic + pydantic |" in readme  # pydantic is installed
     assert "bsonic + pydantic, validated" in output
@@ -64,4 +73,13 @@ async def test_the_references_benchmark_reads_each_way_and_prints_a_table(
     )
     output = capsys.readouterr().out
     rows = [line.split("|")[1].strip() for line in output.splitlines() if line.startswith("| ") and "---" not in line]
-    assert rows == ["", "find + fetch_refs()", "fetch()", "join()", "join() + condition", "lookup() dicts"]
+    assert rows == [
+        "",
+        "find + fetch_refs()",
+        "fetch()",
+        "join()",
+        "join() + condition",
+        "lookup() dicts",
+        "fetch() + fetch_refs() regions",
+        "fetch(through=) regions",
+    ]

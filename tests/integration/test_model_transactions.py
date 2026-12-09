@@ -589,3 +589,31 @@ async def test_writes_by_filter_in_a_transaction_that_retries_are_sent_again(
         tx.update_many(Account.owner == "a", Account.balance.increment(2))
     assert await logs.find().count() == 0
     assert [account.balance for account in await ready.model(Account).find().all()] == [2]
+
+
+async def test_instances_read_outside_write_in_the_session_passed_to_them(ready: bsonic.Client) -> None:
+    # #321: `await account.save(session)` and the other instance writes run in the session's transaction.
+    ada = await Account.create(ready, owner="ada", balance=10)
+    bob = await Account.create(ready, owner="bob", balance=5)
+    log = await Log.create(ready, text="kept")
+
+    async def move(session: bsonic.Session) -> None:
+        await ada.refresh(session)
+        ada.balance -= 3
+        await ada.save(session)
+        await bob.update(session, Account.balance.increment(3))
+        await log.delete(session)
+
+    await ready.run_transaction(move)
+    assert (await stored(ready, Account, ada.id) or {})["balance"] == 7
+    assert (await stored(ready, Account, bob.id) or {})["balance"] == 8
+    assert await stored(ready, Log, log.id) is None
+
+    async def aborted(session: bsonic.Session) -> None:
+        bob.balance = 0
+        await bob.put(session)
+        raise RuntimeError("abort")
+
+    with pytest.raises(RuntimeError, match="abort"):
+        await ready.run_transaction(aborted)
+    assert (await stored(ready, Account, bob.id) or {})["balance"] == 8

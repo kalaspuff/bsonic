@@ -8,8 +8,13 @@ import bsonic
 from bsonic import Attr, ObjectId, field
 
 
+class Region(bsonic.Model, collection="regions"):
+    name: Attr[str] = field(default="")
+
+
 class Customer(bsonic.Model, collection="customers"):
     name: Attr[str] = field(default="")
+    region: Attr[bsonic.Ref[Region] | None] = field(default=None)
 
 
 class Product(bsonic.Model, collection="products"):
@@ -44,6 +49,7 @@ async def references(client: bsonic.Client, ada: Customer, ada_id: ObjectId, pro
     assert_type(order.tags, list[bsonic.Ref[Tag]])
     # The id: type checkers know a model's id only by the name `id`, as `Any` (ADR 0030).
     assert_type(order.customer.id, Any)
+    assert_type(order.customer.key, Any)
     assert_type(order.customer.model, type[Customer])
     assert_type(order.customer.fetched, bool)
     assert_type(order.customer.value, Customer | None)
@@ -112,6 +118,15 @@ async def loaded_with_the_read(client: bsonic.Client, loans: bsonic.Query[Loan])
     assert_type(page, bsonic.Page[Order])
     assert_type(loans.fetch(bsonic.attr(Loan.person)).join(bsonic.attr(Loan.person)), bsonic.Query[Loan])
     Order.find(client).fetch(Customer.name)  # type: ignore[arg-type]
+    # through= goes on through what the paths load: the values are typed by each field, no cast().
+    deep = await Order.find(client).fetch(Order.customer, through=(Customer.region,)).all()
+    customer = deep[0].customer.value
+    assert_type(customer, Customer | None)
+    if customer is not None and customer.region is not None:
+        assert_type(customer.region.value, Region | None)
+    found = await bsonic.fetch_refs(deep, Order.customer, through=(Customer.region,))
+    assert_type(found, dict[bsonic.Ref[Customer], Customer])
+    Order.find(client).fetch(Order.customer, through=(Customer.name,))  # type: ignore[arg-type]
     Order.find(client).join(Order.customer, "name")  # type: ignore[arg-type]
     Order.find(client).join(Customer.name, Customer.name == "Ada")  # type: ignore[arg-type]
 

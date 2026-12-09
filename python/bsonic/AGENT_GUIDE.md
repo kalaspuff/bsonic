@@ -39,7 +39,8 @@ testing · recipes of a web application · limits of this release.
    typed operation, deletes by id included (section 5 has a table of which is where). Collect an
    aggregate's queries in a `bsonic.Repository[User]` subclass rather than scattering raw calls.
    Instances a repository read or wrote write themselves: `await user.save()`,
-   `await user.increment(User.visits)`, `await user.delete()`. The client is optional in model
+   `await user.increment(User.visits)`, `await user.delete()`, or through a session or client given
+   first (`await user.save(session)`, also `put`, `update`, `delete`, `refresh`). The client is optional in model
    calls: without it they use the innermost `with bsonic.use(client):` block, else
    `bsonic.set_default_client(client)` (section 5, "A default client"). Pass it explicitly where
    an application has several clients.
@@ -80,8 +81,7 @@ testing · recipes of a web application · limits of this release.
     clients or databases, and call nothing "to make sure the collection exists".
 11. **Porting code from another ODM: these differ without an error** (each has its fix and a
     checked example in the moving guide, "Traps that change data or results without an error"):
-    `ref.id` is the target's stored `_id` even when the target has a field named `id`; a `Ref` never
-    equals the instance it refers to, and models compare field by field (an id-based `__eq__` and
+    a `Ref` never equals the instance it refers to, and models compare field by field (an id-based `__eq__` and
     `__hash__` go in a base class, at the cost of equal-by-id for stale copies); `model_dump_json()`
     gives a `Ref` as its id, never the nested document; a content hash over "every field but
     these" changes when a field is added (`include=` the fields); indexes exist only after
@@ -167,7 +167,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
-| other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins) |
+| other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins). A codec never sees `None` but on a field of `Any` or `object`: a field that defaults to `None` is `Attr[X | None]` (pydantic: `X | None = None`), and `X = None` is refused when the class is created |
 
 | `field()` option | Meaning |
 | --- | --- |
@@ -313,7 +313,7 @@ order = await Order.create(
     client, customer=bsonic.Ref(ada), tags=[bsonic.Ref(urgent)]
 )  # or bsonic.Ref(Customer, ada_id)
 customer = await order.customer.fetch()  # Customer | None, one read when asked
-order.customer.id  # the id (typed Any)
+order.customer.id  # the id (typed Any); order.customer.key is the stored _id of any target
 orders = await Order.find(client, Order.customer == ada).all()  # conditions take an instance, ref or id
 await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
 orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
@@ -326,7 +326,9 @@ adas = await (
 
 - A reference loads only when asked, and the query that reads asks best: `.fetch(Order.customer,
   Order.lines.product)` loads the paths (one `$in` per target model per batch; `first()`/`one()`
-  one aggregate), then `order.customer.value` is the `Customer` (no cast). `Order.customer.name`
+  one aggregate), then `order.customer.value` is the `Customer` (no cast). References of references:
+  `.fetch(Order.customer, through=(Customer.region,))` (one more `find` per model and level, never a
+  `$lookup`; `fetch_refs(orders, Order.customer, through=...)` too). `Order.customer.name`
   is no path: filter with `.join(Order.customer, Customer.name == "Ada")` (one aggregate, typed
   results, the joined reference loaded: `fetch()` the others in the same query, or reading their
   `.value` raises `RefNotFetchedError`; sort and pages by `Order`'s fields only). For instances read
@@ -357,6 +359,10 @@ adas = await (
   own decorator; `bsonic.strawberry.type(model=Order)` / `input(model=...)` (`uv add
   'bsonic[strawberry]'`) make them an `ID`, and `bsonic.strawberry.ref_loader(CustomerType.from_pydantic)`
   is the DataLoader of the objects (one query per model for a request: never `fetch()` in a resolver).
+  `type(model=Order, refs={"customer": CustomerType})` makes `customer: strawberry.auto` the
+  `CustomerType` (nullable; a list leaves deleted targets out), resolved through a `ref_loader()`
+  kept in the request's context (`context_value={}`; FastAPI's router gives one). Without `refs=`
+  it is the `ID`.
 
 ### Polymorphic models
 
@@ -455,6 +461,14 @@ a number. A
 `PydanticModel` has every repository operation of a `bsonic.Model`; bsonic imports pydantic only
 when it is used. pydantic 2.11 or later.
 
+A model with validators validates each document it reads, before any reference is fetched, and
+validates an instance again before each write: a validator that derives a value from referenced
+documents (`self.customer.value`) computes it only when `not bsonic.is_stored_validation(info)`
+(construction; `True` for bsonic's reads and revalidations) and `self.customer.fetched` (an
+assignment to an instance read without its references runs the validators with the predicate
+`False`), and only while the field is unset (assigning runs the validators again), else reads fail
+with `DocumentDecodeError` and saves and assignments with `RefNotFetchedError`.
+
 ### Describing a model
 
 `bsonic.schema_of(Model)` is the way to ask a class what it declares (never read `__bsonic_*`
@@ -517,12 +531,13 @@ What is on the class, what on the repository and what on an instance:
 
 | On the class: `User.x(client, ...)` (the client optional) | On the repository: `client.model(User).x(...)` | On an instance a repository read or wrote |
 | --- | --- | --- |
-| `get(id)`, `get_or_raise(id)`, `find(*conditions)`, `aggregate()`, `create(**values)` (field values) | the same, but `create(instance)` (an instance, never values); and every other operation: `exists`, `refresh`, `batch_get`, `estimated_count`, `put`, `save`, `update(instance or id, ...)`, `delete(instance or id)` (by id: no hooks), `get_or_create`, `find_one_and_update`, `find_one_and_delete`, `update_many`, `delete_many`, `batch_create`/`batch_put`/`batch_delete`, `without_hooks()`, `with_options()`, `watch()` | `save()`, `update(*actions)`, `increment()`, `decrement()`, `add()`, `refresh()`, `delete()` (its hooks run), `create([client])` for a new one |
+| `get(id)`, `get_or_raise(id)`, `find(*conditions)`, `aggregate()`, `create(**values)` (field values) | the same, but `create(instance)` (an instance, never values); and every other operation: `exists`, `refresh`, `batch_get`, `estimated_count`, `put`, `save`, `update(instance or id, ...)`, `delete(instance or id)` (by id: no hooks), `get_or_create`, `find_one_and_update`, `find_one_and_delete`, `update_many`, `delete_many`, `batch_create`/`batch_put`/`batch_delete`, `without_hooks()`, `with_options()`, `watch()` | `save()`, `put()`, `update(*actions)`, `increment()`, `decrement()`, `add()`, `refresh()`, `delete()` (its hooks run), `create([client])` for a new one; `save`, `put`, `update`, `delete` and `refresh` take a client or a session first (`await user.save(session)`) |
 
 A model's own `delete()` (a soft delete that sets `deleted_at` and saves) overrides the instance
 method as any method: with its two overloads (`returning: Literal[True]` gives `Self | None`,
-`Literal[False]` gives `bool`), or as `async def delete(self, **options: Any) -> Any` passing them
-on to `super().delete(**options)`; a signature without the keywords fails type checks.
+`Literal[False]` gives `bool`), or as `async def delete(self, client: bsonic.Client | bsonic.Session |
+None = None, /, **options: Any) -> Any` passing them on to `super().delete(client, **options)`; a
+signature without the client first or without the keywords fails type checks.
 
 <!-- check-setup
 await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vip"])
@@ -640,7 +655,7 @@ bsonic.set_default_client(None)  # clears it
 | Call | MongoDB | Refused with |
 | --- | --- | --- |
 | `users.create(user)`, `User.create(client, **values)`, `user.create(client)` (the client optional) | `insertOne` | `DocumentAlreadyExistsError`, `UniqueConstraintError` |
-| `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
+| `users.put(user)` / `user.put()` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
 | `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
 | `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError` (a stale instance), `ConditionalCheckFailedError` (a `condition=` that does not hold, a version you compare included), `ValidationError` (a guard) |
 | `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` (`returning=False`: `deleteOne`, returns whether it deleted) | `VersionConflictError` |
@@ -769,7 +784,11 @@ async with client.transaction() as tx:  # sent when the block ends; a block that
 - `await client.run_transaction(fn, timeout=30)` runs `async def fn(session)` in a transaction and
   runs it again after `TransientTransactionError`; it never runs it again after a commit whose
   outcome was unknown. Keep side effects outside it. In it, pass the session where a client goes:
-  `Account.get(session, id)`, `session.model(Account)`, `collection.find_one(..., session=session)`.
+  `Account.get(session, id)`, `session.model(Account)`, `collection.find_one(..., session=session)`,
+  and first to the writes of an instance read outside it (`await account.save(session)`, `put`,
+  `update(session, ...)`, `delete`, `refresh`), which otherwise run outside the transaction. A
+  model's own `delete()`, `save()` or `refresh()` keeps that client first and passes it on:
+  `async def delete(self, client=None, /, *, soft=False, **options)`.
 - `client.start_session()` gives causally consistent sessions; `start_session(snapshot=True)` reads
   one point in time. A session runs one operation at a time: give each concurrent task its own.
 - Transactions, snapshot reads and change streams raise `UnsupportedTopologyError` on a standalone
@@ -1152,7 +1171,7 @@ async def client():
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
-  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
+  one, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
   `$near` (`near()`), geospatial operators on stored lines and polygons, bitwise operators, `2d`
   and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not

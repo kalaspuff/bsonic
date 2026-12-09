@@ -11,6 +11,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, Expression, F, ValidationError, expr, field
+from bsonic.expressions import _plain, compile_update
 
 
 class Status(enum.StrEnum):
@@ -359,6 +360,267 @@ def test_size() -> None:
     assert compiled(expr.size(F("maybe"))) == {"$size": {"$ifNull": ["$maybe", {"$literal": []}]}}
     with pytest.raises(TypeError, match="list or a set"):
         expr.size(Order.name)  # type: ignore[arg-type]
+
+
+# ---- comparisons: conditions ---------------------------------------------------------------------
+
+
+def filtered(condition: bsonic.Condition) -> Any:
+    return condition.to_filter()
+
+
+def test_comparisons_of_paths_and_expressions_are_expr_conditions() -> None:
+    assert filtered(Order.price * Order.qty > 100) == {
+        "$expr": {"$gt": [{"$multiply": ["$price", "$qty"]}, {"$literal": 100}]}
+    }
+    assert filtered(Order.paid_at < Order.window + Order.paid_at) == {
+        "$expr": {"$lt": ["$paid_at", {"$add": ["$window", "$paid_at"]}]}
+    }
+    assert filtered(Order.price >= Order.qty) == {"$expr": {"$gte": ["$price", "$qty"]}}
+    assert filtered(Order.shipped_at - Order.paid_at > timedelta(days=2)) == {
+        "$expr": {"$gt": [{"$subtract": ["$shipped_at", "$paid_at"]}, {"$literal": 172800000}]}
+    }
+    # a value stays a value, whatever it holds
+    assert filtered(expr.lower(Order.name) == "$where") == {
+        "$expr": {"$eq": [{"$toLower": "$n"}, {"$literal": "$where"}]}
+    }
+    # a number of another type compares as it is
+    assert filtered(Order.qty * 2 > 2.5) == {
+        "$expr": {"$gt": [{"$multiply": ["$qty", {"$literal": 2}]}, {"$literal": 2.5}]}
+    }
+    # a comparison with a value alone stays a filter, which an index can serve
+    assert filtered(Order.qty > 1) == {"qty": {"$gt": 1}}
+    assert filtered((Order.qty > 1) & (Order.price > Order.qty)) == {
+        "$and": [{"qty": {"$gt": 1}}, {"$expr": {"$gt": ["$price", "$qty"]}}]
+    }
+    assert filtered(~(Order.price > Order.qty)) == {"$nor": [{"$expr": {"$gt": ["$price", "$qty"]}}]}
+
+
+def test_comparisons_keep_the_null_rules_of_filters() -> None:
+    # < and <=: the smaller side must have a value
+    assert filtered(Order.shipped_at < Order.paid_at) == {
+        "$expr": {"$and": [{"$gt": ["$shipped_at", None]}, {"$lt": ["$shipped_at", "$paid_at"]}]}
+    }
+    assert filtered(Order.paid_at < Order.shipped_at) == {"$expr": {"$lt": ["$paid_at", "$shipped_at"]}}
+    # > and >=: the right side is the smaller one
+    assert filtered(Order.paid_at >= Order.shipped_at) == {
+        "$expr": {"$and": [{"$gt": ["$shipped_at", None]}, {"$gte": ["$paid_at", "$shipped_at"]}]}
+    }
+    assert filtered(Order.shipped_at > Order.paid_at) == {"$expr": {"$gt": ["$shipped_at", "$paid_at"]}}
+    assert filtered(Order.price - Order.discount <= 1) == {
+        "$expr": {
+            "$and": [
+                {"$gt": [{"$subtract": ["$price", "$discount"]}, None]},
+                {"$lte": [{"$subtract": ["$price", "$discount"]}, {"$literal": 1.0}]},
+            ]
+        }
+    }
+    # == and != : null and missing alike when both sides may lack a value
+    assert filtered(Order.discount == Order.price) == {"$expr": {"$eq": ["$discount", "$price"]}}
+    assert filtered(Order.shipped_at == expr.cond(Order.qty > 1, then=Order.paid_at, otherwise=None)) == {
+        "$expr": {
+            "$eq": [
+                {"$ifNull": ["$shipped_at", None]},
+                {
+                    "$ifNull": [
+                        {
+                            "$cond": {
+                                "if": {"$gt": ["$qty", {"$literal": 1}]},
+                                "then": "$paid_at",
+                                "else": {"$literal": None},
+                            }
+                        },
+                        None,
+                    ]
+                },
+            ]
+        }
+    }
+    assert filtered((Order.price - Order.discount) == None) == {  # noqa: E711
+        "$expr": {"$eq": [{"$ifNull": [{"$subtract": ["$price", "$discount"]}, None]}, None]}
+    }
+    # a missing value beside one that has a value compares as a null does
+    assert filtered(Order.qty != Order.address.zip) == {"$expr": {"$ne": ["$qty", "$address.zip"]}}
+
+
+def test_comparisons_refuse_misuse() -> None:
+    with pytest.raises(TypeError, match="do not mix"):
+        _ = Order.price > Order.name  # type: ignore[operator]
+    with pytest.raises(TypeError, match="does not take"):
+        _ = Order.qty + 1 == "x"
+    with pytest.raises(TypeError, match="== None"):
+        _ = Order.qty + 1 < None  # type: ignore[operator]
+    with pytest.raises(TypeError, match="codec"):
+        _ = Order.seen > Order.paid_at
+    with pytest.raises(TypeError, match="cond"):
+        _ = Order.qty + 1 == (Order.qty > 1)
+    # $expr reads the top-level document: not an element's fields
+    with pytest.raises(TypeError, match="top-level document"):
+        Order.lines.elem_match(Line.qty > Line.qty + 1)
+    with pytest.raises(TypeError, match="top-level document"):
+        Order.lines.pull(Line.qty > Line.qty + 1)
+    with pytest.raises(TypeError, match="top-level document"):
+        Order.lines.where(Line.qty > Line.qty + 1)
+    # a partial index's filter
+    with pytest.raises(TypeError, match=r"partial filters cannot use \$expr"):
+
+        class Indexed(bsonic.Model, collection="indexed"):  # pyright: ignore[reportUnusedClass]
+            a: Attr[int]
+            b: Attr[int]
+
+            by_a = bsonic.Index("a", partial_filter=F("a") > F("b"))
+
+
+def test_comparisons_hide_the_constants_of_secret_fields() -> None:
+    assert repr(expr.lower(Order.token) == "abc") == (
+        "Condition({'$expr': {'$eq': [{'$toLower': '$token'}, {'$literal': <secret>}]}})"
+    )
+    assert filtered(expr.lower(Order.token) == "abc")["$expr"]["$eq"][1] == {"$literal": "abc"}
+
+
+def test_conditions_in_cond_translate_comparisons_of_expressions() -> None:
+    assert compiled(expr.cond(Order.shipped_at < Order.paid_at, then=1, otherwise=0))["$cond"]["if"] == {
+        "$and": [{"$gt": ["$shipped_at", None]}, {"$lt": ["$shipped_at", "$paid_at"]}]
+    }
+
+
+# ---- set(): pipeline updates ---------------------------------------------------------------------
+
+
+class Bounded(bsonic.Model, collection="bounded"):
+    qty: Attr[int] = field(default=0, ge=0, le=1000)
+    price: Attr[float] = field(default=0.0)
+    name: Attr[str] = field(default="", max_length=10)
+    code: Attr[str] = field(default="", pattern="^[a-z]*$")
+    rating: Attr[float | None] = field(default=None, gt=0)
+    address: Attr[Address | None] = field(default=None)
+    nick: Attr[str | None] = field(default=None, store_none=False)
+    memo: Attr[str | None] = field(default="n/a")
+    version: Attr[str] = bsonic.version()
+
+
+def pipeline(*actions: bsonic.UpdateAction, model: type = Order) -> Any:
+    return _plain(compile_update(actions, model).update)
+
+
+def guards(*actions: bsonic.UpdateAction, model: type = Bounded) -> list[Any]:
+    return [condition.to_filter() for condition, _ in compile_update(actions, model).guards]
+
+
+def test_set_of_an_expression_is_a_pipeline() -> None:
+    assert pipeline(Order.price.set(Order.price * Order.qty)) == [
+        {"$set": {"price": {"$multiply": ["$price", "$qty"]}}}
+    ]
+    # values beside an expression are literals, removals an $unset stage after the $set stage
+    assert pipeline(Order.price.set(Order.price * 2), Order.name.set("$where"), Order.discount.remove()) == [
+        {"$set": {"price": {"$multiply": ["$price", {"$literal": 2}]}, "n": {"$literal": "$where"}}},
+        {"$unset": ["discount"]},
+    ]
+    assert pipeline(Order.balance.set(Order.qty)) == [{"$set": {"balance": "$qty"}}]  # a Decimal field reads ints
+    assert pipeline(Order.shipped_at.set(Order.paid_at + timedelta(days=1))) == [
+        {"$set": {"shipped_at": {"$add": ["$paid_at", {"$literal": 86400000}]}}}
+    ]
+    assert pipeline(Order.name.set(Order.status)) == [{"$set": {"n": "$status"}}]
+    assert pipeline(Order.status.set(expr.cond(Order.qty > 1, then=Order.status, otherwise=Status.PAID))) == [
+        {
+            "$set": {
+                "status": {
+                    "$cond": {"if": {"$gt": ["$qty", {"$literal": 1}]}, "then": "$status", "else": {"$literal": "paid"}}
+                }
+            }
+        }
+    ]
+    assert pipeline(Order.home.zip.set(Order.home.zip + 1)) == [
+        {"$set": {"home.zip": {"$add": ["$home.zip", {"$literal": 1}]}}}
+    ]
+    # an update without an expression stays a document of operators
+    assert pipeline(Order.price.set(2.0)) == {"$set": {"price": 2.0}}
+    assert repr(Order.token.set(Order.token + "x")) == (
+        "UpdateAction([{'$set': {'token': {'$concat': ['$token', {'$literal': <secret>}]}}}])"
+    )
+
+
+def test_set_of_an_expression_checks_the_field_holds_its_values() -> None:
+    with pytest.raises(TypeError, match=r"Order.qty is int, and the values are float"):
+        Order.qty.set(Order.price)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="is float, and the values are str"):
+        Order.price.set(Order.name)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="is Status, and the values are str"):
+        Order.status.set(Order.name)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"may be None.*if_null"):
+        Order.price.set(Order.discount)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="may be None"):
+        Order.home.zip.set(Order.address.zip + 1)
+    with pytest.raises(TypeError, match="any type"):
+        Order.qty.set(F("other") + 1)
+    with pytest.raises(TypeError, match="codec"):
+        Order.seen.set(Order.paid_at)
+    with pytest.raises(TypeError, match="by its position"):
+        Order.tags[0].set(Order.name)
+    with pytest.raises(TypeError, match="names elements for updates"):
+        Order.lines.each().qty.set(Order.qty)
+    with pytest.raises(TypeError, match=r"sets updated_at|id cannot change"):
+        Order.id.set(Order.id)
+    assert pipeline(Order.discount.set(Order.discount * 2)) == [
+        {"$set": {"discount": {"$ifNull": [{"$multiply": ["$discount", {"$literal": 2}]}, None]}}}
+    ]
+
+
+def test_set_of_an_expression_guards_the_bounds() -> None:
+    assert guards(Bounded.qty.set(Bounded.qty + 1)) == [
+        {
+            "$and": [
+                {"$expr": {"$gte": [{"$add": ["$qty", {"$literal": 1}]}, {"$literal": 0}]}},
+                {"$expr": {"$lte": [{"$add": ["$qty", {"$literal": 1}]}, {"$literal": 1000}]}},
+            ]
+        }
+    ]
+    assert guards(Bounded.name.set(expr.upper(Bounded.name))) == [
+        {"$expr": {"$lte": [{"$strLenCP": {"$toUpper": "$name"}}, {"$literal": 10}]}}
+    ]
+    # None passes the bounds, as when it is set as a value
+    assert guards(Bounded.rating.set(Bounded.rating * 2)) == [
+        {
+            "$or": [
+                {"$expr": {"$eq": [{"$ifNull": [{"$multiply": ["$rating", {"$literal": 2}]}, None]}, None]}},
+                {"$expr": {"$gt": [{"$multiply": ["$rating", {"$literal": 2}]}, {"$literal": 0.0}]}},
+            ]
+        }
+    ]
+    # a field of an embedded document: its document must exist
+    assert guards(Bounded.address.city.set(Bounded.address.city.if_null("") + "!")) == [
+        {"address": {"$type": "object"}}
+    ]
+    with pytest.raises(TypeError, match="validators or a pattern"):
+        Bounded.code.set(expr.lower(Bounded.code))
+
+
+def test_set_of_an_expression_stores_none_as_set_of_none_does() -> None:
+    # A key left out where the field leaves None out; a null where a missing key reads as another default.
+    assert pipeline(Bounded.nick.set(Bounded.memo), model=Bounded)[0] == {
+        "$set": {"nick": {"$ifNull": ["$memo", "$$REMOVE"]}}
+    }
+    assert pipeline(Bounded.memo.set(Bounded.nick), model=Bounded)[0] == {
+        "$set": {"memo": {"$ifNull": ["$nick", None]}}
+    }
+    assert pipeline(Bounded.rating.set(Bounded.price), model=Bounded)[0] == {"$set": {"rating": "$price"}}
+    assert pipeline(Bounded.memo.set(Bounded.name), model=Bounded)[0] == {"$set": {"memo": "$name"}}
+
+
+def test_pipeline_updates_take_set_and_remove_only() -> None:
+    computed = Order.price.set(Order.price * 2)
+    with pytest.raises(TypeError, match=r"set\(\) and remove\(\) only \(Order.qty.set\(Order.qty \+ \.\.\.\)"):
+        compile_update([computed, Order.qty.increment()], Order)
+    with pytest.raises(TypeError, match="set\\(\\) and remove\\(\\) only"):
+        compile_update([computed, Order.tags.append(["x"])], Order)
+    with pytest.raises(TypeError, match="raw_update"):
+        compile_update([computed, bsonic.raw_update({"$currentDate": {"seen": True}})], Order)
+    with pytest.raises(TypeError, match="by its position"):
+        compile_update([computed, Order.tags[0].set("x")], Order)
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([computed, Order.price.set(1.0)], Order)
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([Order.home.zip.set(Order.qty), Order.home.set(Address())], Order)
 
 
 # ---- repr ----------------------------------------------------------------------------------------

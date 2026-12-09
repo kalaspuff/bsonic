@@ -165,7 +165,7 @@ def test_groups_take_a_path_several_paths_or_none(client: bsonic.Client) -> None
 
 def test_groups_refuse_what_is_no_group(client: bsonic.Client) -> None:
     users = client.model(User).aggregate()
-    with pytest.raises(TypeError, match="takes a path, a mapping"):
+    with pytest.raises(TypeError, match="takes a path, an expression, a mapping"):
         users.group("$address.city")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="is empty"):
         users.group({})
@@ -193,11 +193,13 @@ def test_sums_and_averages_take_numbers() -> None:
     assert repr(bsonic.push(User)) == "bsonic.push(User)"
     bsonic.sum(User.online)  # durations add up as milliseconds
     bsonic.sum(F("anything"))
-    with pytest.raises(TypeError, match=r"sum\(\) takes a path of numbers or durations; User.name is str"):
+    with pytest.raises(
+        TypeError, match=r"sum\(\) takes a path or an expression of numbers or durations; User.name is str"
+    ):
         bsonic.sum(User.name)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match=re.escape("User.active is bool")):
         bsonic.sum(User.active)
-    with pytest.raises(TypeError, match=r"avg\(\) takes a path of numbers; User.online is timedelta"):
+    with pytest.raises(TypeError, match=r"avg\(\) takes a path or an expression of numbers; User.online is timedelta"):
         bsonic.avg(User.online)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="takes a path"):
         bsonic.min("$age")  # type: ignore[arg-type]
@@ -249,7 +251,7 @@ def test_values_stay_values(client: bsonic.Client) -> None:
         users.project(Card, kind="")
     with pytest.raises(bsonic.ValidationError, match="expected str"):
         users.project(Card, kind={"$concat": ["$name"]})
-    with pytest.raises(TypeError, match="takes a path or a value"):
+    with pytest.raises(TypeError, match="takes a path, an expression or a value"):
         users.project(Card, kind=User.age > 3)
     aggregation = users.let(minimum=3, label="$name")
     assert aggregation._let is not None
@@ -635,3 +637,222 @@ def test_models_aggregate_through_their_repository(client: bsonic.Client) -> Non
 
         class Report(bsonic.Model, collection="reports"):
             aggregate: Attr[str]  # type: ignore[assignment]
+
+
+# ---- expressions ---------------------------------------------------------------------------------
+
+
+class Scored(bsonic.Document):
+    email: Attr[str]
+    points: Attr[float]
+    year: Attr[int] = field(default=0)
+    age_next: Attr[int | None] = field(default=None)
+
+
+class Kept(bsonic.Document):
+    sku: Attr[str | None] = field(default=None)
+    qty: Attr[int]
+
+
+class ByYear(bsonic.Document):
+    year: Attr[int] = field(stored_name="_id")
+    points: Attr[float]
+    users: Attr[int] = field(default=0)
+
+
+def test_projections_compute_expressions(client: bsonic.Client) -> None:
+    users = client.model(User).aggregate()
+    projected = users.project(
+        Scored, points=User.score * 2, year=bsonic.expr.year(User.created_at), age_next=User.age + 1
+    )
+    assert projected.to_pipeline() == [
+        {
+            "$project": {
+                "_id": 0,
+                "email": 1,
+                "points": {"$multiply": ["$score", {"$literal": 2}]},
+                "year": {"$year": "$created_at"},
+                "age_next": {"$add": ["$age", {"$literal": 1}]},
+            }
+        }
+    ]
+    # The field's type holds the expression's values, None too.
+    with pytest.raises(
+        TypeError, match=re.escape("project(Scored, year=...): Scored.year is int, and the values are float")
+    ):
+        users.project(Scored, points=User.score, year=User.score * 2)
+    with pytest.raises(TypeError, match=r"Scored.year is int, which cannot hold None, and .* may be None: .*if_null"):
+        users.project(Scored, points=User.score, year=User.age + 1)
+    users.project(Scored, points=User.score, year=(User.age + 1).if_null(0))
+    with pytest.raises(TypeError, match="of any type"):
+        users.project(Scored, points=F("points") * 2)
+    with pytest.raises(
+        TypeError, match=r"project\(Scored, points=...\): User.tags\[0\] names an element by its position"
+    ):
+        users.project(Scored, points=User.tags[0] + "x")  # type: ignore[operator]
+    # Values stay values.
+    assert users.project(Card, name=bsonic.expr.concat(User.name, "$where")).to_pipeline()[0]["$project"]["name"] == {
+        "$concat": ["$name", {"$literal": "$where"}]
+    }
+
+
+def test_groups_and_accumulators_take_expressions(client: bsonic.Client) -> None:
+    users = client.model(User).aggregate()
+    grouped = users.group(
+        bsonic.expr.year(User.created_at),
+        points=bsonic.sum(User.score * 2),
+        best=bsonic.max(User.score + 1),
+        names=bsonic.push(bsonic.expr.upper(User.name)),
+    )
+    assert grouped.to_pipeline() == [
+        {
+            "$group": {
+                "_id": {"$year": "$created_at"},
+                "points": {"$sum": {"$multiply": ["$score", {"$literal": 2}]}},
+                "best": {"$max": {"$add": ["$score", {"$literal": 1}]}},
+                "names": {"$push": {"$toUpper": "$name"}},
+            }
+        }
+    ]
+    assert repr(bsonic.sum(User.score * 2)).startswith("bsonic.sum(Expression(")
+    grouped.into(ByYear)
+    assert users.group({"year": bsonic.expr.year(User.created_at), "active": User.active}).to_pipeline() == [
+        {"$group": {"_id": {"year": {"$year": "$created_at"}, "active": "$active"}}}
+    ]
+    # What an accumulator gives of an expression, and the _id it groups by, fill the fields that hold them.
+    with pytest.raises(
+        TypeError, match=re.escape("ByYear.points is float, which cannot hold the value of bsonic.avg(")
+    ):
+        users.group(bsonic.expr.year(User.created_at), points=bsonic.avg(User.balance * 2)).into(ByYear)
+    with pytest.raises(
+        TypeError, match=r"ByYear.year is int, which cannot hold None, and the _id of group\(\) is None where"
+    ):
+        users.group(User.age * 2, points=bsonic.sum(User.score)).into(ByYear)
+    with pytest.raises(TypeError, match="takes a path or an expression of numbers or durations"):
+        bsonic.sum(bsonic.expr.lower(User.email))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="takes paths and expressions, got int"):
+        users.group({"year": 2026})  # type: ignore[dict-item]
+    with pytest.raises(TypeError, match=r"group\(\): points=: Order.lines.qty goes through the array 'lines'"):
+        client.model(Order).aggregate().group(None, points=bsonic.sum(Order.lines.qty * 2))
+
+
+def test_expressions_read_paths_that_unwind_left_out_as_missing(client: bsonic.Client) -> None:
+    orders = client.model(Order).aggregate()
+    kept = orders.unwind(Order.lines, preserve_empty=True)
+    assert kept.group(None, items=bsonic.sum(Order.lines.qty * 2)).to_pipeline()[-1] == {
+        "$group": {"_id": None, "items": {"$sum": {"$multiply": ["$lines.qty", {"$literal": 2}]}}}
+    }
+    with pytest.raises(
+        TypeError, match=r"Kept.qty is int, which cannot hold None, and .* is None where Order.lines is empty"
+    ):
+        kept.project(Kept, qty=Order.lines.qty * 2)
+    kept.project(Kept, qty=(Order.lines.qty * 2).if_null(0))
+    # A comparison holds only where both sides have a value, as in a filter: lines.qty may be missing here.
+    assert kept.match(Order.lines.qty < Order.total).to_pipeline()[-1] == {
+        "$match": {"$expr": {"$and": [{"$gt": ["$lines.qty", None]}, {"$gt": ["$total", "$lines.qty"]}]}}
+    }
+    assert orders.unwind(Order.lines).match(Order.lines.qty < Order.total).to_pipeline()[-1] == {
+        "$match": {"$expr": {"$gt": ["$total", "$lines.qty"]}}
+    }
+
+
+class Pushed(bsonic.Document):
+    key: Attr[str | None] = field(stored_name="_id")
+    values: Attr[list[int]] = field(default_factory=list)
+    maybe: Attr[list[int | None]] = field(default_factory=list)
+
+
+def test_pushes_of_expressions_that_may_be_none_need_elements_that_hold_none(client: bsonic.Client) -> None:
+    users = client.model(User).aggregate()
+    # $push adds the null of an expression, where a path's missing value adds nothing.
+    users.group(None, values=bsonic.push(User.age.if_null(0) + 1), maybe=bsonic.push(User.age + 1)).into(Pushed)
+    with pytest.raises(TypeError, match=r"Pushed.values is list\[int\], whose elements cannot be None, and .*if_null"):
+        users.group(None, values=bsonic.push(User.age + 1)).into(Pushed)
+    with pytest.raises(TypeError, match="whose elements cannot be None"):
+        users.group(None, values=bsonic.add_to_set(User.age + 1)).into(Pushed)
+    users.group(None, values=bsonic.push(User.age)).into(Pushed)  # a path: a missing value adds nothing
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    with pytest.raises(TypeError, match=r"adds None for the documents where Order.lines is empty"):
+        kept.group(None, values=bsonic.push(Order.lines.qty * 2)).into(Pushed)
+    kept.group(None, maybe=bsonic.push(Order.lines.qty * 2)).into(Pushed)
+
+
+def test_upper_lower_and_substr_of_a_missing_string_are_empty(client: bsonic.Client) -> None:
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    # MongoDB gives "" for a null or missing string: a str field holds it.
+    kept.project(Line, sku=bsonic.expr.upper(Order.lines.sku), qty=Order.lines.qty.if_null(0))
+    kept.project(Line, sku=bsonic.expr.substr(Order.lines.sku, 0, 2), qty=Order.lines.qty.if_null(0))
+    kept.group(bsonic.expr.lower(Order.lines.sku)).into(Named)
+    with pytest.raises(TypeError, match="cannot hold None"):
+        kept.project(Line, sku=Order.lines.sku + "!", qty=Order.lines.qty.if_null(0))
+
+
+class Unpushed(bsonic.Document):
+    key: Attr[str | None] = field(stored_name="_id")
+    values: Attr[int]
+
+
+def test_lookups_and_unwinds_keep_what_pushes_of_expressions_may_add(client: bsonic.Client) -> None:
+    users = client.model(User).aggregate()
+    pushed = users.group(F("email"), values=bsonic.push(User.age + 1))
+    joined = pushed.lookup(Order, local=F("_id"), foreign=Order.customer_id, into="orders")
+    with pytest.raises(TypeError, match="whose elements cannot be None"):
+        joined.into(Pushed)
+    # A lookup into the field replaces the list.
+    pushed.lookup(Order, local=F("_id"), foreign=Order.customer_id, into="values").into(Pushed)
+    # Unwound, the list's None is the field's.
+    with pytest.raises(TypeError, match=r"Unpushed.values is int, which cannot hold None, and an element of 'values'"):
+        pushed.unwind(F("values")).into(Unpushed)
+    with pytest.raises(TypeError, match="whose elements cannot be None"):
+        pushed.unwind(F("tags"), include_index="position").into(Pushed)
+    pushed.unwind(F("tags"), include_index="values").into(Unpushed)  # the index replaces the list
+
+
+def test_str_len_and_size_of_a_field_that_unwind_left_out_are_refused(client: bsonic.Client) -> None:
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    # $strLenCP fails on the documents without lines, where lines.sku is missing.
+    with pytest.raises(TypeError, match=r"Order.lines.sku is missing where Order.lines is empty.*\$strLenCP fails"):
+        kept.group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku)))
+    with pytest.raises(TypeError, match=r"\$strLenCP fails"):
+        kept.project(Kept, qty=bsonic.expr.str_len(Order.lines.sku) + 1)
+    kept.group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku.if_null(""))))
+    client.model(Order).aggregate().unwind(Order.lines).group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku)))
+
+
+def test_str_len_and_size_are_refused_inside_if_null_and_match(client: bsonic.Client) -> None:
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    # if_null() does not catch the error of its operand: $strLenCP fails on a missing value first.
+    with pytest.raises(TypeError, match=r"\$strLenCP fails"):
+        kept.group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku).if_null(0)))
+    with pytest.raises(TypeError, match=r"match\(\): .*\$strLenCP fails"):
+        kept.match(bsonic.expr.str_len(Order.lines.sku) > 3)
+    kept.match(bsonic.expr.str_len(Order.lines.sku.if_null("")) > 3)
+    kept.match(Order.lines.qty > 3, Order.total > Order.lines.qty)
+    client.model(Order).aggregate().unwind(Order.lines).match(bsonic.expr.str_len(Order.lines.sku) > 3)
+
+
+def test_str_len_and_size_are_refused_in_every_part_of_a_condition(client: bsonic.Client) -> None:
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    failing = bsonic.expr.str_len(Order.lines.sku) > 3
+    defaulted = bsonic.expr.str_len(Order.lines.sku.if_null("")) > 3
+    for condition in (
+        (Order.total > 1, failing),  # several conditions of match(), joined with $and
+        ((Order.total > 1) & failing,),
+        ((Order.total > 1) | failing,),
+        (~failing,),
+        ((Order.total > 1) & ~((Order.total < 0) | failing),),
+    ):
+        with pytest.raises(TypeError, match=r"match\(\): .*\$strLenCP fails"):
+            kept.match(*condition)
+    kept.match(Order.total > 1, defaulted)
+    kept.match((Order.total > 1) | ~defaulted)
+    # A cond() of a projection: the joined user is missing where the order has no user.
+    joined = (
+        client.model(Order)
+        .aggregate()
+        .lookup(User, local=Order.customer_id, foreign=User.id, into="user")
+        .unwind(F("user"), preserve_empty=True)
+    )
+    with pytest.raises(TypeError, match=r"User\.name is missing where .*\$strLenCP fails"):
+        joined.project(Kept, qty=bsonic.expr.cond(bsonic.expr.str_len(User.name) > 3, then=1, otherwise=0))
+    joined.project(Kept, qty=bsonic.expr.cond(bsonic.expr.str_len(User.name.if_null("")) > 3, then=1, otherwise=0))
