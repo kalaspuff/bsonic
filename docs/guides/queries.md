@@ -607,7 +607,10 @@ from its lines (`$sum` of a `$map`). The value reads the element's fields, with 
 element's document class (`CartLine.qty`, as `elem_match()` reads them) or of the element a
 function receives (`lambda line: line.qty * line.price`); MongoDB reads them from each element
 (`$$this`). `expr.sum_of(array)` sums a list of numbers. It is an expression like the others: it
-goes in `set()`, comparisons, `project()`, `group()` and the accumulators.
+goes in `set()`, comparisons, `project()`, `group()` and the accumulators. Type checkers know the
+sum of the class's paths (`Expression[float]` of `CartLine.qty * CartLine.price`) but not the
+fields of the element a function receives, so a function's sum is `Expression[Any]` to them:
+bsonic checks its type when the sum, the `set()` or the comparison is built.
 
 <!-- check -->
 ```python
