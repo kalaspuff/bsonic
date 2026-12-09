@@ -42,6 +42,7 @@ class Order(bsonic.Model, collection="orders"):
     product: Attr[Ref[Product] | None] = field(default=None)
     tags: Attr[list[Ref[Tag]]] = field(default_factory=list)
     lines: Attr[list[Line]] = field(default_factory=list)
+    labels: Attr[dict[str, Ref[Customer]]] = field(default_factory=dict)
 
 
 class Category(bsonic.Model, collection="categories"):
@@ -871,8 +872,15 @@ async def test_unsaved_refs_refuses_a_write_that_leaves_a_fetched_reference_chan
         assert found_order.customer.value is not None
         found_order.customer.value.name = "Ada L."
         found_order.tags = [Ref(Tag, 2)]
-        with pytest.warns(bsonic.UnsavedRefWarning, match=r"Order\.customer .*unsaved changes \(name\)"):
+        with pytest.warns(bsonic.UnsavedRefWarning, match=r"Order\.customer .*unsaved changes \(name\)") as warned:
             await found_order.save()
+        assert warned[0].filename == __file__  # where the application saved, not inside bsonic
+        found_order.labels = {"ada@example": found_order.customer}  # a key that may be personal data
+        found_order.customer.value.name = "Ada M."
+        with pytest.warns(bsonic.UnsavedRefWarning) as warned:
+            await found_order.save()
+        assert "Order.labels[…] refers to" in str(warned[-1].message)
+        assert "ada@example" not in str(warned[-1].message)
         assert (await lenient.model(Order).get_or_raise(found_order.id)).tags == [Ref(Tag, 2)]
     async with memory_client() as default:  # off: as before
         ada = await Customer.create(default, name="Ada")

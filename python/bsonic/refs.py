@@ -327,10 +327,19 @@ def _refuse_unsaved(model: type, unsaved: list[tuple[str, Any, frozenset[str]]],
 
     if how == "raise":
         raise_invalid(model, [FieldError(path, message(held, fields)) for path, held, fields in unsaved])
+    import os
     import warnings
 
+    from bsonic._schema import mask_keys
+
+    # Shown at the application's call (save(), a transaction's end, ...): bsonic's own frames are skipped.
+    package = os.path.dirname(os.path.abspath(__file__)) + os.sep
     for path, held, fields in unsaved:
-        warnings.warn(f"{model.__name__}.{path} {message(held, fields)}", UnsavedRefWarning, stacklevel=2)
+        warnings.warn(
+            f"{model.__name__}.{mask_keys(path)} {message(held, fields)}",
+            UnsavedRefWarning,
+            skip_file_prefixes=(package,),
+        )
 
 
 # ---- fetching many ----------------------------------------------------------------------------
