@@ -382,6 +382,60 @@ async def test_a_pydantic_union_chosen_by_a_field() -> None:
             await repository.update(read, bsonic.attr(Sheet.body).set(Columns()))
 
 
+def test_refusals_of_actions_name_them_without_compiling_them_again() -> None:
+    # An action's repr compiles it alone: it shows the update, and a refusal names the action's path.
+    assert repr(bsonic.attr(Sheet.layout).set_on_insert("rows")) == "UpdateAction({'$setOnInsert': {'layout': 'rows'}})"
+    with pytest.raises(ValueError, match=r"^Page.content.set_on_insert\(\): layout chooses the member of content"):
+        compile_update([Page.content.set_on_insert(Stack())], Page)
+    with pytest.raises(ValueError, match=r"^Badge.shape.remove\(\): shape chooses the member of mark"):
+        compile_update([Badge.shape.remove()], Badge)
+
+
+async def test_get_or_create_leaves_a_union_that_the_field_also_chooses_as_its_default() -> None:
+    # layout chooses body and extra: extra, left out, is inserted as its default, None, which any layout takes.
+    async with memory_client() as client:
+        repository = client.model(Sheet)
+        sheet, created = await repository.get_or_create(
+            Sheet.id == bsonic.ObjectId(), layout="rows", body=Rows(count=7)
+        )
+        assert created
+        assert (sheet.body, sheet.extra) == (Rows(count=7), None)
+        sheet = await repository.update(
+            Sheet(layout="columns", body=Columns()),
+            bsonic.attr(Sheet.layout).set_on_insert("rows"),
+            bsonic.attr(Sheet.body).set_on_insert(Rows()),
+            upsert=True,
+        )
+        assert sheet is not None
+        assert (sheet.body, sheet.extra) == (Rows(), None)
+        # A member as the default or the instance has it is checked against the field's value.
+        with pytest.raises(ValueError, match=r"would hold the layout that the actions.* give beside extra"):
+            await repository.update(
+                Sheet(layout="columns", body=Columns(), extra=Columns()),
+                bsonic.attr(Sheet.layout).set_on_insert("rows"),
+                bsonic.attr(Sheet.body).set_on_insert(Rows()),
+                upsert=True,
+            )
+        # set() of layout guards extra with the stored pair, which an upsert cannot take (a document
+        # whose extra disagrees would be skipped, and another inserted): extra needs an action too.
+        with pytest.raises(ValueError, match=r"give extra an action too"):
+            await repository.update(
+                Sheet(layout="columns", body=Columns()),
+                bsonic.attr(Sheet.layout).set("rows"),
+                bsonic.attr(Sheet.body).set(Rows()),
+                upsert=True,
+            )
+        sheet = await repository.update(
+            Sheet(layout="columns", body=Columns()),
+            bsonic.attr(Sheet.layout).set("rows"),
+            bsonic.attr(Sheet.body).set(Rows()),
+            bsonic.attr(Sheet.extra).set(None),
+            upsert=True,
+        )
+        assert sheet is not None
+        assert (sheet.body, sheet.extra) == (Rows(), None)
+
+
 class Slide(bsonic.PydanticModel, collection="chosen_slides"):
     layout: Literal["columns", "rows"]
     body: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
@@ -578,6 +632,56 @@ async def test_partial_reads_of_one_union_read_every_union_the_field_chooses() -
         assert stored["layout"] == "grid"
         with pytest.raises(ValueError, match=r"cannot leave out Spread.layout, which chooses the member of Spread.r"):
             Spread.find(client).exclude(Spread.layout, Spread.left)
+
+
+async def test_an_upsert_that_sets_the_field_alone_checks_the_union_it_inserts() -> None:
+    async with memory_client() as client:
+        pages = client.model(Page)
+        # The instance's member is the one the value set chooses: inserted as it is.
+        page = await pages.update(
+            Page(layout="stack", content=Stack(size=3)), Page.layout.set_on_insert("stack"), upsert=True
+        )
+        assert page is not None
+        assert (await pages.get_or_raise(page.id)).content == Stack(size=3)
+        page = await pages.update(
+            Page(layout="grid", content=Grid(size=4)), Page.layout.set_on_insert("grid"), upsert=True
+        )
+        assert page is not None
+        assert (await pages.get_or_raise(page.id)).content == Grid(size=4)
+        # A value that chooses another member than the instance's is refused before anything is sent.
+        with pytest.raises(
+            ValueError,
+            match=r"would hold the layout that the actions or the filter's equalities give beside content",
+        ):
+            await pages.update(Page(layout="grid", content=Grid()), Page.layout.set_on_insert("stack"), upsert=True)
+        # An enum field, which stores its value.
+        badges = client.model(Badge)
+        badge = await badges.update(Badge(mark=Square()), Badge.shape.set_on_insert(Shape.SQUARE), upsert=True)
+        assert badge is not None
+        assert (await badges.get_or_raise(badge.id)).mark == Square()
+        with pytest.raises(
+            ValueError, match=r"would hold the shape that the actions or the filter's equalities give beside mark"
+        ):
+            await badges.update(Badge(mark=Circle()), Badge.shape.set_on_insert(Shape.SQUARE), upsert=True)
+
+
+async def test_an_upsert_that_sets_the_field_alone_with_set_is_refused() -> None:
+    # set() of the field alone guards the filter with the stored pair: a document that the filter
+    # matches and whose member the value does not choose would be skipped, and another inserted.
+    async with memory_client() as client:
+        badges = client.model(Badge)
+        await badges.create(Badge(mark=Circle()))
+        for upsert in (
+            lambda: badges.update_many(Badge.mark.exists(), Badge.shape.set(Shape.SQUARE), upsert=True),
+            lambda: badges.find_one_and_update(Badge.mark.exists(), Badge.shape.set(Shape.SQUARE), upsert=True),
+            lambda: badges.update(Badge(), Badge.shape.set(Shape.SQUARE), upsert=True),
+        ):
+            with pytest.raises(ValueError, match=r"give mark an action too \(set_on_insert\(\) for the new"):
+                await upsert()
+        assert await Badge.find(client).count() == 1
+        # set_on_insert() adds no guard: the document that matches is left as it is.
+        await badges.update_many(Badge.mark.exists(), Badge.shape.set_on_insert(Shape.SQUARE), upsert=True)
+        assert [(badge.shape, badge.mark) for badge in await Badge.find(client).all()] == [(Shape.ROUND, Circle())]
 
 
 class Wide(pydantic.BaseModel):

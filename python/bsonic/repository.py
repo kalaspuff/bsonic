@@ -2640,7 +2640,7 @@ class Repository[M: _Persistence]:
             if value is None and spec.omit_none:
                 continue  # left out: reads give None
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}", True)
-        _check_chosen_inserts(cls, schema, touched, acted, known, pinned or {})
+        _check_chosen_inserts(cls, schema, touched, acted, known, pinned or {}, update)
         entity = _options(cls).entity
         if entity is not None:
             inserts[_options(cls).type_attribute or "_type"] = entity
@@ -4219,13 +4219,18 @@ def _check_chosen_inserts(
     acted: set[str],
     known: Mapping[str, Any],
     pinned: Mapping[str, Any],
+    update: Mapping[str, Any],
 ) -> None:
     """Refuses an upsert whose insert would store a union and the field that chooses its member in disagreement.
 
     The update's actions and the filter's equalities (``touched``; ``acted``: the actions') give
     both or neither (the instance's values or the defaults then give both, checked here): one alone
     would be inserted beside the other's value as the instance or the default has it, which nothing
-    checks against it. Where the filter gives either, ``pinned`` has its value
+    checks against it. The exception is ``set_on_insert()`` of the field that chooses alone (from
+    ``update``), whose value the union's, as the instance or its default has it, is checked against
+    here. ``set()`` of that field alone is refused: its guard joins the filter, so a document that
+    the filter matches and whose member the value does not choose would be skipped and another
+    inserted. Where the filter gives either, ``pinned`` has its value
     (:func:`~bsonic.expressions.pinned_values`); ``compile_update()`` checked one that an action sets
     against the other's there.
 
@@ -4240,6 +4245,11 @@ def _check_chosen_inserts(
             continue
         sibling = chosen.sibling
         union_set, sibling_set = spec.stored in touched, sibling.stored in touched
+        if sibling_set and not union_set and spec.name in known:
+            value = known[spec.name]
+            chooser = _set_on_insert(update, sibling.stored)
+            if chooser is not MISSING and (value is None or chosen.member(chooser) is type(value)):
+                continue  # None, which any value of the field takes, or the member the value set chooses
         if union_set != sibling_set:
             given, other = (spec.name, sibling.name) if union_set else (sibling.name, spec.name)
             raise ValueError(
@@ -4282,6 +4292,15 @@ def _check_chosen_inserts(
                 f"{member.__name__ if member is not None else 'no member'}: put {name}.{sibling.name} == "
                 f"{' or '.join(repr(value) for value in chosen.values_of(type(value)))} in the filter"
             )
+
+
+def _set_on_insert(update: Mapping[str, Any], key: str) -> Any:
+    """The value that a ``$setOnInsert`` of ``update`` gives the top-level field ``key``, or ``MISSING``."""
+    fields = update.get("$setOnInsert")
+    if fields is None or key not in fields:
+        return MISSING
+    value = fields[key]
+    return value.decode() if isinstance(value, _core.EncodedValue) else value
 
 
 def _stored_bytes(instance: Any) -> bytes | None:
