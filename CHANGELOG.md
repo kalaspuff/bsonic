@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
 bsonic 0.5.0 adds what an application needs from MongoDB beyond equality and ranges: text and 2dsphere
 indexes declared on models, `text_search()` and geospatial conditions with GeoJSON values
 (`bsonic.geo`), and typed aggregation expressions (`bsonic.expr`) for comparing fields, computed
