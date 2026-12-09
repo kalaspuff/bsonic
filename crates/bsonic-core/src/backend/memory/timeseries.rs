@@ -223,7 +223,7 @@ pub(super) fn modify(
     images: bool,
     version: mql::Version,
 ) -> Result<()> {
-    let Some(collection) = state.collection_mut_existing(namespace) else {
+    let Some(collection) = state.existing_mut(namespace) else {
         return Err(Error::server(26, Some("NamespaceNotFound".to_owned()), format!("ns does not exist: {namespace}")));
     };
     let Some(current) = collection.timeseries.clone() else {

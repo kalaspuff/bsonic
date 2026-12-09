@@ -1744,19 +1744,27 @@ def _declared_timeseries(collection: Collection, group: Sequence[type]) -> dict[
         TypeError: Models of the collection that do not all declare it the same.
     """
     roots = [collection_root(model) for model in group]
-    declared = [(root, type.__getattribute__(root, "__bsonic_options__").timeseries) for root in roots]
-    found = next(((root, series) for root, series in declared if series is not None), None)
+    declared = [(root, _timeseries_options(root)) for root in roots]
+    found = next(((root, create) for root, create in declared if create is not None), None)
     if found is None:
         return None
-    root, series = found
-    time, meta = timeseries_fields(root)
-    for other, other_series in declared:
-        if other is not root and (other_series is None or timeseries_fields(other) != (time, meta)):
+    root, create = found
+    for other, other_create in declared:
+        if other is not root and other_create != create:
             raise TypeError(
                 f"{root.__name__} declares {collection.full_name} a time series collection, and {other.__name__} "
-                "declares the same collection otherwise: declare the same timeseries= on both, or give one of them "
-                "another collection="
+                "declares the same collection otherwise: declare the same timeseries= (the same time and meta "
+                "fields, granularity or bucket span, and expiry) on both, or give one of them another collection="
             )
+    return create
+
+
+def _timeseries_options(root: type) -> dict[str, Any] | None:
+    """``create``'s options of the time series collection ``root`` declares (``None``: none)."""
+    series: TimeSeries | None = type.__getattribute__(root, "__bsonic_options__").timeseries
+    if series is None:
+        return None
+    time, meta = timeseries_fields(root)
     options: dict[str, Any] = {"timeField": time}
     if meta is not None:
         options["metaField"] = meta

@@ -444,11 +444,6 @@ impl State {
         self.collection(namespace)?.view.as_ref()
     }
 
-    /// The collection, if it exists.
-    pub(super) fn collection_mut_existing(&mut self, namespace: &Namespace) -> Option<&mut Collection> {
-        self.databases.get_mut(&namespace.database)?.collections.get_mut(&namespace.collection)
-    }
-
     /// Adds `collection` as `namespace` (which does not exist).
     pub(super) fn insert_collection(&mut self, namespace: &Namespace, collection: Collection) {
         self.databases

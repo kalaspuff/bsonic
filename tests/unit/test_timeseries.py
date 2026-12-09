@@ -337,3 +337,26 @@ async def test_plan_indexes_reports_the_time_series_collection_to_create() -> No
     async with bsonic.testing.memory_client(default_database="lab") as client:
         report = await client.plan_indexes(Reading)
         assert report.created_collections == (bsonic.CollectionEntry("lab.readings", "timeseries"),)
+
+
+async def test_models_of_one_collection_must_declare_the_same_time_series_options() -> None:
+    class Minutely(bsonic.Model, collection="samples", timeseries=bsonic.TimeSeries("at", granularity="minutes")):
+        at: Attr[datetime]
+
+    class Hourly(bsonic.Model, collection="samples", timeseries=bsonic.TimeSeries("at", granularity="hours")):
+        at: Attr[datetime]
+
+    class Expiring(
+        bsonic.Model, collection="samples", timeseries=bsonic.TimeSeries("at", granularity="minutes", expire_after=60)
+    ):
+        at: Attr[datetime]
+
+    class Same(bsonic.Model, collection="samples", timeseries=bsonic.TimeSeries("at", granularity="minutes")):
+        at: Attr[datetime]
+
+    async with bsonic.testing.memory_client(default_database="lab") as client:
+        for models in ((Minutely, Hourly), (Hourly, Minutely), (Minutely, Expiring), (Expiring, Minutely)):
+            with pytest.raises(TypeError, match="declares the same collection otherwise: declare the same timeseries="):
+                await client.plan_indexes(*models)
+        report = await client.plan_indexes(Minutely, Same)
+        assert report.created_collections == (bsonic.CollectionEntry("lab.samples", "timeseries"),)
