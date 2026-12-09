@@ -10,7 +10,7 @@ import pytest
 import bsonic
 from tests.integration.conftest import Connect, FailPoints, cancel_once_answered
 
-pytestmark = pytest.mark.server("change streams")
+
 
 #: Short server waits, so that a batch without changes comes back at once.
 WAIT = 0.1

@@ -264,8 +264,7 @@ pub(super) async fn run(
         "dropDatabase" => {
             backend
                 .run(Command::write(name, None, Retry::Never), session, |state, _| {
-                    state.abort_writers(database, None);
-                    state.databases.remove(database);
+                    state.drop_database(database);
                     store.changed.notify_waiters();
                     Step::Done(Ok(ok()))
                 })
@@ -855,6 +854,7 @@ pub(super) fn drop_collection(state: &mut State, namespace: &Namespace) -> Optio
     if database.collections.is_empty() {
         state.databases.remove(&namespace.database);
     }
+    state.log_drop(namespace, &collection);
     Some(collection.indexes.len())
 }
 

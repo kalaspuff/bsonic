@@ -608,7 +608,7 @@ pub fn shell(value: &Bson) -> String {
 
 /// The server.
 pub struct Server {
-    client: Client,
+    pub client: Client,
     /// mongod's version.
     pub version: String,
 }
@@ -1234,8 +1234,11 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+/// A group of change stream cases, which need a replica set.
+pub type StreamGroup = (&'static str, fn() -> Vec<crate::streams::StreamCase>);
+
 /// Runs every group and exits with a failure if any case failed.
-pub fn main(groups: &[Group], generated: &[GeneratedGroup]) {
+pub fn main(groups: &[Group], generated: &[GeneratedGroup], stream_groups: &[StreamGroup]) {
     // CI sets BSONIC_TEST_MQL_REQUIRED, so that a missing or other server fails rather than skips.
     let skip = |reason: String| {
         let message = format!(
@@ -1297,6 +1300,45 @@ pub fn main(groups: &[Group], generated: &[GeneratedGroup]) {
         handles.into_iter().map(|handle| handle.join().expect("a group panicked")).collect()
     });
     outcomes.sort_by_key(|(group, _)| groups.iter().position(|(name, _)| name == group));
+
+    // Change streams need a replica set: their groups are skipped on a standalone server.
+    let hello = server.client.database("admin").run_command(doc! {"hello": 1}).run().expect("hello");
+    if hello.contains_key("setName") {
+        let stream_outcomes: Vec<(&'static str, Vec<Outcome>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = stream_groups
+                .iter()
+                .map(|(group, cases)| {
+                    let server = &server;
+                    let selected = &selected;
+                    scope.spawn(move || {
+                        let database = server.database(group);
+                        let outcomes = cases()
+                            .iter()
+                            .inspect(|case| {
+                                assert!(
+                                    case.name.starts_with(&format!("{group}/")),
+                                    "{} is not named for its group",
+                                    case.name
+                                );
+                            })
+                            .filter(|case| selected(&case.name))
+                            .map(|case| crate::streams::check(&server.client, &database, version, case))
+                            .collect();
+                        let _ = database.drop().run();
+                        (*group, outcomes)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join().expect("a group of streams panicked")).collect()
+        });
+        outcomes.extend(stream_outcomes);
+    } else {
+        let message = "mql_differential: the change stream cases skipped, the server is not a replica set: run \
+                       `python scripts/mongodb.py run --topology replset --server-version 8.0 -- cargo test -p \
+                       bsonic-core --test mql_differential`";
+        assert!(env("BSONIC_TEST_MQL_REQUIRED").is_none(), "{message}");
+        eprintln!("{message}");
+    }
 
     let seed = env("BSONIC_PROPTEST_SEED").and_then(|seed| seed.parse().ok()).unwrap_or(0);
     let cases = env("BSONIC_PROPTEST_CASES").and_then(|cases| cases.parse().ok()).unwrap_or(300);

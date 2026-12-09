@@ -31,6 +31,7 @@ mod harness;
 mod indexes;
 mod pipelines;
 mod projections;
+mod streams;
 mod updates;
 mod variables;
 
@@ -53,5 +54,6 @@ fn main() {
             ("geo", geo::cases),
         ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
+        &[("stream", streams::cases)],
     );
 }

@@ -242,8 +242,8 @@ async def test_what_it_does_not_implement_it_refuses_naming_it() -> None:
             with pytest.raises(bsonic.UnsupportedFeatureError, match=named.replace("$", r"\$")) as raised:
                 await call
             assert isinstance(raised.value, NotImplementedError)
-        with pytest.raises(bsonic.UnsupportedFeatureError, match="change streams"):
-            async with items.watch():
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="showExpandedEvents"):
+            async with items.watch(show_expanded_events=True):
                 pass
         with pytest.raises(bsonic.CommandError) as unknown:
             await client["db"].command({"noSuchCommand": 1})

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 import bsonic
 from bsonic import Attr, field
 
-pytestmark = pytest.mark.server("change streams")
+
 
 #: Short server waits, so that a batch without changes comes back at once.
 WAIT = 0.1
