@@ -678,7 +678,12 @@ class _IndistinguishableError(TypeError):
     def __init__(self, base: str, advice: str, first: str) -> None:
         super().__init__(f"{base}. {advice}")
         self.base = base
+        self.advice = advice
         self.first = first
+
+    @override
+    def __reduce__(self) -> tuple[Any, ...]:  # copied and pickled whole (a worker process raises it)
+        return (type(self), (self.base, self.advice, self.first))
 
 
 def _union_spec(members: list[TypeSpec], where: str, *, pydantic: bool = False) -> TypeSpec:

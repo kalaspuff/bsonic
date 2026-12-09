@@ -1047,3 +1047,17 @@ def test_conditions_and_updates_on_binary_fields_compare_binary_values() -> None
         _ = BlobModel.data == b"abc"  # type: ignore[comparison-overlap]
     update = compile_update([BlobModel.data.set(Binary(b"x", 128))], BlobModel).update
     assert stored_form(update) == {"$set": {"data": Binary(b"x", 128)}}
+
+
+def test_the_refusal_of_an_indistinguishable_union_pickles() -> None:
+    # A worker process that imports such a model sends the error to its parent pickled.
+    import copy
+    import pickle
+
+    with pytest.raises(TypeError) as refused:
+
+        class Bad(bsonic.Document):
+            item: Attr[Point | Line]
+
+    for copied in (copy.copy(refused.value), pickle.loads(pickle.dumps(refused.value))):
+        assert str(copied) == str(refused.value)
