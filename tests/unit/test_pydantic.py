@@ -1728,6 +1728,14 @@ def test_the_refusal_of_a_default_of_none_shows_the_type_a_subclass_declares() -
         class Counted(Dated, entity="counted"):
             x: int = None  # type: ignore[assignment]
 
+    class Plain(bsonic.PydanticModel, collection="pydantic_none_default"):
+        x: datetime | None = None
+
+    with pytest.raises(TypeError, match=r"Aware\.x: the default is None, .*declare it AwareDatetime \| None"):
+
+        class Aware(Plain, entity="aware"):
+            x: AwareDatetime = None  # type: ignore[assignment]
+
 
 def test_an_id_whose_default_of_none_pydantic_validates_is_left_to_its_validators() -> None:
     import uuid

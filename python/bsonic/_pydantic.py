@@ -1268,7 +1268,10 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
     for decorator in cls.__pydantic_decorators__.field_validators.values():  # pyrefly: ignore[missing-attribute]
         validated.update(decorator.info.fields)
     changed = False
-    declared: dict[str, Any] = dict(getattr(cls, "__bsonic_declared__", {}))  # (a base class's too)
+    inherited: dict[str, Any] = getattr(cls, "__bsonic_declared__", {})
+    own = _own_annotations(cls)
+    # A base class's record holds for the fields it declares, not for those this class declares anew.
+    declared = {name: annotation for name, annotation in inherited.items() if name not in own}
     for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
         if field.metadata or field.validate_default or name in validated or "*" in validated:
             continue
@@ -1277,7 +1280,7 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
             declared[name] = field.annotation
             field.annotation = annotation
             changed = True
-    if changed:
+    if declared != inherited:
         # The annotations as the class declares them, for messages (``build_schema``).
         type.__setattr__(cls, "__bsonic_declared__", declared)
     if changed and rebuild:
@@ -1359,10 +1362,7 @@ def build_schema(cls: type) -> Schema:
         # pydantic checks a default only with validate_default, whose validators may turn None into a value.
         # The id and the automatic fields have checks of their own (_check_role), as in native models.
         unchecked = role not in ("id", "created_at", "updated_at", "version") and not _validates_default(cls, field)
-        # As the class declares it, not bsonic's AwareDatetime (a subclass may declare the field anew).
-        declared = getattr(cls, "__bsonic_declared__", {}).get(attr, field.annotation)
-        if _aware(declared) != field.annotation:
-            declared = field.annotation
+        declared = getattr(cls, "__bsonic_declared__", {}).get(attr, field.annotation)  # not bsonic's AwareDatetime
         refuse_none_default(where, spec, field.default, declared, "{}", unchecked=unchecked)
         missing = _missing(role, field)
         made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
