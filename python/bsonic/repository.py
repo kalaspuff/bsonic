@@ -4388,7 +4388,9 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
                 least = spec.info.min_length
                 if not least or not isinstance(value, Mapping) or "$each" not in value:
                     continue
-                count = len(value["$each"])
+                added = value["$each"]
+                # $addToSet stores each distinct value once (BSON equality: field order counts).
+                count = len({_core.encode({"": item}) for item in added}) if operator == "$addToSet" else len(added)
                 kept = value.get("$slice")
                 if isinstance(kept, int):
                     count = min(count, abs(kept))

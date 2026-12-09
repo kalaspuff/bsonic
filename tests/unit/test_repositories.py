@@ -775,7 +775,12 @@ async def test_upserts_refuse_inserts_that_the_model_cannot_read_or_refuses(clie
             await bags.update(ObjectId(), *actions, upsert=True)
     # $push and $addToSet store the elements they add, which min_length= counts.
     required = (Bag.items.set([]), Bag.roles.set(set()))
-    for action in (Bag.pair.append(["z"]), Bag.pair.add_to_set(["z"]), Bag.pair.push("z", sort=1)):
+    for action in (
+        Bag.pair.append(["z"]),
+        Bag.pair.add_to_set(["z"]),
+        Bag.pair.add_to_set(["z", "z"]),  # (a set adds each distinct value once)
+        Bag.pair.push("z", sort=1),
+    ):
         with pytest.raises(ValueError, match=r"upsert of Bag: an insert would store 1 element of pair, .*min_length=2"):
             await bags.find_one_and_update(Bag.key == "a", action, *required, upsert=True)
 
