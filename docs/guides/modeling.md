@@ -1501,7 +1501,11 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
   `verify_indexes()` raises when a view is missing or differs.
 - The pipeline function receives `client.model(Source).aggregate()`, and what it returns is the
   view's pipeline: stages that write (`$out`, `$merge`) and options of a request (`let()`, `hint()`,
-  `collation()`) are refused. A view may read another view, of the same database.
+  `collation()`) are refused. A view may read another view, of the same database. pyright (and
+  Pylance) check `view_on=` and `pipeline=` and type the function's parameter as a
+  `bsonic.Aggregation[dict[str, Any]]`; mypy and pyrefly check no class keywords of a model, so for
+  them give a function of your own with that annotation (`def active(products:
+  bsonic.Aggregation[dict[str, Any]]) -> bsonic.Aggregation[Any]`).
 - The in-memory MongoDB of `bsonic.testing` answers views as a server does.
 
 ## Time series collections
