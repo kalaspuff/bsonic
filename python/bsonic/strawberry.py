@@ -240,7 +240,10 @@ def _decorate(
                 target, many, optional = objects[name]
                 resolver = _ref_resolver(name, target, many=many, optional=optional)
                 annotations[name] = resolver.__annotations__["return"]  # declared: all_fields=True leaves it be
-                setattr(cls, name, strawberry.field(resolver=resolver))
+                # The name and description Strawberry gives a field of the model: a field with a
+                # resolver is taken as it is, so it gets them here.
+                shown = info.alias if info.alias is not None and options.get("use_pydantic_alias", True) else None
+                setattr(cls, name, strawberry.field(resolver=resolver, name=shown, description=info.description))
                 continue
             replaced = _graphql(info.annotation)
             if replaced is _MISSING:
@@ -614,7 +617,8 @@ def type[M: PydanticModel](
     object that takes attributes; its ``client``, when it has one, reads), or none when the
     instance's references were loaded with its read (``Query.fetch()``). A ``Ref[Customer]`` is
     ``CustomerType`` (``null`` when the customer was deleted), a list of references a list
-    without the deleted ones.
+    without the deleted ones. The field keeps the GraphQL name and description Strawberry gives it
+    without ``refs``: its pydantic alias (unless ``use_pydantic_alias=False``) and its description.
 
     Example::
 

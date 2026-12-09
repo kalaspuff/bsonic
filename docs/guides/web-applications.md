@@ -462,7 +462,9 @@ context (a dict, as Strawberry's FastAPI router gives, or an object that takes a
 documents with one query whatever the number of fields and objects. A `Ref[Author]` is
 `AuthorType` (`null` when the author was deleted), an optional one the same, and a list of
 references a list without the deleted ones; references that `fetch()` loaded with the read
-need no query at all. Without `refs=`, a reference stays its `ID`:
+need no query at all. The field keeps the GraphQL name and description it has without `refs=`
+(its pydantic alias, unless `use_pydantic_alias=False`), so a public schema keeps its field names.
+Without `refs=`, a reference stays its `ID`:
 
 <!-- check -->
 ```python
