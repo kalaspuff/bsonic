@@ -604,7 +604,12 @@ checkers take a `Ref` there: they see the field's type, so typed code writes `bs
 A reference has:
 
 * `ref.id`: the id (`Any` to type checkers, which know a model's id only by the name `id`,
-  [ADR 0030](../adr/0030-the-id-under-any-name.md)), and `ref.model`, the model.
+  [ADR 0030](../adr/0030-the-id-under-any-name.md)), and `ref.model`, the model. `ref.key` is the
+  same stored `_id` under a name no model takes: on a target that keeps its `_id` in a field of
+  another name and declares a field named `id` (`pk: Attr[ObjectId] = bsonic.id_field(...)` beside
+  `id: Attr[str]`), `ref.id` raises `AttributeError`, since the reference does not hold that field:
+  `ref.key` is the `_id`, and `ref.value.id` the field once the reference is fetched. Code that
+  handles references to any model reads `ref.key`.
 * `await ref.fetch()`: reads the document, `Customer | None`; a reference whose document was
   deleted reads `None`, never an error. It reads through the client passed
   (`await ref.fetch(client)`, or a session), else the client or session that read the document
@@ -1304,6 +1309,14 @@ raises `DocumentDecodeError`, naming the field, the codec and the exception (wit
 it is a `ValueError` or a `TypeError`: `total: Money cannot read the stored value: KeyError: 'cents'`),
 or does what its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
 `MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
+
+`None` never reaches the codec of an optional field (`Attr[Money | None]`), which stores `None` as
+`null` itself; only a field of `Any` or `object` hands `None` to its codec. A field stored by a codec whose default is `None` while its type does not allow `None`
+(`total: Attr[Money] = field(default=None)`, or a pydantic `total: Money = None`) is refused when
+the class is created, also when the codec's `validate()` or the type's own pydantic schema takes
+`None`: declare it `Money | None`. So is a pydantic field of a type bsonic stores as pydantic dumps
+it, or as a secret (`website: HttpUrl = None`, `password: SecretStr = None`), whose write would fail
+the same way: `HttpUrl | None`.
 
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).

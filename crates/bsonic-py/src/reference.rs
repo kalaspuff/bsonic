@@ -11,7 +11,7 @@
 use crate::once::Cache;
 use crate::once::intern;
 use parking_lot::Mutex;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyAttributeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::pyclass::CompareOp;
 use pyo3::types::{PyDict, PyTuple, PyType};
@@ -136,8 +136,23 @@ impl PyReference {
     }
 
     /// The id of the referenced document.
+    ///
+    /// Raises `AttributeError` when the target keeps its `_id` in a field of another name and
+    /// declares a field named `id` (whose value the reference does not hold): `key` is the stored
+    /// `_id` of every target, and `value.id` that field once fetched.
     #[getter]
     fn id<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        // The message, set when the model class was created; `None` for the targets of most models.
+        let refusal = self.model.bind(py).getattr(intern!(py, "__bsonic_ref_id__"))?;
+        if !refusal.is_none() {
+            return Err(PyAttributeError::new_err(refusal.unbind()));
+        }
+        self.id.object(py)
+    }
+
+    /// The stored `_id` of the referenced document, whatever the target names its id field.
+    #[getter]
+    fn key<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.id.object(py)
     }
 

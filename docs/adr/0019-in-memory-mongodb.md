@@ -1,6 +1,6 @@
 # 0019: An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name
 
-Status: Accepted, amended by [0025](0025-in-memory-collations.md) and [0047](0047-in-memory-queries-read-through-indexes.md)
+Status: Accepted, amended by [0025](0025-in-memory-collations.md), [0047](0047-in-memory-queries-read-through-indexes.md) and [0051](0051-pipeline-updates-of-computed-values.md)
 
 ## Context
 
@@ -63,7 +63,7 @@ indexes, cursors, sessions and transactions) and say so wherever it does not.
   one copy of its data (read preferences and read concerns change nothing), cursors close as soon
   as their last batch is read, TTL deletes wait for `purge_expired()`, and the collations of
   indexes and the operators of partial filters are not checked as a server checks them.
-* Left for later releases: change streams, pipeline-style updates, the stages and operators the
+* Left for later releases: change streams, pipeline-style updates (since run: [ADR 0051](0051-pipeline-updates-of-computed-values.md)), the stages and operators the
   engine does not have yet, `$lookup` with a pipeline, positional updates and projections, and
   `explain`. `let` variables of `aggregate` run since [issue
   #44](https://github.com/kalaspuff/bsonic/issues/44); collations other than the simple one stay

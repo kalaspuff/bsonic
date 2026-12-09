@@ -170,7 +170,8 @@ users.aggregate().group(None, users=bsonic.count())                           # 
 | `bsonic.add_to_set(User.age)` | `$addToSet` | the distinct values (a list, or a set field) |
 
 `bsonic.sum`, `bsonic.min` and `bsonic.max` are accumulators: they are left out of
-`from bsonic import *`, which keeps Python's builtins. `sum()` and `avg()` take paths of numbers
+`from bsonic import *`, which keeps Python's builtins. Each takes a path or an expression
+([Computed values](#computed-values)). `sum()` and `avg()` take paths of numbers
 (and `sum()` of `timedelta`s, stored as milliseconds), and type checkers refuse others. `first`
 and `last` follow the order of the documents, so sort them first. `add_to_set()` of an array
 field adds each whole array, as `push()` does: unwind it first to collect its elements.
@@ -241,6 +242,66 @@ A result that does not fit the model raises `DocumentDecodeError`, unless
 `bsonic.Document` class does not take it) leaves it out with a `document.skipped` event, or a
 function returns an instance in its place
 ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+
+## Computed values
+
+Typed expressions ([Expressions](queries.md#expressions)) compute values from the documents:
+`project()` takes one for a field of its result model, `group()` takes one to group by (alone or
+in a mapping), and the accumulators take one where they take a path.
+
+<!-- check -->
+```python
+from bsonic import expr
+
+
+class AgeGroup(bsonic.Document):
+    kind: Attr[str] = field(stored_name="_id")
+    users: Attr[int]
+    names: Attr[list[str]]
+
+
+groups = await (
+    User.aggregate(client)
+    .group(
+        expr.cond(User.age >= 65, then="senior", otherwise="adult"),  # no age: adult, as a filter has it
+        users=bsonic.count(),
+        names=bsonic.push(expr.upper(User.name)),
+    )
+    .into(AgeGroup)
+    .all()
+)
+# {"$group": {"_id": {"$cond": {"if": {"$gte": ["$age", {"$literal": 65}]}, "then": {"$literal": "senior"},
+#   "else": {"$literal": "adult"}}}, "users": {"$sum": 1}, "names": {"$push": {"$toUpper": "$name"}}}}
+
+
+class Badge(bsonic.Document):
+    name: Attr[str]
+    label: Attr[str]
+    next_age: Attr[int | None]
+
+
+badges = await User.aggregate(client).project(Badge, label=expr.upper(User.name) + "!", next_age=User.age + 1).all()
+# {"$project": {"_id": 0, "name": 1, "label": {"$concat": [{"$toUpper": "$name"}, {"$literal": "!"}]},
+#   "next_age": {"$add": ["$age", {"$literal": 1}]}}}
+```
+
+The field of a projection holds the expression's values, as a field set to one does
+([Computed updates](queries.md#computed-updates)): an `int` field refuses a `float` expression, and
+a field that takes no `None` an expression that may be `None`, which `if_null()` gives a default:
+
+<!-- check: raises TypeError -->
+```python
+User.aggregate(client).project(Badge, label=expr.upper(User.name), next_age=User.age * 1.5)
+# TypeError: project(Badge, next_age=...): Badge.next_age is int, and the values are float
+```
+
+Expressions read the fields of the documents at their stage, as paths do: a path through an array
+needs `unwind()` first, and a field that `unwind(preserve_empty=True)` left out of a document reads
+as missing there, which comparisons and projections take into account (a comparison holds only
+where both sides have a value, as in a filter). A `push()` or `add_to_set()` of an expression adds
+its value where it is `None` too, where a path adds nothing for a missing field: the list field of
+`into()` then needs elements that hold `None`, or the expression a default (`if_null()`).
+`upper()`, `lower()` and `substr()` of a missing string give `""`, never `None`.
 
 ## Lookups
 

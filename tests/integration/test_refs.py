@@ -247,3 +247,34 @@ async def test_lookup_of_a_reference_to_a_subclass_finds_its_entities(models: bs
     await refunds.create(Refund(payment=Ref(transfer), card=Ref(Card, transfer.id)))
     rows = await refunds.aggregate().sort(Refund.id).lookup(Refund.card, into="card").all()
     assert [[found["last4"] for found in row["card"]] for row in rows] == [["4242"], []]
+
+
+class Account(bsonic.Model, collection="accounts"):
+    pk: Attr[ObjectId] = bsonic.id_field(default_factory=ObjectId)
+    id: Attr[str]  # the application's id, a field of its own
+
+
+class Holding(bsonic.Model, collection="holdings"):
+    account: Attr[Ref[Account]]
+    accounts: Attr[list[Ref[Account]]] = field(default_factory=list)
+
+
+async def test_references_to_a_target_with_a_field_named_id_read_fetch_and_join_by_key(
+    models: bsonic.Client,
+) -> None:
+    # ref.id refuses on such a target (ref.key is the _id): nothing bsonic does with the references reads it.
+    first = await Account.create(models, id="acc-1")
+    second = await Account.create(models, id="acc-2")
+    holding = await Holding.create(models, account=Ref(first), accounts=[Ref(first), Ref(second)])
+    assert (await stored(models, Holding, holding.id) or {})["account"] == first.pk
+    read = await Holding.get_or_raise(models, holding.id)
+    with pytest.raises(AttributeError, match=r"ref\.key for the stored _id \(Account\.pk\)"):
+        _ = read.account.id
+    assert read.account.key == first.pk
+    assert await read.account.fetch() == first
+    assert await bsonic.fetch_refs([read], Holding.accounts) == {Ref(first): first, Ref(second): second}
+    assert [account.value.id for account in read.accounts if account.value] == ["acc-1", "acc-2"]
+    joined = await Holding.find(models).join(Holding.account, Account.id == "acc-1").fetch(Holding.accounts).all()
+    assert [row.account.key for row in joined] == [first.pk]
+    assert joined[0].account.value == first
+    assert await Holding.find(models, Holding.accounts.contains(Ref(second))).count() == 1

@@ -84,15 +84,6 @@ pub fn cases() -> Vec<Case> {
     );
     cases.push(
         update(
-            "update/parse/pipeline-is-not-implemented",
-            &one(doc! {"_id": 1}),
-            doc! {},
-            Bson::Array(vec![Bson::Document(doc! {"$set": {"b": 1}})]),
-        )
-        .refused(),
-    );
-    cases.push(
-        update(
             "update/parse/pipeline-takes-no-array-filters",
             &one(doc! {"_id": 1}),
             doc! {},
@@ -658,6 +649,104 @@ pub fn cases() -> Vec<Case> {
         update("update/multi/no-match", &many, doc! {"a": 9}, doc! {"$inc": {"b": 1}}).multi(),
     ]);
     cases.extend(expr_updates());
+    cases.extend(pipeline_updates());
+    cases
+}
+
+/// An update's pipeline (`[{$set: ...}, ...]`): stages of one document whose result replaces it.
+fn pipeline_updates() -> Vec<Case> {
+    let stages = |stages: Vec<Document>| Bson::Array(stages.into_iter().map(Bson::Document).collect());
+    let document = doc! {"_id": 1, "a": 1, "b": {"c": 2, "d": "y"}, "s": "x", "n": null};
+    let mut cases: Vec<Case> = on(
+        "pipeline",
+        document.clone(),
+        vec![
+            ("set-computes-a-field", stages(vec![doc! {"$set": {"t": {"$add": ["$a", 1]}}}])),
+            (
+                "set-reads-the-document-before-the-stage",
+                stages(vec![doc! {"$set": {"a": {"$add": ["$a", 1]}, "t": "$a"}}]),
+            ),
+            (
+                "a-stage-reads-what-the-one-before-set",
+                stages(vec![doc! {"$set": {"a": {"$add": ["$a", 1]}}}, doc! {"$set": {"t": "$a"}}]),
+            ),
+            ("add-fields", stages(vec![doc! {"$addFields": {"t": {"$concat": ["$s", "$b.d"]}}}])),
+            ("the-same-value-changes-nothing", stages(vec![doc! {"$set": {"a": 1}}])),
+            ("the-same-value-computed-changes-nothing", stages(vec![doc! {"$set": {"a": {"$abs": "$a"}}}])),
+            ("a-literal-keeps-a-dollar-string", stages(vec![doc! {"$set": {"s": {"$literal": "$a"}}}])),
+            ("a-dollar-string-is-a-path", stages(vec![doc! {"$set": {"s": "$a"}}])),
+            ("a-missing-path-removes-the-field", stages(vec![doc! {"$set": {"s": "$nothing"}}])),
+            ("null-stays", stages(vec![doc! {"$set": {"t": {"$add": ["$n", 1]}}}])),
+            (
+                "if-null-and-cond",
+                stages(vec![doc! {"$set": {"t": {"$cond": {
+                    "if": {"$gt": ["$a", 0]},
+                    "then": {"$ifNull": ["$nothing", {"$literal": "d"}]},
+                    "else": null,
+                }}}}]),
+            ),
+            ("set-of-an-embedded-field", stages(vec![doc! {"$set": {"b.c": {"$multiply": ["$b.c", 3]}}}])),
+            ("set-below-a-missing-field-makes-a-document", stages(vec![doc! {"$set": {"m.n": 1}}])),
+            ("set-below-a-scalar-makes-a-document", stages(vec![doc! {"$set": {"a.x": 1}}])),
+            ("unset-a-field", stages(vec![doc! {"$unset": "b"}])),
+            ("unset-fields", stages(vec![doc! {"$unset": ["b.c", "s"]}])),
+            ("unset-a-missing-field-changes-nothing", stages(vec![doc! {"$unset": "nothing"}])),
+            ("set-then-unset", stages(vec![doc! {"$set": {"t": "$a"}}, doc! {"$unset": "a"}])),
+            ("project-an-inclusion-keeps-id", stages(vec![doc! {"$project": {"a": 1}}])),
+            ("project-an-exclusion", stages(vec![doc! {"$project": {"b": 0}}])),
+            ("project-a-computed-field", stages(vec![doc! {"$project": {"t": {"$toUpper": "$s"}}}])),
+            ("replace-with-keeps-id", stages(vec![doc! {"$replaceWith": {"x": "$a"}}])),
+            ("replace-root", stages(vec![doc! {"$replaceRoot": {"newRoot": "$b"}}])),
+            ("replace-with-a-value-that-is-not-a-document", stages(vec![doc! {"$replaceWith": "$a"}])),
+            ("id-set-to-the-same-value", stages(vec![doc! {"$set": {"_id": 1}}])),
+            ("id-set-to-another-value", stages(vec![doc! {"$set": {"_id": 2}}])),
+            ("id-of-a-replacement-may-not-change", stages(vec![doc! {"$replaceWith": {"_id": 2}}])),
+            ("id-unset-is-kept", stages(vec![doc! {"$unset": "_id"}])),
+            ("id-moves-to-the-front", stages(vec![doc! {"$replaceWith": {"a": 3, "_id": 1}}])),
+            ("now-is-a-date", stages(vec![doc! {"$set": {"t": {"$type": "$$NOW"}}}])),
+            ("root-is-the-document", stages(vec![doc! {"$set": {"t": {"$type": "$$ROOT"}, "u": "$$ROOT.a"}}])),
+            ("empty-pipeline-changes-nothing", stages(vec![])),
+            ("an-error-of-an-expression", stages(vec![doc! {"$set": {"a": {"$divide": ["$a", 0]}}}])),
+            ("match-is-not-allowed", stages(vec![doc! {"$match": {"a": 1}}])),
+            ("limit-is-not-allowed", stages(vec![doc! {"$limit": 1}])),
+            ("sort-is-not-allowed", stages(vec![doc! {"$set": {"t": 1}}, doc! {"$sort": {"a": 1}}])),
+            ("group-is-not-allowed", stages(vec![doc! {"$group": {"_id": null}}])),
+            ("a-stage-is-parsed-before-what-updates-take", stages(vec![doc! {"$match": 1}])),
+            ("unknown-stage", stages(vec![doc! {"$nope": {}}])),
+            ("stage-of-two-fields", stages(vec![doc! {"$set": {"t": 1}, "$unset": "a"}])),
+            ("set-of-a-dollar-field-is-refused", stages(vec![doc! {"$set": {"$t": 1}}])),
+            ("set-takes-a-document", stages(vec![doc! {"$set": 1}])),
+        ],
+    );
+    let many =
+        vec![doc! {"_id": 1, "a": 1}, doc! {"_id": 2, "a": 2}, doc! {"_id": 3, "a": "x"}, doc! {"_id": 4, "a": 4}];
+    let double = stages(vec![doc! {"$set": {"a": {"$multiply": ["$a", 2]}}}]);
+    cases.extend([
+        update("update/pipeline/multi-every-match", &many, doc! {"a": {"$type": "number"}}, double.clone()).multi(),
+        update("update/pipeline/multi-stops-at-an-error", &many, doc! {}, double.clone()).multi(),
+        update("update/pipeline/one-without-multi", &many, doc! {"a": {"$gt": 1}}, double.clone()),
+        update("update/pipeline/no-array-filters", &many, doc! {}, double.clone()).array_filters(vec![doc! {"x": 1}]),
+        update("update/pipeline/upsert-runs-on-the-equalities", &many, doc! {"_id": 7, "a": 5}, double.clone())
+            .upsert(),
+        update("update/pipeline/upsert-of-a-match", &many, doc! {"_id": 2}, double.clone()).upsert(),
+        update(
+            "update/pipeline/upsert-keeps-the-id-of-the-filter",
+            &many,
+            doc! {"_id": 8},
+            stages(vec![doc! {"$replaceWith": {"z": 1}}]),
+        )
+        .upsert(),
+        update(
+            "update/pipeline/upsert-may-not-change-the-id-of-the-filter",
+            &many,
+            doc! {"_id": 8},
+            stages(vec![doc! {"$set": {"_id": 9}}]),
+        )
+        .upsert(),
+    ]);
+    let mut cases: Vec<Case> = cases.into_iter().map(Case::in_memory).collect();
+    // The in-memory MongoDB's requests hold stages as documents: the engine alone.
+    cases.extend(on("pipeline", document, vec![("a-stage-that-is-not-a-document", Bson::Array(vec![Bson::Int32(1)]))]));
     cases
 }
 

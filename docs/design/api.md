@@ -963,6 +963,23 @@ functions of `bsonic.expr` build the other operators ([expressions.md](expressio
   result until `if_null()`, and `str + int`, `str * 2` and `datetime * 2` are refused by pyright,
   mypy and pyrefly, and by bsonic when the expression is built.
 - `expression.to_expression()` is the compiled form, as `condition.to_filter()` is a filter's.
+- A comparison of a path or an expression with another path or expression is a condition,
+  `{"$expr": {op: [left, right]}}` ([ADR 0050](../adr/0050-comparisons-of-fields-as-expr-conditions.md)):
+  `Order.shipped_at > Order.paid_at`, `Order.price * Order.qty > 100`,
+  `expr.lower(User.email) == text`. It keeps the meaning of a filter (`<`, `<=`, `>`, `>=` need
+  both values: `{"$gt": [side, null]}` guards the smaller side where it may be null; `==` and `!=`
+  read missing as null through `$ifNull` where both sides may lack a value), and is refused in
+  `elem_match()`, `pull()`, `where()`, partial index filters and upserts, where MongoDB refuses
+  `$expr`.
+- `path.set(expression)` (or `set()` of another path) has MongoDB compute the value from the
+  document: the update goes as a pipeline, `[{"$set": {...}}, {"$unset": [...]}]`, values beside
+  the expressions as `$literal`s ([ADR 0051](../adr/0051-pipeline-updates-of-computed-values.md)).
+  The field's type must hold the expression's values, its bounds become `$expr` guards of the
+  update's filter, and other actions than `set()` and `remove()`, upserts and fields with
+  validators refuse it.
+- Aggregations take expressions ([section 9](#9-aggregation),
+  [ADR 0052](../adr/0052-expressions-in-aggregation-stages.md)): `project(Model, field=expression)`,
+  `group(expression)` and the accumulators (`bsonic.sum(Order.price * Order.qty)`).
 
 ## 5. Reads
 
@@ -1760,6 +1777,11 @@ nearest = await (
   (under the field the lookup added), the result model's after `into()` or `project()`, and
   only `bsonic.F("name")` after `group()` until `into()` declares the groups. In expressions
   (`group`, `project`, `unwind`), a path through an array is refused until it is unwound.
+- `project()`, `group()` and the accumulators take typed expressions (`Order.price * Order.qty`,
+  `expr.year(Order.paid_at)`; [ADR 0052](../adr/0052-expressions-in-aggregation-stages.md)): a
+  projected field's type must hold the expression's values, `None` too, and a group's `_id` or an
+  accumulator's value fills the result model's fields as a path's does. A field that
+  `unwind(preserve_empty=True)` left out reads as missing in the expressions and comparisons after it.
 - Every constant that the builder puts in an expression is wrapped in `$literal`
   ([section 4.2](#42-values-stay-values)), and so is every `let()` variable for raw stages.
 - `.into(Model)` decodes each result with the model's plan, unbound to a repository. After a
@@ -2098,7 +2120,7 @@ Performance claims in docs and pull requests come from this benchmark, with how 
 | A synchronous API | bsonic is async, like dynamoxy. Wrapping each call in an event loop would cost the speed that is the point. |
 | A client held by the model class | Models hold no client. A default client for calls that pass none, scoped (`bsonic.use(client)`, a context variable) or process-wide (`bsonic.set_default_client(client)`), came with [ADR 0026](../adr/0026-a-default-client-for-model-calls.md); a client passed explicitly always wins. |
 | References between documents that load themselves, cascading saves, and cascading deletes that nobody declared | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked, many at once with `bsonic.fetch_refs()` ([section 3.6](#36-embedded-documents), [ADR 0034](../adr/0034-references-between-models.md)), and `lookup()` in aggregations says what it reads. A query loads references with the read only when it is asked (`fetch()`, `join()`, [ADR 0042](../adr/0042-references-loaded-with-the-read.md)). Writes save what they are given. A delete deletes what it is given, and what the delete rules that fields of references declare reach (`field(on_delete=...)`, opt-in and applied in one transaction with it, [ADR 0038](../adr/0038-delete-rules-of-references.md)). |
-| Updates that read other fields (`User.last_seen.set(User.created_at)`), and `set_if_not_exists()` | They need pipeline updates, whose expressions need `$literal` everywhere ([section 4.2](#42-values-stay-values)). `raw_update([...])` covers them until a typed form is designed. |
+| `set_if_not_exists()` | It needs a pipeline update of `$ifNull` of the field itself; `Order.note.set(Order.note.if_null("x"))` writes it with a typed expression ([section 4.5](#45-aggregation-expressions), [ADR 0051](../adr/0051-pipeline-updates-of-computed-values.md)), which covers updates that read other fields too. |
 | Typed conditions on full documents in change streams | A `$match` on looked-up documents can lose its resume token while documents are deleted quickly ([change streams][change-streams]). Filter by operation type, or use `raw_pipeline`. |
 | Time series and capped collections, views | Other access patterns. The dict-level API reaches them. GridFS is no longer left out: buckets on the client (`client.gridfs(...)`) store files as the drivers do, streamed in the core ([ADR 0039](../adr/0039-gridfs-buckets.md), [files guide](../guides/gridfs.md)). |
 | Client-side field-level and Queryable Encryption | A large, separate design. |

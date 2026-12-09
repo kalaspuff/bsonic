@@ -905,9 +905,16 @@ class Path[T](_Operand[T]):
     @overload
     def __eq__[M](self: Path[Ref[M] | None], other: M | Ref[M] | _RefId | None, /) -> Condition: ...
     @overload
-    def __eq__(self, other: T | None, /) -> Condition: ...
+    def __eq__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __eq__(self, other: T | _Value[T] | None, /) -> Condition: ...
     def __eq__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
-        """``{path: {"$eq": value}}``: ``None`` matches null and missing; a set matches any order."""
+        """``{path: {"$eq": value}}``: ``None`` matches null and missing; a set matches any order.
+
+        Of another path or an expression, ``{"$expr": {"$eq": [...]}}``, where null and missing are equal.
+        """
+        if isinstance(other, _Operand):
+            return _expressions()._comparison("$eq", self, other)
         if other is None:
             return _Field(self, (("$eq", None),))
         base = _unwrap(self._type())
@@ -936,9 +943,16 @@ class Path[T](_Operand[T]):
     @overload
     def __ne__[M](self: Path[Ref[M] | None], other: M | Ref[M] | _RefId | None, /) -> Condition: ...
     @overload
-    def __ne__(self, other: T | None, /) -> Condition: ...
+    def __ne__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __ne__(self, other: T | _Value[T] | None, /) -> Condition: ...
     def __ne__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
-        """``{path: {"$ne": value}}``, which also matches documents without the field."""
+        """``{path: {"$ne": value}}``, which also matches documents without the field.
+
+        Of another path or an expression, ``{"$expr": {"$ne": [...]}}``, where null and missing are equal.
+        """
+        if isinstance(other, _Operand):
+            return _expressions()._comparison("$ne", self, other)
         if other is None:
             return _Field(self, (("$ne", None),))
         base = _unwrap(self._type())
@@ -949,6 +963,8 @@ class Path[T](_Operand[T]):
     __hash__ = object.__hash__
 
     def _compare(self, operator: str, other: Any) -> Condition:
+        if isinstance(other, _Operand):
+            return _expressions()._comparison(operator, self, other)
         if other is None:
             raise TypeError(f"{self!r} {operator} None: compare with None by == None, or use exists()")
         return _Field(self, ((operator, self._encode(other)),))
@@ -956,33 +972,49 @@ class Path[T](_Operand[T]):
     @overload
     def __lt__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
     @overload
-    def __lt__(self, other: T, /) -> Condition: ...
+    def __lt__(self: _Value[Decimal], other: _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __lt__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __lt__(self, other: T | _Value[T], /) -> Condition: ...
     def __lt__(self, other: Any, /) -> Condition:
-        """``{path: {"$lt": value}}``."""
+        """``{path: {"$lt": value}}``; of another path or an expression, ``$expr`` (both must have a value)."""
         return self._compare("$lt", other)
 
     @overload
     def __le__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
     @overload
-    def __le__(self, other: T, /) -> Condition: ...
+    def __le__(self: _Value[Decimal], other: _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __le__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __le__(self, other: T | _Value[T], /) -> Condition: ...
     def __le__(self, other: Any, /) -> Condition:
-        """``{path: {"$lte": value}}``."""
+        """``{path: {"$lte": value}}``; of another path or an expression, ``$expr`` (both must have a value)."""
         return self._compare("$lte", other)
 
     @overload
     def __gt__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
     @overload
-    def __gt__(self, other: T, /) -> Condition: ...
+    def __gt__(self: _Value[Decimal], other: _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __gt__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __gt__(self, other: T | _Value[T], /) -> Condition: ...
     def __gt__(self, other: Any, /) -> Condition:
-        """``{path: {"$gt": value}}``."""
+        """``{path: {"$gt": value}}``; of another path or an expression, ``$expr`` (both must have a value)."""
         return self._compare("$gt", other)
 
     @overload
     def __ge__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
     @overload
-    def __ge__(self, other: T, /) -> Condition: ...
+    def __ge__(self: _Value[Decimal], other: _Value[Decimal] | _Value[int], /) -> Condition: ...
+    @overload
+    def __ge__(self: _Value[float], other: _Value[float], /) -> Condition: ...
+    @overload
+    def __ge__(self, other: T | _Value[T], /) -> Condition: ...
     def __ge__(self, other: Any, /) -> Condition:
-        """``{path: {"$gte": value}}``."""
+        """``{path: {"$gte": value}}``; of another path or an expression, ``$expr`` (both must have a value)."""
         return self._compare("$gte", other)
 
     @overload
@@ -1096,6 +1128,9 @@ class Path[T](_Operand[T]):
             raise ValueError(f"{path!r}.elem_match() needs at least one condition")
         element = path._element()
         parts = [_matching(element, condition, "elem_match") for condition in conditions]
+        inner = _Context(None).inside(element._type())
+        for part in parts:
+            _compile(part, inner)  # refuse what conditions on an element cannot be ($expr) now
         return _ElemMatch(path, tuple(parts), element._type())
 
     def starts_with(self: _Value[str], text: str, *, ignore_case: bool = False) -> Condition:
@@ -1280,15 +1315,19 @@ class Path[T](_Operand[T]):
     # ---- update actions ---------------------------------------------------------------------
 
     @overload
-    def set(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
+    def set(self: _Value[Decimal], value: Decimal | int | _Of[Decimal] | _Of[int], /) -> UpdateAction: ...
     @overload
-    def set(self, value: T, /) -> UpdateAction: ...
+    def set(self, value: T | _Of[T], /) -> UpdateAction: ...
     def set(self, value: Any, /) -> UpdateAction:
         """``$set``: the value, validated by the field's type, constraints and validators.
 
         ``set(None)`` of a field that leaves ``None`` out of the document (``store_none=False``)
-        is a ``$unset``.
+        is a ``$unset``. Of another path or an expression (``Order.total.set(Order.price *
+        Order.qty)``), MongoDB computes the value from the document: the update is sent as a
+        pipeline, the field's type must hold the expression's values, and its bounds become guards.
         """
+        if isinstance(value, _Operand):
+            return _expressions()._set(self, value)
         if value is None:
             field = self._field_spec()
             if field is not None and field.omit_none:
@@ -2324,6 +2363,14 @@ class _Context:
         context.element = element
         return context
 
+    def missing(self, operand: object) -> bool:
+        """Whether an operand of an expression may be null or missing here where its type says it is not.
+
+        Never in a filter or an update; in an aggregation, where an earlier stage left it out
+        (``unwind()`` with ``preserve_empty=True``).
+        """
+        return False
+
     def key(self, path: Path[Any]) -> str:
         """The stored path to put in a filter or an update, checked for this context."""
         if not self.lenient:
@@ -2927,6 +2974,18 @@ class _Guard(NamedTuple):
     error: FieldError
 
 
+class _Computed:
+    """The value of a ``set()`` that MongoDB computes from the document: a path or an expression.
+
+    An update that holds one is sent as a pipeline (:func:`compile_update`).
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: _Operand[Any]) -> None:
+        self.value = value
+
+
 class _Pull:
     """The condition of a ``pull()``, compiled relative to the elements."""
 
@@ -3037,12 +3096,13 @@ class CompiledUpdate(NamedTuple):
     """An update, ready to send.
 
     Attributes:
-        update: The update document (``{"$set": {...}, ...}``), values encoded.
+        update: The update document (``{"$set": {...}, ...}``), values encoded; or, when an
+            action sets an expression, the stages of a pipeline (``[{"$set": {...}}, {"$unset": [...]}]``).
         array_filters: The ``arrayFilters`` of its ``where()`` paths (empty without).
         guards: Conditions the document must meet, each with the error to raise when it does not.
     """
 
-    update: dict[str, dict[str, Any]]
+    update: dict[str, dict[str, Any]] | list[dict[str, Any]]
     array_filters: list[dict[str, Any]]
     guards: list[tuple[Condition, FieldError]]
 
@@ -3063,6 +3123,10 @@ def compile_update(
     Raises:
         ValueError: Two actions change the same field, or one changes a field inside another's.
     """
+    if not isinstance(actions, (tuple, list)):
+        actions = tuple(actions)
+    if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
+        return _compile_pipeline(actions, model, lenient)
     filters: dict[_Matching, tuple[str, dict[str, Any]]] = {}
     context = _Context(model, update=True, lenient=lenient, filters=filters)
     update: dict[str, dict[str, Any]] = {}
@@ -3117,3 +3181,63 @@ def compile_update(
         raise ValueError("an update needs at least one action")
     array_filters = [compiled for _, compiled in filters.values()]
     return CompiledUpdate(update, array_filters, guards)
+
+
+def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:
+    """The pipeline of an update whose actions set expressions: one ``$set`` stage, then one ``$unset``.
+
+    Each expression of the ``$set`` stage reads the document as it was before the update, and
+    the values set beside them are ``$literal`` s. A pipeline takes no update operators, so
+    actions other than ``set()`` and ``remove()`` are refused, and so are paths that a stage
+    reads otherwise than an update operator does (an index, or through an array).
+
+    Raises:
+        TypeError: An action has no form in a pipeline.
+        ValueError: Two actions change the same field, or one changes a field inside another's.
+    """
+    context = _Context(model, lenient=lenient)
+    sets: dict[str, Any] = {}
+    unsets: list[str] = []
+    guards: list[tuple[Condition, FieldError]] = []
+    written: list[tuple[tuple[str, ...], Path[Any]]] = []
+    computed = next(action for action in actions if type(action._value) is _Computed)
+    for action in actions:
+        if not isinstance(action, UpdateAction):
+            raise TypeError(f"expected update actions (User.name.set(...)), got {type(action).__name__}")
+        if isinstance(action, _RawUpdate):
+            raise TypeError(
+                f"{computed!r} sets an expression, which makes the update a pipeline, and raw_update() holds update "
+                "operators, which a pipeline does not take: send them in updates of their own"
+            )
+        path = action.path
+        assert path is not None
+        if action.operator not in ("$set", "$unset"):
+            hint = f" ({path!r}.set({path!r} + ...) for an increment)" if action.operator == "$inc" else ""
+            raise TypeError(
+                f"{action!r}: {computed!r} sets an expression, which makes the update a pipeline, and a pipeline "
+                f"takes set() and remove() only{hint}; send the other actions in an update of their own"
+            )
+        key = context.operand(path, f"{path!r} in an update that sets an expression")[1:]
+        parts = tuple(key.split("."))
+        for other, other_path in written:
+            if _overlap(parts, other):
+                raise ValueError(
+                    f"{action!r} and the change of {other_path!r} change the same field: MongoDB refuses such an update"
+                )
+        written.append((parts, path))
+        value = action._value
+        if action.operator == "$unset":
+            unsets.append(key)
+        elif type(value) is _Computed:
+            operand: Any = value.value
+            sets[key] = context.operand(operand, "set()") if isinstance(operand, Path) else operand._compile(context)
+        else:
+            sets[key] = {"$literal": _SECRET if lenient and _hides(path) else value}
+        if action._guard is not None:
+            guards.append((action._guard.condition, action._guard.error))
+    stages: list[dict[str, Any]] = []
+    if sets:
+        stages.append({"$set": sets})
+    if unsets:
+        stages.append({"$unset": unsets})
+    return CompiledUpdate(stages, [], guards)
