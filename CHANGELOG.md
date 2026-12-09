@@ -193,6 +193,17 @@ are listed first.
   declare alike is one index, and one name declared with other keys or options, a second text index, a
   second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
   refused before anything is created ([#313](https://github.com/kalaspuff/bsonic/pull/313)).
+- **`instance.update()` takes `None` first, and refuses what is not an action**: `save()`, `put()`,
+  `delete()` and `refresh()` take `None` as no client, but `update(None, ...)` raised
+  `AttributeError`, and so did a session given after the actions (`update(Order.qty.set(2), session)`)
+  or any other value among them, there and in a repository's `update()`, `update_many()` and
+  `find_one_and_update()`, a query's `update()` and a batch's or transaction's `update()`.
+  `update(None, *actions)` is now `update(*actions)`, for type checkers too, and anything among the
+  actions that is neither an update action nor a `raw_pipeline()` raises `TypeError` before any I/O,
+  saying that the client or session goes first. Called on the class (`Order.update(client, ...)`,
+  `Order.save(client)`), the instance writes raise `TypeError` naming the instance call, not a
+  `RuntimeError` about an unbound `Client` instance
+  ([#329](https://github.com/kalaspuff/bsonic/pull/329)).
 
 ## [0.4.0] - 2026-12-08
 

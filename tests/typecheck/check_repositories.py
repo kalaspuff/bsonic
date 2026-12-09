@@ -251,6 +251,16 @@ async def models(client: bsonic.Client, user_id: Any) -> None:
     assert_type(await user.refresh(session), User)
     assert_type(await user.delete(session), User | None)
     assert_type(await user.delete(client, returning=False), bool)
+    # None first is no client, so an optional session can be passed along.
+    maybe: bsonic.Session | None = None
+    assert_type(await user.save(maybe), User)
+    assert_type(await user.put(None), User)
+    assert_type(await user.update(maybe, User.tags.append(["x"])), User)
+    assert_type(await user.update(None, User.visits.increment(), returning=False), None)
+    assert_type(await user.refresh(maybe), User)
+    assert_type(await user.delete(None), User | None)
+    await user.update(User.tags.append(["x"]), session)  # type: ignore[call-overload]
+    await user.update(User.tags.append(["x"]), None)  # type: ignore[call-overload]
     await user.save("client")  # type: ignore[arg-type]
     await user.put(user_id, user_id)  # type: ignore[call-arg]
     await user.refresh(3)  # type: ignore[arg-type]

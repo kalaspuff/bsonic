@@ -2175,7 +2175,7 @@ class Repository[M: _Persistence]:
         if instance is None:
             _refuse_stored(kind, cls, f"{method}() by id")
         unwritten: list[tuple[str, Any]] = []
-        update, array_filters, guards = self._compile_update(actions, cls, kind, unwritten)
+        update, array_filters, guards = self._compile_update(actions, cls, kind, unwritten, method)
         write = _Prepared(
             "update",
             self,
@@ -2346,12 +2346,18 @@ class Repository[M: _Persistence]:
         cls: type,
         kind: _Kind,
         unwritten: list[tuple[str, Any]] | None = None,
+        method: str = "update",
     ) -> tuple[Any, list[dict[str, Any]], list[tuple[Condition, FieldError]]]:
         """The update document (or pipeline), with ``updated_at`` and a new version, its array filters and guards.
 
         Actions that hold a reference to an instance never written are refused, or (with
         ``unwritten``, a list) handed back in it for the caller to refuse when it sends the write.
+
+        Raises:
+            TypeError: An action is neither an update action nor a ``raw_pipeline()`` (``method``
+                names the call in the message).
         """
+        _refuse_non_actions(actions, cls, method)
         held = unwritten if unwritten is not None else []
         for action in actions:
             if not isinstance(action, RawPipeline) and action._unwritten:
@@ -2947,7 +2953,7 @@ class Repository[M: _Persistence]:
             model = self.model_class
             kind = self._kind(model)
             _refuse_stored(kind, model, "find_one_and_update()")
-            update, array_filters, guards = self._compile_update(actions, model, kind)
+            update, array_filters, guards = self._compile_update(actions, model, kind, method="find_one_and_update")
             document = compile_filter(_condition(filter), model)
             guard_filters = [compile_filter(guard, model) for guard, _ in guards]
             query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
@@ -3067,7 +3073,7 @@ class Repository[M: _Persistence]:
         model = self.model_class
         kind = self._kind(model)
         _refuse_stored(kind, model, f"{method}()")
-        update, array_filters, guards = self._compile_update(actions, model, kind, unwritten)
+        update, array_filters, guards = self._compile_update(actions, model, kind, unwritten, method)
         document = compile_filter(_condition(filter), model)
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
@@ -3763,6 +3769,28 @@ def _refuse_immutable(cls: type, kind: _Kind, changes: RawDocument | None, remov
             name = kind.immutable.get(key.partition(".")[0])
             if name is not None:
                 raise ValueError(f"{cls.__name__}.{name} is immutable: it cannot change once stored")
+
+
+def _refuse_non_actions(actions: Sequence[object], cls: type, method: str) -> None:
+    """Refuses, before any I/O, what is neither an update action nor a ``raw_pipeline()`` among ``actions``.
+
+    Raises:
+        TypeError: An action is something else: a client or a session (which a repository's
+            writes do not take), ``None``, a condition or any other value.
+    """
+    for action in actions:
+        if isinstance(action, (UpdateAction, RawPipeline)):
+            continue
+        from bsonic.client import Client
+
+        name = cls.__name__
+        hint = ""
+        if isinstance(action, (Client, Session)):
+            hint = f": to write in a session, use `session.model({name}).{method}(...)`"
+        raise TypeError(
+            f"{method}() takes update actions ({name}.field.set(value)) or one bsonic.raw_pipeline(), got "
+            f"{type(action).__name__}{hint}"
+        )
 
 
 def _refuse_stored(kind: _Kind, cls: type, what: str) -> None:

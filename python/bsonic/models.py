@@ -60,7 +60,7 @@ from bsonic.attributes import MISSING, FieldInfo, Stored, created_at, field, id_
 from bsonic.client import Client
 from bsonic.client import _current as _current_client
 from bsonic.errors import DocumentDecodeError, FieldError, FieldNotLoadedError
-from bsonic.expressions import Attr, Condition, Path, RawPipeline, _unwrap
+from bsonic.expressions import Attr, Condition, Path, RawPipeline, UpdateAction, _unwrap
 from bsonic.indexes import ShardKey, check_declarations, model_indexes
 from bsonic.session import Session
 from bsonic.types import ObjectId
@@ -74,7 +74,7 @@ if TYPE_CHECKING:
 
     from bsonic._core import DocumentPlan
     from bsonic.aggregation import Aggregation
-    from bsonic.expressions import UpdateAction, _Sequence, _Set, _Value
+    from bsonic.expressions import _Sequence, _Set, _Value
     from bsonic.query import DecodeErrorPolicy, Query
     from bsonic.repository import Repository
 
@@ -1714,9 +1714,16 @@ def _instance_repository(instance: _Persistence, client: object, method: str) ->
     ``session.model(Model).save(instance)`` does.
 
     Raises:
-        TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
+        TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``, or the method was
+            called on the class (``Model.update(client, ...)``), with something else in place of the instance.
         RuntimeError: No client is passed, no repository read or wrote the instance, and no client is set.
     """
+    if not isinstance(instance, _Persistence):
+        by_id = f"; by id, `await client.model(Model).{method}(id, ...)`" if method == "update" else ""
+        raise TypeError(
+            f"{method}() is a method of model instances, called on the class with a {type(instance).__name__} in "
+            f"place of the instance: `await instance.{method}(...)`{by_id}"
+        )
     if client is None:
         return _repository_of(instance, method)
     if not isinstance(client, (Client, Session)):
@@ -1725,6 +1732,29 @@ def _instance_repository(instance: _Persistence, client: object, method: str) ->
             f"got {type(client).__name__}: `await instance.{method}(session)`, or `await instance.{method}()`"
         )
     return client.model(type(instance))
+
+
+def _actions_of(instance: _Persistence, actions: Sequence[object]) -> tuple[UpdateAction | RawPipeline, ...]:
+    """The update actions of ``instance.update(...)`` after its client, checked before any I/O.
+
+    Raises:
+        TypeError: An action is neither an update action nor a ``raw_pipeline()``: a client, a
+            session or ``None`` after the first position, or any other value.
+    """
+    name = type(instance).__name__
+    for action in actions:
+        if isinstance(action, (UpdateAction, RawPipeline)):
+            continue
+        if action is None or isinstance(action, (Client, Session)):
+            raise TypeError(
+                f"{name}.update() of an instance takes the client or session first, then the update actions, got "
+                f"{type(action).__name__} among the actions: `await instance.update(session, {name}.field.set(value))`"
+            )
+        raise TypeError(
+            f"{name}.update() takes update actions ({name}.field.set(value)) or one bsonic.raw_pipeline(), got "
+            f"{type(action).__name__}"
+        )
+    return cast("tuple[UpdateAction | RawPipeline, ...]", tuple(actions))
 
 
 def _path_of(instance: _Persistence, path: object, method: str) -> Path[Any]:
@@ -2178,7 +2208,7 @@ class _Persistence:
     @overload
     async def update(
         self,
-        client: Client | Session,
+        client: Client | Session | None,
         /,
         *actions: UpdateAction | RawPipeline,
         condition: Condition | bool | None = None,
@@ -2188,7 +2218,7 @@ class _Persistence:
     @overload
     async def update(
         self,
-        client: Client | Session,
+        client: Client | Session | None,
         /,
         *actions: UpdateAction | RawPipeline,
         condition: Condition | bool | None = None,
@@ -2213,7 +2243,7 @@ class _Persistence:
     ) -> None: ...
     async def update(
         self,
-        *actions: Client | Session | UpdateAction | RawPipeline,
+        *actions: Client | Session | UpdateAction | RawPipeline | None,
         condition: Condition | bool | None = None,
         upsert: bool = False,
         returning: bool = True,
@@ -2231,19 +2261,22 @@ class _Persistence:
         When every action sets or removes a field, the model's ``@bsonic.validator`` methods run
         first, on the instance with those values applied, as before ``save()``. A client or a
         session first (``await order.update(session, Order.qty.set(2))``) writes through
-        ``client.model(Model)``, as ``save()`` does.
+        ``client.model(Model)``, as ``save()`` does; ``None`` first is no client, as with the other
+        instance writes, so that an optional session can be passed along.
 
         Raises:
+            TypeError: Before any I/O: an action is neither an update action nor a
+                ``raw_pipeline()``, such as a client or a session after the first position.
             RuntimeError: No client is passed, no repository read or wrote the instance, and no
                 client is set.
             ValidationError: A rule across fields refused the instance as the update would leave
                 it (nothing is sent), or a guard failed.
         """
-        client = None
-        if actions and isinstance(actions[0], (Client, Session)):
+        client: object = None
+        if actions and (actions[0] is None or isinstance(actions[0], (Client, Session))):
             client, actions = actions[0], actions[1:]
         repository = _instance_repository(self, client, "update")
-        updates = cast("tuple[UpdateAction | RawPipeline, ...]", actions)
+        updates = _actions_of(self, actions)
         if returning:
             return await repository.update(self, *updates, condition=condition, upsert=upsert)
         return await repository.update(self, *updates, condition=condition, upsert=upsert, returning=False)
