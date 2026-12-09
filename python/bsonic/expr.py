@@ -1764,28 +1764,28 @@ def sum_of(array: _Elements[float] | _Elements[float | None], /) -> Expression[f
 @overload
 def sum_of(array: _Elements[Decimal] | _Elements[Decimal | None], /) -> Expression[Decimal]: ...
 @overload
-def sum_of[E](array: _Elements[E], value: _Value[int] | Callable[[Path[E]], _Value[int]], /) -> Expression[int]: ...
+def sum_of[E](array: _Elements[E], value: Callable[[Path[E]], _Value[Any]], /) -> Expression[Any]: ...
 @overload
-def sum_of[E](
-    array: _Elements[E], value: _Value[float] | Callable[[Path[E]], _Value[float]], /
-) -> Expression[float]: ...
+def sum_of(array: _Elements[Any], value: _Value[int], /) -> Expression[int]: ...
 @overload
-def sum_of[E](
-    array: _Elements[E], value: _Value[Decimal] | Callable[[Path[E]], _Value[Decimal]], /
-) -> Expression[Decimal]: ...
+def sum_of(array: _Elements[Any], value: _Value[float], /) -> Expression[float]: ...
+@overload
+def sum_of(array: _Elements[Any], value: _Value[Decimal], /) -> Expression[Decimal]: ...
 def sum_of(array: Any, value: Any = None, /) -> Expression[Any]:
     """The sum of the numbers of an array, or of a value computed from each of its elements (``$sum`` of ``$map``).
 
     The value reads the element's fields: the paths of the element's document class
     (``Line.qty``), or those of the element that a function receives (``lambda line: ...``),
-    which ``$map`` reads from ``$$this``. Elements whose value is null or missing count nothing,
-    as with ``$sum`` (and SQL's ``SUM``), and an array that is null, missing or empty sums to 0,
-    so the sum is never ``None``.
+    which ``$map`` reads from ``$$this``. Type checkers cannot see the fields of a function's
+    element, so its sum is ``Expression[Any]`` to them; bsonic checks the values' type when the
+    sum is built, and ``set()`` and comparisons when they are. Elements whose value is null or
+    missing count nothing, as with ``$sum`` (and SQL's ``SUM``), and an array that is null,
+    missing or empty sums to 0, so the sum is never ``None``.
 
     Example::
 
         expr.sum_of(Order.lines, Line.qty * Line.unit_price) + Order.fee  # Expression[float]
-        expr.sum_of(Order.lines, lambda line: line.qty)  # the element a function receives
+        expr.sum_of(Order.lines, lambda line: line.qty)  # the element a function receives: Expression[Any]
         expr.sum_of(Order.scores)  # a list of numbers
 
     Raises:

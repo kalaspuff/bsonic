@@ -39,6 +39,13 @@ or missing value, a string). `$map` of a null or missing array is null, and `$su
   it. Type checkers take the value's type from its overloads (`_Value[int]`, `_Value[float]`,
   `_Value[Decimal]`) and the element's from the list field (`_Elements[E]`, the function's
   `Path[E]`).
+* **A function's sum is `Expression[Any]` to type checkers.** The fields of the element a
+  function receives are `Path[Any]` to them (`Path.__getattr__` cannot name the element class's
+  field types), which matches every overload: pyright took the first (`Expression[int]`, of a sum
+  of floats too, which `set()` of an int field then took) and mypy and pyrefly gave `Any`. The
+  function form's overload comes first and gives `Expression[Any]` to all three, whatever the
+  function returns; `sum_of()` checks the value's type when it is called, and `set()` and
+  comparisons when they are built. The class's paths (`Line.qty * Line.price`) are typed.
 * **Aggregations** check the array as they check other paths, and refuse one that `unwind()` made
   one element in each document (`$map` of a document fails the command). The value's paths are the
   element's, which the stage's checks of the documents' paths (`_Shape`) never see: `_Mapped`
