@@ -3402,8 +3402,10 @@ def _chosen_guards(actions: Sequence[UpdateAction]) -> list[tuple[Condition, Fie
 
     Raises:
         ValueError: Both are set, to values that disagree; or one is changed otherwise than by
-            ``set()`` alone (a computed value, ``remove()``, a rename, ``set_on_insert()`` of one
-            without the other, or through ``$[]``/``$[x]`` without the other).
+            ``set()`` alone (a computed value, ``remove()``, a rename, ``set_on_insert()`` of the
+            union without the field, or of the field alone inside an embedded document, or through
+            ``$[]``/``$[x]`` without the other); ``set_on_insert()`` of the field alone at the top
+            level is taken, and the upsert checks the union it inserts.
     """
     pairs: dict[tuple[tuple[_Segment, ...], int], tuple[Chosen, dict[str, UpdateAction]]] = {}
     for action in actions:

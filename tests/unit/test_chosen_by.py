@@ -420,3 +420,27 @@ async def test_partial_reads_of_one_union_read_every_union_the_field_chooses() -
         assert stored["layout"] == "grid"
         with pytest.raises(ValueError, match=r"cannot leave out Spread.layout, which chooses the member of Spread.r"):
             Spread.find(client).exclude(Spread.layout, Spread.left)
+
+
+async def test_an_upsert_that_sets_the_field_alone_checks_the_union_it_inserts() -> None:
+    async with memory_client() as client:
+        pages = client.model(Page)
+        # The instance's member is the one the value set chooses: inserted as it is.
+        page = await pages.update(Page(layout="stack", content=Stack(size=3)), Page.layout.set("stack"), upsert=True)
+        assert page is not None
+        assert (await pages.get_or_raise(page.id)).content == Stack(size=3)
+        page = await pages.update(
+            Page(layout="grid", content=Grid(size=4)), Page.layout.set_on_insert("grid"), upsert=True
+        )
+        assert page is not None
+        assert (await pages.get_or_raise(page.id)).content == Grid(size=4)
+        # A value that chooses another member than the instance's is refused before anything is sent.
+        with pytest.raises(ValueError, match=r"would hold the layout that the actions give beside content"):
+            await pages.update(Page(layout="grid", content=Grid()), Page.layout.set("stack"), upsert=True)
+        # An enum field, which stores its value.
+        badges = client.model(Badge)
+        badge = await badges.update(Badge(mark=Square()), Badge.shape.set(Shape.SQUARE), upsert=True)
+        assert badge is not None
+        assert (await badges.get_or_raise(badge.id)).mark == Square()
+        with pytest.raises(ValueError, match=r"would hold the shape that the actions give beside mark"):
+            await badges.update(Badge(mark=Circle()), Badge.shape.set(Shape.SQUARE), upsert=True)
