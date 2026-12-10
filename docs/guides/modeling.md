@@ -1801,7 +1801,8 @@ await readings.delete(latest, returning=False)  # deleteOne
   `CollectionMismatchError` even with `modify=True` (copy the documents into a new collection). So
   does a model without `timeseries=` whose name holds a time series collection, before any index
   is created on it. MongoDB creates an index of the meta and time fields itself, which reports
-  list as undeclared.
+  list as undeclared, and which serves the reads of a delete rule on the meta field (no lint asks
+  for another).
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.

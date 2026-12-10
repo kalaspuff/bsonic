@@ -1616,14 +1616,20 @@ def lint_rules(collection: str, model: type, declared: Sequence[DeclaredIndex]) 
 
     A delete of a document they refer to looks for the documents that hold it by the field (each
     delete, for each rule): without an index, that is a scan of the collection. Hidden indexes
-    do not count (the query planner ignores them); a partial one does.
+    do not count (the query planner ignores them); a partial one does. Nor does the meta field of
+    a time series collection, which MongoDB indexes itself (with the time field) when it creates
+    the collection.
     """
     from bsonic._delete_rules import held_by
     from bsonic._schema import schema_of
 
     found: list[IndexLint] = []
-    for rule in held_by(collection_root(model)):
-        if rule.stored == "_id" or any(index.keys[0][0] == rule.stored and not index.hidden for index in declared):
+    root = collection_root(model)
+    meta = timeseries_fields(root)[1] if type.__getattribute__(root, "__bsonic_options__").timeseries else None
+    for rule in held_by(root):
+        if rule.stored in ("_id", meta) or any(
+            index.keys[0][0] == rule.stored and not index.hidden for index in declared
+        ):
             continue
         name = f"{rule.stored}_1"
         holder = rule.holder()
