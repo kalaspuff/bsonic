@@ -8,6 +8,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **`async with session.start_transaction():` is entered once, and closes cleanly**: entering the
+  same handle again inside its block was let through, and the inner block's exit committed, so the
+  rest of the outer block ran outside any transaction (and its error aborted nothing); a handle
+  that was awaited, then ended, took the session's next transaction for its own. Both now raise
+  `RuntimeError`. A coroutine closed in the block (`GeneratorExit`, as when a task's coroutine is
+  collected) raised `RuntimeError: coroutine ignored GeneratorExit` from the abort it awaited: it
+  aborts in the background, as a cancelled block and `run_transaction()` do.
+
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:

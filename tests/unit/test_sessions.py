@@ -354,6 +354,55 @@ async def test_a_started_transaction_starts_once_and_warns_when_never_started() 
     assert native.calls == ["start", "commit"]
 
 
+async def test_a_transaction_block_is_entered_once() -> None:
+    _, session, native = scripted()
+    transaction = session.start_transaction()
+    async with transaction:
+        with pytest.raises(RuntimeError, match="this transaction's block was entered already"):
+            async with transaction:  # its exit would commit, and the outer block run outside any transaction
+                pass
+        assert session.in_transaction
+    assert native.calls == ["start", "commit"]
+    # Awaited, then ended: entering it does not take the session's next transaction for its own.
+    awaited = await session.start_transaction()
+    await session.commit_transaction()
+    await session.start_transaction()
+    with pytest.raises(RuntimeError, match="this transaction has ended"):
+        async with awaited:
+            pass
+    assert session.in_transaction
+    assert native.calls == ["start", "commit", "start", "commit", "start"]
+
+
+async def test_a_transaction_block_closed_with_its_coroutine_aborts_without_waiting() -> None:
+    # A coroutine closed in the block (GeneratorExit: a task's coroutine collected, or close()) must
+    # not await, as run_transaction() does not.
+    _, session, native = scripted()
+    started = asyncio.Event()
+    abort = native.abort_transaction
+
+    async def suspends(*, stats: object = None) -> None:
+        await asyncio.sleep(0)  # (as a request does)
+        await abort(stats=stats)
+
+    native.abort_transaction = suspends  # type: ignore[method-assign]
+
+    async def waits() -> None:
+        async with session.start_transaction():
+            started.set()
+            await asyncio.Event().wait()
+
+    coroutine = waits()
+    task = asyncio.ensure_future(coroutine)
+    await started.wait()
+    coroutine.close()  # no "coroutine ignored GeneratorExit"
+    task.cancel()
+    for _ in range(3):
+        await asyncio.sleep(0)  # the abort runs in the background
+    assert native.calls == ["start", "abort"]
+    assert not session.in_transaction
+
+
 async def test_invalid_arguments_are_refused_before_anything_starts() -> None:
     _, session, native = scripted()
     with pytest.raises(ValueError, match="read_concern is one of 'snapshot', 'majority', 'local'"):

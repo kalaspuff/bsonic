@@ -130,6 +130,7 @@ class Session:
         "_snapshot",
         "_transaction_outer",
         "_transaction_span",
+        "_transactions",
         "_unknown_commit",
     )
 
@@ -139,6 +140,8 @@ class Session:
         self._snapshot = snapshot
         self._native: CoreSession | None = None
         self._ended = False
+        # How many transactions it started: which one a SessionTransaction started.
+        self._transactions = 0
         # A cursor's batch that a cancelled read left in flight: it holds the session until it
         # comes, and the next operation waits for it (a session runs one operation at a time).
         self._left: asyncio.Task[Any] | None = None
@@ -328,6 +331,7 @@ class Session:
     async def _start_transaction(self, options: dict[str, Any]) -> None:
         native = await self._core_session(self._client)
         await self._client._run(native.start_transaction(**options))
+        self._transactions += 1
         self._drop_after_commit()
         self._begin_span()
 
@@ -727,19 +731,22 @@ class SessionTransaction:
                 await orders.insert_one(order, session=session)
                 await stock.update_one({"_id": {"$eq": item}}, {"$inc": {"count": -1}}, session=session)
 
-    A transaction that the block committed or aborted itself is left as it is. A failed commit is
-    not retried (:meth:`Session.run_transaction` and :meth:`Client.transaction()
-    <bsonic.Client.transaction>` retry). Started neither way, it warns when it is garbage
+    It is entered once. A transaction that the block committed or aborted itself is left as it
+    is. A failed commit is not retried (:meth:`Session.run_transaction` and
+    :meth:`Client.transaction() <bsonic.Client.transaction>` retry). Started neither way, it warns when it is garbage
     collected, as a coroutine that was never awaited does: its session's operations would run
     outside any transaction.
     """
 
-    __slots__ = ("_options", "_session", "_started")
+    __slots__ = ("_entered", "_options", "_session", "_started", "_which")
 
     def __init__(self, session: Session, options: dict[str, Any]) -> None:
         self._session = session
         self._options = options
         self._started = False
+        self._entered = False
+        #: Which of its session's transactions it started (``Session._transactions``).
+        self._which = 0
 
     @override
     def __repr__(self) -> str:
@@ -755,25 +762,37 @@ class SessionTransaction:
             )
         self._started = True
         await self._session._start_transaction(self._options)
+        self._which = self._session._transactions
         return self
+
+    def _current(self) -> bool:
+        """Whether the transaction it started is in progress (not one that its session started since)."""
+        session = self._session
+        return session.in_transaction and session._transactions == self._which
 
     async def __aenter__(self) -> Self:
         if not self._started:
             await self._start()
-        elif not self._session.in_transaction:  # entered again after its block ended it
+        elif not self._current():  # ended since it was awaited (or since its block)
             raise RuntimeError("this transaction has ended: call session.start_transaction() again for another one")
+        elif self._entered:  # its inner exit would commit, and the rest of the outer block run outside it
+            raise RuntimeError(
+                "this transaction's block was entered already: one `async with` for each session.start_transaction()"
+            )
+        self._entered = True
         return self
 
     async def __aexit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
         session = self._session
-        if not session.in_transaction:  # committed or aborted in the block, or the session ended
+        if not self._current():  # committed or aborted in the block, or the session ended
             return
         if exc is None:
             await session.commit_transaction()
-        elif isinstance(exc, asyncio.CancelledError):
-            session._abort_in_background()  # a cancelled task must not wait
+        elif not isinstance(exc, Exception):
+            # A cancelled task, or a coroutine closed in the block (GeneratorExit), must not wait.
+            session._abort_in_background()
         else:
             # The block's error is what the caller needs to see (as in run_transaction()): MongoDB
             # aborts the transaction by itself when the abort does not reach it.
