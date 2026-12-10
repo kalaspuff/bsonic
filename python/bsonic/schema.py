@@ -391,8 +391,8 @@ def ref_paths(model: type, /, *, depth: int | None = None) -> RefPaths:
         orders = await Order.find(client).fetch(*refs.paths, through=refs.through).all()
 
     The paths are the fields of references the model declares (one, optional, a union of models,
-    lists, tuples and sets of them), and those inside embedded documents and lists of them
-    (``Post.comments.author``), in the order of the fields; ``through`` has those of the models they
+    lists, tuples and sets of them), and those inside embedded documents, unions of them and lists of
+    them (``Post.comments.author``), in the order of the fields; ``through`` has those of the models they
     refer to, then of the models those refer to, and so on. A path of ``through`` that would lead
     back to a model whose paths a level before it reads (``Region.parent``; ``Order.customer`` once
     ``Customer.last_order`` loads orders) is left out, where ``fetch()`` would refuse the levels as
@@ -407,7 +407,7 @@ def ref_paths(model: type, /, *, depth: int | None = None) -> RefPaths:
 
     Raises:
         TypeError: ``model`` is not a model class (a :class:`bsonic.Model` or a
-            ``bsonic.PydanticModel``).
+            ``bsonic.PydanticModel``), or ``depth`` is not an int.
         ValueError: ``depth`` is below 1.
     """
     from bsonic import _joins
@@ -418,6 +418,8 @@ def ref_paths(model: type, /, *, depth: int | None = None) -> RefPaths:
         options = None
     if options is None or not options.is_model:
         raise TypeError(f"ref_paths() takes a model class, got {model!r}")
+    if depth is not None and (type(depth) is not int or isinstance(depth, bool)):
+        raise TypeError(f"ref_paths(): depth= is an int (1 or more) or None, got {type(depth).__name__}")
     if depth is not None and depth < 1:
         raise ValueError(f"ref_paths(): depth= is 1 (the model's own paths) or more, or None for all, got {depth}")
     first = _references_of(model)
@@ -488,6 +490,18 @@ def _references_of(model: type) -> list[Any]:
                 return  # a document that holds its own class (a tree): its levels are the data's
             for name, inner in _schema_of(document).fields.items():
                 walk(path._attribute(name), inner.type, seen | {document})  # (set, size: fields, not methods)
+        elif spec.form in ("document", "tagged", "union"):  # a union of documents: each name once
+            # (A member that holds this union is a tree, as above: its levels are the data's.)
+            members = [document for document in spec.documents if document not in seen]
+            for name in dict.fromkeys(name for document in members for name in _schema_of(document).fields):
+                try:
+                    child = path._attribute(name)  # (a field that some members declare: theirs)
+                except (AttributeError, TypeError):
+                    continue  # declared differently by members: no path names it, nor does fetch() take it
+                inner = child._type()
+                if inner is not None:  # within the members that declare it (a sibling may be its type)
+                    declaring = {document for document in members if name in _schema_of(document).fields}
+                    walk(child, inner, seen | declaring)
 
     for name, spec in _schema_of(model).fields.items():
         if spec.role == "id":

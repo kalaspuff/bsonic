@@ -76,6 +76,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `@computed_field` goes directly over `@bsonic.stored`)
   ([#516](https://github.com/kalaspuff/bsonic/issues/516)).
 
+- **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
+  in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
+  union with a discriminator) was left out, though `fetch()` takes such paths, so a port that
+  fetched `ref_paths()` loaded none of them. Each field name of the members is listed once, as
+  `Post.attachment.owner`. `depth=` refuses what is not an int (`TypeError`), where `1.5` read as
+  2 and `True` as 1.
+
 ### Documentation
 
 - **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
@@ -97,6 +104,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `bsonic guide web-applications` shows how to run the service without a server, on the in-memory
   MongoDB, and the usage guide how to build a repository whose model is a string
   (`XRepository(client, X)`) ([#516](https://github.com/kalaspuff/bsonic/issues/516)).
+
+### Performance
+
+- **`fetch(through=...)` checks its paths for cycles in linear time**: the check walked every chain
+  of references, which grows exponentially with the models: building `fetch()` of
+  `ref_paths()`'s paths on 16 models that each refer to the later ones took 856 ms, and
+  `ref_paths()` itself 5.5 s; they take 3.9 ms and 0.1 s.
 
 ## [0.7.0] - 2026-12-10
 

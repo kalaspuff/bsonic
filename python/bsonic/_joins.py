@@ -526,20 +526,29 @@ def _check_cycles(references: Sequence[Reference]) -> None:
     Raises:
         TypeError: A path refers, directly or through others, to the model of a path before it.
     """
+    # A depth-first search that visits each path once (by id: a Path's == is a condition): a path
+    # on the trail reached again is a cycle; one whose paths were all visited leads to none.
+    trail: set[int] = set()
+    done: set[int] = set()
 
-    def visit(current: Reference, trail: list[Reference]) -> None:
+    def visit(current: Reference) -> None:
+        trail.add(id(current))
         for after in references:
             if not any(_related(target, after.model) for target in current.targets):
                 continue
-            if any(after is known for known in trail):  # (a Path's == is a condition)
+            if id(after) in trail:
                 raise TypeError(
                     f"through=: {current.path!r} refers to {after.model.__name__} again, so the levels would go on "
                     "without end: fetch the next levels with bsonic.fetch_refs() of what this one loaded"
                 )
-            visit(after, [*trail, after])
+            if id(after) not in done:
+                visit(after)
+        trail.discard(id(current))
+        done.add(id(current))
 
     for start in references:
-        visit(start, [start])
+        if id(start) not in done:
+            visit(start)
 
 
 async def load_through(
