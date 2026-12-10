@@ -18,7 +18,8 @@ instance read, and assigning the value again changed nothing either; only `put()
 * **A validated model's baseline is the document as stored.** `_baseline()` decodes the stored
   bytes once more with `decode_model(..., construct=True)`, which builds every pydantic model of the
   document as `model_construct()` does (exactly decoded values and defaults, no validators, no bounds,
-  a field that only pydantic fills left out), and encodes it: `save()` sends, and `changed()` lists,
+  a field that only pydantic fills left out; a value stored as pydantic dumps it, which a validated
+  read leaves to pydantic, is built from that form as an exact read builds it), and encodes it: `save()` sends, and `changed()` lists,
   the fields whose validated values differ from it, embedded documents' paths included. Stored
   properties are computed from that instance too, so that one reading a changed field is written
   with it (from the instance as read when the property raises on an instance pydantic did not
