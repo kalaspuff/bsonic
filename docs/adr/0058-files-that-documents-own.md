@@ -78,7 +78,11 @@ decision.
   caller it failed, and a retry would find nothing to delete. A `gridfs.files_left` event (a
   warning, logged by default) names the model, the database, the bucket, how many files were left
   and the exception's class, never the ids (which can be keys with personal data) nor the server's
-  message. A cancellation is reported the same way, then raised.
+  message. A cancellation is reported the same way, then raised. One case cannot be: a delete of
+  one document without a transaction (files alone, or `atomic=False`) takes the file ids from the
+  document its `findAndModify` returns, so when its outcome is unknown or it is cancelled once
+  sent, bsonic never knew them; the files of a document it deleted then stay without an event
+  (reading the ids first would cost a read per delete for a rare failure).
 * **What it does not do.** A change of the field (`save()` of another id, an update that pulls an
   id) deletes nothing: the document still exists, and only the application knows that the old file
   is unused. Writes outside the model layer (a collection's `delete_many()`, a TTL index, `drop()`)

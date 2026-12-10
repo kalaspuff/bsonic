@@ -1236,6 +1236,15 @@ a file that is gone. The delete then returns as applied, and a `gridfs.files_lef
 warning, [Observability](observability.md)) names the model, the bucket and how many files were
 left, never their ids. A file that is gone already is no error.
 
+**One case goes without an event.** A delete of one document without a transaction (`delete()` and
+`find_one_and_delete()` of a model whose only rules are its files, or with `atomic=False`) learns
+the ids of its files from the document that the delete returns. When its outcome is unknown
+(`WriteOutcomeUnknownError`) or it is cancelled once sent, that document never arrived: bsonic
+does not know which files it owned, and can neither delete them nor say how many were left. If
+the delete was applied, its files stay in the bucket with no event, for a cleanup to find.
+`delete_many()` reads the ids before its delete, and deletes or reports the files of what it may
+have deleted.
+
 **What may declare it.** A model's own field (an abstract base may declare it for its models), of
 file ids stored as they are: refused when the class is created are the option on a field of other
 values, on a field with a [codec](#codecs), on an embedded document, on a [view](#views) or a
