@@ -68,4 +68,7 @@ name and were not affected.
 `Pet.find(Dog.toy == x)` finds fewer documents than in 0.5.0 where other subclasses store a field
 of the same name; the changelog's upgrade note says so. Update actions on a subclass's field through
 a query of the base (`Pet.find(...).update(Dog.toy.set(x))`) are not scoped by this decision: they
-set the field on every document the filter finds.
+would set the field on every document the filter finds, so they are refused before any I/O, with a
+`ValueError` that points to the subclass's repository (`client.model(Dog)`; issue #454). One rule,
+even where the filter already narrows to that subclass: scoping the update's filter by the actions'
+classes instead would make actions on two subclasses' fields match nothing, silently.
