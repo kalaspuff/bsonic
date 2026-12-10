@@ -1585,11 +1585,12 @@ async def delete_many(
             applying = Applying(client, session, method, model)
             # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
             await applying.plan(model, gone)
-        except Exception as error:
-            if gone is not None:
+        except (Exception, asyncio.CancelledError) as error:
+            if gone is not None and not isinstance(error, asyncio.CancelledError):
                 await first.delete_files()  # (those of the documents found deleted)
-            else:  # which were deleted is not known: the files of every one read are reported left
-                first.confirm(model, ids)
+            else:  # cancelled, or which were deleted is not known: their files are reported left
+                if gone is None:
+                    first.confirm(model, ids)
                 first.left(error)
             if count and not files:
                 error.add_note(
