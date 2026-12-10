@@ -1563,10 +1563,9 @@ def resolve_type(
                 return ANY
             if _names_itself(annotation):
                 if fallback is not None:  # stored as pydantic dumps it, recursion and all
-                    value = _bare(annotation)
-                    union = typing.get_origin(value) in (types.UnionType, typing.Union)
                     spec = fallback(original, where)
-                    return _optional_spec(spec) if union and type(None) in typing.get_args(value) else spec
+                    # (None may come from an alias it names: type Json = Scalar | list[Json])
+                    return _optional_spec(spec) if takes_none(annotation) else spec
                 name = annotation.__name__
                 raise TypeError(
                     f"{where}: {name} is a recursive type alias (its value names {name} again), which a native model "
@@ -1631,7 +1630,10 @@ def resolve_type(
         return ANY
     if origin is Ref or annotation is Ref:
         return _ref_spec(annotation, where)
-    primitive = _PRIMITIVES.get(annotation)
+    try:
+        primitive = _PRIMITIVES.get(annotation)
+    except TypeError:  # an annotation that holds unhashable metadata (Annotated[int, {}] in an argument)
+        primitive = None
     if primitive is not None:
         return primitive
     if annotation is type(None) or annotation is None:
@@ -1783,7 +1785,7 @@ def refuse_none_default(
     if (
         default is None
         and (spec.form == "codec" or (unchecked and not spec.nullable and spec.kind != "any"))
-        and _bare(annotation) not in (Any, object)
+        and not takes_none(annotation)
     ):
         shown = _annotation_text(_bare(annotation))
         raise TypeError(
@@ -1801,6 +1803,75 @@ def _bare(annotation: Any) -> Any:
             annotation = typing.get_args(annotation)[0]
         else:
             return annotation
+
+
+def _pydantic_takes_none(annotation: Any) -> bool:
+    """Whether pydantic's validation of a parameterized generic alias takes ``None`` (``takes_none``).
+
+    pydantic binds the alias's parameters to its arguments; a type it cannot build, or anything it
+    raises but a validation error, is taken to take ``None`` (never refused before pydantic sees it).
+    """
+    try:
+        from pydantic import ConfigDict, TypeAdapter
+        from pydantic import ValidationError as PydanticValidationError
+    except ImportError:  # (a native model: nothing binds it)
+        return True
+    try:
+        # (An arbitrary class is checked by isinstance(), which refuses None.)
+        TypeAdapter(annotation, config=ConfigDict(arbitrary_types_allowed=True)).validate_python(None)
+    except PydanticValidationError:
+        return False
+    except Exception:  # noqa: BLE001  # (RecursionError, a schema it cannot build)
+        return True
+    return True
+
+
+def takes_none(annotation: Any) -> bool:
+    """Whether a type may take ``None`` as one of its own values: ``False`` only where it surely cannot.
+
+    ``None`` in a union (``str | None``, also through an alias that a union names, as a recursive
+    ``type Json = Scalar | list[Json]`` does), ``Literal[None]``, an enum with a member whose value is
+    ``None``, and ``Any`` or ``object`` take it. A parameterized generic alias (``Tree[int | None]``)
+    takes it where pydantic's validation of it does (pydantic binds its parameters), and a type
+    too deep to settle, or that pydantic cannot build, is taken to take it: never refused ``None``
+    before pydantic's own validation sees it, and never raising.
+    """
+    seen: set[int] = set()
+    pending = [annotation]
+    steps = 0
+    while pending:
+        steps += 1
+        if steps > 1_000:
+            return True  # (too deep to settle: not refused)
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if current is None or current is type(None) or current is Any or current is object:
+            return True
+        if isinstance(current, typing.TypeVar):
+            return True  # (a parameter of an alias: whatever it is given)
+        if isinstance(current, typing.TypeAliasType):
+            pending.append(current.__value__)
+        elif isinstance(current, typing.NewType):
+            pending.append(current.__supertype__)
+        elif isinstance(current, type) and issubclass(current, enum.Enum):
+            if any(member.value is None for member in current):
+                return True
+        else:
+            origin = typing.get_origin(current)
+            arguments = typing.get_args(current)
+            if isinstance(origin, typing.TypeAliasType):
+                if _pydantic_takes_none(current):  # a generic alias, parameterized: pydantic binds it
+                    return True
+                continue
+            if origin is typing.Annotated:
+                pending.append(arguments[0])
+            elif origin is types.UnionType or origin is typing.Union:
+                pending.extend(arguments)
+            elif origin is typing.Literal and None in arguments:
+                return True
+    return False
 
 
 def _annotation_text(annotation: Any) -> str:

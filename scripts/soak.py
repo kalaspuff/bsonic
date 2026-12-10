@@ -12,10 +12,11 @@ does not.
 Threads are the exception: the runtime's blocking pool (Tokio's, whose threads are named
 ``bsonic-worker`` like its workers) grows with the work it was handed at once and keeps an idle
 thread for ten seconds, so the count may plateau above the baseline while operations run. A thread
-count that grows at every checkpoint of the second half fails, and once the operations end, the
-count must fall back within the bound of the fewest threads of any checkpoint (waiting up to 15
-seconds): a thread that leaked never ends. (The baseline itself may count pool threads, which would
-hide as many leaked ones.)
+count that grows at every checkpoint of the second half fails if the threads it gained are still
+there once the operations end and the pool's idle threads had time to end (up to 15 seconds), and
+the count must then fall back within the bound of the fewest threads of any checkpoint: a thread
+that leaked never ends, where pool threads that started late (a short run's half is three samples)
+do. (The baseline itself may count pool threads, which would hide as many leaked ones.)
 
 On the in-memory MongoDB, the first change stream starts the store's record of changes, which grows
 to 64 MiB (about 80 MiB of resident memory) and then holds: a full run reaches it in the warm-up,
@@ -355,6 +356,30 @@ def _idle_threads(samples: list[Sample]) -> int:
     return min(sample.threads for sample in samples)
 
 
+def _second_half(samples: list[Sample], warmup: int) -> list[Sample]:
+    """The checkpoints of the second half of the run after the warm-up, where growth beyond noise is a leak."""
+    return samples[(warmup + len(samples)) // 2 :]
+
+
+def _threads_climbed(half: list[Sample]) -> bool:
+    """Whether the thread count grew at every checkpoint of ``half`` (three of them at least)."""
+    return len(half) >= 3 and all(later.threads > earlier.threads for earlier, later in itertools.pairwise(half))
+
+
+def _settle_limit(samples: list[Sample], warmup: int, bounds: Bounds) -> int:
+    """The thread count to wait for once the operations end (see the docstring).
+
+    It is within the bound of the fewest threads of any checkpoint and, when the count grew at every
+    checkpoint of the second half, no more than at its start: pool threads that started late end
+    within the pool's idle timeout, leaked ones never do.
+    """
+    limit = _idle_threads(samples) + bounds.threads
+    half = _second_half(samples, warmup)
+    if _threads_climbed(half):
+        limit = min(limit, half[0].threads)
+    return limit
+
+
 def _check(samples: list[Sample], warmup: int, bounds: Bounds, settled: int | None = None) -> list[str]:
     """What moved beyond its bound; ``settled`` is the thread count once the operations ended (see the docstring)."""
     problems = []
@@ -378,13 +403,15 @@ def _check(samples: list[Sample], warmup: int, bounds: Bounds, settled: int | No
         if sample.in_flight or sample.connections_in_use
     )
     # Growth in the second half, beyond noise, is a leak even within the bounds.
-    half = samples[(warmup + len(samples)) // 2 :]
+    half = _second_half(samples, warmup)
     if len(half) >= 3 and all(later.objects - earlier.objects > 100 for earlier, later in itertools.pairwise(half)):
         problems.append("Python objects grew at every checkpoint of the second half: " + str([s.objects for s in half]))
-    if len(half) >= 3 and all(later.threads > earlier.threads for earlier, later in itertools.pairwise(half)):
+    # Threads the runtime's pool started late end once it idles; a leaked thread never does.
+    if _threads_climbed(half) and (settled is None or settled > half[0].threads):
         problems.append(
             f"threads grew at every checkpoint of the second half: {[s.threads for s in half]} "
             f"({samples[-1].thread_names or 'names unknown'})"
+            + ("" if settled is None else f", and {settled} were left once the runtime's idle threads had time to end")
         )
     idle = _idle_threads(samples)
     if settled is not None and settled - idle > bounds.threads:
@@ -447,7 +474,8 @@ async def run(arguments: argparse.Namespace) -> int:
             for known in workload.ids:
                 with contextlib.suppress(bsonic.BsonicError):
                     await client.model(Order).delete(known)
-            settled, waited = await _settled_threads(_idle_threads(samples) + Bounds().threads)
+            warmup = min(arguments.warmup, len(samples) - 2)
+            settled, waited = await _settled_threads(_settle_limit(samples, warmup, Bounds()))
         finally:  # the data goes, whatever ended the run
             if uri:
                 with contextlib.suppress(bsonic.BsonicError):
@@ -458,7 +486,7 @@ async def run(arguments: argparse.Namespace) -> int:
         print("errors (expected under contention):", workload.errors)
     unexpected = {name: count for name, count in workload.errors.items() if not name.endswith("ConflictError")}
     print(f"threads once the operations ended: {settled} (after {waited:.1f} s; {samples[-1].thread_names} at the end)")
-    problems = _check(samples, min(arguments.warmup, len(samples) - 2), Bounds(), settled)
+    problems = _check(samples, warmup, Bounds(), settled)
     if unexpected:
         problems.append(f"operations failed: {unexpected}")
     for problem in problems:
