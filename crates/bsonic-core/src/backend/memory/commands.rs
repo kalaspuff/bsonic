@@ -257,7 +257,7 @@ pub(super) async fn run(
             let write = Command::write(name, Some(namespace), Retry::Never);
             let engine = backend.engine();
             backend
-                .run(write, session, |state, _| {
+                .run(write, session, |state, session| {
                     if let Some(view) = &view {
                         return Step::Done(views::create(state, namespace, view.clone()).map(|()| ok()));
                     }
@@ -280,7 +280,14 @@ pub(super) async fn run(
                                 collection.images = images;
                             }
                         }
-                        None => state.insert_collection(namespace, Collection::plain(images.unwrap_or(false))),
+                        None => {
+                            // In a transaction, the transaction's: an abort undoes it.
+                            let writer = match super::writer_of(state, session) {
+                                Ok(writer) => writer,
+                                Err(error) => return Step::Done(Err(error)),
+                            };
+                            state.create_collection(namespace, Collection::plain(images.unwrap_or(false)), writer);
+                        }
                     }
                     Step::Done(Ok(ok()))
                 })
@@ -323,7 +330,7 @@ pub(super) async fn run(
             refuse_write_concern(command)?;
             backend
                 .run(call(Retry::Never), session, |state, _| {
-                    let entries = listed(state.databases.get(database), name_only);
+                    let entries = listed(state, database, name_only);
                     let mut batch = RawArrayBuf::new();
                     for (_, entry) in entries {
                         let keep = match &filter {
@@ -440,11 +447,16 @@ pub(super) async fn run(
 /// What `listCollections` lists of a database, by name: its collections, views and time series
 /// collections, and what MongoDB 7.0 and 8.0 list beside them: the collection of each time
 /// series collection's buckets, and `system.views` once a view or a time series collection was
-/// created (it stays when they are dropped).
-pub(super) fn listed(database: Option<&super::state::Database>, name_only: bool) -> Vec<(String, RawDocumentBuf)> {
+/// created (it stays when they are dropped). Not the collections that open transactions created,
+/// which a server lists once they commit.
+pub(super) fn listed(state: &super::state::State, database: &str, name_only: bool) -> Vec<(String, RawDocumentBuf)> {
     let mut entries: Vec<(String, RawDocumentBuf)> = Vec::new();
-    if let Some(collections) = database {
+    if let Some(collections) = state.databases.get(database) {
+        let uncommitted = state.uncommitted(database);
         for (name, collection) in &collections.collections {
+            if uncommitted.contains(name.as_str()) {
+                continue;
+            }
             let entry = if let Some(view) = &collection.view {
                 super::views::entry(name, view, name_only)
             } else if let Some(series) = &collection.timeseries {

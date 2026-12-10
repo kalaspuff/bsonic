@@ -140,6 +140,7 @@ from bsonic.attributes import (
     UpdatedAt,
     UseCodec,
     Version,
+    _refuse_wrapped_stored,
 )
 from bsonic.codecs import EpochMillisCodec
 from bsonic.collection import Index
@@ -709,6 +710,7 @@ def _stored_properties(cls: type) -> dict[str, Declared]:
             continue
         for attr, value in type.__getattribute__(klass, "__dict__").items():
             if attr in found or not isinstance(value, Stored):
+                _refuse_wrapped_stored(f"{cls.__name__}.{attr}", value)
                 continue
             where = f"{cls.__name__}.{attr}"
             if attr in cls.__pydantic_fields__:  # pyrefly: ignore[missing-attribute]

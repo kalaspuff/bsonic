@@ -1113,3 +1113,21 @@ async def test_a_grown_document_and_a_large_update_raise_document_too_large(mode
     assert (await attachments.get_or_raise(attachment.id)).content == b"small"
     with pytest.raises(bsonic.ValidationError):
         await attachments.create(Attachment(content=TOO_LARGE))
+
+
+async def test_batch_update_leaves_the_instance_as_it_was_and_the_conflict_says_so(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    # #513: a save() after batch.update() raised VersionConflictError blaming "another writer".
+    ada = await members.create(Member(email="ada@example.com"))
+    async with models.batch_writer() as batch:
+        batch.update(ada, Member.visits.increment(3))
+    assert ada.visits == 0  # as it was: a bulkWrite returns no documents
+    assert (await members.get_or_raise(ada.id)).visits == 3
+    ada.name = "Ada"
+    with pytest.raises(bsonic.VersionConflictError, match=r"update\(returning=False\) and batch\.update\(\)"):
+        await members.save(ada)
+    await members.refresh(ada)
+    ada.name = "Ada"
+    await members.save(ada)
+    assert (await members.get_or_raise(ada.id)).visits == 3

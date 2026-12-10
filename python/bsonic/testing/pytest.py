@@ -22,7 +22,9 @@ installed. What it provides:
   overrides.
 * ``bsonic_index_modules`` (configuration, one module on each line): the modules whose declared
   models get their indexes ensured for each test's client (``*`` for every declared model). The
-  fixture imports them, and refuses one that cannot be imported or defines no models.
+  fixture imports them, and refuses one that cannot be imported or defines no models. A test of
+  the client that fails with ``DID NOT RAISE`` of a unique-constraint error gets a hint of what
+  indexes were ensured: no unique index refuses a duplicate until ``ensure_indexes()`` made it.
 * ``@pytest.mark.bsonic_server("reason")``: the test needs a real server, and is skipped when the
   tests run in memory.
 
@@ -48,7 +50,9 @@ import bsonic
 from bsonic.testing import MemoryStore, memory_client
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
+
+    from pluggy import Result
 
 __all__ = [
     "bsonic_client",
@@ -57,11 +61,18 @@ __all__ = [
     "bsonic_use",
     "pytest_addoption",
     "pytest_configure",
+    "pytest_runtest_makereport",
     "pytest_runtest_setup",
 ]
 
 #: The environment variable of the connection string of a real server.
 URI_ENV = "BSONIC_TEST_URI"
+
+#: What ``bsonic_index_modules`` ensured for the test's client, kept on the test by ``bsonic_client``.
+_ENSURED = pytest.StashKey[list[str]]()
+
+#: The errors a unique index raises, as ``pytest.raises`` names them when nothing raised.
+_UNIQUE_ERRORS = ("UniqueConstraintError", "DuplicateKeyError")
 
 #: (name, ini type, help): each is a configuration option, and has a command line option too.
 _SETTINGS = (
@@ -119,6 +130,48 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     if marker is not None and _setting(item.config, "bsonic_uri") is None:
         reason = marker.args[0] if marker.args else marker.kwargs.get("reason", "needs a real MongoDB server")
         pytest.skip(f"{reason} (give --bsonic-uri or set {URI_ENV})")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Generator[None, Result[Any]]:
+    """Adds a hint to a test of the plugin's client that expected a unique-constraint error, and got none.
+
+    A unique index exists once ``ensure_indexes()`` made it, so a test of a unique field fails with
+    ``DID NOT RAISE`` when ``bsonic_index_modules`` does not name the model's module (#514).
+    """
+    outcome = yield
+    ensured = item.stash.get(_ENSURED, None)
+    if ensured is None or call.when != "call" or call.excinfo is None:
+        return
+    if not call.excinfo.errisinstance(pytest.fail.Exception):
+        return
+    message = str(call.excinfo.value)
+    if "DID NOT RAISE" not in message or not any(name in message for name in _UNIQUE_ERRORS):
+        return
+    if not ensured:
+        why = (
+            "bsonic_index_modules is not set, so this test's client has no indexes, and no unique index refuses a "
+            "duplicate"
+        )
+    elif "*" in ensured:
+        why = (
+            "bsonic_index_modules = * ensured the indexes of the models declared when the test started: a model "
+            "declared inside a function, or imported later, is not among them"
+        )
+    else:
+        why = (
+            f"the plugin ensured the indexes of the models of {', '.join(ensured)} only, as bsonic_index_modules "
+            "says: does it name the module that declares the model?"
+        )
+    report = outcome.get_result()
+    report.sections.append(
+        (
+            "bsonic",
+            f"{why}. Name the model's module in bsonic_index_modules (pytest configuration, one module on each line; "
+            "* for every declared model), or call `await bsonic_client.ensure_indexes(Model)` in the test "
+            "(bsonic guide testing#indexes).",
+        )
+    )
 
 
 def _run[T](work: Callable[[], Awaitable[T]]) -> T:
@@ -215,6 +268,7 @@ def bsonic_client(request: pytest.FixtureRequest, bsonic_client_options: Mapping
         client = bsonic.Client(uri, **options)
     try:
         modules: list[str] = request.config.getini("bsonic_index_modules")
+        request.node.stash[_ENSURED] = modules
         if modules:
             everything = "*" in modules
             if not everything:

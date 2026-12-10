@@ -56,7 +56,18 @@ from bsonic._schema import (
     schema_of,
     stored_values,
 )
-from bsonic.attributes import MISSING, FieldInfo, Stored, created_at, field, id_field, ttl, updated_at, version
+from bsonic.attributes import (
+    MISSING,
+    FieldInfo,
+    Stored,
+    _refuse_wrapped_stored,
+    created_at,
+    field,
+    id_field,
+    ttl,
+    updated_at,
+    version,
+)
 from bsonic.client import Client
 from bsonic.client import _current as _current_client
 from bsonic.errors import DocumentDecodeError, FieldError, FieldNotLoadedError
@@ -882,6 +893,7 @@ class ModelMeta(type):
             own.append(declared)
         for attr, value in namespace.items():
             if not isinstance(value, Stored):
+                _refuse_wrapped_stored(f"{where}.{attr}", value)
                 continue
             if attr.startswith("_"):
                 raise TypeError(f"{where}.{attr}: field names cannot start with '_'; use stored_name={attr!r}")
@@ -2334,7 +2346,11 @@ class _Persistence:
 
             A model's own ``delete()`` that overrides this one keeps the client first, and adds
             what it takes after the ``*``: ``async def delete(self, client=None, /, *, soft=False,
-            **options)``.
+            **options: Any) -> Any``. It passes ``returning=`` to ``super().delete()`` explicitly,
+            one call for each value (``if options.pop("returning", True): return await
+            super().delete(client, returning=True, **options)``), so that pyright picks an
+            overload: its strict mode refuses the unknown result of ``super().delete(client,
+            **options)`` (``bsonic guide usage#5-reading``).
 
             Raises:
                 RuntimeError: No repository read or wrote the instance, and no client is set.

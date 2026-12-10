@@ -266,6 +266,8 @@ class Booking(bsonic.Model, collection="bookings"):
   `X.create()` and instances build that `Repository` subclass (inherited by subclasses of the model;
   type checkers still infer `Repository[X]`: `cast("XRepository", client.model(X))`). The repository
   is written before the model, so it names it as a string: `class XRepository(bsonic.Repository["X"])`.
+  Such a class cannot tell its model from the string: build it with `XRepository(client, X)`, or take
+  it from `client.model(X)` with the `cast` above (`XRepository(client)` alone raises `TypeError`).
   Override `find()` and `get(self, id, /, **shard_key)` for a soft delete (section 18).
 - `on_decode_error="skip"` (class keyword, or `query.on_decode_error(...)`) leaves out documents
   that do not fit, with a `document.skipped` event; `"raise"` (default) raises
@@ -583,9 +585,41 @@ What is on the class, what on the repository and what on an instance:
 
 A model's own `delete()` (a soft delete that sets `deleted_at` and saves) overrides the instance
 method as any method: with its two overloads (`returning: Literal[True]` gives `Self | None`,
-`Literal[False]` gives `bool`), or as `async def delete(self, client: bsonic.Client | bsonic.Session |
-None = None, /, **options: Any) -> Any` passing them on to `super().delete(client, **options)`; a
-signature without the client first or without the keywords fails type checks.
+`Literal[False]` gives `bool`), or as below, taking the client first and the other keywords as
+`**options`; a signature without the client first or without the keywords fails type checks. Pass
+`returning=` to `super().delete()` explicitly, as below: with `returning` only inside `**options`,
+pyright cannot pick an overload, and its strict mode refuses the unknown result
+(`reportUnknownVariableType`).
+
+<!-- check-setup
+from datetime import UTC, datetime
+from typing import Any, override
+
+from bsonic import Attr, field
+-->
+<!-- check: alone, strict -->
+```python
+class Note(bsonic.Model, collection="notes"):
+    text: Attr[str]
+    deleted_at: Attr[datetime | None] = field(default=None)
+
+    @override
+    async def delete(
+        self, client: bsonic.Client | bsonic.Session | None = None, /, *, soft: bool = False, **options: Any
+    ) -> Any:
+        if soft:
+            self.deleted_at = datetime.now(UTC)
+            await self.save(client)
+            return self
+        if options.pop("returning", True):
+            return await super().delete(client, returning=True, **options)
+        return await super().delete(client, returning=False, **options)
+
+
+note = await Note.create(client, text="draft")
+await note.delete(soft=True)  # kept, with deleted_at set
+assert await note.delete(returning=False)  # deleted: True
+```
 
 <!-- check-setup
 await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vip"])
@@ -798,7 +832,10 @@ async with client.batch_writer() as batch:  # any models, sent when the block en
 
 One call: a `bulkWrite` command on MongoDB 8.0 and later; before 8.0, an `insert_many` per
 collection and a request per other write. Each write behaves as the repository's method of the
-same name. Unordered by default (`ordered=True` stops at the first failure). **Not atomic**:
+same name, but for one difference: `batch.update()` leaves the instance as it was (a `bulkWrite`
+returns no documents, as with `update(returning=False)`), where `update()` and `tx.update()`
+refresh it, so `refresh()` it before writing it again (or its next `save()` raises
+`VersionConflictError`). Unordered by default (`ordered=True` stops at the first failure). **Not atomic**:
 `BatchWriteError` has `.failed` (each with its own error), `.unsent` and `.result`. A write of a
 batch whose outcome is unknown fails with `WriteOutcomeUnknownError` in `.failed` and is not sent
 again. A batch cancelled while it is sent finishes the requests it sent (an `operation.cancelled`
@@ -1060,7 +1097,7 @@ server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never q
 | `GridFSCorruptFileError` | A GridFS file's chunk is missing or of the wrong size (`.id`, `.n`) | Upload it again, or read from the primary |
 | `InvalidCursorError` | `after()` of something that is not the cursor of a page of the query's order (also a `ValueError`) | Answer 400; pass `page.cursor` back as returned |
 | `DocumentAlreadyExistsError` | `create()`, or a GridFS upload, of a taken id | Another id, or `put()` |
-| `UniqueConstraintError` | A unique index refused a value (`.field`, `.fields`, `.index`, `.value`) | Ask for another value |
+| `UniqueConstraintError` | A unique index refused a value (`.field`, `.fields`, `.index`, `.value`) | Ask for another value. A test that expects it and gets `DID NOT RAISE` has no index: `bsonic_index_modules` does not name the model's module (the plugin's hint says what it ensured) |
 | `VersionConflictError` | Another writer changed the document since it was read | `refresh()`, re-apply, retry |
 | `ConditionalCheckFailedError` | `condition=` did not hold (`.document`) | Decide again from the stored document |
 | `TransactionCanceledError` | A write of `client.transaction()` failed (`.errors`, `.cancellation_reasons`) | Inspect, decide again |
@@ -1552,6 +1589,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 import bsonic
 
 
+def get_client(request: Request) -> bsonic.Client:
+    found: bsonic.Client = request.app.state.client
+    return found
+
+
+type Db = Annotated[bsonic.Client, Depends(get_client)]
+
+
 def create_app(client: bsonic.Client | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -1567,12 +1612,8 @@ def create_app(client: bsonic.Client | None = None) -> FastAPI:
     if client is not None:
         app.state.client = client  # at once: httpx's ASGITransport does not run the lifespan
 
-    def get_client(request: Request) -> bsonic.Client:
-        found: bsonic.Client = request.app.state.client
-        return found
-
     @app.get("/tasks/{task_id}")
-    async def read_task(task_id: bsonic.ObjectId, db: Annotated[bsonic.Client, Depends(get_client)]) -> Task:
+    async def read_task(task_id: bsonic.ObjectId, db: Db) -> Task:
         task = await Task.get(db, task_id)
         if task is None:
             raise HTTPException(404, "no such task")
@@ -1581,13 +1622,14 @@ def create_app(client: bsonic.Client | None = None) -> FastAPI:
     return app
 ```
 
-Write `Annotated[bsonic.Client, Depends(get_client)]` in each signature as above, or alias it with a
-module-level `type Db = Annotated[bsonic.Client, Depends(get_client)]`, which needs `get_client` at
-module level too (take the client from `request.app.state`, as above). An alias made inside
-`create_app` is refused by pyright (`Variable not allowed in type expression`), and FastAPI cannot
-resolve it either in a module with `from __future__ import annotations`: it takes `db` for a
-required query parameter, and every route answers 422 (`{"loc": ["query", "db"], "msg": "Field
-required"}`) with no error when the app starts.
+`get_client` and `Db` are at module level, and take the client from `request.app.state`, so they
+need nothing from `create_app`. Keep them there: in a module with `from __future__ import
+annotations`, FastAPI resolves a handler's annotations in the module's globals, so a dependency
+function or an alias defined inside `create_app` is not found, whether the signature says `db: Db`
+or `db: Annotated[bsonic.Client, Depends(get_client)]`. FastAPI then takes `db` for a required
+query parameter, and every route answers 422 (`{"loc": ["query", "db"], "msg": "Field required"}`)
+with no error when the app starts; pyright and mypy accept the code. (pyright also refuses an alias
+made inside a function: `Variable not allowed in type expression`.)
 
 A test builds the app around the plugin's client. `httpx.ASGITransport` does not run the
 lifespan (hence `create_app(client)` sets the client at once); the handlers then run in the test's

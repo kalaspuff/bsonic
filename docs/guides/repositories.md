@@ -488,7 +488,7 @@ checkers see the instances as the query's model, and `house.owner.value` as `Own
   after level without end), are refused when `fetch()` is called. `bsonic.fetch_refs(orders,
   Order.customer, through=(Customer.region,))` does the same for instances read before.
 - **Every reference, at every level.** `bsonic.ref_paths(Order)` lists the paths of references of
-  the model (`refs.paths`: its fields of references, and those of the documents it embeds) and,
+  the model (`refs.paths`: its fields of references, and those of the documents it embeds, unions of them included) and,
   level by level, of the models they refer to (`refs.through`), leaving out the paths that
   `fetch()` would refuse as leading back to a model before them: `Order.find(client).fetch(*refs.paths,
   through=refs.through)` loads every reference the documents lead to, as an ODM that loaded
@@ -982,6 +982,14 @@ refused document too, for a quarter of the client's CPU.
   bound their instances and ran their `after_*` hooks. Writes that must all happen or none belong
   in a transaction: `async with client.transaction() as tx:` takes the same writes
   ([transactions of models](transactions-and-sessions.md#transactions-of-models)).
+- **`batch.update()` leaves the instance as it was.** The repository's `update()` and a
+  transaction's `tx.update()` read the document back and refresh the instance in place; a batch
+  cannot (a `bulkWrite` returns no documents), so it works as `update(returning=False)` does: the
+  instance keeps the values and the version it was read with. A later `save()` or `update()` of it
+  then fails with `VersionConflictError` (the "other writer" is the batch) when the model has a
+  version, and otherwise writes from stale values. `refresh()` the instances a batch updated before
+  writing them again, or read them anew. (`batch.save()`, `batch.create()` and `batch.put()` send
+  the instance's own values, and leave it up to date.)
 - **Prepared before anything is sent.** The hooks before the writes, the model validators and the
   encodings run in the batch's order as it is sent; one that raises stops the batch with its error,
   which notes the write's place in the batch, and nothing is sent.

@@ -197,6 +197,30 @@ def test_a_pydantic_field_cannot_be_a_stored_property_too() -> None:
                 return ""
 
 
+def test_a_property_over_a_stored_property_is_refused_when_the_class_is_created() -> None:
+    # #516: accepted, stored, then reading the attribute raised "'Stored' object is not callable".
+    with pytest.raises(TypeError, match=r"Listing\.label: @property over @bsonic\.stored.*@computed_field directly"):
+
+        class Listing(bsonic.PydanticModel, collection="listings"):
+            city: str
+
+            @computed_field  # type: ignore[prop-decorator]
+            @property
+            @bsonic.stored(index=True)
+            def label(self) -> str:
+                return self.city.upper()
+
+    with pytest.raises(TypeError, match=r"Place\.label: @property over @bsonic\.stored: .*leave @property out"):
+
+        class Place(bsonic.Model, collection="places"):
+            city: Attr[str]
+
+            @property
+            @bsonic.stored
+            def label(self) -> str:
+                return self.city.upper()
+
+
 def test_partial_reads_refuse_only_of_a_stored_property() -> None:
     articles = bsonic.Client(URI).model(Article)
     with pytest.raises(TypeError, match=r"Article\.slug is a stored property, which a read does not assign"):
