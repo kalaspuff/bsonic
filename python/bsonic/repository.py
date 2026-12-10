@@ -3057,7 +3057,7 @@ class Repository[M: _Persistence]:
         if not self._delete_rules(cls):
             return
         deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
-        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip)
+        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip, gone=True)
         raw = _get(instance, "_bsonic_raw")
         if raw is not None and raw is not MISSING and applying.owned(cls):
             applying.own(cls, [bytes(raw)])  # the files of the document as it was read

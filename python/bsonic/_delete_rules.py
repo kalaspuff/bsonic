@@ -795,8 +795,12 @@ class Applying:
         ahead: bool = False,
         skip: HookSkips = None,
         before: bool = True,
+        gone: bool = False,
     ) -> None:
         self.client = client
+        #: The plan follows the delete of its documents (a plan again without a transaction): a
+        #: failure of it leaves them deleted.
+        self.gone = gone
         self.session = session
         self.method = method
         self.model = model
@@ -1016,7 +1020,17 @@ class Applying:
         """
         from bsonic.errors import DocumentDecodeError
 
-        query = stored(repository, condition).on_decode_error("raise")
+        policy = repository._on_decode_error
+        if callable(policy):  # a function may repair a document: what it leaves out is refused
+            repair = policy
+
+            def policy(error: DocumentDecodeError) -> Any:
+                repaired = repair(error)
+                if repaired is None:
+                    raise error
+                return repaired
+
+        query = stored(repository, condition).on_decode_error(policy if callable(policy) else "raise")
         if not self.transaction:
             query = query.read_preference("primary")  # what is stored now
         try:
@@ -1024,11 +1038,17 @@ class Applying:
         except DocumentDecodeError as error:
             if not planning:  # (read again after the writes: those are told of by the caller's notes)
                 raise
-            error.add_note(
+            reads = (
                 f"{self.method}() of {_a(self.model)}: a delete rule with hooks=True reads the "
                 f"{repository.model_class.__name__} documents it reaches whole to run their hooks, and this one does "
-                "not fit the model, so nothing was deleted: fix or delete the document, or delete with rules=False"
+                "not fit the model"
             )
+            if self.gone:  # (the caller's note says what was deleted)
+                error.add_note(f"{reads}, so the rules were not applied: fix or delete the document")
+            else:
+                error.add_note(
+                    f"{reads}, so nothing was deleted: fix or delete the document, or delete with rules=False"
+                )
             raise
 
     async def _cascade_hooked(
@@ -1884,7 +1904,7 @@ async def delete_many(
             gone = await _gone(repository, ids)
             first.confirm(model, gone)
             # (Their before_* hooks ran as the first plan read them.)
-            applying = Applying(client, session, method, model, skip=skip, before=False)
+            applying = Applying(client, session, method, model, skip=skip, before=False, gone=True)
             # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
             await applying.plan(model, gone)
         except (Exception, asyncio.CancelledError) as error:
