@@ -1686,6 +1686,28 @@ fn expanded_cases() -> Vec<StreamCase> {
             ],
         ),
         expanded(
+            "a time series collection's expiry beyond the time since 1970, and a rounding other than its span, are refused",
+            vec![
+                command(doc! {"create": "ts", "timeseries": {"timeField": "t"}, "expireAfterSeconds": ttl(1 << 40)}),
+                command(doc! {"create": "ts", "timeseries": {"timeField": "t"}, "expireAfterSeconds": i32::MAX}),
+                command(doc! {
+                    "create": "ts",
+                    "timeseries": {"timeField": "t", "bucketMaxSpanSeconds": 500, "bucketRoundingSeconds": 60},
+                }),
+                command(doc! {
+                    "create": "ts",
+                    "timeseries": {"timeField": "t", "bucketMaxSpanSeconds": 500, "bucketRoundingSeconds": 500},
+                    "expireAfterSeconds": 100,
+                }),
+                command(doc! {"collMod": "ts", "expireAfterSeconds": i32::MAX}),
+                command(doc! {"collMod": "ts", "expireAfterSeconds": "never"}),
+                command(
+                    doc! {"collMod": "ts", "timeseries": {"bucketMaxSpanSeconds": 700, "bucketRoundingSeconds": 600}},
+                ),
+                command(doc! {"collMod": "ts", "expireAfterSeconds": 200}),
+            ],
+        ),
+        expanded(
             "a database's drop reports its collections, not its views",
             vec![
                 command(doc! {"create": "c"}),

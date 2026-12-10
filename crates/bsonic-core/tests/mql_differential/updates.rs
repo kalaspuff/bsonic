@@ -813,6 +813,21 @@ fn expr_updates() -> Vec<Case> {
         )
         .array_filters(vec![doc! {"x": {"$gt": 1}, "$expr": true}]),
         update("update/expr/not-in-pull", &many, doc! {}, doc! {"$pull": {"list": {"$expr": true}}}),
+        update(
+            "update/expr/number-of-fields-of-a-document-below-a-bound-or-holds-the-key",
+            &[
+                doc! {"_id": 1, "d": {"a": 1, "b": 2}},
+                doc! {"_id": 2, "d": {"a": 1, "c": 2}},
+                doc! {"_id": 3, "d": {"a": 1}},
+                doc! {"_id": 4},
+            ],
+            doc! {"$expr": {"$or": [
+                {"$ne": [{"$type": "$d.b"}, "missing"]},
+                {"$lt": [{"$size": {"$objectToArray": {"$ifNull": ["$d", {}]}}}, 2]},
+            ]}},
+            doc! {"$inc": {"d.b": 1}},
+        )
+        .multi(),
     ]
 }
 

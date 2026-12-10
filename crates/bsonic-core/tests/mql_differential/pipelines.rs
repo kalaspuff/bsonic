@@ -1205,6 +1205,8 @@ fn slots_of_groups() -> Vec<Case> {
         one("error-to-upper", doc! {"$toUpper": "$arr"}),
         one("error-str-len-bytes", doc! {"$strLenBytes": "$n"}),
         one("error-reverse-array", doc! {"$reverseArray": "$s"}),
+        one("error-object-to-array", doc! {"$objectToArray": "$s"}),
+        one("object-to-array-of-null-is-null", doc! {"$objectToArray": "$n"}),
         // Accumulators.
         slot(
             "min-and-max-keep-the-last-of-equal-values",
@@ -1236,6 +1238,11 @@ fn slots_of_groups() -> Vec<Case> {
             "an-expression-it-does-not-compile-before-the-group",
             &docs,
             vec![doc! {"$project": {"s": 1, "n": 1, "size": {"$size": "$arr"}}}, by(null_and_text.clone())],
+        ),
+        slot(
+            "an-object-to-array-before-the-group",
+            &docs,
+            vec![doc! {"$project": {"s": 1, "n": 1, "o": {"$objectToArray": "$$ROOT"}}}, by(null_and_text.clone())],
         ),
         slot(
             "an-expression-it-does-not-compile-after-the-group",
