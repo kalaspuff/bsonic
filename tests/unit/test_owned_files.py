@@ -10,6 +10,7 @@ from typing import Annotated, Any
 import pytest
 
 import bsonic
+import bsonic.testing
 from bsonic import Attr, Ref, field
 from bsonic._delete_rules import Applying, describe, rules_for
 from bsonic.testing import memory_client
@@ -212,6 +213,24 @@ async def test_a_delete_many_stopped_part_way_deletes_or_reports_the_files_of_wh
         else:  # the first thousand were deleted, and their files with them
             assert left == []
             assert len([file async for file in scans.find()]) == 500
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_a_delete_whose_answer_was_lost_deletes_the_files_once_found_applied(atomic: bool) -> None:
+    async with memory_client() as client:
+        scans = client.gridfs("uof_scans")
+        scanned = await client.model(Scanned).create(Scanned(name="x", file_id=await scans.upload("a.png", b"png")))
+        # The delete is applied and its answer lost (every retry's too): the files, which go after
+        # it, were not deleted.
+        bsonic.testing.inject_fault(client, commands="findAndModify", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await scanned.delete(atomic=atomic)
+        bsonic.testing.clear_faults(client)
+        assert await client.model(Scanned).get(scanned.id) is None
+        assert len([file async for file in scans.find()]) == 1
+        # The instance's next delete finds it applied, and deletes its files then.
+        assert await scanned.delete(atomic=atomic) is None
+        assert [file async for file in scans.find()] == []
 
 
 async def test_a_delete_by_id_not_returning_checks_the_shard_key_as_its_find_and_modify_needs(
