@@ -14,6 +14,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
   model it embeds) is refused when the class is created; write `int | None` (or give the field
   pydantic's `validate_default=True` and a validator that turns `None` into a value).
+- **An upsert with an action on a key of a dict with `max_length=` is refused, by id too**:
+  `update(id, Doc.labels["c"].set(3), upsert=True)` raises `ValueError`, as MongoDB refuses the
+  guard that counts the dict's keys in an upsert's filter: create the document first and update it
+  without `upsert=True`. So is such an action on a dict that an array holds
+  (`Doc.shelves[0].labels["c"]`, `each()`, `where()`), when it is built.
 - **An upsert by filter whose action a guard checks needs a unique index of its equalities**:
   `update_many(User.email == e, User.visits.increment(), upsert=True)` with `visits` bounded by
   `le=` (or an `append()` under `max_length=`, or any action on a key of a dict field,
