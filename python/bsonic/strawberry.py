@@ -30,6 +30,10 @@ The module may have ``from __future__ import annotations``: the classes' annotat
 evaluated first (Strawberry's pydantic integration reads ``strawberry.auto`` and
 ``strawberry.Private`` as they are), so those names must exist when the class is created.
 
+A ``datetime`` field is a ``DateTime``: bsonic declares a ``PydanticModel``'s plain ``datetime``
+fields pydantic's ``AwareDatetime``, which Strawberry has no scalar of (an input still refuses naive
+values, as the model does).
+
 GraphQL has no ``Literal``: a ``strawberry.auto`` field of one (or of a PEP 695 alias of one, alone or
 in an optional or a list) is refused when the class is declared, with what to write instead (``str``,
 or an enum in the model), rather than failing when the schema is built.
@@ -54,6 +58,7 @@ import asyncio
 import builtins
 import collections.abc
 import contextlib
+import datetime
 import functools
 import operator
 import sys
@@ -62,6 +67,7 @@ import typing
 from typing import TYPE_CHECKING, Any, Union
 
 try:
+    import pydantic
     import strawberry
     from strawberry.dataloader import DataLoader
     from strawberry.experimental.pydantic import input as _strawberry_input
@@ -85,6 +91,13 @@ if TYPE_CHECKING:
 __all__ = ["input", "ref_loader", "type"]
 
 _SEQUENCES = (list, set, frozenset, collections.abc.Sequence, collections.abc.Set, collections.abc.Collection)
+
+#: pydantic's datetime types, which Strawberry has no scalar of: a ``datetime`` is its ``DateTime``.
+_PYDANTIC_DATETIMES = frozenset(
+    getattr(pydantic, name)
+    for name in ("AwareDatetime", "NaiveDatetime", "PastDatetime", "FutureDatetime")
+    if hasattr(pydantic, name)
+)
 
 
 def _graphql(annotation: Any) -> Any:
@@ -111,6 +124,31 @@ def _graphql(annotation: Any) -> Any:
         replaced_item = _graphql(arguments[0]) if arguments else _MISSING
         return _MISSING if replaced_item is _MISSING else list[replaced_item]  # type: ignore[valid-type]
     return _MISSING
+
+
+def _plain_datetimes(annotation: Any) -> Any:
+    """``annotation`` with pydantic's datetime types made ``datetime``, alone or in an optional, a union or a list.
+
+    bsonic declares a ``PydanticModel``'s plain ``datetime`` fields ``AwareDatetime`` (naive values are
+    refused), and Strawberry knows no scalar of pydantic's datetime types: they are a ``DateTime``.
+    Returns ``annotation`` itself when it holds none.
+    """
+    if annotation in _PYDANTIC_DATETIMES:
+        return datetime.datetime
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is typing.Annotated:
+        plain = _plain_datetimes(arguments[0])
+        return annotation if plain is arguments[0] else plain
+    if origin is Union or origin is types.UnionType:
+        changed = tuple(_plain_datetimes(argument) for argument in arguments)
+        if all(new is old for new, old in zip(changed, arguments, strict=True)):
+            return annotation
+        return functools.reduce(operator.or_, changed)
+    if origin in _SEQUENCES or (origin is tuple and len(arguments) == 2 and arguments[1] is Ellipsis):
+        item = _plain_datetimes(arguments[0]) if arguments else arguments
+        return annotation if not arguments or item is arguments[0] else list[item]  # type: ignore[valid-type]
+    return annotation
 
 
 def _literal_in(annotation: Any, seen: frozenset[int] = frozenset()) -> Any:
@@ -311,9 +349,13 @@ def _decorate(
                 )
             replaced = _graphql(info.annotation)
             if replaced is _MISSING:
+                plain = _plain_datetimes(info.annotation)
+                if plain is not info.annotation:
+                    annotations[name] = plain  # (the model's own validation still refuses a naive datetime)
+                    continue
                 _refuse_literal(model, name, info.annotation)
                 continue
-            annotations[name] = replaced
+            annotations[name] = _plain_datetimes(replaced)
             changed[name] = info.annotation
         built = wrap(model=model, all_fields=all_fields, **options)(cls)
         if changed or objects:

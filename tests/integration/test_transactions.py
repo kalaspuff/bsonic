@@ -103,6 +103,39 @@ async def test_an_aborted_transaction_undoes_the_collection_it_created(
 
 
 @pytest.mark.usefixtures("replicated")
+async def test_a_collection_a_transaction_creates_is_listed_once_it_commits(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # #504: the in-memory MongoDB listed it outside the transaction before the commit (and after an abort).
+    if topology == "sharded":
+        pytest.skip("a sharded cluster of MongoDB 7.0 wants collections created before a transaction (see accounts)")
+    await database["other"].insert_one({"_id": 0})  # the database exists
+
+    async def names(session: bsonic.Session | None = None) -> list[str]:
+        if session is None:
+            return sorted(await database.list_collection_names())
+        listed = await database.command({"listCollections": 1, "nameOnly": True}, session=session)
+        return sorted(entry["name"] for entry in listed["cursor"]["firstBatch"])
+
+    for commits in (False, True):
+        async with client.start_session() as session:
+            # (A server runs create in a transaction of the read concern local only.)
+            await session.start_transaction(read_concern="local")
+            await database[f"implicit_{commits}"].insert_one({"_id": 1}, session=session)
+            await database.command({"create": f"explicit_{commits}"}, session=session)
+            await database[f"explicit_{commits}"].insert_one({"_id": 1}, session=session)
+            # Not outside the transaction: in the client's own reads, nor in another session's.
+            assert await names() == ["other"]
+            async with client.start_session() as other:
+                assert await names(other) == ["other"]
+            if commits:
+                await session.commit_transaction()
+            else:
+                await session.abort_transaction()
+    assert await names() == ["explicit_True", "implicit_True", "other"]
+
+
+@pytest.mark.usefixtures("replicated")
 async def test_transactions_can_be_run_step_by_step(client: bsonic.Client, accounts: bsonic.Collection) -> None:
     async with client.start_session() as session:
         with pytest.raises(bsonic.ValidationError):

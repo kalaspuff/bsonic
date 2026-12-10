@@ -32,6 +32,31 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   where pyright and pyrefly accepted it. `Ref` is covariant for all three now
   ([#510](https://github.com/kalaspuff/bsonic/issues/510)).
 
+- **A raw cursor's `sort()` takes PyMongo's lists of names**: `cursor.sort(["name", "total"])` (a
+  name alone is ascending) and `[name, direction]` lists, as PyMongo takes them, were refused with
+  a `TypeError`.
+
+- **A `datetime` field of a `PydanticModel` is a GraphQL `DateTime` in `bsonic.strawberry`**: a
+  plain `datetime` field (alone, optional or in a list) as `strawberry.auto` of
+  `bsonic.strawberry.type()` or `input()` failed when the schema was built (`Unexpected type
+  '<class 'pydantic.types.AwareDatetime'>'`), since bsonic declares such fields `AwareDatetime`. It
+  is a `DateTime` now, as are fields declared with pydantic's other datetime types, and an input
+  still refuses a naive one ([#508](https://github.com/kalaspuff/bsonic/issues/508)).
+
+- **Refusal hints no longer name a path or method that would misread**: the refusal of a sibling
+  model's path named the path of their abstract base as "a path of both" even when one of them
+  declares the field again under another stored name or type, where the base's path matches
+  nothing in its documents or writes a value they cannot read; it is named only where both store
+  the field as the base does. The hints of other ODMs' spellings name what bsonic spells for the
+  path's type: `contains_any()` for membership in a list (`tags.in_`), and nothing where the
+  method would refuse the field (`starts_with()` of a number, `contains_all()` of a str).
+
+- **The in-memory MongoDB lists a collection that a transaction creates once it commits**:
+  `listCollections` and `list_collection_names()` outside an open transaction listed the
+  collections it had created (by a write, or an explicit `create`), which a server lists only once
+  the transaction commits, and an explicit `create` in a transaction stayed when it aborted. Both
+  are as on MongoDB 7.0-9.0 now ([#504](https://github.com/kalaspuff/bsonic/issues/504)).
+
 ### Documentation
 
 - **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
