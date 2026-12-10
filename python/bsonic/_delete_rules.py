@@ -1344,6 +1344,11 @@ class Applying:
                     )
         return found
 
+    def left(self, error: BaseException) -> None:
+        """Reports the files of the documents noted as deleted left behind, ``error`` having stopped their delete."""
+        for (database, bucket), (model, ids) in self.files().items():
+            _files_left(self.client, model, database, bucket, len(ids), error)
+
     async def delete_files(self) -> None:
         """Deletes the files of the documents deleted, once the delete is applied.
 
@@ -1600,13 +1605,14 @@ async def delete_one(
     prepared: _Prepared | None = None
     skip = repository._skip
     applied: Applying | None = None  # the last attempt's
+    owns = any(rule.action == "files" for rule in rules)
 
     async def prepare() -> _Prepared:
         nonlocal prepared
         if prepared is None:
             write = await repository._prepare_delete(planned)
             assert write.filter is not None
-            if returning:
+            if returning or owns:  # (findAndModify: a model that owns files reads their ids with it)
                 await repository._check_shard_key(write.filter, "delete", instance=instance is not None)
             prepared = write
         return prepared
@@ -1769,28 +1775,44 @@ async def delete_many(
     await applying.plan(model, ids, max_cascade=max_cascade)
     await applying.check_denies()
     count = 0
+    files = files_only(rules)  # (the default then: no transaction needed, and no reference to tell of)
+    sent: list[Any] = []
     for part in _chunks(ids):  # what was read, and still meets the filter
         write = repository._plan_delete_many(and_(filter, repository._id_path.is_in(part)))
+        sent.extend(part)
         try:
             count += await repository._send_delete_many(write, hint=hint, collation=collation, comment=comment)
         except (WriteOutcomeUnknownError, WriteConcernError, asyncio.CancelledError) as error:
             # Sent, applied or perhaps applied: the documents may be gone, and nothing will apply their rules.
             before = f", nor those of the {count} deleted before" if count else ""
-            error.add_note(
-                f"atomic=False: the delete of {len(part)} {model.__name__} documents {_outcome(error)}, and the "
-                f"delete rules of their references were not applied{before}: the references to them may remain. "
-                "A delete again with the same filter deletes those still there, and applies their "
-                "rules; the rules of those already gone are left to apply by hand (delete with atomic=True on a "
-                "replica set, whose transaction applies them with the delete or not at all)"
-            )
+            if files:
+                error.add_note(
+                    f"The delete of {len(part)} {model.__name__} documents {_outcome(error)}: the files of the "
+                    "documents it deleted are deleted, or a gridfs.files_left event says how many were left"
+                )
+            else:
+                error.add_note(
+                    f"atomic=False: the delete of {len(part)} {model.__name__} documents {_outcome(error)}, and the "
+                    f"delete rules of their references were not applied{before}: the references to them may remain. "
+                    "A delete again with the same filter deletes those still there, and applies their "
+                    "rules; the rules of those already gone are left to apply by hand (delete with atomic=True on a "
+                    "replica set, whose transaction applies them with the delete or not at all)"
+                )
+            await _files_of_failed(first, repository, sent, error)
             raise
         except Exception as error:
-            if count:
+            if count and not files:
                 error.add_note(
                     f"atomic=False: {count} {model.__name__} documents were deleted before this failed, and the delete "
                     "rules of their references were not applied: the references to them remain (a delete again with "
                     "the same filter deletes the rest only, and applies the rules of those)"
                 )
+            elif count:
+                error.add_note(
+                    f"{count} {model.__name__} documents were deleted before this failed, with their files (a delete "
+                    "again with the same filter deletes the rest)"
+                )
+            await _files_of_failed(first, repository, sent, error)
             raise
     if count < len(ids):  # some changed since they were read and were kept: only the rules of those it deleted
         try:
@@ -1818,6 +1840,32 @@ async def delete_many(
             await applying.delete_files()
     await applying.run_after()
     return count
+
+
+async def _files_of_failed(
+    applying: Applying, repository: Repository[Any], sent: Sequence[Any], error: BaseException
+) -> None:
+    """Deletes the files of the documents a delete without a transaction deleted before ``error`` stopped it.
+
+    The documents of ``sent`` that are gone are read, and their files deleted, as a delete that
+    went through deletes them. Cancelled, it reads nothing: the files of every document it sent a
+    delete of are reported left (a ``gridfs.files_left`` event), as a cleanup's to find. A failure
+    to read is reported the same way, and the error raised stays the delete's.
+    """
+    model = repository.model_class
+    if not applying.owned(model) or not sent:
+        return
+    if not isinstance(error, asyncio.CancelledError):
+        try:
+            applying.confirm(model, await _gone(repository, sent))
+        except Exception as problem:  # noqa: BLE001 - reported with the files, the delete's error is raised
+            applying.confirm(model, sent)
+            applying.left(problem)
+            return
+        await applying.delete_files()
+        return
+    applying.confirm(model, sent)
+    applying.left(error)
 
 
 async def _gone(repository: Repository[Any], ids: Sequence[Any]) -> list[Any]:
