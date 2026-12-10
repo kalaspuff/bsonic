@@ -83,7 +83,6 @@ if TYPE_CHECKING:
 
     from pydantic import ValidationInfo
 
-    from bsonic._core import DocumentPlan
     from bsonic.aggregation import Aggregation
     from bsonic.expressions import _Sequence, _Set, _Value
     from bsonic.indexes import TimeSeries
@@ -1418,7 +1417,8 @@ class Document(metaclass=ModelMeta, abstract=True):
     __slots__ = ()
     __bsonic_library__ = True
 
-    __bsonic_plan__: ClassVar[DocumentPlan]
+    # _core's name resolves at runtime, as typing.get_type_hints() of every model needs (#522).
+    __bsonic_plan__: ClassVar[_core.DocumentPlan]
     __bsonic_options__: ClassVar[ModelOptions]
     __bsonic_schema__: ClassVar[Schema | None]
 
