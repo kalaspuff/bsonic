@@ -26,9 +26,10 @@ fields, computed updates and groups), GeoJSON values and the geospatial and text
 ``ensure_indexes()``, files that documents own (``owns_files=``), delete rules that run hooks
 (``hooks=True``) and a change stream on the in-memory MongoDB; a seventh what 0.7.0 adds:
 ``async with session.start_transaction()``, a raw collection's positional projection and cursor
-``sort()``, ``skip()`` and ``limit()``, a codec field that refuses ``None``, and (where pydantic is
-installed, which the release's smoke environments leave out) ``save()`` writing what a validated
-read's validators changed; and that ``bsonic guide`` prints a shipped guide.
+``sort()``, ``skip()`` and ``limit()``, an ``int`` field that chooses a union's member
+(``chosen_by=``), a codec field that refuses ``None``, and (where pydantic is installed, which the
+release's smoke environments leave out) ``save()`` writing what a validated read's validators
+changed; and that ``bsonic guide`` prints a shipped guide.
 """
 
 from __future__ import annotations
@@ -240,6 +241,11 @@ bsonic.register_codec(Sku, SkuCodec())
 
 class Line(bsonic.Model, collection="lines"):
     sku: Attr[Sku]
+
+
+class Shipping(bsonic.Model, collection="shippings"):
+    schema_version: Attr[int] = field(default=1)
+    content: Attr[Grid | Stack] = field(chosen_by=("schema_version", {1: Grid, 2: Stack}))
 
 
 class Team(bsonic.Model, collection="teams"):
@@ -620,6 +626,16 @@ async def added_in_0_7_0() -> None:
         assert "declare Sku | None" in str(refused), refused
         line = await Line.create(client, sku=Sku("A-1"))
         assert (await Line.get_or_raise(client, line.id)).sku.value == "A-1"
+        # An int field chooses the member of a union, and keeps its type: a version outside the keys is refused.
+        shipping = await Shipping.create(client, schema_version=2, content=Stack(size=4))
+        read = await Shipping.get_or_raise(client, shipping.id)
+        assert (read.schema_version, type(read.content)) == (2, Stack), read
+        unknown: bsonic.ValidationError | None = None
+        try:
+            await Shipping.create(client, schema_version=3, content=Stack())
+        except bsonic.ValidationError as error:
+            unknown = error
+        assert unknown is not None, "a version that chooses no member was stored"
         # A raw collection takes PyMongo's positional projection, and its cursors sort(), skip() and limit().
         orders = client.collection("orders")
         await orders.insert_many([{"_id": n, "total": n * 10, "note": "x"} for n in range(1, 6)])
