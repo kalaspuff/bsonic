@@ -270,7 +270,9 @@ class TimeSeries:
         time_field: The field of each document's time: a required ``datetime`` field (its Python
             name), stored at the top level.
         meta_field: The field that tells the series apart (a sensor, a source), which buckets
-            group documents by: any field other than the id and the time field (``None``: none).
+            group documents by: any field other than the id and the time field, and one that holds
+            no reference to one of several models (``Ref[A] | Ref[B]``, whose stored order MongoDB's
+            sorting of the meta field would turn round) (``None``: none).
         granularity: How far apart a series' documents usually are: ``"seconds"``,
             ``"minutes"`` or ``"hours"`` (``None``: MongoDB's default, ``"seconds"``, unless
             ``bucket_max_span`` is given).
