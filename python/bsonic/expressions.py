@@ -3112,9 +3112,9 @@ def _shared(path: Path[Any], model: type) -> str:
         infos = type.__getattribute__(base, "__dict__").get("__bsonic_infos__") or {}
         if field not in infos:
             continue
-        declared = schema_of(base).fields.get(field)
+        declared = schema_of(base).declared.get(field)
         if declared is None or any(
-            (found := schema_of(cls).fields.get(field)) is None
+            (found := schema_of(cls).declared.get(field)) is None
             or found.stored != declared.stored
             or found.type.name != declared.type.name
             for cls in (owner, model)
