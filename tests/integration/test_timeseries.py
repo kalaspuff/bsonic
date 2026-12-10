@@ -276,6 +276,47 @@ async def test_expressions_compare_the_meta_field_with_documents_as_mongodb_stor
     assert await repository.delete_many(Sample.probe.if_null(cellar) == roof) == 1
 
 
+class Probed(
+    bsonic.Model, collection="probed_view", view_on=Sample, pipeline=lambda samples: samples.match(Sample.value >= 0)
+):
+    """A view of a time series collection, which reads its meta field as the collection stores it."""
+
+    at: Attr[datetime]
+    probe: Attr[Probe]
+    value: Attr[float] = field(default=0.0)
+
+
+async def test_a_view_of_a_time_series_collection_compares_the_meta_field_as_mongodb_stores_it(
+    models: bsonic.Client,
+) -> None:
+    await models.ensure_indexes(Sample, Probed)
+    roof = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)])
+    await models.model(Sample).create(Sample(at=START, probe=roof))
+    view = models.model(Probed)
+    assert await view.find(Probed.probe == roof).count() == 1
+    assert await view.find(Probed.probe.spots.contains(Spot(z=1, B=2))).count() == 1
+    assert len(await view.aggregate().match(Probed.probe == roof).all()) == 1
+    # An expression's constants are sorted as the collection stores the meta field too.
+    grouped = await view.aggregate().group(expr.cond(Probed.probe == roof, then="roof", otherwise="other")).all()
+    assert [group["_id"] for group in grouped] == ["roof"]
+
+
+class Flagged(bsonic.Model, collection="flagged"):
+    sample: Attr[bsonic.Ref[Sample]]
+
+
+async def test_an_aggregation_compares_the_meta_field_of_what_it_looked_up_as_mongodb_stores_it(
+    models: bsonic.Client,
+) -> None:
+    await models.ensure_indexes(Sample, Flagged)
+    roof = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)])
+    sample = await models.model(Sample).create(Sample(at=START, probe=roof))
+    await models.model(Flagged).create(Flagged(sample=bsonic.Ref(sample)))
+    looked_up = models.model(Flagged).aggregate().lookup(Flagged.sample, into="found")
+    assert len(await looked_up.match(Sample.probe == roof).all()) == 1
+    assert len(await looked_up.match(Sample.probe.spots.contains(Spot(z=1, B=2))).all()) == 1
+
+
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(
     models: bsonic.Client,
 ) -> None:

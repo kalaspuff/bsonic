@@ -67,6 +67,7 @@ from bsonic.expressions import (
     sort_meta,
     sort_meta_expression,
     sorted_meta,
+    sorts_meta,
 )
 from bsonic.indexes import (
     SIMPLE_COLLATION,
@@ -931,12 +932,15 @@ class Aggregation[R]:
         return self._replace(_stages=(*self._stages, stage), **changes)
 
     def _stored_meta(self) -> str | None:
-        """The stored name of the meta field of a time series collection whose documents are as it stores them, if any.
+        """The stored name of a time series meta field (or a view's), if the documents are as they are stored.
 
         MongoDB stores the embedded documents of that field with their fields sorted (#412): the
         documents that conditions and expressions compare it with are sorted too (``sort_meta()``).
         """
-        if self._repository._timeseries is None or self._shape is not self._repository.model_class:
+        repository = self._repository
+        if repository._timeseries is None and repository._read_only is None:
+            return None  # (a view's documents are as its source stores them: sorted_meta() of the view says)
+        if self._shape is not repository.model_class:
             return None
         return sorted_meta(self._shape)
 
@@ -989,6 +993,10 @@ class Aggregation[R]:
         meta = self._stored_meta()
         if meta is not None:
             compiled = sort_meta(compiled, meta)
+        for model, into in self._joined:
+            # The documents lookup() put in ``into`` are as their collection stores them too.
+            if into is not None and sorts_meta(model) and (meta := sorted_meta(model)) is not None:
+                compiled = sort_meta(compiled, f"{into}.{meta}")
         if self._preserved:
             _refuse_failing(condition, context, "match()")
         return cast("Self", self._then({"$match": compiled}, _searched=self._searched or text))

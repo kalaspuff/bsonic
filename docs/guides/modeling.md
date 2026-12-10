@@ -1780,7 +1780,7 @@ await readings.delete(latest, returning=False)  # deleteOne
 | `TimeSeries(...)` | What it sets |
 | --- | --- |
 | `time_field` | The field of each document's time: a required `datetime` field (MongoDB refuses a document without one) |
-| `meta_field=` | The field that tells the series apart; any field but the id and the time field, an embedded document as often as not |
+| `meta_field=` | The field that tells the series apart; any field but the id, the time field and a reference to one of several models (`Ref[A] \| Ref[B]`), an embedded document as often as not |
 | `granularity=` | `"seconds"` (MongoDB's default), `"minutes"` or `"hours"`: how far apart a series' documents usually are |
 | `bucket_max_span=` | The longest time a bucket holds (whole seconds or a `timedelta`, at most a year), in place of a granularity |
 | `expire_after=` | Delete documents this long after their time (whole seconds or a `timedelta`) |
@@ -1826,12 +1826,17 @@ await readings.delete(latest, returning=False)  # deleteOne
   declares them in. bsonic sorts the documents it compares the meta field with the same way
   (`Reading.sensor == Sensor(...)`, `!=`, `is_in()`, `not_in()`, a list's `contains()`, a
   `Reading.sensor.location == Location(...)` of a document inside it; in queries, `update_many()`,
-  `delete_many()`, `distinct()`, aggregations' `match()` and joins), those that expressions compare
-  it with or give in its place (`Reading.sensor.if_null(default) == Sensor(...)`,
-  `expr.cond(Reading.sensor == Sensor(...), ...)`, in conditions and in an aggregation's `group()`
-  and `project()`), and those that its updates
+  `delete_many()`, `distinct()`, aggregations' `match()`, of the documents `lookup()` added too,
+  and joins), those that expressions compare it with or give in its place
+  (`Reading.sensor.if_null(default) == Sensor(...)`, `expr.cond(Reading.sensor == Sensor(...), ...)`,
+  in conditions and in an aggregation's `group()` and `project()`), and those that its updates
   set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
-  agree. An update that another tool sent (`$set` of the meta field) stores the order it was given,
+  agree. A view of a time series collection (`view_on=Reading`) reads the documents as the
+  collection stores them, so its field of the meta field's stored name is compared the same way.
+  A meta field that holds a reference to one of several models (`Ref[A] | Ref[B]`, stored, read
+  and joined as `{"model": name, "id": id}` in that order) is refused when the class is created,
+  since its documents would not read back: hold such a reference in another field.
+  An update that another tool sent (`$set` of the meta field) stores the order it was given,
   which a condition on the whole document then does not find: compare its fields one by one
   (`Reading.sensor.name == "t1"`), which match whatever the order, or set the field again with
   bsonic. Raw filters and updates (`bsonic.raw_filter()`, `raw_update()`) are sent as they are.
