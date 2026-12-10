@@ -122,11 +122,11 @@ _UNJUDGED: Final = frozenset({"any", "union", "tagged", "codec", "python"})
 _ARRAY_FORMS: Final = frozenset({"list", "tuple", "set", "frozenset"})
 _DOCUMENT_FORMS: Final = frozenset({"document", "dict"})
 _NUMBER_FORMS: Final = frozenset({"int", "float", "decimal"})
-#: Stages that MongoDB takes only as the first of a pipeline (of a collection's aggregate).
 #: While ``ensure_indexes()`` builds a view's pipeline: the subclasses of polymorphic models that
 #: its ``lookup()`` stages scope to their entities (``None`` otherwise), which it checks (issue #388).
 BUILDING_VIEW: Final[ContextVar[list[type] | None]] = ContextVar("bsonic_building_view", default=None)
 
+#: Stages that MongoDB takes only as the first of a pipeline (of a collection's aggregate).
 _FIRST_STAGES: Final = frozenset(
     {
         "$collStats",
