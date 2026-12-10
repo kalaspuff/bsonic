@@ -22,6 +22,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `geosphere()`) given a path names the field and, for a sort, `path.desc()`
   ([#483](https://github.com/kalaspuff/bsonic/issues/483)). The checks run on the error paths only.
 
+- **The refusal of a subclass that names another collection fits the model it is on**: a
+  `bsonic.PydanticModel` is shown `class Shared(bsonic.PydanticModel, abstract=True)`, and the
+  message cites `bsonic guide modeling#the-same-shape-in-two-collections`, which an installed bsonic
+  prints, rather than paths of the repository. After the split, a query of one model given the
+  other's path names the path of their abstract base, which is a path of both
+  ([#484](https://github.com/kalaspuff/bsonic/issues/484)).
+
 ### Bug fixes
 
 - **`save()` writes what a validated read's validators changed**: a `bsonic.PydanticModel` that

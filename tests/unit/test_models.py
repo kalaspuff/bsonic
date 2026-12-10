@@ -608,10 +608,17 @@ def test_models_need_a_collection_once() -> None:
         class Homeless(bsonic.Model):
             name: Attr[str]
 
-    with pytest.raises(TypeError, match="a subclass keeps its base's collection"):
+    with pytest.raises(TypeError) as caught:
 
         class Moved(User, collection="other"):
             pass
+
+    assert str(caught.value) == (
+        "Moved: a subclass keeps its base's collection ('users'): its documents are the base's, told apart by "
+        "entity=. For the same fields in another collection (drafts, an archive), declare them on an abstract base "
+        "(class Shared(bsonic.Model, abstract=True)) and derive each collection's model from it (bsonic guide "
+        "modeling#the-same-shape-in-two-collections)"
+    )
 
     with pytest.raises(TypeError, match="are for models"):
 

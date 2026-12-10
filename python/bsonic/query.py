@@ -42,6 +42,7 @@ from bsonic.expressions import (
     _plain,
     _secret_inside,
     _secret_on,
+    _shared,
     _type_at,
     _unwrap,
     and_,
@@ -291,14 +292,18 @@ class Query[M: _Persistence]:
             compile_sort(normalized, model)
         except TypeError as error:
             others = [
-                key.path._model
+                key.path
                 for key in normalized
                 if isinstance(key, SortKey)
                 and isinstance(key.path, Path)
                 and key.path._root == _ABSOLUTE
                 and key.path._model is not None
+                and not (issubclass(key.path._model, model) or issubclass(model, key.path._model))
             ]
-            if any(not (issubclass(other, model) or issubclass(model, other)) for other in others):
+            # The keys are checked in order, so the first of `others` is the one refused. A path of a
+            # sibling model (an abstract base of both declares it): the error names the base's path,
+            # which this query orders by.
+            if others and not _shared(others[0], model):
                 raise TypeError(
                     f"{error}: a query orders (and pages) by the fields of {model.__name__}; to order by the fields "
                     "of the documents its references point to, sort in Python after fetch() or join(), or use an "

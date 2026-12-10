@@ -1963,6 +1963,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             cls.__name__,
             [type.__getattribute__(base, "__bsonic_options__") for base in bases],
             is_model=True,
+            base="bsonic.PydanticModel",
             abstract=abstract,
             collection=collection,
             database=database,
