@@ -450,7 +450,10 @@ answers with a guess.
 - **Time series collections** are stored as plain collections that keep their options: their
   documents are not bucketed (their fields keep their order), and the collection's own
   `expire_after=` (`expireAfterSeconds`) never deletes any; a TTL index whose partial filter reads
-  the meta field does, when `testing.purge_expired()` is called.
+  the meta field does, when `testing.purge_expired()` is called. `list_collection_names()` lists the
+  collections that MongoDB 7.0 and 8.0 list besides them (`system.buckets.<name>` and
+  `system.views`, which exists from the first view or time series collection on), with options but
+  no UUIDs.
 - **Change streams**: resume tokens are its own (a server's means nothing to it), and it keeps what
   the writes changed from the first stream opened on the store on, the most recent 64 MiB of it: an
   older resume point fails with `ChangeStreamHistoryLost` (286), as on a server whose oplog rolled

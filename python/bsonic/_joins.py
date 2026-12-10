@@ -29,9 +29,11 @@ from bsonic.expressions import (
     Path,
     _compile,
     _Context,
+    _scoped_all,
     _type_at,
     _unwrap,
     and_,
+    declaring_class,
     searches,
     sort_meta,
     sorted_meta,
@@ -140,7 +142,7 @@ def reference(model: type, path: object, method: str) -> Reference:
     key = _Context(model).key(typed)  # a path of this model, a base or a subclass
     targets = _targets(typed, f"{method}()")
     names = tuple(typed._python.split("."))
-    declaring = _declaring(typed._model, names[0])
+    declaring = declaring_class(typed._model, names[0])
     if len(targets) == 1:
         return Reference(typed, names, key, targets, declaring)
     return Reference(typed, names, key, targets, declaring, stored_names_of(typed), array_levels(typed))
@@ -198,6 +200,17 @@ def found_filter(
     return {"$set": {into: kept}} if kept is not None else None
 
 
+def found_by_entities(into: str, scope: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``$set`` that empties what a ``$lookup`` put in ``into`` but in the documents of the entities of ``scope``.
+
+    The lookup of a path that a subclass declares (``Dog.toy`` in an aggregation of ``Pet``) finds
+    documents for the other classes' fields of the same name too (ADR 0061).
+    """
+    ((attribute, condition),) = scope.items()
+    kept = {"$in": [f"${attribute}", {"$literal": list(condition["$in"])}]}
+    return {"$set": {into: {"$cond": [kept, f"${into}", []]}}}
+
+
 def found_kept(
     into: str,
     *,
@@ -229,29 +242,6 @@ def found_kept(
             "cond": conditions[0] if len(conditions) == 1 else {"$and": conditions},
         }
     }
-
-
-def _declaring(model: type, name: str) -> type:
-    """The class that declares the field ``name`` of ``model``: its most basic class that has it as ``model`` does.
-
-    A path reached through a subclass (``Bird.vet`` of a field that ``Animal`` declares) holds
-    references in the documents of every class that has the field, which a join matches on. A
-    subclass that declares the field again with another type (``Ref[Dog]`` where its base has
-    ``Ref[Pet]``) declares a field of its own.
-    """
-    from bsonic._schema import schema_of
-
-    own = schema_of(model).declared.get(name)  # a field, or a stored property
-    if own is None:
-        return model
-    kind = own.type.kind
-    for klass in reversed(model.__mro__):
-        if "__bsonic_infos__" not in type.__getattribute__(klass, "__dict__"):
-            continue
-        field = schema_of(klass).declared.get(name)
-        if field is not None and field.type.kind == kind:
-            return klass
-    return model
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,11 +611,11 @@ def pipeline(
     of the query's (stored keys of the model's documents).
     """
     joins = query._joins
-    stages: list[dict[str, Any]] = [{"$match": query._filter()}]
+    filtering = [join for join in joins if join.conditions]
+    stages: list[dict[str, Any]] = [{"$match": _scoped_joins(query, filtering)}]
     order = query._sort_document(keyset=keyset) if sort else None
     if order:
         stages.append({"$sort": order})
-    filtering = [join for join in joins if join.conditions]
     loading = _loading(query, load)
     window: list[dict[str, Any]] = []
     if query._skip:
@@ -657,6 +647,24 @@ def pipeline(
     elif not load and filtering:
         stages.append({"$project": {f"j{position}": 0 for position in range(len(filtering))}})
     return stages
+
+
+def _scoped_joins(query: Query[Any], filtering: Sequence[Join]) -> dict[str, Any]:
+    """The query's filter, limited to the entities whose class declares the paths of joins with conditions.
+
+    ``Pet.find().join(Dog.toy, Ball.color == "red")`` finds dogs only: a ``Cat`` may store a ``toy``
+    of its own, which the lookup of balls would match by id (ADR 0061).
+    """
+    document = query._filter()
+    if not filtering:
+        return document
+    context = _Context(query._repository.model_class)
+    scopes: list[dict[str, Any]] = []
+    for join in filtering:
+        scope = context.scope(join.reference.path)
+        if scope is not None and scope not in scopes:
+            scopes.append(scope)
+    return _scoped_all(dict(document), scopes)  # (a copy: the query keeps its filter's parts)
 
 
 def _filtering(query: Query[Any]) -> list[Lookup]:

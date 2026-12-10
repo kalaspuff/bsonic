@@ -1313,14 +1313,16 @@ fn unknown_commit_result(error: &Error) -> bool {
 }
 
 /// Applies an update to a stored document: the updated document, with the delta the oplog
-/// records of it when it records writes (none for a change it records as a replacement).
+/// records of it when it records writes, or when `writer` is a transaction, which keeps its
+/// changes for its commit (none for a change it records as a replacement).
 fn apply_update(
     state: &mut State,
     update: &mql::update::Update,
     document: &RawDocument,
+    writer: Writer,
 ) -> mql::Result<Option<(bson::Document, Option<RawDocumentBuf>)>> {
     let document = Doc::Raw(document).to_document();
-    if !state.oplog.recording() {
+    if writer == Writer::Direct && !state.oplog.recording() {
         return Ok(update.apply(&document, &mut state.update_clock)?.map(|updated| (updated, None)));
     }
     Ok(update.apply_logged(&document, &mut state.update_clock)?.map(|(updated, logged)| match logged {
@@ -1425,14 +1427,21 @@ impl MemoryBackend {
         update: Option<&Update>,
         many: bool,
         upsert: bool,
+        sent_for_retry: bool,
     ) -> Option<Error> {
         let series = timeseries::of(state, namespace)?;
-        if let Some(error) = timeseries::check_update(series, filter, update, many, upsert) {
+        let in_transaction = session.is_some_and(MemorySession::in_transaction_now);
+        // `sent_for_retry`: not in a bulk write that holds a write of many documents, which the
+        // client does not retry.
+        let retryable = sent_for_retry
+            && self.retry_writes
+            && self.store.options.topology != Topology::Standalone
+            && !in_transaction;
+        let version = self.engine().version;
+        if let Some(error) = timeseries::check_update(series, filter, update, many, upsert, retryable, version) {
             return Some(as_write_error(error, None));
         }
-        session
-            .is_some_and(MemorySession::in_transaction_now)
-            .then(|| timeseries::in_transaction(namespace, "update", self.engine().version))
+        in_transaction.then(|| timeseries::in_transaction(namespace, "update", version))
     }
 
     /// The refusal of a delete of many documents of the time series collection `namespace` in a
@@ -1478,7 +1487,7 @@ impl MemoryBackend {
             if progress.done.contains(&record) {
                 continue;
             }
-            let updated = match apply_update(state, update, &document) {
+            let updated = match apply_update(state, update, &document, writer) {
                 Ok(updated) => updated,
                 Err(error) => return Step::Done(Err(as_write_error(engine_error(error), None))),
             };
@@ -1723,7 +1732,7 @@ impl Backend for MemoryBackend {
             Step::Done(Ok(state
                 .databases
                 .iter()
-                .filter(|(_, database)| !database.collections.is_empty())
+                .filter(|(_, database)| !database.is_empty())
                 .map(|(name, _)| name.clone())
                 .collect()))
         })
@@ -1744,11 +1753,10 @@ impl Backend for MemoryBackend {
     async fn list_collection_names(&self, database: &str) -> Result<Vec<String>> {
         let command = Command::read("listCollections", None, Retry::Read);
         self.run(command, None, |state, _| {
-            Step::Done(Ok(state
-                .databases
-                .get(database)
-                .map(|database| database.collections.keys().cloned().collect())
-                .unwrap_or_default()))
+            Step::Done(Ok(commands::listed(state.databases.get(database), true)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()))
         })
         .await
     }
@@ -1962,17 +1970,16 @@ impl Backend for MemoryBackend {
         let command = self.write_command("update", Some(namespace), retry);
         let mut progress = Progress::default();
         self.run(command, session, |state, session| {
-            let (find, update) = match &parsed {
-                Ok(parsed) => parsed,
-                Err(error) => return Step::Done(Err(error.clone())),
-            };
             let (filter, many, upsert) = (&request.filter, request.many, request.upsert);
             let changes = Some(&request.update);
-            if let Some(error) =
-                self.timeseries_update(state, session.as_deref(), namespace, filter, changes, many, upsert)
-            {
-                return Step::Done(Err(error));
-            }
+            // A time series collection's refusals come before the errors of parsing the statement.
+            let refused =
+                self.timeseries_update(state, session.as_deref(), namespace, filter, changes, many, upsert, true);
+            let (find, update) = match (&parsed, refused) {
+                (_, Some(error)) => return Step::Done(Err(error)),
+                (Ok(parsed), None) => parsed,
+                (Err(error), None) => return Step::Done(Err(error.clone())),
+            };
             self.update_documents(
                 state,
                 session,
@@ -2009,16 +2016,14 @@ impl Backend for MemoryBackend {
         let command = self.write_command("update", Some(namespace), Retry::Write);
         let mut progress = Progress::default();
         self.run(command, session, |state, session| {
-            let (find, update) = match &parsed {
-                Ok(parsed) => parsed,
-                Err(error) => return Step::Done(Err(error.clone())),
-            };
             let filter = &request.filter;
-            if let Some(error) =
-                self.timeseries_update(state, session.as_deref(), namespace, filter, None, false, request.upsert)
-            {
-                return Step::Done(Err(error));
-            }
+            let refused =
+                self.timeseries_update(state, session.as_deref(), namespace, filter, None, false, request.upsert, true);
+            let (find, update) = match (&parsed, refused) {
+                (_, Some(error)) => return Step::Done(Err(error)),
+                (Ok(parsed), None) => parsed,
+                (Err(error), None) => return Step::Done(Err(error.clone())),
+            };
             self.update_documents(
                 state,
                 session,
@@ -2114,6 +2119,31 @@ impl Backend for MemoryBackend {
                         Err(error) => return Step::Done(Err(error)),
                     };
                     let outcome = match (&planned[next], model) {
+                        // A time series collection's refusals come before the errors of parsing.
+                        (Err(error), WriteModel::Update(request)) => Err(self
+                            .timeseries_update(
+                                state,
+                                session.as_deref(),
+                                namespace,
+                                &request.filter,
+                                Some(&request.update),
+                                request.many,
+                                request.upsert,
+                                !multi,
+                            )
+                            .unwrap_or_else(|| error.clone())),
+                        (Err(error), WriteModel::Replace(request)) => Err(self
+                            .timeseries_update(
+                                state,
+                                session.as_deref(),
+                                namespace,
+                                &request.filter,
+                                None,
+                                false,
+                                request.upsert,
+                                !multi,
+                            )
+                            .unwrap_or_else(|| error.clone())),
                         (Err(error), _) => Err(error.clone()),
                         // The driver sends a document to insert in a bulkWrite whatever its size
                         // (it checks those of insert commands), and the server refuses it.
@@ -2174,6 +2204,7 @@ impl Backend for MemoryBackend {
                                 changes,
                                 many,
                                 upsert,
+                                !multi,
                             );
                             if let Some(error) = refused {
                                 Err(error)
@@ -2207,6 +2238,7 @@ impl Backend for MemoryBackend {
                                 None,
                                 false,
                                 request.upsert,
+                                !multi,
                             );
                             if let Some(error) = refused {
                                 Err(error)
@@ -2370,7 +2402,7 @@ impl Backend for MemoryBackend {
                 };
                 match found.into_iter().next() {
                     Some((record, document)) => {
-                        let updated = match apply_update(state, update, &document) {
+                        let updated = match apply_update(state, update, &document, writer) {
                             Ok(updated) => updated,
                             Err(error) => return Step::Done(Err(engine_error(find_and_modify_error(error)))),
                         };
@@ -2608,10 +2640,18 @@ impl Backend for MemoryBackend {
             {
                 return Step::Done(Err(error));
             }
-            if let Some(series) = timeseries::of(state, namespace)
-                && let Some(error) = indexes.iter().find_map(|spec| timeseries::check_index(series, spec))
-            {
-                return Step::Done(Err(error));
+            let mut built = built;
+            if let Some(series) = timeseries::of(state, namespace) {
+                if let Some(error) = indexes.iter().find_map(|spec| timeseries::check_index(series, spec)) {
+                    return Step::Done(Err(error));
+                }
+                if self.engine().version < mql::Version::V8_0 {
+                    for (index, spec) in built.iter_mut().zip(&indexes) {
+                        if timeseries::sphere_of_measurements(series, spec) {
+                            index.forget_sphere_version();
+                        }
+                    }
+                }
             }
             Step::Done(commands::add_indexes(state, namespace, built))
         })
@@ -2777,7 +2817,7 @@ mod tests {
 
     /// An abort undoes the collections the transaction's writes created, as on a server: the next
     /// write creates the collection again, with a new UUID, and records its creation. The database
-    /// goes with its last collection.
+    /// stays without collections, as on a server, until it is dropped.
     #[test]
     fn an_aborted_transaction_undoes_the_collections_it_created() {
         let mut state = State::default();
@@ -2788,7 +2828,7 @@ mod tests {
         let created = state.collection(&namespace).expect("created in the transaction").uuid;
         state.abort(transaction, state::Aborted::Replaced);
         assert!(state.collection(&namespace).is_none());
-        assert!(!state.databases.contains_key("test"));
+        assert!(state.databases.get("test").is_some_and(|database| database.collections.is_empty()));
 
         state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
         state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 2})), Writer::Direct).expect("an insert");
@@ -2823,15 +2863,18 @@ mod tests {
         assert_eq!(state.scan(&namespace, Reader::Latest).len(), 1);
     }
 
-    /// A transaction that began before the oplog recorded writes reports each document it changed
-    /// once, at its commit: those it wrote before the oplog started and after.
+    /// A transaction that began before the oplog recorded writes reports each of its writes at its
+    /// commit, in order, as a server does: those it wrote before the oplog started (two changes of
+    /// one document are two events, not one of its last version) and after.
     #[test]
-    fn a_transaction_older_than_the_oplog_reports_each_change_once() {
+    fn a_transaction_older_than_the_oplog_reports_each_of_its_writes() {
         let (mut state, namespace) = collection_of(2);
         let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
         let writer = Writer::Transaction { id: transaction, snapshot };
         let before = Arc::new(bson::rawdoc! {"_id": 10});
-        state.write(&namespace, None, Some(before), writer).expect("an insert before the oplog");
+        let record = state.write(&namespace, None, Some(before), writer).expect("an insert before the oplog");
+        let replaced = Arc::new(bson::rawdoc! {"_id": 10, "key": 5});
+        state.write(&namespace, Some(record), Some(replaced), writer).expect("a change before the oplog");
         state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
         let after = Arc::new(bson::rawdoc! {"_id": 11});
         state.write(&namespace, None, Some(after), writer).expect("an insert after it started");
@@ -2841,12 +2884,28 @@ mod tests {
         let changes: Vec<String> = (state.oplog.first()..state.oplog.next())
             .filter_map(|seq| state.oplog.get(seq))
             .map(|entry| match &entry.change {
-                oplog::Change::Insert { document } => format!("insert {:?}", document.get_i32("_id")),
-                oplog::Change::Replace { key, .. } => format!("replace {key:?}"),
+                oplog::Change::Insert { document } => format!("insert {}", document.get_i32("_id").expect("an id")),
+                oplog::Change::Replace { .. } => "replace".to_owned(),
                 other => format!("{other:?}"),
             })
             .collect();
-        assert_eq!(changes.len(), 3, "{changes:?}");
+        assert_eq!(changes, ["insert 10", "replace", "insert 11", "replace"], "{changes:?}");
+    }
+
+    /// A transaction that the deployment aborts lets go of the changes it kept for the oplog,
+    /// with the documents they hold, rather than keeping them until its session ends.
+    #[test]
+    fn an_aborted_transaction_lets_go_of_its_changes() {
+        let (mut state, namespace) = collection_of(2);
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        for id in 10..20 {
+            let document = Arc::new(bson::rawdoc! {"_id": id});
+            state.write(&namespace, None, Some(document), writer).expect("an insert");
+        }
+        assert_eq!(state.transactions[&transaction].recorded(), 10);
+        state.abort(transaction, state::Aborted::Replaced);
+        assert_eq!(state.transactions[&transaction].recorded(), 0);
     }
 
     /// A transaction reads the version of its snapshot, which a later write (or another
@@ -2891,5 +2950,43 @@ mod tests {
         state.commit(transaction).expect("committed");
         let collection = state.collection(&namespace).expect("collection");
         assert_eq!(collection.read(&[], Reader::At(state.clock)).len(), 0);
+    }
+
+    /// A retryable non-multi update of a time series collection fails inside an internal
+    /// transaction on 8.0 (a replica set), but not in a bulk write that holds a write of many
+    /// documents, which the client does not retry.
+    #[tokio::test]
+    async fn a_bulk_write_with_a_multi_write_is_not_retryable() {
+        let options = MemoryOptions { topology: Topology::ReplicaSet, ..MemoryOptions::default() };
+        let store = MemoryStore::new(options).expect("a store");
+        let backend = store.backend(&crate::config::ClientConfig::default());
+        let create = bson::rawdoc! {"create": "readings", "timeseries": {"timeField": "t", "metaField": "m"}};
+        backend.command("db", create, None).await.expect("created");
+        let write = |many| crate::backend::Write {
+            namespace: Namespace::new("db", "readings"),
+            model: WriteModel::Update(UpdateRequest {
+                filter: bson::rawdoc! {"m": 1},
+                update: Update::Document(bson::rawdoc! {"$set": {"m.z": 1}}),
+                many,
+                upsert: false,
+                array_filters: None,
+                options: Default::default(),
+            }),
+        };
+        let refusals = |outcomes: Vec<WriteOutcome>| {
+            outcomes
+                .into_iter()
+                .map(|outcome| match outcome {
+                    WriteOutcome::Failed(error) => error.message.clone(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = "Cannot perform a non-multi update on a time-series collection";
+        let wrapped = format!("Command error committing internal transaction :: caused by :: {plain}");
+        let alone = backend.bulk_write(vec![write(false)], false, None).await.expect("sent");
+        assert_eq!(refusals(alone.outcomes), [wrapped]);
+        let mixed = backend.bulk_write(vec![write(true), write(false)], false, None).await.expect("sent");
+        assert_eq!(refusals(mixed.outcomes), ["", plain]);
     }
 }
