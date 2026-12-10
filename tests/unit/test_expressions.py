@@ -829,6 +829,7 @@ class Level(bsonic.Model, collection="levels"):
     level: Attr[int] = field(default=5, ge=5)
     wait: Attr[timedelta] = field(default=timedelta(seconds=10), ge=timedelta(seconds=5), le=timedelta(minutes=1))
     pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
+    ranged: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2, max_length=5)
     roles: Attr[set[str]] = field(default_factory=lambda: {"a", "b"}, min_length=2)
     needed: Attr[int] = field(ge=5)
 
@@ -881,6 +882,11 @@ def test_guards_leave_out_documents_without_the_field_where_the_amount_alone_bre
         )
     ]
     assert guards(Level.pair.append(["x", "y"])) == []
+    # Either reason may be why the guard failed: a full list, or one that a document lacks.
+    assert guards(Level.ranged.append(["x"]))[0][2] == (
+        "would have more elements than max_length=5, or a document without it (read as its default) would store 1 "
+        "element, fewer than min_length=2"
+    )
     assert guards(Level.pair.add_to_set(["x", "x"])) == [
         (
             {"pair": {"$exists": True}},

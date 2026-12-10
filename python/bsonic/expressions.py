@@ -2085,7 +2085,7 @@ class Path[T](_Operand[T]):
             return _Guard(condition, FieldError(self._python, message, count))
         return _Guard(
             _And((guard.condition, condition)),
-            FieldError(self._python, f"{guard.error.message} and {message}", guard.error.value),
+            FieldError(self._python, f"{guard.error.message}, or {message}", guard.error.value),
         )
 
     def _shrinkable(self, what: str) -> None:
