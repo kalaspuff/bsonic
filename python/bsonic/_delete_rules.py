@@ -1133,9 +1133,7 @@ class Applying:
 
     def left(self, error: BaseException) -> None:
         """Reports the files of the documents noted as deleted left behind, ``error`` having stopped their delete."""
-        client = self.client
-        for (database, bucket), (model, ids) in self.files().items():
-            _files_left(client, model, database, client._physical_name(bucket), len(ids), error)
+        _report_left(self.client, self.files(), error)
 
     async def delete_files(self) -> None:
         """Deletes the files of the documents deleted, once the delete is applied.
@@ -1149,7 +1147,8 @@ class Applying:
             return
         session = self.session
         if session is not None and session.in_transaction:
-            session._on_commit(lambda: delete_files(self.client, found))
+            client = self.client
+            session._on_commit(lambda: delete_files(client, found), lambda error: _report_left(client, found, error))
             return
         await delete_files(self.client, found)
 
@@ -1298,9 +1297,14 @@ async def delete_files(client: Client, found: dict[tuple[str, str], tuple[str, l
         except Exception as error:  # noqa: BLE001 - reported: the delete was applied
             _files_left(client, model, database, name, len(ids), error)
         except asyncio.CancelledError as error:
-            for (database, bucket), (model, ids) in buckets[index:]:
-                _files_left(client, model, database, client._physical_name(bucket), len(ids), error)
+            _report_left(client, dict(buckets[index:]), error)
             raise
+
+
+def _report_left(client: Client, found: dict[tuple[str, str], tuple[str, list[Any]]], error: BaseException) -> None:
+    """Reports the files of ``found`` (:meth:`Applying.files`) left behind, ``error`` having stopped their delete."""
+    for (database, bucket), (model, ids) in found.items():
+        _files_left(client, model, database, client._physical_name(bucket), len(ids), error)
 
 
 def _files_left(client: Client, model: str, database: str, bucket: str, count: int, error: BaseException) -> None:
@@ -1612,7 +1616,12 @@ async def delete_many(
     try:
         await _write_after(applying, f"{count} {model.__name__} documents were deleted")
     finally:
-        await first.delete_files()  # (those of the documents found deleted)
+        try:
+            await first.delete_files()  # (those of the documents found deleted)
+        except asyncio.CancelledError as error:
+            if applying is not first:
+                applying.left(error)
+            raise
         if applying is not first:
             await applying.delete_files()
     return count

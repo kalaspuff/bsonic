@@ -349,3 +349,28 @@ async def test_a_cancellation_while_files_are_deleted_reports_every_bucket_left(
             await client.model(TwoBuckets).delete(two.id)
         left = sorted((event.fields["bucket"], event.fields["files"]) for event in events)
         assert left == [("app_uof_images", 1), ("app_uof_sounds", 1)]  # (as the server names them)
+
+
+async def test_a_cancellation_after_a_commit_reports_the_files_of_every_delete_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bsonic.gridfs import GridFSBucket
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        scans = client.gridfs("uof_scans")
+        first = await client.model(Scanned).create(Scanned(file_id=await scans.upload("a.png", b"png")))
+        second = await client.model(Scanned).create(Scanned(file_id=await scans.upload("b.png", b"png")))
+
+        async def cancelled(self: GridFSBucket[Any], ids: Any) -> None:
+            raise asyncio.CancelledError
+
+        async def work(session: bsonic.Session) -> None:
+            await session.model(Scanned).delete(first.id)  # each delete's files wait for the commit
+            await session.model(Scanned).delete(second.id)
+
+        monkeypatch.setattr(GridFSBucket, "_delete_ids", cancelled)
+        with capture_events(client, "gridfs.*") as events, pytest.raises(asyncio.CancelledError):
+            await client.run_transaction(work)
+        assert await client.model(Scanned).find().count() == 0  # committed
+        assert [event.fields["files"] for event in events] == [1, 1]  # the first's, then the one never run
