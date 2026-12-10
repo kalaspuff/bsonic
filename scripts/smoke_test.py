@@ -20,7 +20,12 @@ client, ``schema_of()``, ``Binary`` fields, ``store_none=False``, ``Page.has_mor
 ``bsonic ensure-indexes``; a fifth what 0.5.0 adds: typed expressions (``bsonic.expr``, comparisons of
 fields, computed updates and groups), GeoJSON values and the geospatial and text conditions, text and
 2dsphere indexes, instance writes in a session, ``find_one()``, ``ref.key`` and
-``bsonic.is_stored_validation()``; and that ``bsonic guide`` prints a shipped guide.
+``bsonic.is_stored_validation()``; a sixth what 0.6.0 adds: a reference to one of several models
+(``Ref[A] | Ref[B]``, ``bsonic.RefUnion()``), a union of documents that another field chooses
+(``chosen_by=``), views and time series collections declared on models and created by
+``ensure_indexes()``, files that documents own (``owns_files=``), delete rules that run hooks
+(``hooks=True``) and a change stream on the in-memory MongoDB; and that ``bsonic guide`` prints a
+shipped guide.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from fractions import Fraction
 from importlib import resources
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Annotated, Literal
 
 import bsonic
 from bsonic import Attr, _core, expr, field, geo
@@ -154,6 +160,70 @@ class Account(bsonic.Model, collection="accounts"):
 
 class Holding(bsonic.Model, collection="holdings"):
     account: Attr[bsonic.Ref[Account]]
+
+
+class Post(bsonic.Model, collection="posts"):
+    title: Attr[str]
+
+
+class Photo(bsonic.Model, collection="photos"):
+    url: Attr[str]
+
+
+class Comment(bsonic.Model, collection="comments"):
+    target: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo]]
+    seen: Attr[list[bsonic.Ref[Post] | bsonic.Ref[Photo]]] = field(default_factory=list)
+
+
+class Grid(bsonic.Document):
+    size: Attr[int] = field(default=1)
+
+
+class Stack(bsonic.Document):
+    size: Attr[int] = field(default=1)  # stored as Grid is: only the layout tells them apart
+
+
+class Layout(bsonic.Model, collection="layouts"):
+    kind: Attr[Literal["grid", "stack"]]
+    content: Attr[Grid | Stack] = field(chosen_by=("kind", {"grid": Grid, "stack": Stack}))
+
+
+class Product(bsonic.Model, collection="products"):
+    name: Attr[str]
+    active: Attr[bool] = field(default=True)
+
+
+class ActiveProduct(
+    bsonic.Model,
+    collection="active_products",
+    view_on=Product,
+    pipeline=lambda products: products.match(Product.active == True),  # noqa: E712
+):
+    name: Attr[str]
+
+
+class Reading(
+    bsonic.Model,
+    collection="readings",
+    timeseries=bsonic.TimeSeries("taken_at", meta_field="sensor", granularity="minutes"),
+):
+    taken_at: Attr[datetime]
+    sensor: Attr[str]
+    celsius: Attr[float]
+
+
+class Folder(bsonic.Model, collection="folders"):
+    name: Attr[str]
+    file_id: Attr[bsonic.ObjectId | None] = field(default=None, owns_files="folder_files")
+
+
+class Team(bsonic.Model, collection="teams"):
+    name: Attr[str]
+
+
+class Member(bsonic.Model, collection="members"):
+    team: Attr[bsonic.Ref[Team]] = field(on_delete="cascade", hooks=True, index=True)
+    name: Attr[str]
 
 
 async def models() -> None:
@@ -427,6 +497,91 @@ async def latest_features() -> None:
         assert "ref.key" in str(ambiguous), ambiguous
 
 
+async def newest_features() -> None:
+    """Touches what 0.6.0 adds to 0.5.0, each once."""
+    # A reference to one of several models: stored with the model's name, read back as the model's Ref.
+    marked = Annotated[bsonic.Ref[Post] | bsonic.Ref[Photo], bsonic.RefUnion()]  # for pydantic models
+    assert isinstance(marked.__metadata__[0], bsonic.RefUnion), marked.__metadata__
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Comment)
+        post = await Post.create(client, title="Hello")
+        photo = await Photo.create(client, url="https://example.com/a.png")
+        await Comment.create(client, target=bsonic.Ref(post), seen=[bsonic.Ref(photo)])
+        await Comment.create(client, target=bsonic.Ref(photo))
+        stored = await client.collection("comments").find_one({"target.model": "Post"})
+        assert stored is not None
+        assert stored["target"] == {"model": "Post", "id": post.id}, stored
+        read = await Comment.find(client, Comment.target.refers_to(Photo)).one()
+        assert read.target == bsonic.Ref(photo), read
+        assert read.target.model is Photo, read.target
+        assert await Comment.find(client, Comment.target == bsonic.Ref(post)).count() == 1
+        try:
+            await Comment.create(client, target=post.id)  # type: ignore[arg-type]
+        except bsonic.ValidationError:
+            pass
+        else:
+            raise AssertionError("an id alone was taken as a reference to one of several models")
+        joined = await Comment.find(client).join(Comment.target, Photo.url.starts_with("https://")).all()
+        assert [comment.target.value for comment in joined] == [photo], joined
+        assert bsonic.schema_of(Comment).fields["target"].type.models == {"Post": Post, "Photo": Photo}
+        # A union of documents that another field chooses: nothing but the field tells the members apart.
+        layout = await Layout.create(client, kind="stack", content=Stack(size=3))
+        document = await client.collection("layouts").find_one({"_id": layout.id})
+        assert document is not None
+        assert document["content"] == {"size": 3}, document
+        assert type(await Layout.get_or_raise(client, layout.id)) is Layout
+        assert type((await Layout.get_or_raise(client, layout.id)).content) is Stack
+        refused: bsonic.ValidationError | None = None
+        try:
+            await Layout.create(client, kind="grid", content=Stack())
+        except bsonic.ValidationError as error:
+            refused = error
+        assert refused is not None, "a member that the field does not choose was stored"
+        # A view and a time series collection, declared on models and created by ensure_indexes().
+        report = await client.ensure_indexes(ActiveProduct, Reading)
+        assert sorted((entry.kind, entry.collection.rpartition(".")[2]) for entry in report.created_collections) == [
+            ("timeseries", "readings"),
+            ("view", "active_products"),
+        ], report
+        await Product.create(client, name="Kept")
+        await Product.create(client, name="Dropped", active=False)
+        assert [item.name for item in await ActiveProduct.find(client).all()] == ["Kept"]
+        try:
+            await ActiveProduct.create(client, name="Written")
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("a write through a view was sent")
+        await Reading.create(client, taken_at=datetime(2026, 1, 1, tzinfo=UTC), sensor="a", celsius=1.5)
+        assert [item.celsius for item in await Reading.find(client, Reading.sensor == "a").all()] == [1.5]
+        assert (await client.plan_indexes(ActiveProduct, Reading)).created_collections == ()
+        # Files that documents own go with them; a delete rule can run the hooks of the documents it reaches.
+        bucket = client.gridfs("folder_files")
+        file_id = await bucket.upload("note.txt", b"hello")
+        folder = await Folder.create(client, name="Notes", file_id=file_id)
+        await client.model(Folder).delete(folder)
+        assert not [item async for item in bucket.find()], "a file outlived the document that owned it"
+        assert bsonic.schema_of(Member).fields["team"].on_delete_hooks is True
+        team = await Team.create(client, name="Crew")
+        await Member.create(client, team=bsonic.Ref(team), name="Ada")
+        seen: list[str] = []
+        remove = client.hook("before_delete", Member, lambda item, context: seen.append(item.name))
+        await client.model(Team).delete(team)
+        remove()
+        assert seen == ["Ada"], seen
+        assert await Member.find(client).count() == 0, "the cascade left a member behind"
+        # A change stream on the in-memory MongoDB, which answers it as a replica set does.
+        async with client.collection("watched").watch(max_await_time=0.1) as stream:
+            await client.collection("watched").insert_one({"_id": 1, "text": "hi"})
+            async with asyncio.timeout(10):
+                change = await anext(stream)
+        assert (change["operationType"], change["documentKey"], change["fullDocument"]["text"]) == (
+            "insert",
+            {"_id": 1},
+            "hi",
+        ), change
+
+
 async def ensure_indexes_command() -> None:
     """`bsonic ensure-indexes` plans, creates and verifies the indexes of the models of a module."""
     from bsonic import __main__ as command
@@ -537,6 +692,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(new_features())
     asyncio.run(newer_features())
     asyncio.run(latest_features())
+    asyncio.run(newest_features())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):

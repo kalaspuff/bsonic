@@ -752,6 +752,24 @@ async def test_upserts_by_a_unique_key_take_guards_whose_insert_the_index_refuse
         assert [(quota.key, quota.used) for quota in await Quota.find(client).all()] == [("a", 2)]
 
 
+class Score(bsonic.Model, collection="scores"):
+    key: Attr[str] = field(default="")
+    points: Attr[int] = field(default=0, read_names=("pts",))
+
+
+async def test_upserts_by_filter_refuse_actions_on_a_field_with_old_names(client: bsonic.Client) -> None:
+    # A document that holds the field under an old name is skipped by the action's guard, and the
+    # upsert would insert another beside it; an equality on the field holds its key.
+    scores = client.model(Score)
+    refused = r"update_many\(upsert=True\) of Score: points: the document holds it under an old name"
+    with pytest.raises(ValueError, match=refused):
+        await scores.update_many(Score.key == "a", Score.points.increment(), upsert=True)
+    async with bsonic.testing.memory_client() as memory:
+        scores = memory.model(Score)
+        await scores.update_many((Score.key == "a") & (Score.points == 3), Score.points.increment(), upsert=True)
+        assert [(score.key, score.points) for score in await Score.find(memory).all()] == [("a", 4)]
+
+
 class Visitor(bsonic.Model, collection="visitors"):
     email: Attr[str | None] = field(default=None, unique=True)
     tags: Attr[list[str]] = field(default_factory=list, unique=True)
