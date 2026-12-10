@@ -393,8 +393,11 @@ fn start_position(state: &State, config: &Config, start: Option<&StartPoint>) ->
     };
     match token.mark {
         Mark::Before => {
-            if token.store != log.store() || log.time_before(token.seq) != token.time {
-                return from_time(token.time, false); // (one no longer in the log: lost)
+            // The cluster time of the entry before it, while the log has that entry (once it is
+            // dropped, the entries from the token's on may still all be there).
+            let before = token.seq.checked_sub(1).and_then(|before| log.get(before));
+            if token.store != log.store() || before.is_some_and(|entry| entry.time != token.time) {
+                return from_time(token.time, false);
             }
             if token.seq < log.first() {
                 return Err(lost());
@@ -1186,5 +1189,20 @@ mod tests {
         assert_eq!(error.code, Some(280), "{}", error.message);
         let same = tokens(&backend, WatchTarget::Collection(namespace()), Some(StartPoint::StartAfter(dropped)));
         assert_eq!(same.await.expect("events").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_token_resumes_once_the_entry_before_it_left_the_log() {
+        let (store, backend) = store(ServerVersion::new(8, 0, 0));
+        let mut stream = open(&backend, None).await.expect("a stream");
+        insert(&backend, [1]).await;
+        let _ = events(&mut stream).await.expect("events");
+        let batch = stream.next_batch().await.expect("a batch").expect("one").resume_token.expect("a token");
+        store.reset(); // the entry before the token's position is dropped, nothing after it
+        insert(&backend, [2]).await;
+        let mut resumed = open(&backend, Some(StartPoint::ResumeAfter(batch))).await.expect("a stream");
+        let read = events(&mut resumed).await.expect("resumed");
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].get_document("documentKey").expect("a key"), &doc! {"_id": 2});
     }
 }
