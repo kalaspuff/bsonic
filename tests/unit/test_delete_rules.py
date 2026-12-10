@@ -22,6 +22,7 @@ from bsonic import Attr, Ref, field
 from bsonic._delete_rules import rules_for
 from bsonic._schema import subclasses
 from bsonic.testing import MemoryStore, memory_client
+from tests.waiting import fault_taken
 
 
 class Writer(bsonic.Model, collection="dr_unit_writers"):
@@ -602,7 +603,7 @@ async def test_a_delete_whose_commit_was_cancelled_waits_for_the_commit_before_i
         # the core finishes the commit on its own.
         bsonic.testing.inject_fault(client, commands="commitTransaction", latency=0.5)
         task = asyncio.ensure_future(writers.delete(ada))
-        await asyncio.sleep(0.2)
+        await fault_taken(client)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -799,7 +800,7 @@ async def test_an_atomic_false_delete_by_filter_applied_or_cancelled_after_other
     cy = await writers.create(Writer(name="Cy"))
     bsonic.testing.inject_fault(client, commands="delete", latency=1)
     task = asyncio.ensure_future(writers.delete_many(Writer.name == "Cy", atomic=False))
-    await asyncio.sleep(0.2)
+    await fault_taken(client)
     task.cancel()
     with pytest.raises(asyncio.CancelledError) as cancelled:
         await task
@@ -820,7 +821,7 @@ async def test_find_one_and_delete_in_a_transaction_of_the_application_leaves_it
             await session.start_transaction()
             # Cancelled once sent: the transaction's commit, or its abort, settles what it did.
             task = asyncio.ensure_future(session.model(Writer).find_one_and_delete(Writer.name == "Ada", atomic=False))
-            await asyncio.sleep(0.2)
+            await fault_taken(client)
             task.cancel()
             with pytest.raises(asyncio.CancelledError) as raised:
                 await task

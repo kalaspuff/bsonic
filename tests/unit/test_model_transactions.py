@@ -13,6 +13,7 @@ import bsonic
 import bsonic.testing
 from bsonic import Attr, field
 from bsonic._core import decode, encode
+from tests.waiting import fault_taken
 
 URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
 
@@ -265,7 +266,7 @@ async def test_a_transaction_cancelled_while_its_commit_runs_waits_for_the_commi
         bsonic.testing.inject_fault(memory, commands="commitTransaction", latency=0.5)
         transaction = memory.transaction().update(account, Account.balance.increment(5)).create(log)
         task = asyncio.ensure_future(transaction.commit())
-        await asyncio.sleep(0.2)
+        await fault_taken(memory)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
