@@ -118,7 +118,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `start_at_operation_time`, the stages a stream takes and the errors of those it refuses, and
   events over 16 MiB split, and with `show_expanded_events=True` the creations, indexes and
   `collMod`s of collections, views and time series collections, with `collectionUUID`. Resume
-  tokens are its own. Differential cases compare its events with those of 7.0 and 8.0 replica sets
+  tokens are its own, and another store's is read as a server reads another deployment's (280 at
+  the first event after its cluster time; a batch's resumes from that time). Differential cases compare its events with those of 7.0 and 8.0 replica sets
   ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
   (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a

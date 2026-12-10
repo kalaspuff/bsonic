@@ -247,12 +247,19 @@ pub(super) struct Oplog {
     floor: Timestamp,
     /// The cluster time of the latest entry, or of the start of recording.
     latest: Timestamp,
+    /// The store's own number, in its tokens: another store's tokens (whose cluster times and
+    /// entries may be the same) are read as another deployment's.
+    store: u32,
 }
 
 impl Default for Oplog {
     fn default() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+
         let zero = Timestamp { time: 0, increment: 0 };
-        Oplog { recording: false, entries: VecDeque::new(), bytes: 0, next: 0, floor: zero, latest: zero }
+        // A random number (the hasher's keys are random), with no dependency for it.
+        let store = std::collections::hash_map::RandomState::new().build_hasher().finish() as u32;
+        Oplog { recording: false, entries: VecDeque::new(), bytes: 0, next: 0, floor: zero, latest: zero, store }
     }
 }
 
@@ -274,6 +281,11 @@ impl Oplog {
     /// The sequence number of the oldest entry kept (the next one when none is).
     pub(super) fn first(&self) -> u64 {
         self.next - self.entries.len() as u64
+    }
+
+    /// The store's number, which its tokens carry ([`Token::store`]).
+    pub(super) fn store(&self) -> u32 {
+        self.store
     }
 
     /// The sequence number of the next entry.
@@ -396,13 +408,15 @@ pub(super) struct Token {
     pub mark: Mark,
     /// The fragment of a split event (from 0), or 0.
     pub fragment: u32,
+    /// The store whose log it is of ([`Oplog::store`]).
+    pub store: u32,
 }
 
 /// The tag of the in-memory deployment's tokens, after the cluster time.
 const TOKEN_TAG: &str = "64";
-/// The length of a token's `_data`: `82`, the cluster time, the tag, the entry, the mark, the
-/// fragment, and `04`.
-const TOKEN_LENGTH: usize = 2 + 16 + 2 + 16 + 2 + 8 + 2;
+/// The length of a token's `_data`: `82`, the cluster time, the tag, the store, the entry, the
+/// mark, the fragment, and `04`.
+const TOKEN_LENGTH: usize = 2 + 16 + 2 + 8 + 16 + 2 + 8 + 2;
 
 impl Token {
     /// `{_data: "82..."}`.
@@ -415,8 +429,8 @@ impl Token {
         let mut data = String::with_capacity(TOKEN_LENGTH);
         let _ = write!(
             data,
-            "82{:08X}{:08X}{TOKEN_TAG}{:016X}{mark:02X}{:08X}04",
-            self.time.time, self.time.increment, self.seq, self.fragment
+            "82{:08X}{:08X}{TOKEN_TAG}{:08X}{:016X}{mark:02X}{:08X}04",
+            self.time.time, self.time.increment, self.store, self.seq, self.fragment
         );
         let mut token = RawDocumentBuf::new();
         token.append(cstr!("_data"), data);
@@ -446,7 +460,7 @@ impl Token {
             && data[18..20].eq_ignore_ascii_case(TOKEN_TAG)
             && data.ends_with("04"))
         .then(|| {
-            let mark = match hex(36..38)? {
+            let mark = match hex(44..46)? {
                 0 => Mark::Before,
                 1 => Mark::Event,
                 2 => Mark::Invalidate,
@@ -457,9 +471,10 @@ impl Token {
                     time: u32::try_from(hex(2..10)?).ok()?,
                     increment: u32::try_from(hex(10..18)?).ok()?,
                 },
-                seq: hex(20..36)?,
+                seq: hex(28..44)?,
                 mark,
-                fragment: u32::try_from(hex(38..46)?).ok()?,
+                fragment: u32::try_from(hex(46..54)?).ok()?,
+                store: u32::try_from(hex(20..28)?).ok()?,
             })
         })
         .flatten();
@@ -491,11 +506,11 @@ mod tests {
     fn tokens_read_back_and_sort_in_the_order_of_events() {
         let time = Timestamp { time: 1_765_000_000, increment: 7 };
         let tokens = [
-            Token { time, seq: 41, mark: Mark::Event, fragment: 0 },
-            Token { time, seq: 42, mark: Mark::Before, fragment: 0 },
-            Token { time, seq: 42, mark: Mark::Event, fragment: 0 },
-            Token { time, seq: 42, mark: Mark::Event, fragment: 2 },
-            Token { time, seq: 42, mark: Mark::Invalidate, fragment: 0 },
+            Token { time, seq: 41, mark: Mark::Event, fragment: 0, store: 3 },
+            Token { time, seq: 42, mark: Mark::Before, fragment: 0, store: 3 },
+            Token { time, seq: 42, mark: Mark::Event, fragment: 0, store: 3 },
+            Token { time, seq: 42, mark: Mark::Event, fragment: 2, store: 3 },
+            Token { time, seq: 42, mark: Mark::Invalidate, fragment: 0, store: 3 },
         ];
         let mut previous = String::new();
         for token in tokens {
