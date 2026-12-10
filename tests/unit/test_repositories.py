@@ -817,6 +817,50 @@ async def test_upserts_refuse_inserts_that_the_model_cannot_read_or_refuses(clie
             await bags.find_one_and_update(Bag.key == "a", action, *required, upsert=True)
 
 
+class Tagged(bsonic.Model, collection="tagged"):
+    key: Attr[str] = field(default="", unique=True)
+    labels: Attr[dict[str, int]] = field(default_factory=lambda: {"a": 1, "b": 2}, min_length=2)
+
+
+async def test_upserts_refuse_a_dict_of_fewer_keys_than_its_min_length() -> None:
+    # A new document's dict holds only the keys that the actions give it: one, under min_length=2.
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Tagged)
+        tagged = client.model(Tagged)
+        refused = r"upsert of Tagged: an insert would store 1 key of labels, which takes at least min_length=2"
+        for action in (Tagged.labels["de"].set(1), Tagged.labels["de"].increment(), Tagged.labels["de"].max(3)):
+            with pytest.raises(ValueError, match=refused):
+                await tagged.update(ObjectId(), action, upsert=True)
+            with pytest.raises(ValueError, match=refused):
+                await tagged.update_many(Tagged.key == "k", action, upsert=True)
+            with pytest.raises(ValueError, match=refused):
+                await tagged.find_one_and_update(Tagged.key == "k", action, upsert=True)
+        assert await Tagged.find(client).count() == 0
+        # Two keys, or the dict from the filter, are enough.
+        await tagged.update_many(Tagged.key == "k", Tagged.labels["de"].set(1), Tagged.labels["en"].set(2), upsert=True)
+        await tagged.update_many(
+            (Tagged.key == "j") & (Tagged.labels == {"a": 1, "b": 2}), Tagged.labels["de"].set(1), upsert=True
+        )
+        # A filter's equality of one key gives that key alone: with the action's, one key is too few.
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update_many(Tagged.labels["de"] == 3, Tagged.labels["de"].increment(), upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update(
+                ObjectId(), Tagged.labels["de"].increment(), condition=Tagged.labels["de"] == 3, upsert=True
+            )
+        # So does a filter's key alone, whatever the actions set beside it.
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update_many(Tagged.labels["de"] == 3, Tagged.key.set("x"), upsert=True)
+        await tagged.update_many(
+            (Tagged.key == "i") & (Tagged.labels["de"] == 3), Tagged.labels["en"].set(1), upsert=True
+        )
+        assert {doc.key: doc.labels for doc in await Tagged.find(client).all()} == {
+            "k": {"de": 1, "en": 2},
+            "j": {"a": 1, "b": 2, "de": 1},
+            "i": {"de": 3, "en": 1},
+        }
+
+
 class Job(bsonic.Model, collection="jobs"):
     key: Attr[str]
     spent: Attr[timedelta] = field(default=timedelta(0))

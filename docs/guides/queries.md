@@ -578,7 +578,8 @@ when the action is built, before any I/O:
   (`UniqueConstraintError`); an equality with `None` (or `[]`) on an optional (or list) field
   does not count, since its unique index leaves such documents out. What an upsert inserts from an action is checked against the field
   too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
-  that `append()` adds under `min_length=`, and a required field that only `pull()`, `discard()`
+  that `append()` adds under `min_length=` (and the keys that actions on a dict's keys give it),
+  and a required field that only `pull()`, `discard()`
   or a pop names (the insert would have none).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which

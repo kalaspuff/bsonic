@@ -886,7 +886,8 @@ document that the upsert would insert beside one the guard skips (an equality wi
 documents out)
 ([guards](queries.md#update-actions)). What the actions give a new document is checked as the
 field's value: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the
-elements that `append()` or `add_to_set()` add (`min_length=` counts them), and a required field
+elements that `append()` or `add_to_set()` add (`min_length=` counts them), the keys that actions
+on a dict's keys give it (`User.labels["de"].set(1)` inserts a dict of one key), and a required field
 that only `pull()`, `discard()` or a pop names, which the insert would leave out (every read of it
 would fail). `upserted_id` of the result holds its id. A transaction registers the same writes by
 filter ([Transactions](transactions-and-sessions.md)).

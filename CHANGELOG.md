@@ -283,6 +283,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   store one (`create()`, `put()`, `save()`), and says so, as do the configuration reference and the
   guide: `update()` writes its actions' values, not the instance, and is not checked
   ([#350](https://github.com/kalaspuff/bsonic/issues/350)).
+- **An upsert no longer inserts a dict of fewer keys than its `min_length=`**: with `labels =
+  field(min_length=2)`, `update(id, Doc.labels["de"].set(1), upsert=True)` (or `increment()`/`max()` of a
+  key, or an upsert by a unique key through `update_many()`/`find_one_and_update()`) inserted
+  `labels={"de": 1}`; such an upsert is now refused with a `ValueError` before anything is sent.
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
   `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
   field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of
