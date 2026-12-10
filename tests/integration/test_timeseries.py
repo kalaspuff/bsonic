@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, expr, field
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -240,6 +240,39 @@ async def test_conditions_and_updates_of_the_meta_field_compare_documents_as_mon
     assert await repository.delete_many(Sample.probe.is_in([roof, moved])) == 1  # the push changed moved
     assert await repository.delete_many(Sample.probe.name == "b") == 1
     assert await repository.find().count() == 0
+
+
+async def test_expressions_compare_the_meta_field_with_documents_as_mongodb_stores_them(
+    models: bsonic.Client,
+) -> None:
+    # An expression ($expr) compares documents in their fields' order too: the constants that it
+    # compares the meta field with, and that an if_null() or cond() gives in its place, are sorted
+    # as the stored documents are (#450).
+    await models.ensure_indexes(Sample)
+    repository = models.model(Sample)
+    roof = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)], labels={"x": Spot(z=3, B=4)})
+    cellar = Probe(site="cellar", name="b")
+    await repository.batch_create([Sample(at=START, probe=roof, value=1.0), Sample(at=START, probe=cellar)])
+    found = [
+        Sample.probe.if_null(cellar) == roof,
+        Sample.probe.if_null(cellar) != cellar,
+        expr.cond(Sample.value > 0.5, then=Sample.probe, otherwise=cellar) == roof,
+        expr.cond(Sample.probe == roof, then=1.0, otherwise=0.0) == 1.0,
+        expr.cond(Sample.probe.is_in([roof]), then=1.0, otherwise=0.0) == 1.0,
+        expr.cond(Sample.probe.labels == {"x": Spot(z=3, B=4)}, then=1.0, otherwise=0.0) == 1.0,
+    ]
+    for condition in found:
+        assert await repository.find(condition).count() == 1, condition
+        assert len(await repository.aggregate().match(condition).all()) == 1, condition
+    either = expr.cond(Sample.value > 0.5, then=cellar, otherwise=Sample.probe) == cellar
+    assert await repository.find(either).count() == 2
+    grouped = (
+        await repository.aggregate()
+        .group(expr.cond(Sample.probe == roof, then="roof", otherwise="other"), count=bsonic.count())
+        .all()
+    )
+    assert sorted((group["_id"], group["count"]) for group in grouped) == [("other", 1), ("roof", 1)]
+    assert await repository.delete_many(Sample.probe.if_null(cellar) == roof) == 1
 
 
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(

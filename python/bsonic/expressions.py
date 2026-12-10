@@ -2736,13 +2736,83 @@ def sort_meta(compiled: dict[str, Any], meta: str) -> dict[str, Any]:
     for key, value in compiled.items():
         if key == meta or key.startswith(prefix):
             value = _sorted_values(value)
-        elif key.startswith("$") and key not in ("$expr", "$text", "$where"):  # $and, $or, $nor; update operators
+        elif key == "$expr":
+            value = sort_meta_expression(value, meta)
+        elif key.startswith("$") and key not in ("$text", "$where"):  # $and, $or, $nor; update operators
             if isinstance(value, dict):
                 value = sort_meta(value, meta)
             elif isinstance(value, list):
                 value = [sort_meta(part, meta) if isinstance(part, dict) else part for part in value]
         sorted_document[key] = value
     return sorted_document
+
+
+#: The operators of the expressions that bsonic builds which compare their two arguments.
+_EXPRESSION_COMPARISONS: Final = frozenset({"$eq", "$ne", "$lt", "$lte", "$gt", "$gte", "$cmp"})
+
+
+def sort_meta_expression(expression: Any, meta: str) -> Any:
+    """``expression`` (compiled) with the documents that it compares with the meta field ``meta`` sorted.
+
+    The encoded constants (``$literal``) that a comparison or an ``$in`` puts beside a value that
+    may be the meta field's (a path of it, or an ``$ifNull`` or ``$cond`` that may give one), and
+    those that such an ``$ifNull`` or ``$cond`` may give in its place, get the fields of their
+    documents sorted, as :func:`sort_meta` sorts those of a filter: ``Reading.sensor.if_null(...)
+    == sensor`` and ``expr.cond(Reading.sensor == sensor, ...)`` then compare as the stored
+    documents do (#450).
+    """
+    if isinstance(expression, list):
+        return [sort_meta_expression(part, meta) for part in expression]
+    if not isinstance(expression, dict) or "$literal" in expression:
+        return expression
+    if len(expression) == 1:
+        ((operator, arguments),) = expression.items()
+        if operator in _EXPRESSION_COMPARISONS and isinstance(arguments, list) and len(arguments) == 2:
+            if any(_holds_meta(argument, meta) for argument in arguments):
+                arguments = [_sorted_branches(argument) for argument in arguments]
+        elif operator == "$in" and isinstance(arguments, list) and len(arguments) == 2:
+            if _holds_meta(arguments[0], meta):
+                arguments = [arguments[0], _sorted_branches(arguments[1])]
+        elif _holds_meta(expression, meta):  # an $ifNull or a $cond that may give the meta field's value
+            expression = _sorted_branches(expression)
+            arguments = expression[operator]
+        return {operator: sort_meta_expression(arguments, meta)}
+    return {key: sort_meta_expression(part, meta) for key, part in expression.items()}
+
+
+def _holds_meta(expression: Any, meta: str) -> bool:
+    """Whether a compiled expression may give a value of the meta field ``meta``: a path of it, an $ifNull or a $cond.
+
+    Other operators compute values of their own (numbers, strings, ...), never a document of it.
+    """
+    if isinstance(expression, str):
+        return expression == f"${meta}" or expression.startswith(f"${meta}.")
+    if not isinstance(expression, dict) or len(expression) != 1:
+        return False
+    ((operator, arguments),) = expression.items()
+    if operator == "$ifNull" and isinstance(arguments, list):
+        return any(_holds_meta(argument, meta) for argument in arguments)
+    if operator == "$cond" and isinstance(arguments, dict):
+        return _holds_meta(arguments.get("then"), meta) or _holds_meta(arguments.get("else"), meta)
+    return False
+
+
+def _sorted_branches(expression: Any) -> Any:
+    """``expression`` with the documents of the constants it may give sorted (``$literal``, $ifNull, $cond)."""
+    if not isinstance(expression, dict) or len(expression) != 1:
+        return expression
+    ((operator, arguments),) = expression.items()
+    if operator == "$literal":
+        return {"$literal": _sorted_values(arguments)}
+    if operator == "$ifNull" and isinstance(arguments, list):
+        return {"$ifNull": [_sorted_branches(argument) for argument in arguments]}
+    if operator == "$cond" and isinstance(arguments, dict):
+        return {
+            "$cond": {
+                key: _sorted_branches(part) if key in ("then", "else") else part for key, part in arguments.items()
+            }
+        }
+    return expression
 
 
 def sort_values(compiled: dict[str, Any]) -> dict[str, Any]:

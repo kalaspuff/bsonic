@@ -10,7 +10,7 @@ import pytest
 
 import bsonic
 import bsonic.testing
-from bsonic import Attr, field
+from bsonic import Attr, expr, field
 from bsonic._core import EncodedValue
 from bsonic._joins import compile_join
 from bsonic.expressions import compile_filter, compile_update
@@ -595,6 +595,67 @@ def test_an_aggregation_and_a_join_compare_the_meta_field_with_its_documents_sor
     compiled = compile_join(join)
     assert compiled is not None
     assert keys(compiled["p"]["$eq"]) == SORTED
+
+
+class Card(bsonic.Document):
+    kind: Attr[str] = field(stored_name="_id")
+    count: Attr[int]
+
+
+def test_expressions_compare_the_meta_field_with_its_documents_sorted(client: bsonic.Client) -> None:
+    # The constants that an expression compares the meta field with, or that an if_null() or a
+    # cond() gives in its place, are sorted as its stored documents are (#450).
+    spot = Spot(z=1, B=2)
+    (left, right) = compile_filter(Measured.probe.if_null(PROBE) == PROBE, Measured)["$expr"]["$eq"]
+    assert keys(left["$ifNull"][1]["$literal"]) == SORTED
+    assert keys(right["$literal"]) == SORTED
+    (left, _) = compile_filter(expr.cond(Measured.probe == PROBE, then=1, otherwise=0) == 1, Measured)["$expr"]["$eq"]
+    assert keys(left["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
+    (left, _) = compile_filter(expr.cond(Measured.probe.is_in([PROBE]), then=1, otherwise=0) == 1, Measured)["$expr"][
+        "$eq"
+    ]
+    assert [keys(value) for value in left["$cond"]["if"]["$in"][1]["$literal"]] == [SORTED]
+    (left, right) = compile_filter(
+        expr.cond(Measured.at > START, then=Measured.probe, otherwise=PROBE) != PROBE, Measured
+    )["$expr"]["$ne"]
+    assert keys(left["$cond"]["else"]["$literal"]) == SORTED
+    assert keys(right["$literal"]) == SORTED
+    (_, right) = compile_filter(Measured.probe.labels["y"].if_null(spot) == spot, Measured)["$expr"]["$eq"]
+    assert keys(right["$literal"]) == [("B", 2), ("z", 1)]
+    # Under & and |, and in an aggregation's match(), group() and project().
+    condition = (Measured.probe.if_null(PROBE) == PROBE) | (Measured.at > START)
+    (compared, _) = compile_filter(condition, Measured)["$or"]
+    assert keys(compared["$expr"]["$eq"][1]["$literal"]) == SORTED
+    pipeline = (
+        client.model(Measured)
+        .aggregate()
+        .match(Measured.probe.if_null(PROBE) == PROBE)
+        .group(expr.cond(Measured.probe == PROBE, then="a", otherwise="b"), count=bsonic.count())
+        .to_pipeline()
+    )
+    assert keys(pipeline[0]["$match"]["$expr"]["$eq"][1]["$literal"]) == SORTED
+    assert keys(pipeline[1]["$group"]["_id"]["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
+    pipeline = (
+        client.model(Measured)
+        .aggregate()
+        .project(Card, kind=expr.cond(Measured.probe == PROBE, then="a", otherwise="b"), count=bsonic.F("x"))
+        .to_pipeline()
+    )
+    assert keys(pipeline[0]["$project"]["_id"]["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
+    # Another field of the model (a measurement), and the meta field of a plain model, keep their order.
+    (_, right) = compile_filter(Measured.spot.if_null(spot) == spot, Measured)["$expr"]["$eq"]
+    assert keys(right["$literal"]) == [("z", 1), ("B", 2)]
+    (_, right) = compile_filter(Located.probe.if_null(PROBE) == PROBE, Located)["$expr"]["$eq"]
+    assert keys(right["$literal"])[0] == ("site", "roof")
+    # After a group(), the documents are no longer the collection's.
+    pipeline = (
+        client.model(Measured)
+        .aggregate()
+        .group(Measured.probe, count=bsonic.count())
+        .match(bsonic.F("_id").if_null(PROBE) == PROBE)
+        .to_pipeline()
+    )
+    assert keys(pipeline[1]["$match"]["$expr"]["$eq"][1]["$literal"])[0] == ("site", "roof")
 
 
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(

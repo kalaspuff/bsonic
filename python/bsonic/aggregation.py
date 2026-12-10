@@ -65,6 +65,7 @@ from bsonic.expressions import (
     and_,
     searches,
     sort_meta,
+    sort_meta_expression,
     sorted_meta,
 )
 from bsonic.indexes import (
@@ -927,6 +928,16 @@ class Aggregation[R]:
     def _then(self, stage: dict[str, Any], **changes: Any) -> Any:
         return self._replace(_stages=(*self._stages, stage), **changes)
 
+    def _stored_meta(self) -> str | None:
+        """The stored name of the meta field of a time series collection whose documents are as it stores them, if any.
+
+        MongoDB stores the embedded documents of that field with their fields sorted (#412): the
+        documents that conditions and expressions compare it with are sorted too (``sort_meta()``).
+        """
+        if self._repository._timeseries is None or self._shape is not self._repository.model_class:
+            return None
+        return sorted_meta(self._shape)
+
     def _context(self) -> _Shape:
         return _Shape(self._shape, self._joined, self._unwound, self._preserved)
 
@@ -973,10 +984,9 @@ class Aggregation[R]:
                 raise TypeError(refused)
         context = self._context()
         compiled = _compile(condition, context)
-        if self._repository._timeseries is not None and self._shape is self._repository.model_class:
-            meta = sorted_meta(self._shape)  # documents as the collection stores its meta field (#412)
-            if meta is not None:
-                compiled = sort_meta(compiled, meta)
+        meta = self._stored_meta()
+        if meta is not None:
+            compiled = sort_meta(compiled, meta)
         if self._preserved:
             _refuse_failing(condition, context, "match()")
         return cast("Self", self._then({"$match": compiled}, _searched=self._searched or text))
@@ -1125,6 +1135,9 @@ class Aggregation[R]:
                     where = _null_where(operand, context, self._preserved)
                     if where is not None:
                         element_nulls[name] = f"{accumulator!r} adds None for the documents where {where}"
+        meta = self._stored_meta()
+        if meta is not None:
+            document = sort_meta_expression(document, meta)
         return self._then(
             {"$group": document},
             _unscored="group()" if self._searched else None,
@@ -1175,6 +1188,9 @@ class Aggregation[R]:
         entity = _entity_key(cls)
         if entity is not None and entity not in document:
             document[entity] = 1
+        meta = self._stored_meta()
+        if meta is not None:
+            document = sort_meta_expression(document, meta)
         made = _class_fields(cls, "project()", exact=True)
         return self._then(
             {"$project": document}, _shape=cls, _joined=(), _unwound=frozenset(), _fields=made, _result=cls
