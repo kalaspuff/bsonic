@@ -140,7 +140,32 @@ class Clip(bsonic.Model, collection="ch_clips"):
         LOG.append("after_delete clip")
 
 
-MODELS = (Board, Card, Comment, Pin, Shelf, Sticker, Sheet, Badge, Marker, Clip)
+class Tag(bsonic.Model, collection="ch_tags", on_decode_error="skip"):
+    """A model whose reads skip the documents that do not fit it."""
+
+    board: Attr[Ref[Board]] = field(on_delete="cascade", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+
+def _relabel(error: bsonic.DocumentDecodeError) -> Any:
+    """Repairs a Note whose label is an int, and leaves out any other document."""
+    if [(found.path, found.message) for found in error.errors] != [("label", "expected str, got BSON int")]:
+        return None
+    return Note(id=error.id, label="repaired")
+
+
+class Note(bsonic.Model, collection="ch_notes", on_decode_error=_relabel):
+    """A model whose reads repair the documents that do not fit it, by a function."""
+
+    board: Attr[Ref[Board] | None] = field(default=None, on_delete="cascade", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append(f"before_delete note {self.label}")
+
+
+MODELS = (Board, Card, Comment, Pin, Shelf, Sticker, Sheet, Badge, Marker, Clip, Tag, Note)
 
 
 @pytest.fixture(autouse=True)
@@ -440,31 +465,6 @@ async def test_a_document_that_a_cascade_without_hooks_reaches_too_runs_its_hook
     assert await ready.model(Clip).find().count() == 0
 
 
-class Tag(bsonic.Model, collection="ch_tags", on_decode_error="skip"):
-    """A model whose reads skip the documents that do not fit it."""
-
-    board: Attr[Ref[Board]] = field(on_delete="cascade", hooks=True, index=True)
-    label: Attr[str] = field(default="")
-
-
-def _relabel(error: bsonic.DocumentDecodeError) -> Any:
-    """Repairs a Note whose label is an int, and leaves out any other document."""
-    if [(found.path, found.message) for found in error.errors] != [("label", "expected str, got BSON int")]:
-        return None
-    return Note(id=error.id, label="repaired")
-
-
-class Note(bsonic.Model, collection="ch_notes", on_decode_error=_relabel):
-    """A model whose reads repair the documents that do not fit it, by a function."""
-
-    board: Attr[Ref[Board] | None] = field(default=None, on_delete="cascade", hooks=True, index=True)
-    label: Attr[str] = field(default="")
-
-    @bsonic.before_delete
-    def deleting(self) -> None:
-        LOG.append(f"before_delete note {self.label}")
-
-
 @pytest.mark.parametrize("atomic", [True, False])
 async def test_a_cascade_with_hooks_takes_the_documents_a_function_policy_repairs(
     ready: bsonic.Client, topology: str, atomic: bool, log: list[str]
@@ -472,7 +472,6 @@ async def test_a_cascade_with_hooks_takes_the_documents_a_function_policy_repair
     if atomic and topology == "standalone":
         pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
     notes = ready.model(Note)
-    await notes.collection.database.command({"create": notes.collection.name})
     board = await ready.model(Board).create(Board(name="b"))
     await notes.collection.insert_one({"board": board.id, "label": 5})  # repaired by the function
     await board.delete(atomic=atomic)
@@ -493,7 +492,6 @@ async def test_a_plan_after_its_documents_are_gone_does_not_say_nothing_was_dele
     from bsonic._delete_rules import Applying
 
     tags = ready.model(Tag)
-    await tags.collection.database.command({"create": tags.collection.name})
     board = await ready.model(Board).create(Board(name="b"))
     await tags.collection.insert_one({"board": board.id, "label": 5})
     await ready.model(Board).collection.delete_one({"_id": board.id})
@@ -511,7 +509,6 @@ async def test_a_cascade_with_hooks_refuses_a_document_that_does_not_fit_though_
 ) -> None:
     if atomic and topology == "standalone":
         pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
-    await ready.model(Tag).collection.database.command({"create": ready.model(Tag).collection.name})
     board = await ready.model(Board).create(Board(name="b"))
     tags = ready.model(Tag)
     await tags.create(Tag(board=Ref(board), label="fits"))
