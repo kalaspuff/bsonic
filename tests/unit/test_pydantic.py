@@ -578,6 +578,18 @@ def test_a_model_whose_annotations_name_later_classes_refuses_naive_datetimes_fr
         Early(at=datetime(2026, 1, 1))
 
 
+def test_a_datetime_in_a_field_that_names_a_later_class_is_refused_naive_from_the_first_instance() -> None:
+    class Trip(bsonic.PydanticModel, collection="trips"):
+        stop: tuple[datetime, LaterStop] | None = None
+
+    class LaterStop(BaseModel):
+        name: str = ""
+
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):
+        Trip(stop=(datetime(2026, 1, 1), LaterStop()))
+    assert Trip(stop=(datetime(2026, 1, 1, tzinfo=UTC), LaterStop())).stop is not None
+
+
 def test_discriminated_unions_read_each_document_as_its_class() -> None:
     order = Order(payment=Card(last4="4242"), history=[Invoice(number=7), Card(last4="1")])
     document = stored(order)

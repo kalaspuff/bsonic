@@ -156,6 +156,26 @@ async def test_a_time_series_model_writes_reads_and_deletes_as_mongodb_takes_the
     assert await repository.find().count() == 1
 
 
+async def test_an_insert_stores_the_meta_fields_documents_with_their_fields_sorted(models: bsonic.Client) -> None:
+    # MongoDB stores a bucket's meta field with the fields of its documents sorted by name, at any
+    # depth (Sensor declares name before site; "B" before "a", byte by byte); an update stores what
+    # it sets as it is.
+    await models.ensure_indexes(Reading)
+    collection = models.model(Reading).collection
+    meta = {"site": "roof", "name": "a", "deep": [{"z": 1, "B": 2, "a": 3}]}
+    await collection.insert_one({"taken_at": START, "sensor": meta, "celsius": 20.0})
+    stored = await collection.find_one({})
+    assert stored is not None
+    assert list(stored["sensor"]) == ["deep", "name", "site"]
+    assert list(stored["sensor"]["deep"][0]) == ["B", "a", "z"]
+    assert await collection.count_documents({"sensor": meta}) == 0
+    assert await collection.count_documents({"sensor.deep": [{"B": 2, "a": 3, "z": 1}]}) == 1
+    await collection.update_many({"sensor.name": "a"}, {"$set": {"sensor": {"site": "s", "name": "n"}}})
+    stored = await collection.find_one({})
+    assert stored is not None
+    assert list(stored["sensor"]) == ["site", "name"]
+
+
 async def test_a_coarser_granularity_and_another_expiry_are_changed_only_with_modify(models: bsonic.Client) -> None:
     await models.ensure_indexes(Reading)
     with pytest.raises(bsonic.CollectionMismatchError, match="another granularity and expireAfterSeconds") as raised:

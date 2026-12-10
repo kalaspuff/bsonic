@@ -3,7 +3,10 @@
 //!
 //! * a view reads the documents of its source (a collection or another view of the database, which
 //!   need not exist) through its pipeline: a find, a count, a distinct and an aggregation of a
-//!   view run on what the pipeline returns, and a `$lookup` reads a view the same way;
+//!   view run on what the pipeline returns, and a `$lookup` reads a view the same way; a find of a
+//!   view projects as a `$project` stage (none of find's projection operators), and a hint of a
+//!   read names an index of the source collection (`{$natural: -1}`, a read of the source
+//!   backwards, is refused as unsupported);
 //! * a view holds no documents and no indexes: inserts, updates and deletes are refused with
 //!   166 as write errors ("Namespace db.v is a view, not a collection"), and `findAndModify`,
 //!   `createIndexes`, `listIndexes` and `dropIndexes` with 166 (`CommandNotSupportedOnView`);
@@ -27,7 +30,7 @@ use crate::mql::pipeline::Pipeline;
 use crate::mql::value::{Arr, Doc};
 
 /// The deepest chain of views MongoDB reads through.
-const MAX_DEPTH: usize = 20;
+pub(super) const MAX_DEPTH: usize = 20;
 
 /// The stages a view's pipeline cannot have: they write.
 const WRITING_STAGES: &[&str] = &["$out", "$merge"];

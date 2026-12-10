@@ -319,7 +319,7 @@ class _Prepared:
     pinned: Mapping[str, Any] | None = None
     #: References that the actions of an update hold to instances never written, as ``(path, instance)``
     #: (checked again when the write is prepared: a batch or a transaction may write them by then).
-    unwritten: list[tuple[str, Any]] = dataclasses.field(default_factory=list)
+    unwritten: Sequence[tuple[str, Any]] = ()
     #: A delete whose rules are written after it, without a transaction (``atomic=False``).
     rules_after: bool = False
 
@@ -1622,29 +1622,71 @@ class Repository[M: _Persistence]:
         )
 
     async def _prepare_create(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
+        cls, kind = self._creating(instance, method)
+        schema = kind.schema
+        if "before_save" in schema.hooks or (
+            "before_save" in self._hooks.points and self._hooks.matching("before_save", cls)
+        ):
+            await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="create")
+        return self._encode_create(instance, cls, kind, queued)
+
+    def _prepare_create_now(self, instance: Any, queued: Container[int] | None = None) -> _Prepared | None:
+        """:meth:`_prepare_create` of a batch's create without a coroutine: ``None`` when ``before_save`` hooks apply.
+
+        Most models have none: a batch of them then spares a coroutine for each instance (about
+        a tenth of the CPU of ``batch_create()``). For the others, :meth:`_prepare_create` runs the
+        hooks and prepares the write.
+        """
+        # (The batch checked that the instance is of the repository's model: no _own() again.)
+        cls, kind = self._creating(instance, "create", owned=True)
+        if "before_save" in kind.schema.hooks or (
+            "before_save" in self._hooks.points and self._hooks.matching("before_save", cls)
+        ):
+            return None
+        return self._encode_create(instance, cls, kind, queued)
+
+    def _creating(self, instance: Any, method: str, *, owned: bool = False) -> tuple[type, _Kind]:
+        """The class and kind of an instance to create, checked before its hooks run (``owned``: of the model)."""
         if self._read_only is not None:
             self._refuse_write(method)
         if self._timeseries is not None:  # (checked here: a call per write costs models of other collections)
             self._refuse_timeseries_transaction(method)
-        cls = self._own(instance, method)
+        cls = type(instance) if owned else self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
-        kind = self._kind(cls)
+        return cls, self._kind(cls)
+
+    def _encode_create(self, instance: Any, cls: type, kind: _Kind, queued: Container[int] | None) -> _Prepared:
+        """The create of ``instance`` once its ``before_save`` hooks ran: validators, checks, stamps, encoding."""
         schema = kind.schema
-        if "before_save" in schema.hooks or (
-            "before_save" in self._hooks.points and self._hooks.matching("before_save", type(instance))
-        ):
-            await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="create")
         if schema.validators:
             _run_validators(instance, schema)
-        check_written(instance, schema, queued, self.client._unsaved_refs)
-        now = _now() if kind.timed else None
-        stamps = _stamps(kind, now, created=now)
+        if schema.refs:  # (a call less for models without references)
+            check_written(instance, schema, queued, self.client._unsaved_refs)
+        if kind.timed:
+            now = _now()
+            stamps = _stamps(kind, now, created=now)
+        else:  # (a call less for models without created_at() and updated_at())
+            stamps = _stamps(kind, None, created=None) if kind.version is not None else {}
         # What the encoding takes besides the slots: a model without stored properties needs no call.
         values = stored_values(schema, instance, stamps or None) if schema.computed else stamps or None
         document = _core.encode_model(schema.plan, instance, values, True, True)
+        # Positional, up to the document and the stamps (filter, update, array filters, upsert and multi
+        # as their defaults): keywords cost a third of the call, which every create of a batch makes.
         return _Prepared(
-            "create", self, cls, kind, instance, _get(instance, self._id_name), document=document, stamps=stamps
+            "create",
+            self,
+            cls,
+            kind,
+            instance,
+            _get(instance, self._id_name),
+            None,
+            None,
+            None,
+            False,
+            False,
+            document,
+            stamps,
         )
 
     async def _create(self, write: _Prepared, method: str) -> Any:
@@ -1927,7 +1969,10 @@ class Repository[M: _Persistence]:
             return {"$and": [document, *conditions]}
         return document
 
-    def _written(self, instance: Any, document: RawDocument | bytes, stamps: dict[str, Any]) -> None:
+    def _written(
+        self, instance: Any, document: RawDocument | bytes, stamps: dict[str, Any], schema: Schema | None = None
+    ) -> None:
+        """Binds ``instance`` to the document a write left (``schema``: its class's, when the caller has it)."""
         set_slot = object.__setattr__
         for name, value in stamps.items():
             set_slot(instance, name, value)
@@ -1936,7 +1981,8 @@ class Repository[M: _Persistence]:
         read = _read_as(instance)
         if read & _READ_ONLY:  # it keeps the bytes it wrote now, as an instance read for saving does
             set_slot(instance, "_bsonic_read", read & _PARTIAL or None)
-        schema = _schema(instance)
+        if schema is None:
+            schema = _schema(instance)
         extra = schema.pydantic
         if extra is not None:
             # A pydantic model holds its datetimes as validated: now as stored, as a read returns them.

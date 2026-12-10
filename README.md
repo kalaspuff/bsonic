@@ -217,7 +217,7 @@ same server, with documents of 10 fields and an embedded document:
 | find 10,000 | 20.3 ms | 30.0 ms | 25.9 ms | 41.5 ms | 61.1 ms |
 | find 100,000 | 239 ms | 369 ms | 339 ms | 503 ms | 1,019 ms |
 | insert one | 81 µs | 88 µs | 126 µs | 144 µs | 136 µs |
-| insert 1,000 in one call | 6.5 ms | 8.7 ms | 3.8 ms | 11.8 ms | 7.5 ms |
+| insert 1,000 in one call | 6.1 ms | 8.0 ms | 3.8 ms | 11.8 ms | 7.5 ms |
 
 "bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does
 (those that pydantic validates on reads take 499 ms for 100,000); writes include building the
