@@ -24,13 +24,18 @@ fields, computed updates and groups), GeoJSON values and the geospatial and text
 (``Ref[A] | Ref[B]``, ``bsonic.RefUnion()``), a union of documents that another field chooses
 (``chosen_by=``), views and time series collections declared on models and created by
 ``ensure_indexes()``, files that documents own (``owns_files=``), delete rules that run hooks
-(``hooks=True``) and a change stream on the in-memory MongoDB; and that ``bsonic guide`` prints a
-shipped guide.
+(``hooks=True``) and a change stream on the in-memory MongoDB; a seventh what 0.7.0 adds:
+``async with session.start_transaction()``, a raw collection's positional projection and cursor
+``sort()``, ``skip()`` and ``limit()``, a codec field that refuses ``None``, and (where pydantic is
+installed, which the release's smoke environments leave out) ``save()`` writing what a validated
+read's validators changed; and that ``bsonic guide`` prints a shipped guide.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import importlib.util
 import io
 import os
 import platform
@@ -215,6 +220,26 @@ class Reading(
 class Folder(bsonic.Model, collection="folders"):
     name: Attr[str]
     file_id: Attr[bsonic.ObjectId | None] = field(default=None, owns_files="folder_files")
+
+
+class Sku:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
+class SkuCodec(bsonic.Codec[Sku]):  # its validate() takes whatever it is given, None too
+    def encode(self, value: Sku) -> str:
+        return value.value
+
+    def decode(self, value: object) -> Sku:
+        return Sku(str(value))
+
+
+bsonic.register_codec(Sku, SkuCodec())
+
+
+class Line(bsonic.Model, collection="lines"):
+    sku: Attr[Sku]
 
 
 class Team(bsonic.Model, collection="teams"):
@@ -582,6 +607,82 @@ async def newest_features() -> None:
         ), change
 
 
+async def added_in_0_7_0() -> None:
+    """Touches what 0.7.0 adds to 0.6.0, each once."""
+    async with bsonic.testing.memory_client() as client:
+        # A codec field that its type does not allow None for refuses it where it is built or written.
+        refused: bsonic.ValidationError | None = None
+        try:
+            Line(sku=None)  # type: ignore[arg-type]
+        except bsonic.ValidationError as error:
+            refused = error
+        assert refused is not None, "None was taken for a field of a type that does not allow it"
+        assert "declare Sku | None" in str(refused), refused
+        line = await Line.create(client, sku=Sku("A-1"))
+        assert (await Line.get_or_raise(client, line.id)).sku.value == "A-1"
+        # A raw collection takes PyMongo's positional projection, and its cursors sort(), skip() and limit().
+        orders = client.collection("orders")
+        await orders.insert_many([{"_id": n, "total": n * 10, "note": "x"} for n in range(1, 6)])
+        assert await orders.find_one({"_id": 2}, {"total": 1}) == {"_id": 2, "total": 20}
+        found = await orders.find({}, {"total": 1}).sort("total", -1).skip(1).limit(2).to_list()
+        assert found == [{"_id": 4, "total": 40}, {"_id": 3, "total": 30}], found
+        cursor = orders.find({})
+        await cursor.to_list()
+        try:
+            cursor.limit(1)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("a cursor that was read took a limit")
+        try:
+            orders.find({}).sort("total", {"$meta": "textScore"})  # type: ignore[arg-type]
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a sort direction that is an operator was taken")
+        # A transaction as an async context manager: committed when the block ends, aborted when it raises.
+        async with client.start_session() as session:
+            async with session.start_transaction():
+                await orders.insert_one({"_id": 6, "total": 60}, session=session)
+            assert not session.in_transaction
+
+            async def fails() -> None:
+                async with session.start_transaction():
+                    await orders.insert_one({"_id": 7, "total": 70}, session=session)
+                    raise LookupError("aborted: the block raised")
+
+            with contextlib.suppress(LookupError):
+                await fails()
+            async with await session.start_transaction():  # PyMongo's async spelling
+                await orders.insert_one({"_id": 8, "total": 80}, session=session)
+        assert sorted(item["_id"] for item in await orders.find({}).to_list()) == [1, 2, 3, 4, 5, 6, 8]
+    if importlib.util.find_spec("pydantic") is not None:
+        await validated_read_is_saved()
+
+
+async def validated_read_is_saved() -> None:
+    """A validator that changes a value on a read: save() writes it, and bsonic.changed() lists it."""
+    from pydantic import field_validator
+
+    class Coupon(bsonic.PydanticModel, collection="coupons"):
+        code: str
+
+        @field_validator("code")
+        @classmethod
+        def upper(cls, value: str) -> str:
+            return value.upper()
+
+    async with bsonic.testing.memory_client() as client:
+        key = bsonic.ObjectId()
+        await client.collection("coupons").insert_one({"_id": key, "code": "a1"})
+        coupon = await Coupon.get_or_raise(client, key)
+        assert coupon.code == "A1"
+        assert bsonic.changed(coupon) == {"code"}, bsonic.changed(coupon)
+        await coupon.save()
+        assert (await client.collection("coupons").find_one({"_id": key}) or {}).get("code") == "A1"
+        assert bsonic.changed(coupon) == frozenset()
+
+
 async def ensure_indexes_command() -> None:
     """`bsonic ensure-indexes` plans, creates and verifies the indexes of the models of a module."""
     from bsonic import __main__ as command
@@ -693,6 +794,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(newer_features())
     asyncio.run(latest_features())
     asyncio.run(newest_features())
+    asyncio.run(added_in_0_7_0())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):
