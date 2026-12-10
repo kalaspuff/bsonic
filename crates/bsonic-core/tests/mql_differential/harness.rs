@@ -373,12 +373,13 @@ pub fn normalize(answer: Answer, unordered: bool) -> Answer {
 fn normalize_message(message: &str) -> String {
     let dates = fancy_regex::Regex::new(r"new Date\((\d+)\)").expect("a valid pattern");
     let timestamps = fancy_regex::Regex::new(r"Timestamp\((\d+), (\d+)\)").expect("a valid pattern");
-    let message = dates.replace_all(message, |captures: &fancy_regex::Captures<'_>| match captures[1].parse::<i64>() {
-        Ok(millis) if millis >= RECENT_SECONDS * 1000 => "new Date(4102444800000)".to_owned(),
-        _ => captures[0].to_owned(),
-    });
+    let message =
+        dates.replace_all(message, |captures: &fancy_regex::Captures<'_, str>| match captures[1].parse::<i64>() {
+            Ok(millis) if millis >= RECENT_SECONDS * 1000 => "new Date(4102444800000)".to_owned(),
+            _ => captures[0].to_owned(),
+        });
     timestamps
-        .replace_all(&message, |captures: &fancy_regex::Captures<'_>| match captures[1].parse::<i64>() {
+        .replace_all(&message, |captures: &fancy_regex::Captures<'_, str>| match captures[1].parse::<i64>() {
             Ok(seconds) if seconds >= RECENT_SECONDS => "Timestamp(4102444800, 0)".to_owned(),
             _ => captures[0].to_owned(),
         })
