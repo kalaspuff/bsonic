@@ -10,6 +10,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`save()` writes what a validated read's validators changed**: a `bsonic.PydanticModel` that
+  pydantic validates on reads (or a model that embeds one) compared its saves with the document
+  decoded and validated again, so a value its validators normalized, derived or filled in on the
+  read was never a change, and the stored document stayed stale for ever (only `put()` wrote it).
+  Saves now compare with the document as stored: `bsonic.changed()` lists those fields and
+  `save()` writes them. An application notices the first `save()` of each such document writing
+  them (with a new `version`), `changed()` listing them in `after_load`, `before_update` and
+  `after_update` hooks, and `unsaved_refs=` reporting a fetched reference whose validators changed
+  it; `update()` still lets them through, and exact models are unchanged
+  ([#477](https://github.com/kalaspuff/bsonic/issues/477), [ADR 0062](docs/adr/0062-what-a-validated-read-changes-is-saved.md)).
+
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that
   does not exist (`TransientTransactionError`, 13388, "sharding status of collection ... is not
   currently known"), which bsonic's transaction answered by running again, once for each such

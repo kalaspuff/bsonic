@@ -530,3 +530,99 @@ async def test_a_recursive_type_alias_is_written_read_and_queried(models: bsonic
     grove.tree = [[[0]]]
     await grove.save()
     assert (await models.model(Grove).get_or_raise(grove.id)).tree == [[[0]]]
+
+
+# ---- what a validated read changes (#477) -------------------------------------------------------
+
+
+class Coupon(bsonic.PydanticModel, collection="pydantic_coupons"):
+    """A flag that a validator derives from another field, so that reads change it."""
+
+    code: str = Field(frozen=True)
+    uses_left: int = 0
+    exhausted: bool = False
+    expires_in: int | None = Field(None, validate_default=True)
+    version: Annotated[str | None, bsonic.Version()] = None
+
+    @field_validator("code")
+    @classmethod
+    def upper(cls, value: str) -> str:
+        return value.upper()
+
+    @field_validator("exhausted")
+    @classmethod
+    def derived(cls, value: bool, info: ValidationInfo) -> bool:
+        return info.data.get("uses_left", 0) <= 0
+
+    @field_validator("expires_in")
+    @classmethod
+    def thirty(cls, value: int | None) -> int:
+        return 30 if value is None else value
+
+    @bsonic.stored
+    def active(self) -> bool:
+        return not self.exhausted
+
+
+class Street(BaseModel):
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def title(cls, value: str) -> str:
+        return value.title()
+
+
+class Parcel(bsonic.PydanticModel, collection="pydantic_parcels"):
+    """Exact itself: what an embedded model's validator changes on reads is saved too."""
+
+    weight: int
+    streets: list[Street] = Field(default_factory=list)
+
+
+async def test_save_writes_what_a_validated_read_changed(models: bsonic.Client) -> None:
+    coupons = models.model(Coupon)
+    stale = {"_id": ObjectId(), "code": "a1", "uses_left": 0, "exhausted": False, "active": True}  # no expires_in
+    await coupons.collection.insert_one(stale)
+    coupon = await coupons.get_or_raise(stale["_id"])
+    assert (coupon.code, coupon.exhausted, coupon.expires_in) == ("A1", True, 30)
+    assert bsonic.changed(coupon) == {"code", "exhausted", "expires_in", "active"}
+    assert await coupons.find(Coupon.exhausted == True).count() == 0  # noqa: E712
+    coupon.exhausted = True  # the same value again
+    assert bsonic.changed(coupon) == {"code", "exhausted", "expires_in", "active"}
+    await coupon.save()  # the frozen code is written as the validator made it, as an upgrade's
+    document = await stored(models, Coupon, stale["_id"])
+    assert {key: document[key] for key in ("code", "exhausted", "expires_in", "active")} == {
+        "code": "A1",
+        "exhausted": True,
+        "expires_in": 30,
+        "active": False,
+    }
+    assert document["version"] == coupon.version is not None
+    assert bsonic.changed(coupon) == frozenset()
+    assert await coupons.find(Coupon.exhausted == True).count() == 1  # noqa: E712
+    again = await coupons.get_or_raise(stale["_id"])
+    assert bsonic.changed(again) == frozenset()
+    assert await again.save() is again  # nothing to send
+
+
+async def test_an_update_of_an_instance_that_a_validated_read_changed_is_not_refused(
+    models: bsonic.Client,
+) -> None:
+    coupons = models.model(Coupon)
+    await coupons.collection.insert_one({"_id": (id := ObjectId()), "code": "b2", "uses_left": 1, "exhausted": True})
+    coupon = await coupons.get_or_raise(id)
+    assert bsonic.changed(coupon) == {"code", "exhausted", "expires_in", "active"}
+    await coupon.update(bsonic.attr(Coupon.uses_left).set(0))  # the refresh validates the stored document again
+    assert (coupon.uses_left, coupon.exhausted) == (0, True)
+    assert (await stored(models, Coupon, id))["exhausted"] is True  # updated, by the update's own write
+
+
+async def test_save_writes_what_the_validators_of_embedded_models_changed_on_read(models: bsonic.Client) -> None:
+    parcels = models.model(Parcel)
+    await parcels.collection.insert_one({"_id": (id := ObjectId()), "weight": 2, "streets": [{"name": "main st"}]})
+    parcel = await parcels.get_or_raise(id)
+    assert parcel.streets == [Street(name="Main St")]
+    assert bsonic.changed(parcel) == {"streets"}
+    await parcel.save()
+    assert (await stored(models, Parcel, id))["streets"] == [{"name": "Main St"}]

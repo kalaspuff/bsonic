@@ -262,6 +262,9 @@ class _Kind:
     #: Whether its documents hold a union told apart by a function (``Discriminator(function)``),
     #: which a save checks in the fields it changes.
     chooses: bool
+    #: Whether pydantic validates its documents on reads, or documents they embed: their
+    #: validators may change what was stored, which a save then writes.
+    validated: bool
 
 
 class _WrittenIds:
@@ -928,6 +931,7 @@ class Repository[M: _Persistence]:
                 branches=bool(type.__subclasses__(cls)),
                 timed="created_at" in schema.auto or "updated_at" in schema.auto,
                 chooses=_chooses(schema),
+                validated=_validated(schema),
             )
             self._kinds[cls] = kind
         return kind
@@ -1930,7 +1934,9 @@ class Repository[M: _Persistence]:
         document is not stored as the model reads it. A field read under one of its ``read_names``
         is missing from the encoding that writes compare with, so that it is written under its
         stored name (the last item lists the old keys to remove). A document that needed an upgrade
-        is compared with its stored bytes, so that saving it writes what the upgrade changed. The
+        is compared with its stored bytes, so that saving it writes what the upgrade changed; one
+        that pydantic validates on reads, with the document decoded without validation (as
+        ``model_construct()`` builds it), so that saving it writes what the validators changed. The
         bytes of a partial instance (``only()``, ``exclude()``) are decoded as partial too: the
         fields they lack stay out of both encodings, so that writes leave them alone.
         """
@@ -1949,25 +1955,47 @@ class Repository[M: _Persistence]:
                 return None, raw, raw, []
             return upgraded, bytes(_encode(kind.schema, upgraded, lenient=lenient, strict=False)), raw, []
         as_read = bytes(_encode(kind.schema, loaded, lenient=lenient, strict=False))
+        compared, computed, stored = loaded, None, as_read
+        if kind.validated:
+            # What the validators changed on the read (a value they derive or normalize, a default
+            # they fill) is a change: compare with the document as stored, decoded as it is.
+            compared = _core.decode_model(plan, raw, keep_raw=False, partial=lenient, construct=True)
+            computed = self._computed_as_stored(kind.schema, compared, loaded, lenient)
+            stored = bytes(_encode_values(kind.schema, compared, computed, None, False))
         if not kind.renamed:
-            return loaded, as_read, as_read, []
+            return loaded, as_read, stored, []
         old_keys: list[str] = []
         moved: Any = None
         keys = _core.decode(raw).keys()
-        for name, stored, olds in kind.renamed:
+        for name, stored_name, olds in kind.renamed:
             present = [old for old in olds if old in keys]
             if not present:
                 continue
             old_keys.extend(present)
-            if stored not in keys:  # read from an old key: written under the stored name
+            if stored_name not in keys:  # read from an old key: written under the stored name
                 if moved is None:
-                    moved = _copy.copy(loaded)
+                    moved = _copy.copy(compared)
                 object.__delattr__(moved, name)
         if moved is None:
-            return loaded, as_read, as_read, old_keys
-        # The stored properties as read: the copy lacks the field read under an old key.
-        computed = stored_values(kind.schema, loaded, lenient=lenient)
+            return loaded, as_read, stored, old_keys
+        if computed is None:  # the stored properties as read: the copy lacks the field read under an old key
+            computed = stored_values(kind.schema, compared, lenient=lenient)
         return loaded, as_read, bytes(_encode_values(kind.schema, moved, computed, None, False)), old_keys
+
+    @staticmethod
+    def _computed_as_stored(schema: Schema, compared: Any, loaded: Any, lenient: bool) -> dict[str, Any] | None:
+        """The stored properties of a document decoded without validation (``compared``), for ``_baseline``.
+
+        A property is the application's code, which may read what only validation sets (a private
+        attribute that ``model_post_init()`` fills): such a document's properties are those of the
+        instance as read.
+        """
+        if not schema.computed:
+            return None
+        try:
+            return stored_values(schema, compared, lenient=lenient)
+        except Exception:  # noqa: BLE001  # (whatever the property raises)
+            return stored_values(schema, loaded, lenient=lenient)
 
     def _write_filter(
         self,
@@ -3986,15 +4014,17 @@ def changed(instance: object, /) -> frozenset[str]:
 
     For an instance read from MongoDB, the top-level fields whose values differ from what it
     read: those whose changes ``save()`` sends, stored properties included when their computed
-    value changed. For a new instance, which ``save()`` creates, every field it holds. The fields
+    value changed. A pydantic model that pydantic validates on reads compares with the document as
+    stored, so what its validators changed on the read is a change too. For a new instance, which
+    ``save()`` creates, every field it holds. The fields
     that bsonic sets on every write (``created_at``, ``updated_at``, ``version``) are left out:
     an empty set means that ``save()`` sends nothing.
 
     In ``before_save`` hooks it answers what the save will write, with what earlier hooks
     changed; in ``after_save`` hooks, what the write sent (the instance matches its document
     then, so outside them the answer is empty); in ``before_update``, ``after_update`` and
-    ``after_load`` hooks it is empty, since ``update()`` refuses an instance with unsaved changes
-    and fills it with the stored document.
+    ``after_load`` hooks it is empty (but what a validated read's validators changed), since
+    ``update()`` refuses an instance with unsaved changes and fills it with the stored document.
 
     Example::
 
@@ -4408,6 +4438,24 @@ def _encode_values(
         if _odd_keys(document.decode()) - _odd_keys(_core.decode(stored)):
             raise  # a key that the stored document does not hold: a write may not add it
         return document
+
+
+def _validated(schema: Schema) -> bool:
+    """Whether pydantic validates the documents of ``schema``, or documents they embed, on reads."""
+    seen: set[type] = set()
+
+    def walk(found: Schema) -> bool:
+        if found.pydantic is not None and not found.pydantic.exact:
+            return True
+        for spec in (*found.fields.values(), *found.computed):
+            for cls in spec.type.documents:
+                if cls not in seen:
+                    seen.add(cls)
+                    if walk(schema_of(cls)):
+                        return True
+        return False
+
+    return walk(schema)
 
 
 def _chooses(schema: Schema) -> bool:
