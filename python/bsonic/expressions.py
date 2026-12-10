@@ -1957,8 +1957,8 @@ class Path[T](_Operand[T]):
         ``max_length`` (counted by ``$expr``, ``$objectToArray``).
         """
         stored = self._stored
-        if len(stored) < 2 or not isinstance(stored[-1], str):
-            return guard
+        if len(stored) < 2 or not isinstance(stored[-1], str) or self._root != _ABSOLUTE:
+            return guard  # (a path relative to an embedded document is refused when the update compiles)
         holder, holder_type = _walk(self, stored[:-1])
         holder_type = _unwrap(holder_type)
         if holder is None or holder_type is None or holder_type.form != "dict" or holder.info.max_length is None:
