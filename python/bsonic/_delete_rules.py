@@ -44,7 +44,7 @@ from bsonic.errors import (
 from bsonic.events import EventKind
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
 
     from bsonic._schema import FieldSpec, Schema, TypeSpec
     from bsonic.attributes import OnDeleteRule
@@ -824,8 +824,12 @@ class Applying:
         skip: HookSkips = None,
         earlier: Applying | None = None,
         gone: bool = False,
+        written: Collection[str] = (),
     ) -> None:
         self.client = client
+        #: The collections (full names) that writes of the same transaction reach before the
+        #: rules are planned: one they created is not listed outside it, and is never skipped.
+        self.written = written
         #: The plan follows the delete of its documents (a plan again without a transaction): a
         #: failure of it leaves them deleted.
         self.gone = gone
@@ -965,7 +969,9 @@ class Applying:
         exist before (those are remembered by the client), settles it. Asked after the
         transaction sent its first command, so that a collection absent now was absent from the
         snapshot it reads: skipping its rule is what the rule would have done. In the
-        application's transaction, which may have sent nothing yet, nothing is skipped.
+        application's transaction, which may have sent nothing yet, nothing is skipped, nor are
+        the collections that earlier writes of ``client.transaction()`` reach (:attr:`written`):
+        one they created is listed outside the transaction only once it commits.
         """
         if self._application or not holders:
             return set()
@@ -973,7 +979,7 @@ class Applying:
         asking: dict[str, tuple[Any, dict[str, list[type]]]] = {}  # by database: its handle, the models by name
         for holder in dict.fromkeys(holders):
             collection = self.client.model(holder).collection
-            if collection.full_name not in found:
+            if collection.full_name not in found and collection.full_name not in self.written:
                 database = collection.database
                 asking.setdefault(database.name, (database, {}))[1].setdefault(collection.name, []).append(holder)
         absent: set[type] = set()

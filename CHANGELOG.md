@@ -10,6 +10,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`client.transaction()` applies the delete rules of a collection that its own writes create**:
+  since 0.7.0 a delete skips the rules of collections that do not exist, and asks
+  `listCollections` outside the transaction, which does not list a collection that an earlier write
+  of the same transaction created (`tx.create()` of the first document of a model, then
+  `tx.delete()` of what it refers to). The cascade, nullify and pull of such a rule were left out,
+  leaving references to deleted documents, and its `"deny"` rule let the delete through. The
+  collections that the transaction writes to are no longer asked about (ADR 0059).
+
 - **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
   `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
   refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
