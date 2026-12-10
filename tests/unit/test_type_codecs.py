@@ -897,6 +897,12 @@ def test_a_pydantic_codec_field_whose_default_is_none_must_allow_none() -> None:
             model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
             due: Annotated[Millis, bsonic.UseCodec(TextCodec())] = None  # type: ignore[assignment]
 
+    with pytest.raises(TypeError, match=r"Late3\.due: the default is None, but the field does not allow None"):
+
+        class Late3(bsonic.PydanticModel, collection="type_codec_late"):  # a generic alias of an arbitrary class
+            model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+            due: Annotated[Same[Millis], bsonic.UseCodec(TextCodec())] = None  # type: ignore[assignment]
+
     class Fine(bsonic.PydanticModel, collection="type_codec_late"):
         model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
         due: Moment | None = None
@@ -1106,3 +1112,147 @@ def test_the_check_of_none_takes_aliases_and_paths_of_the_input() -> None:
     assert Located(url=pydantic.HttpUrl("https://a.example")).city == ""  # type: ignore[call-arg]
     with pytest.raises(pydantic.ValidationError, match=r"due: got None, which Moment does not allow"):
         Located.model_validate({"url": "https://a.example", "dueAt": None})
+
+
+# ---- types that take None of their own, where #491's refusal must not reach ------------------------
+
+type Scalar = str | int | float | bool | None
+type Json = Scalar | list[Json] | dict[str, Json]
+
+
+class Loose(bsonic.PydanticModel, collection="type_codec_loose"):
+    """A recursive alias whose None comes from a nested alias."""
+
+    data: Json
+
+
+type Tree[T] = T | list[Tree[T]]
+type Same[T] = T
+type Boxed[U] = U | int
+type Nested[T] = Boxed[T | str]
+type Growing[T] = T | Growing[list[T]]  # pyrefly: ignore[invalid-type-alias]
+type Looped[T] = Looped[T] | int  # pyrefly: ignore[invalid-type-alias]
+
+#: Generic aliases as fields: the refusal of None must neither raise nor refuse what pydantic takes.
+GENERIC_SHAPES: list[Any] = [
+    Tree[int | None],
+    Tree[int],
+    Tree[Annotated[int, {}]],  # (unhashable metadata in an argument)
+    Nested[None],  # None through the argument of an alias inside it
+    Nested[bytes],
+    Growing[int],  # an alias that grows its arguments at each level
+    Growing[None],
+    Looped[int],
+]
+
+
+@pytest.mark.parametrize("annotation", GENERIC_SHAPES, ids=repr)
+def test_a_generic_alias_never_refuses_a_none_that_pydantic_takes(annotation: Any) -> None:
+    from bsonic._schema import takes_none
+
+    takes_none(annotation)  # (never raises)
+    try:
+        pydantic.TypeAdapter(annotation).validate_python(None)
+    except pydantic.ValidationError:
+        allowed = False
+    except RecursionError:  # pydantic cannot build it either (an alias that grows its arguments)
+        allowed = None
+    else:
+        allowed = True
+    try:
+        model = pydantic.create_model(
+            "Generic",
+            __base__=bsonic.PydanticModel,
+            __cls_kwargs__={"collection": "type_codec_generic"},
+            value=(annotation, ...),
+        )
+    except RecursionError:  # (only where pydantic cannot build the type either)
+        return
+    if allowed is None:
+        pytest.fail("pydantic built a model of a type it could not validate")
+    if allowed:
+        assert model(value=None).value is None  # pyright: ignore[reportCallIssue]
+    else:  # refused where it is built, and where it is written
+        with pytest.raises(pydantic.ValidationError):
+            model(value=None)  # pyright: ignore[reportCallIssue]
+        with pytest.raises(InvalidDocumentError, match=r"got None, which .+ does not allow"):
+            model.model_construct(value=None).to_document()
+
+
+class Grove(bsonic.PydanticModel, collection="type_codec_loose"):
+    """A generic recursive alias that takes None through its argument."""
+
+    some: Tree[int | None] = None
+
+
+def test_a_generic_alias_takes_none_through_its_argument() -> None:
+    assert Grove(some=None).some is None
+    assert Grove.model_validate({"some": [1, None]}).to_document()["some"] == [1, None]
+
+
+async def test_a_recursive_alias_that_takes_none_through_a_nested_alias_takes_none() -> None:
+    assert Loose(data=None).data is None
+    assert Loose.model_validate({"data": None}).data is None
+    assert Loose(data=None).to_document()["data"] is None
+    async with bsonic.testing.memory_client() as client:
+        loose = client.model(Loose)
+        await loose.collection.insert_one({"_id": (id := bsonic.ObjectId()), "data": None})
+        read = await loose.get_or_raise(id)
+        assert read.data is None
+        await loose.put(read)  # what was read is written back
+        read.data = {"a": [1, None]}
+        await read.save()
+        assert (await loose.get_or_raise(id)).data == {"a": [1, None]}
+
+
+type Due = Annotated[Moment, pydantic.BeforeValidator(lambda value: Moment("now") if value is None else value)]
+
+
+class Scheduled(bsonic.PydanticModel, collection="type_codec_lines"):
+    """A validator that turns None into a value, in the metadata of a type alias."""
+
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    due: Due
+
+
+def test_a_validator_in_a_type_aliass_metadata_may_turn_none_into_a_value() -> None:
+    assert Scheduled.model_validate({"due": None}).due == Moment("now")
+    assert Scheduled(due=None).due == Moment("now")  # type: ignore[arg-type]
+
+
+class Priority(enum.Enum):
+    UNSET = None
+    LOW = "low"
+
+
+class Ticket(bsonic.PydanticModel, collection="type_codec_tickets"):
+    """An enum with a member whose value is None: pydantic reads it from null."""
+
+    priority: Priority = Priority.LOW
+
+
+def test_an_enum_with_a_member_of_value_none_takes_none_as_input() -> None:
+    assert Ticket.model_validate({"priority": None}).priority is Priority.UNSET
+    assert Ticket(priority=Priority.UNSET).to_document()["priority"] is None
+
+
+class Aliased(bsonic.PydanticModel, collection="type_codec_lines"):
+    """An alias, and no validation by name: pydantic ignores the field's name in input."""
+
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    due: Moment = pydantic.Field(alias="dueAt")
+
+
+class ByName(bsonic.PydanticModel, collection="type_codec_lines"):
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True, validate_by_name=True)
+    due: Moment = pydantic.Field(alias="dueAt")
+
+
+def test_the_check_of_none_reads_the_keys_that_pydantic_reads() -> None:
+    assert Aliased.model_validate({"dueAt": Moment("x"), "due": None}).due == Moment("x")
+    with pytest.raises(pydantic.ValidationError, match=r"due: got None, which Moment does not allow"):
+        Aliased.model_validate({"dueAt": None})
+    with pytest.raises(pydantic.ValidationError, match=r"due: got None, which Moment does not allow"):
+        ByName.model_validate({"due": None})
+    with pytest.raises(pydantic.ValidationError, match=r"due: got None, which Moment does not allow"):
+        ByName.model_validate({"dueAt": None})
