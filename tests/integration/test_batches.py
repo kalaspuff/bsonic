@@ -18,7 +18,13 @@ import pytest
 import bsonic
 from bsonic import Attr, ObjectId, field
 from bsonic._core import encode
-from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over, cancel_once_held
+from tests.integration.conftest import (
+    FailPoints,
+    cancel_once_answered,
+    cancel_once_handed_over,
+    cancel_once_held,
+    cancelled_event,
+)
 
 
 class Member(bsonic.Model, collection="members"):
@@ -545,7 +551,7 @@ async def test_a_cancelled_batch_finishes_what_it_sent_and_its_instances_remembe
             batch.create(account)
         batch.update(paid, Account.balance.increment(5))
         await cancel_once_held(batch.flush(), fail_points, commands=commands)
-        event = await asyncio.wait_for(reported.get(), 10)
+        event = await cancelled_event(reported)
     assert (event.fields["operation"], event.fields["outcome"]) == ("bulk_write", "applied")
     counts = {name: event.fields[name] for name in ("applied", "refused", "unknown", "unsent")}
     assert counts == {"applied": "3", "refused": "0", "unknown": "0", "unsent": "0"}
@@ -582,7 +588,7 @@ async def test_a_cancelled_batch_never_sends_the_commands_it_had_not_sent(
             for instance in [*accounts, *carts]:
                 batch.create(instance)
             await cancel_once_held(batch.flush(), fail_points)
-            event = await asyncio.wait_for(reported.get(), 10)
+            event = await cancelled_event(reported)
         stored_accounts = await client.model(Account).collection.count_documents({"_id": {"$ne": 0}})
         stored_carts = await client.model(Cart).collection.count_documents({})
         assert 0 in (stored_accounts, stored_carts), "the command that was not sent yet was never sent"
@@ -614,7 +620,7 @@ async def test_a_cancelled_insert_many_of_several_commands_finishes_the_command_
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        event = await asyncio.wait_for(reported.get(), 20)
+        event = await cancelled_event(reported)
     assert (event.fields["operation"], event.fields["outcome"]) == ("insert_many", "applied")
     assert (event.fields["applied"], event.fields["unsent"]) == ("100000", "1")
     assert await collection.count_documents({"_id": {"$gte": 0}}) == 100_000
