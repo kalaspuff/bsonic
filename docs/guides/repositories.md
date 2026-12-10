@@ -769,7 +769,10 @@ member, created = await members.get_or_create(Member.email == email, org_id=org,
 Callers that race create one document only when a unique index covers exactly the filter's fields:
 the index refuses the second insert, and the losing call reads the winner's document instead.
 So the filter must be equality on the fields of a unique index of the model (or on its id), or
-`get_or_create()` raises `TypeError` before any request. Like other upserts, it runs no hooks and
+`get_or_create()` raises `TypeError` before any request. The index holds only the documents with a
+value, so a filter that compares a field with `None`, or a unique list field with `[]`, raises
+`ValueError`: look such a document up with `find_one()` and `create()` it where a race cannot
+happen. Like other upserts, it runs no hooks and
 no model validators, and the values are checked as `set_on_insert()` checks them (except that a `None` for a field that leaves
 `None` out of documents, `store_none=False`, leaves the key out of the new document).
 
@@ -881,10 +884,16 @@ upsert=True)` does: the filter's equalities, the actions and the defaults of the
 an action that would make only part of a field (`ValueError`). So is an action that a guard
 checks in the filter (a bound of an increment, the room of an `append()` under `max_length=`,
 the dict that holds a key it sets, `User.labels["de"]`) unless the filter's equalities hold the fields of a unique index, which refuses the second
-document that the upsert would insert beside one the guard skips
-([guards](queries.md#update-actions)). What the actions give a new document is checked as the
+document that the upsert would insert beside one the guard skips (an equality with `None`, or
+`[]`, holds no field of the unique index of an optional or list field, which leaves such
+documents out)
+([guards](queries.md#update-actions)). A guard that MongoDB evaluates with `$expr` (the room of a dict
+with `max_length=` for a key, `User.labels["de"].set(1)`) is refused in every upsert, by id too, as
+MongoDB refuses `$expr` in an upsert's filter: create the document first and update it without
+`upsert=True`. What the actions give a new document is checked as the
 field's value: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the
-elements that `append()` or `add_to_set()` add (`min_length=` counts them), and a required field
+elements that `append()` or `add_to_set()` add (`min_length=` counts them), the keys that
+actions on a dict's keys give a new dict (`min_length=` and `max_length=` count them), and a required field
 that only `pull()`, `discard()` or a pop names, which the insert would leave out (every read of it
 would fail). `upserted_id` of the result holds its id. A transaction registers the same writes by
 filter ([Transactions](transactions-and-sessions.md)).

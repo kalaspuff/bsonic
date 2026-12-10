@@ -163,6 +163,8 @@ enum Op {
     In(Node, Node),
     IsArray(Node),
     ReverseArray(Node),
+    /// `$objectToArray`: a document as an array of `{k, v}` documents, one for each field.
+    ObjectToArray(Node),
     Filter {
         input: Node,
         variable: usize,
@@ -595,6 +597,10 @@ impl Parser<'_> {
                 let [a] = self.exactly(name, value)?;
                 Op::ReverseArray(a)
             }
+            "$objectToArray" => {
+                let [a] = self.exactly(name, value)?;
+                Op::ObjectToArray(a)
+            }
             "$filter" => self.filter(value)?,
             "$map" => self.map(value)?,
             "$let" => self.let_(value)?,
@@ -880,6 +886,7 @@ const IMPLEMENTED_OPERATORS: &[&str] = &[
     "$multiply",
     "$ne",
     "$not",
+    "$objectToArray",
     "$or",
     "$reverseArray",
     "$size",
@@ -955,7 +962,6 @@ const KNOWN_OPERATORS: &[&str] = &[
     "$minN",
     "$minute",
     "$month",
-    "$objectToArray",
     "$percentile",
     "$pow",
     "$radiansToDegrees",
@@ -1391,6 +1397,16 @@ impl<'a> Scope<'a, '_> {
                     return Err(Error::server(
                         34435,
                         format!("The argument to $reverseArray must be an array, but was of type: {}", type_of(&other)),
+                    ));
+                }
+            },
+            Op::ObjectToArray(a) => match self.eval(a)? {
+                value if nullish(&value) => Some(Bson::Null),
+                Some(Bson::Document(fields)) => Some(object_to_array(fields)),
+                other => {
+                    return Err(Error::server(
+                        40390,
+                        format!("$objectToArray requires a document input, found: {}", type_of(&other)),
                     ));
                 }
             },
@@ -2005,6 +2021,11 @@ fn array_elem_at(name: &str, array: &Option<Bson>, index: &Option<Bson>) -> Resu
     Ok(Some(items[position as usize].clone()))
 }
 
+/// The fields of a document as `$objectToArray` gives them: `{k: name, v: value}`, in order.
+fn object_to_array(fields: Document) -> Bson {
+    Bson::Array(fields.into_iter().map(|(name, value)| Bson::Document(bson::doc! {"k": name, "v": value})).collect())
+}
+
 /// `Value::coerceToString`, as `$toLower` and `$toUpper` take their argument.
 fn coerce_to_string(value: &Option<Bson>) -> Result<String> {
     Ok(match value {
@@ -2109,6 +2130,7 @@ impl Op {
             | Op::Size(a)
             | Op::IsArray(a)
             | Op::ReverseArray(a)
+            | Op::ObjectToArray(a)
             | Op::Case(_, a)
             | Op::StrLen(_, a)
             | Op::Type(a)
@@ -2491,6 +2513,7 @@ impl Op {
             | Op::Size(a)
             | Op::IsArray(a)
             | Op::ReverseArray(a)
+            | Op::ObjectToArray(a)
             | Op::Case(_, a)
             | Op::StrLen(_, a)
             | Op::Type(a)

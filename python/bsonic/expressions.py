@@ -24,7 +24,7 @@ import itertools
 import math
 import re
 import uuid as _uuid
-from collections.abc import Callable, Iterable, Mapping, MutableSequence, MutableSet, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from decimal import Decimal
 from typing import (
@@ -1510,7 +1510,11 @@ class Path[T](_Operand[T]):
                 self._validated(value, "set")
                 return self.remove()
         action = UpdateAction(
-            "$set", self, self._validated(value, "set"), self._parent_guard(), self._unwritten_in([value], False)
+            "$set",
+            self,
+            self._validated(value, "set"),
+            self._key_room(self._parent_guard(), "set"),
+            self._unwritten_in([value], False),
         )
         field = self._field  # resolved by _validated()
         if field is not None and field.paired:
@@ -1611,7 +1615,7 @@ class Path[T](_Operand[T]):
                 "$addToSet",
                 self,
                 {"$each": items},
-                self._grow_guard(len(items), "add") or self._parent_guard(),
+                self._key_room(self._grow_guard(len(items), "add") or self._parent_guard(), "add"),
                 self._unwritten_in(given, True),
             )
         return self._increment(values, negate=False, what="add")
@@ -1636,7 +1640,7 @@ class Path[T](_Operand[T]):
             "$addToSet",
             path,
             {"$each": items},
-            path._grow_guard(len(items), "add_to_set") or path._parent_guard(),
+            path._key_room(path._grow_guard(len(items), "add_to_set") or path._parent_guard(), "add_to_set"),
             path._unwritten_in(given, True),
         )
 
@@ -1664,7 +1668,7 @@ class Path[T](_Operand[T]):
         field = self._field_spec()
         if field is not None and any(bound is not None for bound in _bounds(field)):
             raise _refuse(self, "mul() of a field with bounds (ge=, gt=, le=, lt=) cannot be checked; set() the value")
-        return UpdateAction("$mul", self, self._encode(factor, base), self._parent_guard())
+        return UpdateAction("$mul", self, self._encode(factor, base), self._key_room(self._parent_guard(), "mul"))
 
     @overload
     def min(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
@@ -1672,7 +1676,7 @@ class Path[T](_Operand[T]):
     def min(self, value: T, /) -> UpdateAction: ...
     def min(self, value: Any, /) -> UpdateAction:
         """``$min``: sets the field to ``value`` if it is smaller than the stored value."""
-        return UpdateAction("$min", self, self._validated(value, "min"), self._parent_guard())
+        return UpdateAction("$min", self, self._validated(value, "min"), self._key_room(self._parent_guard(), "min"))
 
     @overload
     def max(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
@@ -1680,7 +1684,7 @@ class Path[T](_Operand[T]):
     def max(self, value: T, /) -> UpdateAction: ...
     def max(self, value: Any, /) -> UpdateAction:
         """``$max``: sets the field to ``value`` if it is larger than the stored value."""
-        return UpdateAction("$max", self, self._validated(value, "max"), self._parent_guard())
+        return UpdateAction("$max", self, self._validated(value, "max"), self._key_room(self._parent_guard(), "max"))
 
     def append[E](self: _Sequence[E], values: Iterable[E], /) -> UpdateAction:
         """``$push`` with ``$each``: adds ``values`` at the end (creating the array if missing)."""
@@ -1758,7 +1762,7 @@ class Path[T](_Operand[T]):
             info = field.info
             if info.validators or any(bound is not None for bound in (info.ge, info.gt, info.le, info.lt)):
                 raise _refuse(path, "set_now() cannot check the server's time against the field's bounds or validators")
-        return UpdateAction("$currentDate", path, {"$type": "date"}, path._parent_guard())
+        return UpdateAction("$currentDate", path, {"$type": "date"}, path._key_room(path._parent_guard(), "set_now"))
 
     def rename_to(self, key: str, /) -> UpdateAction:
         """``$rename``: moves the value of this field to the stored key ``key``, next to it (a migration step).
@@ -1911,7 +1915,7 @@ class Path[T](_Operand[T]):
             except (ValueError, Invalid) as error:
                 raise _invalid(self, error, amount) from None
         delta = -checked if negate else checked
-        guard = self._bound_guard(delta) or self._parent_guard()
+        guard = self._key_room(self._bound_guard(delta) or self._parent_guard(), what)
         return UpdateAction("$inc", self, self._encode(delta, base), guard)
 
     def _bound_guard(self, delta: Any) -> _Guard | None:
@@ -1971,6 +1975,36 @@ class Path[T](_Operand[T]):
                 FieldError(self._python, "the document that holds the field is missing or null"),
             )
         return None
+
+    def _key_room(self, guard: _Guard | None, what: str) -> _Guard | tuple[_Guard, ...] | None:
+        """``guard``, and the guard that a dict with ``max_length=`` has room for the key the action may add.
+
+        An action on a key of such a dict (``labels["de"].set(1)``) adds the key when the dict
+        lacks it: the filter requires that the dict holds the key already, or fewer keys than
+        ``max_length`` (counted by ``$expr``, ``$objectToArray``).
+        """
+        stored = self._stored
+        if len(stored) < 2 or not isinstance(stored[-1], str) or self._root != _ABSOLUTE:
+            return guard  # (a path relative to an embedded document is refused when the update compiles)
+        holder, holder_type = _walk(self, stored[:-1])
+        holder_type = _unwrap(holder_type)
+        if holder is None or holder_type is None or holder_type.form != "dict" or holder.info.max_length is None:
+            return guard
+        most = holder.info.max_length
+        python = self._python.removesuffix(f"[{stored[-1]!r}]")
+        holder_path = Path._make(self._model, self._root, python, stored[:-1], holder, holder.type, False)
+        if not Size(holder_path)._flat():
+            raise _refuse(
+                self,
+                f"{what}() cannot check max_length={most} of {python}: $expr counts the keys of a dict only where no "
+                "array holds it; set() the dict",
+            )
+        key_path = Path._make(self._model, self._root, self._python, stored, None, None, False)
+        room = _Guard(
+            _Or((key_path.exists(), _KeyCount(holder_path, most))),
+            FieldError(python, f"would have more keys than max_length={most}"),
+        )
+        return room if guard is None else (guard, room)
 
     def _new_elements(self, values: Any, what: str) -> list[EncodedValue]:
         items = [self._encode_element(value, what, stored=True) for value in _values(self, values, what)]
@@ -2037,7 +2071,8 @@ class Path[T](_Operand[T]):
             guard = None if most is None or abs(slice) <= most else self._grow_guard(len(items), what)
         else:
             guard = self._grow_guard(len(items), what)
-        return UpdateAction("$push", self, modifiers, guard or self._parent_guard(), self._unwritten_in(values, True))
+        guarded = self._key_room(guard or self._parent_guard(), what)
+        return UpdateAction("$push", self, modifiers, guarded, self._unwritten_in(values, True))
 
     def _pop(self, side: int, what: str) -> UpdateAction:
         self._writable(what)
@@ -2956,11 +2991,22 @@ def compile_searched(condition: Condition, model: type | None = None) -> tuple[d
     checked = _condition(condition)
     text, near = searches((checked,))
     compiled = _compile(checked, _Context(model))
-    if model is not None and model.__bsonic_options__.timeseries is not None:  # (~10 ns: other models pay no more)
+    if model is not None and (  # (inlined sorts_meta(): ~20 ns, which other models pay)
+        (options := model.__bsonic_options__).timeseries is not None or options.view_on is not None
+    ):
         meta = sorted_meta(model)
         if meta is not None:
             compiled = sort_meta(compiled, meta)
     return compiled, text, near
+
+
+def sorts_meta(model: type) -> bool:
+    """Whether ``model`` may read a time series collection's meta field: a time series model's, or a view's.
+
+    A quick check before :func:`sorted_meta`, which tells.
+    """
+    options = model.__bsonic_options__
+    return options.timeseries is not None or options.view_on is not None
 
 
 def sorted_meta(model: type | None) -> str | None:
@@ -2968,17 +3014,26 @@ def sorted_meta(model: type | None) -> str | None:
 
     MongoDB stores the embedded documents of that field with their fields sorted (ADR 0053), so
     the documents that conditions compare it with and that updates set it to are sorted too
-    (:func:`sort_meta`).
+    (:func:`sort_meta`). A view of a time series collection (or of such a view) reads the
+    documents as the collection stores them: its field of the meta field's stored name is sorted
+    alike, and none of its fields when it has none of that name.
     """
     if model is None:
         return None
     options = getattr(model, "__bsonic_options__", None)
+    source = model
+    while options is not None and options.view_on is not None:
+        source = options.view_on
+        options = type.__getattribute__(source, "__bsonic_options__")
     timeseries = options.timeseries if options is not None else None
     if timeseries is None or timeseries.meta_field is None:
         return None
     from bsonic.indexes import collection_root, timeseries_fields
 
-    return timeseries_fields(collection_root(model))[1]
+    meta = timeseries_fields(collection_root(source))[1]
+    if source is not model and all(spec.stored != meta for spec in schema_of(model).fields.values()):
+        return None
+    return meta
 
 
 def sort_meta(compiled: dict[str, Any], meta: str) -> dict[str, Any]:
@@ -3449,6 +3504,22 @@ class _SizeExpression(Condition):
         return _scoped(document, context.scope(self.path))
 
 
+class _KeyCount(Condition):
+    """Fewer keys than ``length`` in a dict (none when it is missing or null), counted by ``$expr``."""
+
+    __slots__ = ("length", "path")
+
+    def __init__(self, path: Path[Any], length: int) -> None:
+        self.path = path
+        self.length = length
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        field = f"${context.key(self.path)}"
+        keys = {"$objectToArray": {"$ifNull": [field, {"$literal": {}}]}}
+        return {"$expr": {"$lt": [{"$size": keys}, {"$literal": self.length}]}}
+
+
 def raw_filter(document: Mapping[str, Any]) -> Condition:
     """A filter in MongoDB's own language, sent as given; it combines with typed conditions.
 
@@ -3728,7 +3799,7 @@ class UpdateAction:
         operator: str,
         path: Path[Any] | None,
         value: Any,
-        guard: _Guard | None = None,
+        guard: _Guard | tuple[_Guard, ...] | None = None,
         unwritten: list[tuple[str, Any]] | None = None,
     ) -> None:
         self.operator = operator
@@ -3915,7 +3986,7 @@ def compile_update(
             value = {**value, "$sort": value["$sort"].compile(context)}
         update.setdefault(action.operator, {})[key] = value
         if action._guard is not None:
-            guards.append((action._guard.condition, action._guard.error))
+            _add_guards(guards, action._guard)
         if path._members and not lenient:
             _add_member_guards(action, guards, kept)
     if not update:
@@ -3931,6 +4002,14 @@ def compile_update(
             update = sort_meta(update, meta)
             array_filters = [sort_values(compiled) for compiled in array_filters]
     return CompiledUpdate(update, array_filters, guards)
+
+
+def _add_guards(guards: list[tuple[Condition, FieldError]], guard: _Guard | tuple[_Guard, ...]) -> None:
+    """Adds the guard of an action, or its guards (a tuple of them), to ``guards``."""
+    if isinstance(guard, _Guard):
+        guards.append((guard.condition, guard.error))
+    else:
+        guards.extend((each.condition, each.error) for each in guard)
 
 
 #: The values of update actions that :func:`compile_update` completes with the other actions.
@@ -4224,6 +4303,121 @@ def _read_as(paths: Sequence[Path[Any]], holds: Callable[[Path[Any]], Condition]
     return condition | rest
 
 
+def _paths_read(value: object) -> Iterator[tuple[Path[Any], bool]]:
+    """The paths of the document that an expression (or a path, or a condition of ``cond()``) reads.
+
+    Each with whether an ``if_null()`` gives its value a default (``{"$ifNull": [path, default]}``):
+    the expression then never computes with its null.
+    """
+    expression_class = _expressions().Expression
+    pending: list[tuple[object, bool]] = [(value, False)]
+    while pending:
+        item, defaulted = pending.pop()
+        if isinstance(item, Path):
+            yield item, defaulted
+        elif isinstance(item, (list, tuple)):
+            pending.extend((part, False) for part in item)
+        elif isinstance(item, dict):
+            pending.extend((part, False) for part in item.values())
+        elif isinstance(item, _Field):
+            pending.append((item.path, False))
+        elif isinstance(item, (_And, _Or)):
+            pending.extend((part, False) for part in item.parts)
+        elif isinstance(item, _Not):
+            pending.append((item.inner, False))
+        elif isinstance(item, expression_class):
+            children = item._children()  # (sum_of()'s value reads the elements: its child is the array)
+            fallback = children[1] if item._operator == "$ifNull" and len(children) == 2 else None
+            # (by identity: == of a path or an expression builds a condition)
+            if fallback is not None and not (isinstance(fallback, str) and fallback == "$$REMOVE"):
+                pending.extend(((children[0], True), (children[1], False)))
+            else:
+                pending.extend((child, False) for child in children)
+        elif isinstance(item, _expressions()._Comparison):
+            pending.extend(((item.left, False), (item.right, False)))
+        elif isinstance(item, _expressions()._Test):  # cond()'s condition
+            pending.append((item.condition, False))
+
+
+def _read_guards(
+    operand: object,
+    target: Path[Any],
+    guards: list[tuple[Condition, FieldError]],
+    read: set[tuple[_Segment, ...]],
+) -> None:
+    """Adds the guards that the fields a computed value reads hold what reads take, to ``guards``.
+
+    An expression reads a field's stored key: where a document lacks it, reads give the field's
+    default (or the value of an old key, ``read_names=``), and the expression computes with null,
+    which a field that takes no ``None`` would then store, and every read of it fail. A document
+    without the key is left alone where the default is not ``None``, and one that holds the field
+    under an old name only. A field under an optional document is the expression's to handle
+    (``if_null()``).
+    """
+    for path, defaulted in _paths_read(operand):
+        stored = path._stored
+        if path._root != _ABSOLUTE or path._positional() or stored in read:
+            continue
+        field = path._field_spec()
+        if field is None:
+            continue
+        old = field.info.read_names
+        if defaulted and not old:
+            continue  # (if_null() gives it a value where the document lacks it)
+        base = _unwrap(field.type)
+        if base is not None and (base.form in _ARRAYS or base.form == "dict"):
+            continue  # (sum_of() and size() count nothing of a missing array)
+        if any((spec := _type_at(path, stored[:end])) is None or spec.nullable for end in range(1, len(stored))):
+            continue
+        # The documents the path is under whose defaults reads give where a document lacks them
+        # (home = field(default_factory=Address): home.zip has a value though the document has no home).
+        parents: list[Path[Any]] = []
+        names: list[str] = []
+        for end in range(1, len(stored)):
+            parent = _field_at(path, stored[:end])
+            if parent is None:
+                break
+            names.append(parent.name)
+            if parent.missing[0] != "required" and parent.missing != ("value", None):
+                parents.append(
+                    Path._make(path._model, path._root, ".".join(names), stored[:end], parent, parent.type, path._array)
+                )
+        absent = field.missing == ("value", None) or field.missing[0] == "required"  # what reads give: None
+        if absent and not old and not parents:
+            continue
+        read.add(stored)
+        # (the key of a field with a default implies those of the documents it is under)
+        conditions: list[Condition] = [path.exists()] if not absent else [parent.exists() for parent in parents]
+        if absent and old:  # reads give None, as the expression computes with, unless an old key holds a value
+            conditions.append(_old_names_held(path, field, path.exists()))
+        condition = conditions[0] if len(conditions) == 1 else _And(tuple(conditions))
+        names_held = f" (or holds it under an old name: {', '.join(old)})" if old else ""
+        advice = "" if old else f", or give the expression its default ({path!r}.if_null(...))"
+        guards.append(
+            (
+                condition,
+                FieldError(
+                    path._python,
+                    f"a document without it{names_held} reads its default, and {target!r}.set() would compute with "
+                    f"null: write {path._python} first{advice}",
+                ),
+            )
+        )
+
+
+def _old_names_held(path: Path[Any], field: FieldSpec, condition: Condition) -> Condition:
+    """``condition``, or a document that holds none of the field's old names (``read_names``)."""
+    parent = path._stored[:-1]
+    prefix = path._python.rpartition(".")[0]
+    none: Condition | None = None
+    for old in field.info.read_names:
+        stored = Path._make(
+            path._model, path._root, f"{prefix}.{old}" if prefix else old, (*parent, old), None, None, path._array
+        )
+        none = stored.not_exists() if none is None else none & stored.not_exists()
+    return condition if none is None else condition | none
+
+
 def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:
     """The pipeline of an update whose actions set expressions: one ``$set`` stage, then one ``$unset``.
 
@@ -4243,6 +4437,7 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
     kept: set[tuple[tuple[_Segment, ...], tuple[type, ...]]] = set()
     written: list[tuple[tuple[str, ...], Path[Any]]] = []
     computed = next(action for action in actions if type(action._value) is _Computed)
+    read: set[tuple[_Segment, ...]] = set()  # the fields whose guards are in (_read_guards)
     for action in actions:
         if not isinstance(action, UpdateAction):
             raise TypeError(f"expected update actions (User.name.set(...)), got {type(action).__name__}")
@@ -4275,8 +4470,10 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
             sets[key] = context.operand(operand, "set()") if isinstance(operand, Path) else operand._compile(context)
         else:
             sets[key] = {"$literal": _SECRET if lenient and _hides(path) else value}
+        if type(value) is _Computed and not lenient:  # (first: a missing field explains a failed bound)
+            _read_guards(value.value, path, guards, read)
         if action._guard is not None:
-            guards.append((action._guard.condition, action._guard.error))
+            _add_guards(guards, action._guard)
         if path._members and not lenient:
             _add_member_guards(action, guards, kept)
     stages: list[dict[str, Any]] = []

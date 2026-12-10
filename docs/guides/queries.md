@@ -569,15 +569,22 @@ when the action is built, before any I/O:
   `decrement(n)` with `ge=0` needs `{"$gte": n}`, `append()` to an array with `max_length=` needs
   room for its elements, and `pop_first()` of one with `min_length=` needs one element more.
   Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
-  and setting an element needs the element. An update whose guard fails changes nothing, and
+  and setting an element needs the element. An action that may add a key to a dict with
+  `max_length=` (`set()`, `increment()`, `max()`, `append()`, ... of `User.labels["de"]`) needs
+  the dict to hold the key already or to have room for it (counted by `$expr` with
+  `$objectToArray`), and is refused when an array holds the dict, where `$expr` cannot count it,
+  and in an upsert (`ValueError`), whose filter MongoDB refuses with `$expr` in it: create the
+  document first (`get_or_create()`, `create()`) and update it without `upsert=True`. An update whose guard fails changes nothing, and
   raises `ValidationError` for the field. An upsert by filter (`update_many()`,
   `find_one_and_update()`) with such a guard (also that of a dict's key: a document stored before
   the field was declared has no dict) is refused unless the filter's equalities hold the
   fields of a unique index: a document that the filter finds and the guard skips would not match,
   and the upsert would insert another beside it, which only a unique index refuses
-  (`UniqueConstraintError`). What an upsert inserts from an action is checked against the field
+  (`UniqueConstraintError`); an equality with `None` (or `[]`) on an optional (or list) field
+  does not count, since its unique index leaves such documents out. What an upsert inserts from an action is checked against the field
   too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
-  that `append()` adds under `min_length=`, and a required field that only `pull()`, `discard()`
+  that `append()` adds under `min_length=`, the keys that actions on a dict's keys (and the
+  filter's equalities of its keys) give a new dict under `min_length=` and `max_length=`, and a required field that only `pull()`, `discard()`
   or a pop names (the insert would have none).
 * **A part of one member of a union changes where the document holds that member.** An action on
   a field that only some members of a union of documents declare comes with a guard that the stored
@@ -640,6 +647,16 @@ await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
   `ValidationError`, and `update_many()` leaves those documents as they are. A field with
   validators or a `pattern=` (or pydantic constraints) refuses an expression, since bsonic never
   sees the value to check; so does a field with a codec.
+* **Fields read as reads take them.** An expression reads a field's stored key, where a document
+  stored before the field was declared has none (reads give the field's default) or has it under
+  an old name (`read_names=`): it would compute with null. So a field that it reads whose default
+  is not `None` (`Item.qty`, `default=0`), or that has old names, adds a guard that the document
+  holds its key: an `update()` of a document without it raises `ValidationError` (write the field
+  first), and `update_many()` leaves those documents as they are. A field under an embedded
+  document that has a default (`home = field(default_factory=Address)`) takes a guard that the
+  document holds that one, whose default reads give the field a value. Lists and dicts take none:
+  `sum_of()` and `size()` count nothing of a missing array; nor does a field that `if_null()` gives
+  a default (`Item.qty.if_null(0)`), unless it has old names, whose value the default would hide.
 * **Only `set()` and `remove()` join it.** A pipeline takes no update operators: an increment,
   `append()` or `raw_update()` beside a `set()` of an expression is refused (write the increment as
   `Item.qty.set(Item.qty + 1)`), as are positions and paths through arrays, which a stage reads

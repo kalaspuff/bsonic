@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 
 import bsonic
 from bsonic import Attr, Ref, field
+from bsonic._delete_rules import Applying
 from bsonic.testing import capture_events
 
 #: What the hooks of the tests' models did, in order (cleared before each test).
@@ -140,7 +141,32 @@ class Clip(bsonic.Model, collection="ch_clips"):
         LOG.append("after_delete clip")
 
 
-MODELS = (Board, Card, Comment, Pin, Shelf, Sticker, Sheet, Badge, Marker, Clip)
+class Tag(bsonic.Model, collection="ch_tags", on_decode_error="skip"):
+    """A model whose reads skip the documents that do not fit it."""
+
+    board: Attr[Ref[Board]] = field(on_delete="cascade", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+
+def _relabel(error: bsonic.DocumentDecodeError) -> Any:
+    """Repairs a Note whose label is an int, and leaves out any other document."""
+    if [(found.path, found.message) for found in error.errors] != [("label", "expected str, got BSON int")]:
+        return None
+    return Note(id=error.id, label="repaired")
+
+
+class Note(bsonic.Model, collection="ch_notes", on_decode_error=_relabel):
+    """A model whose reads repair the documents that do not fit it, by a function."""
+
+    board: Attr[Ref[Board] | None] = field(default=None, on_delete="cascade", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append(f"before_delete note {self.label}")
+
+
+MODELS = (Board, Card, Comment, Pin, Shelf, Sticker, Sheet, Badge, Marker, Clip, Tag, Note)
 
 
 @pytest.fixture(autouse=True)
@@ -351,6 +377,36 @@ async def test_the_client_hooks_of_the_documents_a_rule_reaches_run(library: bso
     assert seen == [("one", "delete")]
 
 
+@pytest.mark.parametrize("writer", [False, True], ids=["delete", "client_transaction"])
+async def test_the_after_hooks_that_run_after_bsonics_commit_are_told_of_no_session(
+    library: bsonic.Client, log: list[str], writer: bool
+) -> None:
+    board = await board_with_cards(library, "b", "one")
+    pin = await library.model(Pin).create(Pin(board=Ref(board), label="p"))
+    log.clear()
+    seen: list[tuple[str, bool]] = []
+
+    async def audit(instance: Any, context: bsonic.HookContext) -> None:
+        # Writes in the operation's session when there is one, as HookContext.session says.
+        where = context.session if context.session is not None else context.client
+        seen.append((type(instance).__name__, context.session is None))
+        await where.model(Board).find().count()
+
+    removes = [library.hook(point, None, audit) for point in ("after_delete", "after_update")]
+    try:  # the transaction bsonic opens has committed, and its session ended
+        if writer:
+            async with library.transaction() as tx:
+                tx.delete(board)
+        else:
+            await board.delete()
+    finally:
+        for remove in removes:
+            remove()
+    assert sorted(seen) == [("Board", True), ("Card", True), ("Comment", True), ("Pin", True)]
+    # A model's own after_* hooks write through the instance's repository: not the ended session's.
+    assert (await library.model(Pin).get_or_raise(pin.id)).board is None
+
+
 async def test_a_cascade_with_hooks_deletes_the_files_its_documents_own(library: bsonic.Client, log: list[str]) -> None:
     board = await library.model(Board).create(Board(name="b"))
     sheets = library.gridfs("ch_sheets")
@@ -408,3 +464,164 @@ async def test_a_document_that_a_cascade_without_hooks_reaches_too_runs_its_hook
         await board.delete(atomic=mode == "atomic")
     assert [entry for entry in log if "clip" in entry] == ["before_delete clip", "after_delete clip"]
     assert await ready.model(Clip).find().count() == 0
+
+
+# ---- without a transaction, a write between bsonic's read and its delete ----------------------
+
+
+class Route(bsonic.Model, collection="ch_routes"):
+    name: Attr[str] = field(default="")
+
+
+class Stop(bsonic.Model, collection="ch_stops"):
+    """A cascade without hooks: a stop moved to another route between the plan and the delete is kept."""
+
+    route: Attr[Ref[Route]] = field(on_delete="cascade", index=True)
+    name: Attr[str] = field(default="")
+
+
+class Ticket(bsonic.Model, collection="ch_tickets"):
+    stop: Attr[Ref[Stop] | None] = field(default=None, on_delete="nullify", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+    @bsonic.after_update
+    def changed(self) -> None:
+        LOG.append(f"after_update ticket {self.label} stop={self.stop is not None}")
+
+
+class Pass(bsonic.Model, collection="ch_passes"):
+    stops: Attr[list[Ref[Stop]]] = field(default_factory=list, on_delete="pull", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+    @bsonic.after_update
+    def changed(self) -> None:
+        LOG.append(f"after_update pass {self.label} stops={len(self.stops)}")
+
+
+async def test_atomic_false_runs_after_update_only_on_the_documents_a_rule_changed(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch, log: list[str]
+) -> None:
+    routes, stops = ready.model(Route), ready.model(Stop)
+    route, other = await routes.create(Route(name="r")), await routes.create(Route(name="o"))
+    gone = await stops.create(Stop(route=Ref(route), name="gone"))
+    moved = await stops.create(Stop(route=Ref(route), name="moved"))
+    for stop in (gone, moved):
+        await ready.model(Ticket).create(Ticket(stop=Ref(stop), label=stop.name))
+        await ready.model(Pass).create(Pass(stops=[Ref(stop)], label=stop.name))
+    check_denies = Applying.check_denies
+
+    async def moving_a_stop(self: Applying) -> None:  # another writer, between the plan and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await stops.update(moved.id, Stop.route.set(Ref(other)))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", moving_a_stop)
+    log.clear()
+    await route.delete(atomic=False)
+    assert await stops.get(gone.id) is None
+    assert await stops.get(moved.id) is not None  # kept: so are the references to it
+    tickets = {ticket.label: ticket.stop for ticket in await ready.model(Ticket).find().all()}
+    assert tickets == {"gone": None, "moved": Ref(moved)}
+    # The rules changed the documents that referred to the stop deleted, and only their hooks ran.
+    assert sorted(entry for entry in log if entry.startswith("after_update")) == [
+        "after_update pass gone stops=0",
+        "after_update ticket gone stop=False",
+    ]
+
+
+class Chore(bsonic.Model, collection="ch_chores"):
+    """A cascade with hooks to documents of the same model."""
+
+    parent: Attr[Ref[Chore] | None] = field(default=None, on_delete="cascade", hooks=True, index=True)
+    name: Attr[str] = field(default="")
+    status: Attr[str] = field(default="done")
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append(f"before_delete chore {self.name}")
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        LOG.append(f"after_delete chore {self.name}")
+
+
+async def test_atomic_false_runs_both_delete_hooks_of_a_named_document_kept_then_deleted_by_a_cascade(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch, log: list[str]
+) -> None:
+    chores = ready.model(Chore)
+    parent = await chores.create(Chore(name="parent"))
+    child = await chores.create(Chore(name="child", parent=Ref(parent)))
+    check_denies = Applying.check_denies
+
+    async def reopening_the_child(self: Applying) -> None:  # another writer, between the plan and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await chores.update(child.id, Chore.status.set("open"))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", reopening_the_child)
+    log.clear()
+    # The filter names both: the child, reopened, no longer meets it and is kept by the delete,
+    # then the parent's cascade deletes it.
+    assert await chores.delete_many(Chore.status == "done", atomic=False) == 1
+    assert await chores.find().count() == 0
+    assert log == ["before_delete chore child", "after_delete chore child"]
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_a_cascade_with_hooks_takes_the_documents_a_function_policy_repairs(
+    ready: bsonic.Client, topology: str, atomic: bool, log: list[str]
+) -> None:
+    if atomic and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    notes = ready.model(Note)
+    board = await ready.model(Board).create(Board(name="b"))
+    await notes.collection.insert_one({"board": board.id, "label": 5})  # repaired by the function
+    await board.delete(atomic=atomic)
+    assert "before_delete note repaired" in log
+    assert await notes.collection.count_documents({}) == 0
+    # One the function leaves out cannot run its hooks: the delete is refused, nothing deleted.
+    board = await ready.model(Board).create(Board(name="c"))
+    await notes.collection.insert_one({"board": board.id, "label": [5]})
+    with pytest.raises(bsonic.DocumentDecodeError) as raised:
+        await board.delete(atomic=atomic)
+    assert "so nothing was deleted" in "\n".join(raised.value.__notes__)
+    assert f"document {raised.value.id!r} of {notes.collection.full_name}" in (raised.value.message or "")
+    assert await ready.model(Board).get(board.id) is not None
+    assert await notes.collection.count_documents({}) == 1
+
+
+async def test_a_plan_after_its_documents_are_gone_does_not_say_nothing_was_deleted(ready: bsonic.Client) -> None:
+    from bsonic._delete_rules import Applying
+
+    tags = ready.model(Tag)
+    board = await ready.model(Board).create(Board(name="b"))
+    await tags.collection.insert_one({"board": board.id, "label": 5})
+    await ready.model(Board).collection.delete_one({"_id": board.id})
+    applying = Applying(ready, None, "delete", Board, gone=True)  # as a plan again without a transaction is
+    with pytest.raises(bsonic.DocumentDecodeError) as raised:
+        await applying.plan(Board, [board.id])
+    notes = "\n".join(raised.value.__notes__)
+    assert "so the rules were not applied: fix or delete the document" in notes
+    assert "nothing was deleted" not in notes
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_a_cascade_with_hooks_refuses_a_document_that_does_not_fit_though_reads_skip_it(
+    ready: bsonic.Client, topology: str, atomic: bool, log: list[str]
+) -> None:
+    if atomic and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    board = await ready.model(Board).create(Board(name="b"))
+    tags = ready.model(Tag)
+    await tags.create(Tag(board=Ref(board), label="fits"))
+    await tags.collection.insert_one({"board": board.id, "label": 5})  # does not fit: reads skip it
+    # Its hooks cannot run, and the cascade deletes what it read only: it would be left referring.
+    with pytest.raises(bsonic.DocumentDecodeError) as raised:
+        await board.delete(atomic=atomic)
+    assert "a delete rule with hooks=True reads the Tag documents" in "\n".join(raised.value.__notes__)
+    assert "on_decode_error" not in (raised.value.message or "")  # (a rule cannot be told to skip)
+    assert await ready.model(Board).get(board.id) is not None  # nothing was deleted
+    assert await tags.collection.count_documents({}) == 2
+    assert await tags.find().count() == 2
+    await board.delete(atomic=atomic, rules=False)
+    assert log == ["after_delete board b"]
