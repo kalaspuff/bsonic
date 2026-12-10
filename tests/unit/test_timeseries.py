@@ -811,6 +811,35 @@ def test_a_view_of_a_time_series_collection_compares_the_meta_field_with_its_doc
     assert keys(compiled["p"]["$eq"]) == SORTED
 
 
+def test_a_comparison_of_the_meta_field_s_documents_with_another_field_is_refused() -> None:
+    # The meta field's documents are stored with their fields sorted, another field's as declared:
+    # no constant to sort, so such a comparison could never find what it means (#466).
+    refused = r"the meta field .* stores its embedded documents with their fields sorted .* compare their fields one"
+    for build in (
+        lambda: Measured.probe.spots[0] == Measured.spot,
+        lambda: Measured.spot != Measured.probe.spots[0],
+        lambda: Measured.probe.labels["x"] == Measured.spot,
+        lambda: Measured.spot.if_null(Spot(z=0, B=0)) == Measured.probe.labels["x"],
+        lambda: Measured.probe.labels["x"].if_null(Spot(z=0, B=0)) == Measured.spot,
+        lambda: Recent.probe.spots[0] == Recent.spot,  # a view reads them as the collection stores them
+        lambda: expr.cond(Measured.probe.spots[0] == Measured.spot, then=1, otherwise=0),
+        # an if_null() or a cond() that gives the meta field's documents or another field's
+        lambda: Measured.probe.labels["x"].if_null(Measured.spot) == Spot(z=0, B=0),
+        lambda: expr.cond(Measured.at > START, then=Measured.probe.spots[0], otherwise=Measured.spot) != Spot(z=0, B=0),
+    ):
+        with pytest.raises(TypeError, match=refused):
+            build()
+    # Fields of the documents, documents of the meta field alone, and constants compare as before.
+    assert isinstance(Measured.probe.spots[0].z == Measured.spot.z, bsonic.Condition)
+    assert isinstance(Measured.probe.spots[0] == Measured.probe.labels["x"], bsonic.Condition)
+    assert isinstance(Measured.probe == PROBE, bsonic.Condition)
+    assert isinstance(Located.probe.spots[0] == Measured.spot, bsonic.Condition)  # not a meta field
+    assert isinstance(Measured.probe.labels["x"].if_null(Spot(z=0, B=0)) == Spot(z=1, B=1), bsonic.Condition)
+    assert isinstance(Measured.probe.labels["x"].if_null(Measured.probe.spots[0]) == Spot(z=1, B=1), bsonic.Condition)
+    assert isinstance(Measured.probe.site.if_null(Measured.probe.name) == Measured.probe.name, bsonic.Condition)
+    assert isinstance(Measured.probe.site == Located.probe.site, bsonic.Condition)  # no documents
+
+
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(
     client: bsonic.Client,
 ) -> None:
