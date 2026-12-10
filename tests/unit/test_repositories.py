@@ -839,6 +839,16 @@ async def test_upserts_count_the_keys_that_an_insert_gets_from_key_actions(clien
             await shelves.update_many(Shelf.key == "a", *actions, upsert=True)
         with pytest.raises(ValueError, match=refused):
             await shelves.find_one_and_update(Shelf.key == "a", *actions, upsert=True)
+    # The filter's equalities of a dict's keys give the insert those keys: counted against max_length= too.
+    refused = r"upsert of Shelf: an insert would store 2 keys of most, which takes at most max_length=1"
+    two = (Shelf.key == "a") & (Shelf.most["x"] == 1) & (Shelf.most["y"] == 2)
+    with pytest.raises(ValueError, match=refused):
+        await shelves.update_many(two, Shelf.lines.set([]), upsert=True)
+    with pytest.raises(ValueError, match=refused):
+        await shelves.find_one_and_update(two, Shelf.lines.set([]), upsert=True)
+    beside = (Shelf.key == "a") & (Shelf.most["x"] == 1)
+    with pytest.raises(ValueError, match=refused):
+        await shelves.update_many(beside, Shelf.most["y"].set_on_insert(2), upsert=True)
     # The room of a dict with max_length= for a key is counted by $expr, which MongoDB refuses in an
     # upsert's filter.
     refused = r"most: would have more keys than max_length=1, which the update checks in its filter with \$expr"

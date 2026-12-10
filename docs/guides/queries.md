@@ -584,8 +584,7 @@ when the action is built, before any I/O:
   does not count, since its unique index leaves such documents out. What an upsert inserts from an action is checked against the field
   too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
   that `append()` adds under `min_length=`, the keys that actions on a dict's keys (and the
-  filter's equalities of its keys) give a new dict under `min_length=` (and `max_length=`, which
-  only `set_on_insert()` can reach there), and a required field that only `pull()`, `discard()`
+  filter's equalities of its keys) give a new dict under `min_length=` and `max_length=`, and a required field that only `pull()`, `discard()`
   or a pop names (the insert would have none).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
