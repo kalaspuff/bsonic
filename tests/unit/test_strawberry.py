@@ -6,6 +6,7 @@ Without ``from __future__ import annotations``: Strawberry reads ``Private`` and
 
 import collections.abc
 import dataclasses
+import datetime
 import functools
 import inspect
 import typing
@@ -1123,3 +1124,73 @@ async def test_refs_of_a_union_makes_a_graphql_union_read_through_each_models_lo
     assert board is not None
     back = CorkboardType.from_pydantic(board).to_pydantic()  # type: ignore[attr-defined]
     assert (back.pinned, back.seen, back.backup) == (board.pinned, board.seen, board.backup)
+
+
+# ---- datetime fields: bsonic makes them AwareDatetime, which Strawberry does not know (#508) ------------------------
+
+
+class Meeting(bsonic.PydanticModel, collection="gql_meetings"):
+    name: str
+    starts: datetime.datetime
+    ends: datetime.datetime | None = None
+    reminders: list[datetime.datetime] = pydantic.Field(default_factory=list)
+    declared: pydantic.AwareDatetime | None = None
+
+
+@bsonic_strawberry.type(model=Meeting)
+class MeetingType:
+    id: strawberry.auto
+    name: strawberry.auto
+    starts: strawberry.auto
+    ends: strawberry.auto
+    reminders: strawberry.auto
+    declared: strawberry.auto
+
+
+@bsonic_strawberry.input(model=Meeting)
+class MeetingIn:
+    name: strawberry.auto
+    starts: strawberry.auto
+    reminders: strawberry.auto
+
+
+@strawberry.type
+class MeetingQuery:
+    @strawberry.field
+    async def meetings(self) -> list[MeetingType]:
+        return [MeetingType.from_pydantic(meeting) for meeting in await Meeting.find().sort(Meeting.starts).all()]
+
+
+@strawberry.type
+class MeetingMutation:
+    @strawberry.mutation
+    async def add_meeting(self, data: MeetingIn) -> MeetingType:
+        return MeetingType.from_pydantic(await data.to_pydantic().save())
+
+
+def test_a_datetime_field_as_auto_is_a_graphql_datetime() -> None:
+    printed = str(strawberry.Schema(MeetingQuery, mutation=MeetingMutation))
+    assert "  starts: DateTime!\n  ends: DateTime\n  reminders: [DateTime!]!\n  declared: DateTime\n" in printed
+    assert "input MeetingIn {\n  name: String!\n  starts: DateTime!\n  reminders: [DateTime!]! = []\n}" in printed
+
+
+@in_memory_client
+async def test_a_datetime_field_reads_and_writes_through_graphql_and_an_input_refuses_a_naive_one(
+    client: bsonic.Client,
+) -> None:
+    del client
+    meeting_schema = strawberry.Schema(MeetingQuery, mutation=MeetingMutation)
+    mutation = 'mutation($starts: DateTime!) { addMeeting(data: {name: "m", starts: $starts}) { starts } }'
+    added = await meeting_schema.execute(mutation, variable_values={"starts": "2026-12-10T09:30:00+00:00"})
+    assert added.errors is None
+    assert added.data == {"addMeeting": {"starts": "2026-12-10T09:30:00+00:00"}}
+    read = await meeting_schema.execute("{ meetings { name starts ends reminders } }")
+    assert read.errors is None
+    assert read.data == {
+        "meetings": [{"name": "m", "starts": "2026-12-10T09:30:00+00:00", "ends": None, "reminders": []}]
+    }
+    # A naive datetime is refused by the model, as it is when the model is made directly.
+    naive = await meeting_schema.execute(mutation, variable_values={"starts": "2026-12-10T09:30:00"})
+    assert naive.errors is not None
+    assert "timezone" in naive.errors[0].message
+    assert await Meeting.find().count() == 1
