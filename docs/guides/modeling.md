@@ -1302,7 +1302,10 @@ Stored documents outlive the code that wrote them. bsonic reads them as follows:
   that reads the stored value (`increment()`, `append()`, `max()`, ...) would change the new key
   alone, so its guard leaves out a document that holds the field under an old key only (an update
   of one raises `ValidationError`: `set()` the field, or `save()` the document first); `set()`
-  writes the new key, and `remove()` removes the old keys too.
+  writes the new key, and `remove()` removes the old keys too. Elements that `each()` or
+  `where()` update take no such guard, since no filter names them: one that holds the field under
+  an old key only gets the action on the new key, as before. `save()` the documents first, or
+  update one element (`[0]`), whose guard leaves such a document out.
 * **A field added later** reads as its default, and a required one makes the read fail.
 * **Anything else** goes through an upgrade, a classmethod marked `@bsonic.upgrade`. It runs only
   for documents that fail to read, gets the document as a `dict` and returns it fixed:
