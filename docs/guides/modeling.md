@@ -1096,8 +1096,8 @@ assert unindexed == ["Launch"]
 
 - **What the hooks see.** `before_*` hooks see the document as it is stored before the delete,
   read whole (in the delete's transaction, when there is one); `after_delete` the same instance,
-  which no longer counts as stored; `after_update` the document as the rule's update left it, read
-  again after the update.
+  which no longer counts as stored; `after_update` the document as the rules' writes left it, read
+  again once they were all sent (several rules that change one document: once, with every change).
 - **When they run.** The `before_*` hooks run as the rules are planned, level by level, before any
   write of the documents they reach: in the transaction that bsonic opens for the delete, after the
   document the call deletes was deleted in it (and again in each attempt, when MongoDB has the

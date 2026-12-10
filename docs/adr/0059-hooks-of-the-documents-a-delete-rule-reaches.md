@@ -30,7 +30,7 @@ should not pay for.
   their ids: in the delete's transaction when there is one, on the primary without one. `before_*`
   hooks get those instances, as stored before the delete. `after_delete` gets the same instance,
   marked not stored (as an instance's `delete()` leaves it). `after_update` gets the document as
-  the rule's update left it, read again after the update (in the transaction): the state an
+  the rules' writes left it, read again once they were all sent (in the transaction): the state an
   `after_update` hook of an instance's `update()` sees, which a change applied in Python could only
   approximate (a `"pull"` of one of several references, a stored property).
 * **When `before_*` hooks run.** As the rules are planned, level by level, before any write of the
