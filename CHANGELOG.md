@@ -10,6 +10,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 **Upgrading from 0.5.** Check these (details below, under "Changes in behaviour"):
 
+- **A condition on a field that a subclass declares finds that subclass's documents only** when
+  the query is of its polymorphic base: `Pet.find(Dog.toy == x)` no longer matches a `Cat` that
+  stores a `toy` of its own, nor do updates, deletes, counts, `join(Dog.toy, ...)` and aggregation
+  matches through `Pet`. To match the stored field whatever the entity, use `bsonic.F("toy")`.
 - **A pydantic field that defaults to `None` declares `None` in its type**: `n: int = None`,
   `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
   model it embeds) is refused when the class is created; write `int | None` (or give the field
@@ -143,6 +147,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   two thirds of the time ([#369](https://github.com/kalaspuff/bsonic/issues/369), [ADR 0054](docs/adr/0054-sums-over-the-elements-of-arrays.md)).
 
 ### Changes in behaviour
+
+- **A condition on a subclass's own field, through a query of its polymorphic base, is scoped to
+  that subclass's entities** ([#436](https://github.com/kalaspuff/bsonic/issues/436)). Two
+  subclasses may store fields of the same name and different types (`Dog.toy: Ref[Ball]`,
+  `Cat.toy: Ref[Mouse]`); `Pet.find(Dog.toy == Ref(Ball, 1))` compiled to `{"toy": 1}` and found
+  the cat whose mouse 1 it is, `update()` and `delete()` through that query changed it, and
+  `join(Dog.toy, Ball.color == "red")` returned it with its toy unloaded. Each condition on a field
+  that a subclass declares now carries the type attribute beside it (`{"toy": 1, "kind": {"$in":
+  ["dog"]}}`: the entities of the class that declares the field, and of its subclasses), where it
+  stands, so `~(Dog.toy == x)` finds every pet but a dog with that toy, and `Dog.toy != x` the dogs
+  whose toy is another. Fields the base declares, the subclass's own queries, `F()` paths and
+  models without subclasses compile as before; aggregation `lookup()`s of such a field keep what
+  they find for that subclass's documents only
+  ([ADR 0061](docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
 
 - **`get_or_create()` refuses an equality of a unique list field with an empty list** (#446). The
   unique index of a list field holds only the documents with an element, so it never refused the
