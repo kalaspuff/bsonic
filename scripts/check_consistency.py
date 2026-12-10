@@ -472,6 +472,24 @@ def shipped_pages_resolve() -> Iterator[str]:
 
 
 @check
+def messages_cite_shipped_sections() -> Iterator[str]:
+    """Each `bsonic guide <page>#<section>` that the package's messages cite exists in an installed bsonic."""
+    pages = _docs.source_pages(ROOT)
+    cited = re.compile(r"bsonic guide ([a-z][a-z0-9-]*)(?:#([A-Za-z0-9_-]+))?")
+    for path in sorted((ROOT / "python" / "bsonic").rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for found in cited.finditer(text):
+            page, anchor = found.group(1), found.group(2)
+            where = f"{path.relative_to(ROOT)}:{text.count(chr(10), 0, found.start()) + 1}"
+            if page not in pages:
+                if anchor is not None:  # (a page named alone may be a word of a sentence: `bsonic guide usage`)
+                    yield f"{where}: cites `bsonic guide {page}#{anchor}`, but no page is named {page!r}"
+                continue
+            if anchor is not None and _docs.section(read(pages[page]), anchor) is None:
+                yield f"{where}: cites `bsonic guide {page}#{anchor}`, but {pages[page]} has no such section"
+
+
+@check
 def skills_have_frontmatter() -> Iterator[str]:
     """The skills of this repository (.claude/skills) and the one for applications (skills/)."""
     paths = [*(ROOT / ".claude" / "skills").glob("*/SKILL.md"), *(ROOT / "skills").glob("*/SKILL.md")]

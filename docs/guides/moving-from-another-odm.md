@@ -1293,6 +1293,14 @@ and **unacknowledged writes** (`w=0`) do not exist, so every write reports its o
 
 ## Checking the move
 
+The errors of a call site the move missed name what to write in bsonic: a field of the target read
+through a reference (`order.customer.name`) says `ref.value.name` once fetched; a list field
+compared with one element (`Article.labels == "featured"`) says `contains()`, and with a few
+(`is_in([...])`) `contains_any()`; a dict given to `find()` says typed conditions or
+`bsonic.raw_filter()`; other ODMs' spellings of conditions (`in_()`, `nin()`, `startswith()`,
+`match()`) name bsonic's (`is_in()`, `not_in()`, `starts_with()`, `regex()`); and `bsonic.desc(path)`
+says `path.desc()`.
+
 - A sample of documents reads without `DocumentDecodeError`, and `client.collection(...)` shows the
   same stored shape as before for documents the new code wrote.
 - Every raw filter and update that took a request's value is a typed condition or an action.

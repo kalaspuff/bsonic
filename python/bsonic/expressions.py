@@ -43,8 +43,8 @@ from typing import (
 
 from bsonic import _core, _delete_rules
 from bsonic._core import EncodedValue, Ref, ValueKind
-from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of, subclasses
-from bsonic.errors import FieldError, validation_error
+from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_keys, schema_of, subclasses
+from bsonic.errors import FieldError, ValidationError, validation_error
 from bsonic.geo import EARTH_RADIUS, Geometry, GeometryCodec, MultiPolygon, Point, Polygon
 from bsonic.refs import find_unwritten
 from bsonic.types import ObjectId, Regex
@@ -54,7 +54,6 @@ if TYPE_CHECKING:
     from datetime import datetime, timedelta
 
     from bsonic._schema import Chosen, FieldSpec, TypeSpec
-    from bsonic.errors import ValidationError
     from bsonic.expr import Expression
     from bsonic.models import _Persistence
 
@@ -667,6 +666,16 @@ def _index(value: Any) -> int:
     return value
 
 
+def _spelled(path: Path[Any]) -> str:
+    """How code writes ``path`` in messages: ``Article.labels`` (``bsonic.attr(Article.labels)`` on pydantic models)."""
+    model = path._model
+    if model is None or path._root == _FREE or not is_pydantic(model):
+        return repr(path)
+    head = re.match(r"[^.\[]*", path._python)
+    name = head.group() if head is not None else path._python
+    return f"bsonic.attr({model.__name__}.{name}){path._python[len(name) :]}"
+
+
 class Path[T](_Operand[T]):
     """A typed path to a field of a model, a value inside it, or (with :func:`F`) any key.
 
@@ -892,8 +901,7 @@ class Path[T](_Operand[T]):
             return self._untyped(f"{self._python}.{name}", name)
         classes = _documents_of(spec)
         if not classes:
-            close = difflib.get_close_matches(name, _METHODS, n=1)
-            hint = f"; did you mean {close[0]}()?" if close else ""
+            hint = _spelling_hint(self, name, _METHODS)
             target = _ref_target(base)
             if target is not None:
                 raise AttributeError(_through_reference(self, spec.name, target, name, base.form in _ARRAYS))
@@ -915,8 +923,11 @@ class Path[T](_Operand[T]):
                 declaring.append(cls)
         if not found:
             names = sorted({field for cls in classes for field in schema_of(cls).declared})
-            close = difflib.get_close_matches(name, [*names, *_METHODS], n=1)
-            hint = f"; did you mean {close[0]!r}?" if close else ""
+            if name in _OTHER_SPELLINGS:
+                hint = _spelling_hint(self, name, ())
+            else:
+                close = difflib.get_close_matches(name, [*names, *_METHODS], n=1)
+                hint = f"; did you mean {close[0]!r}?" if close else ""
             owners = " | ".join(cls.__name__ for cls in classes)
             raise AttributeError(f"{owners} has no field {name!r} ({self!r}.{name}){hint}")
         field = found[0]
@@ -1030,6 +1041,12 @@ class Path[T](_Operand[T]):
             return _expressions()._comparison("$eq", self, other)
         if other is None:
             return _Field(self, (("$eq", None),))
+        try:
+            return self._equal(other)
+        except ValidationError as error:
+            raise self._holds(error, (other,), "contains", "") from None
+
+    def _equal(self, other: Any) -> Condition:
         base = _unwrap(self._type())
         if base is not None and base.form in _SETS:
             checked = self._check(other)
@@ -1079,7 +1096,10 @@ class Path[T](_Operand[T]):
         base = _unwrap(self._type())
         if base is not None and base.form in _SETS:
             return _Not(self == other)
-        return _Field(self, (("$ne", self._encode(other)),))
+        try:
+            return _Field(self, (("$ne", self._encode(other)),))
+        except ValidationError as error:
+            raise self._holds(error, (other,), "contains", "~") from None
 
     __hash__ = object.__hash__
 
@@ -1181,10 +1201,46 @@ class Path[T](_Operand[T]):
             )
         spec = _unwrap(self._type())
         given, unordered = _listed(self, values, what)
-        encoded = [
-            None if value is None else _no_encoded_pattern(self, value, self._encode(value), spec) for value in given
-        ]
+        try:
+            encoded = [
+                None if value is None else _no_encoded_pattern(self, value, self._encode(value), spec)
+                for value in given
+            ]
+        except ValidationError as error:
+            raise self._holds(error, given, "contains_any", "~" if what == "not_in" else "") from None
         return _in_order(encoded) if unordered else encoded
+
+    def _holds(self, error: ValidationError, values: Sequence[Any], method: str, negation: str) -> ValidationError:
+        """``error``, pointing at ``method`` when this is an array compared with its elements (the error path only).
+
+        MongoDB reads ``{"labels": "featured"}`` on an array as "holds it": code written for
+        filters of dicts compares a list field with one element (``==``) or a few (``is_in()``),
+        which bsonic refuses, as a value read as something else would be. When every value is
+        valid as an element, the error names the condition that says so (``contains()``,
+        ``contains_any()``; ``negation`` is ``"~"`` for ``!=`` and ``not_in()``).
+        """
+        base = _unwrap(self._type())
+        if base is None or base.form not in _ARRAYS:
+            return error
+        element = self._element()
+        try:
+            for value in values:
+                if value is not None:
+                    element._check(value)
+        except (ValidationError, TypeError, ValueError):
+            return error
+        path = _spelled(self)
+        if method == "contains":
+            holds = "does not hold it" if negation else "holds it"
+            hint = f"to match documents whose {self!r} {holds}, use {negation}{path}.contains(value)"
+        elif negation:
+            hint = f"to match documents whose {self!r} holds none of them, use ~{path}.contains_any(values)"
+        else:
+            hint = (
+                f"to match documents whose {self!r} holds one of them, use {path}.contains_any(values) "
+                "(every one of them: contains_all(values))"
+            )
+        return validation_error(f"{error}; {hint}", error.errors)
 
     def exists(self) -> Condition:
         """``{path: {"$exists": true}}``: the document has the field (even null)."""
@@ -2389,6 +2445,48 @@ _METHODS: Final = tuple(
     sorted(name for name in vars(Path) if not name.startswith("_") and callable(getattr(Path, name, None)))
 )
 
+#: Other ODMs' names of conditions and update actions, and what bsonic calls them (``{path}``: the
+#: path as code writes it): checked before the closest of bsonic's names, which would guess another
+#: method (``in_`` is closest to ``min``).
+_OTHER_SPELLINGS: Final[Mapping[str, str]] = {
+    **dict.fromkeys(("in_", "is_in_", "any_of"), "bsonic's is_in() matches one of the values: {path}.is_in([...])"),
+    **dict.fromkeys(
+        ("nin", "nin_", "not_in_", "notin", "notin_"),
+        "bsonic's not_in() matches none of the values: {path}.not_in([...])",
+    ),
+    **dict.fromkeys(("match", "regexp", "iregex"), "bsonic's regex() matches a pattern: {path}.regex(pattern)"),
+    **dict.fromkeys(
+        ("startswith", "istartswith"),
+        "bsonic's starts_with() matches a prefix: {path}.starts_with(text, ignore_case=...)",
+    ),
+    **dict.fromkeys(
+        ("endswith", "iendswith"), "bsonic's ends_with() matches a suffix: {path}.ends_with(text, ignore_case=...)"
+    ),
+    **dict.fromkeys(
+        ("icontains", "like", "ilike"),
+        "bsonic's contains_text() matches a text inside: {path}.contains_text(text, ignore_case=...)",
+    ),
+    **dict.fromkeys(
+        ("eq", "ne", "gt", "gte", "ge", "lt", "lte", "le"),
+        "bsonic's conditions are comparisons: {path} == value (!=, <, <=, >, >=)",
+    ),
+    **dict.fromkeys(
+        ("is_", "is_not", "isnot", "is_null"), "{path} == None matches null and missing ({path} != None the others)"
+    ),
+    "all": "bsonic's contains_all() matches lists that hold every value: {path}.contains_all([...])",
+    "inc": "bsonic's increment() is that update action: {path}.increment(amount)",
+    "unset": "bsonic's remove() is that update action: {path}.remove()",
+}
+
+
+def _spelling_hint(path: Path[Any], name: str, methods: Sequence[str]) -> str:
+    """The hint of a path's attribute error for ``name``: another ODM's spelling, else the closest method."""
+    known = _OTHER_SPELLINGS.get(name)
+    if known is not None:
+        return f"; {known.format(path=_spelled(path))}"
+    close = difflib.get_close_matches(name, methods, n=1)
+    return f"; did you mean {close[0]}()?" if close else ""
+
 
 class Attr[T](Path[T]):
     """A field of a model, annotated ``Attr[T]``: on the class, its path; on instances, its value.
@@ -2708,10 +2806,22 @@ class Condition:
 def _condition(value: object) -> Condition:
     if isinstance(value, Condition):
         return value
-    raise TypeError(
-        f"expected a bsonic condition, got {type(value).__name__}; did you compare two values rather than a path "
-        "(User.age == 3)?"
-    )
+    raise _not_a_condition(value)
+
+
+def _not_a_condition(value: object) -> TypeError:
+    """The error of something given where a condition goes (a filter of ``find()``, ``&``, ``and_()``)."""
+    if isinstance(value, Mapping):
+        return TypeError(
+            "expected a bsonic condition, got a dict filter: write it as typed conditions (Customer.name == "
+            '"Ada"; bsonic.attr(Customer.name) == "Ada" on pydantic models), or wrap a filter of constants in '
+            "bsonic.raw_filter({...}); a value from a request never goes in a raw filter (bsonic guide "
+            "moving-from-another-odm#raw-dict-filters-become-typed-conditions)"
+        )
+    if isinstance(value, Path):
+        return TypeError(f"expected a bsonic condition, got the path {value!r}: compare it ({value!r} == value)")
+    hint = "; did you compare two values rather than a path (User.age == 3)?" if isinstance(value, bool) else ""
+    return TypeError(f"expected a bsonic condition, got {type(value).__name__}{hint}")
 
 
 def _plain(value: Any) -> Any:
