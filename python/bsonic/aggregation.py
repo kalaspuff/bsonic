@@ -63,6 +63,7 @@ from bsonic.expressions import (
     _unwrap,
     _Value,
     and_,
+    check_redeclared,
     searches,
     sort_meta,
     sort_meta_expression,
@@ -416,6 +417,8 @@ class _Shape(_Context):
                 'with into(Model) and use its paths (into(CityStats).sort(CityStats.users)), or bsonic.F("name")'
             )
         if self._matches(owner):
+            if owner is not shape and issubclass(shape, owner):
+                check_redeclared(path, shape)
             return
         if root == _RELATIVE:
             super()._check(path)  # an embedded document's path: the hint to elem_match()

@@ -83,6 +83,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `Post.attachment.owner`. `depth=` refuses what is not an int (`TypeError`), where `1.5` read as
   2 and `True` as 1.
 
+- **A base's path of a field that the model declares again differently is refused**: a query,
+  sort, projection, update or aggregation of a model took the path of an abstract base or a
+  polymorphic base (`PostBase.title`) for a field the model declares again under another stored
+  name or type, compiled it to the base's stored name and checked values against the base's type:
+  a filter matched nothing in the model's documents, and an update wrote a value they could not
+  read back (`DocumentDecodeError`). It raises `TypeError` naming the model's own path
+  (`ArchivedPost.title`) before any I/O now; a field the model declares alike (another default)
+  keeps working through the base's path ([#519](https://github.com/kalaspuff/bsonic/issues/519)).
+
 ### Documentation
 
 - **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
