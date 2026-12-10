@@ -1563,10 +1563,9 @@ def resolve_type(
                 return ANY
             if _names_itself(annotation):
                 if fallback is not None:  # stored as pydantic dumps it, recursion and all
-                    value = _bare(annotation)
-                    union = typing.get_origin(value) in (types.UnionType, typing.Union)
                     spec = fallback(original, where)
-                    return _optional_spec(spec) if union and type(None) in typing.get_args(value) else spec
+                    # (None may come from an alias it names: type Json = Scalar | list[Json])
+                    return _optional_spec(spec) if takes_none(annotation) else spec
                 name = annotation.__name__
                 raise TypeError(
                     f"{where}: {name} is a recursive type alias (its value names {name} again), which a native model "
@@ -1801,6 +1800,43 @@ def _bare(annotation: Any) -> Any:
             annotation = typing.get_args(annotation)[0]
         else:
             return annotation
+
+
+def takes_none(annotation: Any) -> bool:
+    """Whether a type takes ``None`` as one of its own values, at any depth of aliases and unions.
+
+    ``None`` in a union (``str | None``, also through an alias that a union names, as a recursive
+    ``type Json = Scalar | list[Json]`` does), ``Literal[None]``, an enum with a member whose value is
+    ``None``, and ``Any`` or ``object``: the types whose fields store ``None`` as null.
+    """
+    seen: set[int] = set()
+    pending = [annotation]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if current is None or current is type(None) or current is Any or current is object:
+            return True
+        if isinstance(current, typing.TypeAliasType):
+            pending.append(current.__value__)
+        elif isinstance(current, typing.NewType):
+            pending.append(current.__supertype__)
+        elif isinstance(current, type) and issubclass(current, enum.Enum):
+            if any(member.value is None for member in current):
+                return True
+        else:
+            origin = typing.get_origin(current)
+            if origin is typing.Annotated:
+                pending.append(typing.get_args(current)[0])
+            elif origin is types.UnionType or origin is typing.Union:
+                pending.extend(typing.get_args(current))
+            elif origin is typing.Literal:
+                if None in typing.get_args(current):
+                    return True
+            elif isinstance(origin, typing.TypeAliasType):  # a generic alias, parameterized
+                pending.append(origin.__value__)
+    return False
 
 
 def _annotation_text(annotation: Any) -> str:
