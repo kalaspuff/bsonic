@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -253,6 +254,30 @@ def test_a_ttl_index_whose_filter_reads_the_meta_field_alone_through_and_and_or_
         {"expiry": bsonic.Index("taken_at", expire_after=60, partial_filter=partial_filter)},
     )
     assert [index.expire_after for index in bsonic.schema_of(model).indexes] == [60]
+
+
+def test_a_ttl_index_of_a_subclass_is_refused_for_its_entity_scope() -> None:
+    # A subclass's indexes cover its entities alone, through a partial filter on the type attribute,
+    # a measurement field: the refusal says so, rather than blame the filter as declared.
+    message = (
+        "Indoor.expiry: Reading's collection is a time series collection, and MongoDB refuses TTL indexes unless "
+        "their partial filter reads the meta field alone on one (72), and Indoor's indexes cover its documents "
+        "alone through a partial filter on _type, a measurement field: declare it on Reading, or expire documents "
+        "with TimeSeries(expire_after=...)"
+    )
+    with pytest.raises(TypeError, match=re.escape(message)):
+
+        class Indoor(Reading, entity="indoor"):
+            expiry = bsonic.Index("taken_at", expire_after=60, partial_filter={"sensor": "a"})
+
+    # Where its own filter is refused on the root too (empty, or reading a measurement field), the
+    # general message says what the filter needs.
+    general = r"Outdoor\.expiry: .* reads the meta field alone on one \(72\): declare it on taken_at with a partial"
+    for partial in ({}, {"celsius": 1.0}, {"sensor": "a", "celsius": 1.0}):
+        with pytest.raises(TypeError, match=general):
+
+            class Outdoor(Reading, entity="outdoor"):
+                expiry = bsonic.Index("taken_at", expire_after=60, partial_filter=partial or None)
 
 
 def test_hashed_keys_of_the_meta_field_and_2dsphere_keys_of_measurement_fields_are_taken() -> None:
