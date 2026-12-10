@@ -39,8 +39,9 @@ name and were not affected.
   class already.
 * **What stays as it was**: conditions on the fields the query's model declares or inherits, the
   queries of the subclass itself (whose repository is scoped already), `bsonic.F()` paths (the
-  stored field, whatever the entity: the way to ask for it), `to_filter()` (no query model), and
-  every model without subclasses.
+  stored field, whatever the entity: the way to ask for it), `to_filter()` (no query model),
+  every model without subclasses, and subclasses whose hierarchy sets no `entity=` (their documents
+  store no type attribute, and their repository has no scope either).
 * **Cost.** The scope is found once per path and query model, and again after a model class is
   created (the token of `bsonic._delete_rules`); a condition on the query model's own path pays an
   identity test. Compiling `User.name == x` of a model without subclasses measured the same as
