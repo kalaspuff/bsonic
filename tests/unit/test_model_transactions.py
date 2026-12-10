@@ -71,6 +71,20 @@ def test_each_instance_is_written_once(client: bsonic.Client) -> None:
     tx.update(account.id, Account.balance.increment(1), model=Account)  # by id: no instance
 
 
+def test_a_check_and_a_write_of_one_instance_are_refused_with_condition_as_the_way(client: bsonic.Client) -> None:
+    # #516: the message suggested combining the changes into one write, which a check has none of.
+    account = loaded(client)
+    tx = client.transaction().check(account, Account.owner == "ada")
+    with pytest.raises(ValueError, match=r"already \(tx\.check\(\)\).*pass the check's condition to it \(condition=\)"):
+        tx.update(account, Account.balance.increment(1))
+    tx = client.transaction().save(account)
+    with pytest.raises(ValueError, match=r"tx\.check\(\): .*already \(tx\.save\(\)\).*that tx\.save\(\) writes"):
+        tx.check(account, Account.owner == "ada")
+    tx = client.transaction().create(account)
+    with pytest.raises(ValueError, match=r"combine the changes into one write"):  # create() takes no condition=
+        tx.check(account, Account.owner == "ada")
+
+
 def test_writes_by_id_need_their_model(client: bsonic.Client) -> None:
     tx = client.transaction()
     with pytest.raises(TypeError, match=r"tx\.update\(\) of an id needs its model"):

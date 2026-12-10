@@ -208,7 +208,7 @@ class Transaction:
         self._write_concern = write_concern
         self._max_commit_time = max_commit_time
         self._steps: list[_Step] = []
-        self._instances: set[int] = set()
+        self._instances: dict[int, str] = {}  # the id of each instance it writes: the kind of its write
         self._state: Literal["open", "committing", "done"] = "open"
         # The hooks that the writes registered now skip (see `without_hooks`), and the repositories made for them.
         self._skip: HookSkips = None
@@ -241,10 +241,21 @@ class Transaction:
         self._open(method)
         if not isinstance(instance, _Persistence):
             raise TypeError(f"tx.{method}() takes an instance of a model, got {type(instance).__name__}")
-        if id(instance) in self._instances:
+        earlier = self._instances.get(id(instance))
+        if earlier is not None:
+            name = type(instance).__name__
+            written = method if earlier == "check" else earlier
+            if "check" in (earlier, method) and written in ("save", "update", "delete"):
+                # A check is a write of the version: the write it would guard checks the version too.
+                raise ValueError(
+                    f"tx.{method}(): the transaction writes this {name} instance already (tx.{earlier}()), and writes "
+                    f"each instance once: a check is a write of its version, so to guard the instance that "
+                    f"tx.{written}() writes, pass the check's condition to it (condition=), which checks the version "
+                    "it was read with too"
+                )
             raise ValueError(
-                f"tx.{method}(): the transaction writes this {type(instance).__name__} instance already, and writes "
-                "each instance once (combine the changes into one write)"
+                f"tx.{method}(): the transaction writes this {name} instance already, and writes each instance once "
+                "(combine the changes into one write)"
             )
         bound = _get(instance, "_bsonic_repo")
         if isinstance(bound, Repository) and bound.client is self.client:
@@ -312,7 +323,7 @@ class Transaction:
             )
         self._steps.append(step)
         if isinstance(step.target, _Persistence):
-            self._instances.add(id(step.target))
+            self._instances[id(step.target)] = step.kind
         return self
 
     def create(self, instance: _Persistence, /) -> Self:

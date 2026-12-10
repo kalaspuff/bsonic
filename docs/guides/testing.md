@@ -118,6 +118,11 @@ defined inside functions, which would otherwise take part in every later `ensure
 
 On the in-memory MongoDB ensuring the indexes of about twenty models takes a few milliseconds.
 
+A test of a unique constraint whose model's indexes were not ensured fails with `DID NOT RAISE
+UniqueConstraintError`, since nothing refuses the duplicate: the plugin then adds a `bsonic`
+section to the failure that says what it ensured (nothing, when `bsonic_index_modules` is not set,
+or the models of the modules it names) and what to change.
+
 ### Running against a server
 
 Give the plugin a connection string and the same tests run on a real MongoDB, which catches what
