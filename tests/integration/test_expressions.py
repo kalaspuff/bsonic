@@ -5,7 +5,9 @@ from __future__ import annotations
 import enum
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
+
+import pytest
 
 import bsonic
 from bsonic import Attr, F, ObjectId, field
@@ -409,3 +411,56 @@ async def test_rename_moves_a_value_between_stored_keys(collection: bsonic.Colle
     assert result.matched_count == 1
     assert result.modified_count == 0
     assert (await collection.find_one({"name": "b"}))["age"] == 2  # type: ignore[index]
+
+
+class Card(bsonic.Document):
+    kind: Attr[Literal["card"]] = field(default="card")
+    last4: Attr[str] = field(default="0000")
+
+
+class Invoice(bsonic.Document):
+    kind: Attr[Literal["invoice"]] = field(default="invoice")
+    number: Attr[int] = field(default=0, ge=0)
+
+
+class Wallet(bsonic.Model, collection="wallets"):
+    payment: Attr[Card | Invoice | None] = field(default=None, discriminator="kind")
+    payments: Attr[list[Card | Invoice]] = field(default_factory=list)
+
+
+async def test_a_part_of_one_member_of_a_union_changes_in_documents_that_hold_it(models: bsonic.Client) -> None:
+    repository = models.model(Wallet)
+    collection = models.collection("wallets")
+    card = await Wallet.create(models, payment=Card(), payments=[Card(), Invoice(), Card(last4="1111")])
+    invoice = await Wallet.create(models, payment=Invoice())
+    before = await collection.find_one({"_id": invoice.id})
+    with pytest.raises(
+        bsonic.ValidationError,
+        match=r"^Wallet\.payment\.last4: the document's payment is an Invoice \(by its kind\), and last4 is a field "
+        r"of Card: set Wallet\.payment whole, to a Card",
+    ):
+        await repository.update(invoice, Wallet.payment.last4.set("1234"))
+    result = await repository.update_many(Wallet.id.is_in([card.id, invoice.id]), Wallet.payment.last4.set("4321"))
+    assert result.modified_count == 1
+    assert await collection.find_one({"_id": invoice.id}) == before
+    # The member explains the refusal before the action's own guards (a bound), and a document
+    # without the union says that.
+    with pytest.raises(bsonic.ValidationError, match=r"^Wallet\.payment\.number: the document's payment is a Card"):
+        await repository.update(card, Wallet.payment.number.decrement(1))
+    empty = await Wallet.create(models)
+    with pytest.raises(bsonic.ValidationError, match=r"payment\.last4: the document that holds the field is missing"):
+        await repository.update(empty, Wallet.payment.last4.set("1"))
+    card = await repository.update(card, Wallet.payments.each().last4.set("2222"), Wallet.payment.last4.set("1"))
+    assert card.payment == Card(last4="1")
+    assert card.payments == [Card(last4="2222"), Invoice(), Card(last4="2222")]
+    card = await repository.update(card, Wallet.payments.where(Invoice.number == 0).number.increment())
+    assert card.payments == [Card(last4="2222"), Invoice(number=1), Card(last4="2222")]
+    with pytest.raises(bsonic.ValidationError, match=r"payments\[0\]\.number: the document's payments\[0\] is a Card"):
+        await repository.update(card, Wallet.payments[0].number.set(3))
+    stored = await collection.find_one({"_id": card.id})
+    assert stored is not None
+    assert [sorted(payment) for payment in stored["payments"]] == [
+        ["kind", "last4"],
+        ["kind", "number"],
+        ["kind", "last4"],
+    ]

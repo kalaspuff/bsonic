@@ -133,7 +133,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   order given. bsonic sorts the documents of its own conditions on the meta field or on what it
   holds (queries, filters of updates and deletes, an aggregation's `match()` on the model's
   documents, a join's conditions on a time series target, and the same of a view of a time
-  series collection, on its field of the meta field's stored name) and of the values its updates
+  series collection, on its field of the meta field's stored name), of the constants that its
+  expressions compare with a value that may be the meta field's or give in its place (`$literal`s
+  beside a path of it, an `$ifNull` or a `$cond` of one; issue #450), and of the values its updates
   set there, so that its writes always store the sorted order and its equalities find what was inserted. Only
   bsonic's encoded values are sorted: `raw_filter()` and `raw_update()` go as given. The cost falls
   on time series models and views alone (one check of the model's options when a filter or an update is

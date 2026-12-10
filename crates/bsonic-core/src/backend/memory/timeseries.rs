@@ -11,12 +11,13 @@
 //! * `create` refuses what MongoDB refuses of the options (40414, 40415, 2, 72, and the range
 //!   of `bucketMaxSpanSeconds`, 51024 on 7.0 and 2 on 8.0; a number of any type, converted to 32
 //!   bits first), creates the index of the meta and time fields that MongoDB creates, and refuses a
-//!   name that exists otherwise (48); `listCollections` lists it as `type: "timeseries"` with its
+//!   name that exists otherwise (48), then an `expireAfterSeconds` below 0 or above the seconds
+//!   since 1970 (72); `listCollections` lists it as `type: "timeseries"` with its
 //!   options as MongoDB does, and beside it the collection of its buckets (`system.buckets.*`) and
 //!   `system.views`, as 7.0 and 8.0 do;
-//! * `collMod` changes `expireAfterSeconds` (or `"off"`), makes the granularity coarser and the
-//!   bucket span longer, and a bucket span of its own a granularity whose span and rounding are
-//!   at least as long, and refuses the rest (72);
+//! * `collMod` changes `expireAfterSeconds` (or `"off"`; up to the seconds since 1970), makes the
+//!   granularity coarser and the bucket span longer, and a bucket span of its own a granularity
+//!   whose span and rounding are at least as long, and refuses the rest (72);
 //! * writes: a document without a datetime in the time field is refused (2); an update must be a
 //!   multi-update whose filter reads the meta field alone (no `$expr`) and whose operators
 //!   change it alone, without an upsert or a pipeline (72); `findAndModify` is refused on 7.0
@@ -195,6 +196,7 @@ pub(super) fn create(
             None => Err(namespace_exists(format!("Collection {namespace} already exists."))),
         };
     }
+    check_expiry(series.expire_after, engine.version)?;
     let mut collection = Collection::of_timeseries(series.clone());
     if let Some(meta) = &series.meta_field {
         let time = &series.time_field;
@@ -261,7 +263,16 @@ pub(super) fn modify(
     match command.get("expireAfterSeconds") {
         Ok(None) => {}
         Ok(Some(RawBsonRef::String("off"))) => changed.expire_after = None,
-        Ok(Some(_)) => changed.expire_after = expire_after(command)?,
+        Ok(Some(RawBsonRef::String(other))) => {
+            return Err(invalid_options(format!(
+                "Invalid string value for the 'clusteredIndex::expireAfterSeconds' option. Got: '{other}'. Accepted \
+                 value is 'off'"
+            )));
+        }
+        Ok(Some(_)) => {
+            changed.expire_after = expire_after(command)?;
+            check_expiry(changed.expire_after, version)?;
+        }
         Err(error) => return Err(Error::invalid_argument(format!("invalid collMod: {error}"))),
     }
     if let Ok(Some(value)) = command.get("timeseries") {
@@ -327,7 +338,7 @@ pub(super) fn modify(
             };
             if span != rounding {
                 return Err(invalid_options(
-                    "Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'",
+                    "Timeseries 'bucketRoundingSeconds' needs to be equal to 'bucketMaxSpanSeconds'",
                 ));
             }
             if span < current.span {
@@ -773,7 +784,8 @@ fn clamp(span: i64) -> i32 {
     i32::try_from(span).unwrap_or(i32::MAX)
 }
 
-/// `expireAfterSeconds` of a `create` or a `collMod`, refused below 0 (72).
+/// `expireAfterSeconds` of a `create` or a `collMod`, a number (its range is checked by
+/// [`check_expiry`]).
 fn expire_after(command: &RawDocument) -> Result<Option<i64>> {
     let seconds = match command.get("expireAfterSeconds") {
         Ok(None) => return Ok(None),
@@ -784,10 +796,31 @@ fn expire_after(command: &RawDocument) -> Result<Option<i64>> {
         Ok(Some(other)) => return Err(wrong_type("expireAfterSeconds", other, "long")),
         Err(error) => return Err(Error::invalid_argument(error.to_string())),
     };
+    Ok(Some(seconds))
+}
+
+/// Refuses an `expireAfterSeconds` below 0, or above the seconds since 1970 (72), as MongoDB
+/// does once it has checked the other options of a `create` (and that no other collection has
+/// the name), and in a `collMod`; each release words the second otherwise.
+fn check_expiry(expire: Option<i64>, version: mql::Version) -> Result<()> {
+    let Some(seconds) = expire else {
+        return Ok(());
+    };
     if seconds < 0 {
         return Err(invalid_options("TTL index 'expireAfterSeconds' option cannot be less than 0"));
     }
-    Ok(Some(seconds))
+    let now = bson::DateTime::now().timestamp_millis() / 1000;
+    if seconds <= now {
+        return Ok(());
+    }
+    Err(invalid_options(if version < mql::Version::V8_0 {
+        "TTL index 'expireAfterSeconds' option must be within an acceptable range, try a lower number".to_owned()
+    } else {
+        format!(
+            "TTL index 'expireAfterSeconds' option cannot exceed time since last epoch ({now}s) for time-series \
+             collections, found {seconds}"
+        )
+    }))
 }
 
 /// A bucket span or rounding, in range (51024 on 7.0, 2 on 8.0). MongoDB takes any number (an
