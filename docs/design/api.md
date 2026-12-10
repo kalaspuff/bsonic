@@ -421,7 +421,9 @@ A field of GridFS file ids may say that its documents own the files,
 `file_id: Attr[ObjectId] = field(owns_files="attachments")` (or `bsonic.OwnsFiles("attachments")`):
 every delete of the model layer, cascades included, deletes the files of the documents it deleted
 once it is applied, outside its transaction
-([ADR 0058](../adr/0058-files-that-documents-own.md)).
+([ADR 0058](../adr/0058-files-that-documents-own.md)). A rule with `hooks=True`
+(`field(on_delete="cascade", hooks=True)`) runs the hooks of the documents it deletes or changes,
+which it reads whole ([ADR 0059](../adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md)).
 
 ### 3.7 Validation and hooks
 

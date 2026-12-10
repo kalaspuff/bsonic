@@ -457,6 +457,7 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             options["codec"] = marker.codec
         elif isinstance(marker, OnDelete):
             options["on_delete"] = marker.rule
+            options["hooks"] = marker.hooks
         elif isinstance(marker, OwnsFiles):
             options["owns_files"] = marker.bucket
         elif isinstance(marker, StoreNone):

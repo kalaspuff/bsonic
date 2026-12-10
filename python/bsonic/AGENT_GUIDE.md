@@ -372,9 +372,10 @@ adas = await (
   start-up (`bsonic.import_models("app.models")`), or a process that never imported a referring
   model skips its rule.
 - A cascade deletes (and `"nullify"`/`"pull"` change) the referring documents by filter: their
-  hooks do not run, the model's or the client's (no `after_delete`, no audit entry). The GridFS
-  files they own go with them when the field says so, `field(owns_files="attachments")`: section
-  12, "Files (GridFS)".
+  hooks do not run, the model's or the client's (no `after_delete`, no audit entry), unless the
+  rule says `hooks=True` (`field(on_delete="cascade", hooks=True)`), which reads those documents
+  whole to run them: keep it for rules that reach few documents. The GridFS files they own go with
+  them when the field says so, `field(owns_files="attachments")`: section 12, "Files (GridFS)".
 - `fetch()` reads through the client passed, else what read the holder, else the default client;
   a dangling reference fetches `None`. `ref.value` without a fetch raises `RefNotFetchedError`.
 - Fields also take the instance or the id at run time (`Order(customer=ada)`), checked against the
@@ -979,7 +980,7 @@ model layer, and the cascade of a delete rule that reaches the documents, delete
 it is applied (after its transaction commits); `rules=False` and changes of the field leave them.
 A file it fails to delete is left behind (garbage a cleanup can find) with a `gridfs.files_left`
 event, and the delete still returns. Don't delete files in an `after_delete` hook: a cascade runs
-no hooks.
+no hooks unless its rule says `hooks=True`, and `owns_files=` reads the file ids alone.
 
 <!-- check-setup
 from bsonic import Attr, field

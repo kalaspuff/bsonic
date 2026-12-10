@@ -1105,3 +1105,63 @@ async def test_max_cascade_is_a_count_of_documents_or_none_checked_before_any_io
             client.transaction().delete(shop, max_cascade=value)
         with pytest.raises(error, match=r"max_cascade"):
             client.transaction().delete_many(Shop.name == "x", max_cascade=value)
+
+
+# ---- hooks=True (ADR 0059) -----------------------------------------------------------------------
+
+
+def test_hooks_is_an_option_of_the_rules_that_delete_or_change_documents() -> None:
+    class Hooked(bsonic.Model, collection="dr_unit_hooked"):
+        writer: Attr[Ref[Writer]] = field(on_delete="cascade", hooks=True, index=True)
+        editor: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify", hooks=True)
+        cited: Attr[list[Ref[Writer]]] = field(default_factory=list, on_delete="pull", hooks=True)
+
+    found = {(rule.field, rule.action, rule.hooks) for rule in rules_for(Writer) if rule.holder() is Hooked}
+    assert found == {("writer", "cascade", True), ("editor", "nullify", True), ("cited", "pull", True)}
+    assert {rule.hooks for rule in rules_for(Writer) if rule.holder() is Novel} == {False}
+    fields = bsonic.schema_of(Hooked).fields
+    assert (fields["writer"].on_delete, fields["writer"].on_delete_hooks) == ("cascade", True)
+    assert "on_delete='cascade', hooks=True" in str(bsonic.schema_of(Hooked))
+    assert not bsonic.schema_of(Novel).fields["writer"].on_delete_hooks
+
+    with pytest.raises(TypeError, match=r"hooks= takes True or False, not 'yes'"):
+        field(on_delete="cascade", hooks="yes")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError, match=r"bsonic.OnDelete\(\) takes hooks=True or False, not 1"):
+        bsonic.OnDelete("cascade", hooks=1)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize(("rule", "why"), [("ignore", "declares no rule"), ("deny", "changes none")])
+def test_hooks_without_a_rule_that_deletes_or_changes_documents_is_refused(rule: str, why: str) -> None:
+    with pytest.raises(TypeError, match=rf"Pointless.writer: hooks=True runs the hooks .* on_delete='{rule}' {why}"):
+
+        class Pointless(bsonic.Model, collection="dr_unit_pointless"):
+            writer: Attr[Ref[Writer]] = field(on_delete=rule, hooks=True)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+
+
+def test_a_subclass_keeps_the_hooks_of_its_bases_rule() -> None:
+    class Hooks(bsonic.Model, collection="dr_unit_hooks_bases"):
+        writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="cascade", hooks=True)
+
+    class Kept(Hooks, entity="kept"):
+        writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="cascade", hooks=True)
+
+    assert [rule.holder() for rule in rules_for(Writer) if rule.holder() in (Hooks, Kept)] == [Hooks]
+    with pytest.raises(
+        TypeError, match=r"Dropped.writer: Hooks.writer declares on_delete='cascade', hooks=True, .* keeps the rule"
+    ):
+
+        class Dropped(Hooks, entity="dropped"):
+            writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="cascade")
+
+
+def test_pydantic_models_ask_for_hooks_with_their_on_delete_marker() -> None:
+    pytest.importorskip("pydantic")
+
+    class Hooked(bsonic.PydanticModel, collection="dr_unit_hooked_pydantic"):
+        writer: Annotated[Ref[Writer], bsonic.OnDelete("cascade", hooks=True)]
+
+    assert [rule.hooks for rule in rules_for(Writer) if rule.holder() is Hooked] == [True]
+    with pytest.raises(TypeError, match=r"bsonic.OnDelete\('deny', hooks=True\) runs the hooks"):
+
+        class Denied(bsonic.PydanticModel, collection="dr_unit_denied_pydantic"):
+            writer: Annotated[Ref[Writer], bsonic.OnDelete("deny", hooks=True)]
