@@ -116,6 +116,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `collMod`s of collections, views and time series collections, with `collectionUUID`. Resume
   tokens are its own. Differential cases compare its events with those of 7.0 and 8.0 replica sets
   ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
+- **The in-memory MongoDB computes `$objectToArray`**, which it refused by name: a document
+  becomes an array of `{k, v}` documents, one for each field in order, `null` and missing give
+  `null`, and what is not a document fails with the server's error (40390, and 5153215 where
+  MongoDB 8.0 runs a `$group` in its slot-based engine), in pipelines and `$expr` filters alike.
+  Differential cases check it against MongoDB 7.0 and 8.0.
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
   (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
   Strawberry type written by hand and the function that builds it from the document, read through
