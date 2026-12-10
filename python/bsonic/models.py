@@ -60,10 +60,10 @@ from bsonic.attributes import (
     MISSING,
     FieldInfo,
     Stored,
+    _refuse_wrapped_stored,
     created_at,
     field,
     id_field,
-    refuse_wrapped_stored,
     ttl,
     updated_at,
     version,
@@ -893,7 +893,7 @@ class ModelMeta(type):
             own.append(declared)
         for attr, value in namespace.items():
             if not isinstance(value, Stored):
-                refuse_wrapped_stored(f"{where}.{attr}", value)
+                _refuse_wrapped_stored(f"{where}.{attr}", value)
                 continue
             if attr.startswith("_"):
                 raise TypeError(f"{where}.{attr}: field names cannot start with '_'; use stored_name={attr!r}")

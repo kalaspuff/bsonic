@@ -640,7 +640,7 @@ else:
             )
 
 
-def refuse_wrapped_stored(where: str, value: object) -> None:
+def _refuse_wrapped_stored(where: str, value: object) -> None:
     """Refuses ``@property`` (or ``functools.cached_property``) over ``@bsonic.stored``.
 
     ``bsonic.stored`` makes the method a property itself: wrapped in another, the class has no
