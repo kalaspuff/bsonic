@@ -1313,14 +1313,16 @@ fn unknown_commit_result(error: &Error) -> bool {
 }
 
 /// Applies an update to a stored document: the updated document, with the delta the oplog
-/// records of it when it records writes (none for a change it records as a replacement).
+/// records of it when it records writes, or when `writer` is a transaction, which keeps its
+/// changes for its commit (none for a change it records as a replacement).
 fn apply_update(
     state: &mut State,
     update: &mql::update::Update,
     document: &RawDocument,
+    writer: Writer,
 ) -> mql::Result<Option<(bson::Document, Option<RawDocumentBuf>)>> {
     let document = Doc::Raw(document).to_document();
-    if !state.oplog.recording() {
+    if writer == Writer::Direct && !state.oplog.recording() {
         return Ok(update.apply(&document, &mut state.update_clock)?.map(|updated| (updated, None)));
     }
     Ok(update.apply_logged(&document, &mut state.update_clock)?.map(|(updated, logged)| match logged {
@@ -1478,7 +1480,7 @@ impl MemoryBackend {
             if progress.done.contains(&record) {
                 continue;
             }
-            let updated = match apply_update(state, update, &document) {
+            let updated = match apply_update(state, update, &document, writer) {
                 Ok(updated) => updated,
                 Err(error) => return Step::Done(Err(as_write_error(engine_error(error), None))),
             };
@@ -2370,7 +2372,7 @@ impl Backend for MemoryBackend {
                 };
                 match found.into_iter().next() {
                     Some((record, document)) => {
-                        let updated = match apply_update(state, update, &document) {
+                        let updated = match apply_update(state, update, &document, writer) {
                             Ok(updated) => updated,
                             Err(error) => return Step::Done(Err(engine_error(find_and_modify_error(error)))),
                         };

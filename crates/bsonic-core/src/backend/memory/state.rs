@@ -124,10 +124,9 @@ pub(super) struct Transaction {
     pub aborted: Option<Aborted>,
     /// Its session and number, which its change events carry.
     txn: Arc<Txn>,
-    /// Whether the oplog recorded writes when it started: its changes wait in `changes` until
-    /// it commits.
-    logged: bool,
-    /// Its changes, in the order of its writes, for the oplog.
+    /// Its changes, in the order of its writes, which the oplog records as it commits when it
+    /// records writes then: kept whether or not it did as the transaction wrote, so that one
+    /// open as the first stream starts reports each write as a server does.
     changes: Vec<Logged>,
     /// The collections its writes created (with their UUIDs), which an abort undoes.
     created: Vec<(Namespace, Uuid)>,
@@ -610,9 +609,10 @@ impl State {
         if let Some(document) = &document {
             collection.check(id, document, writer)?;
         }
-        // What the oplog records: the change of the document the writer sees. Time series
-        // collections are written as their buckets, which change streams leave out.
-        let change = (recording && collection.timeseries.is_none()).then(|| {
+        // What the oplog records: the change of the document the writer sees (a transaction's
+        // waits for its commit). Time series collections are written as their buckets, which
+        // change streams leave out.
+        let change = ((recording || transaction.is_some()) && collection.timeseries.is_none()).then(|| {
             let previous = collection.records.get(&id).and_then(|record| record.read(writer.reader())).cloned();
             change_of(previous, document.clone(), delta, collection.images)
         });
@@ -645,11 +645,7 @@ impl State {
             Writer::Transaction { id: transaction, .. } => {
                 if let Some(transaction) = self.transactions.get_mut(&transaction) {
                     transaction.writes.push((namespace.clone(), id));
-                    // A transaction that began before the oplog recorded writes reports its
-                    // documents' changes from their versions at its commit ([`Self::commit`]).
-                    if transaction.logged
-                        && let Some(Some(change)) = change
-                    {
+                    if let Some(Some(change)) = change {
                         transaction.changes.push((namespace.clone(), Some(uuid), change));
                     }
                 }
@@ -670,7 +666,6 @@ impl State {
             writes: Vec::new(),
             aborted: None,
             txn: Arc::new(txn),
-            logged: self.oplog.recording(),
             changes: Vec::new(),
             created: Vec::new(),
         };
@@ -693,11 +688,6 @@ impl State {
         let time = self.clock + 1;
         self.clock = time;
         let oldest = self.snapshots.keys().next().copied();
-        // The changes of a transaction that started before the oplog recorded writes are those
-        // of its documents, each from the version before it to its last.
-        let mut changes = transaction.changes;
-        let recorded = self.oplog.recording() && transaction.logged;
-        let reconstruct = self.oplog.recording() && !transaction.logged;
         for (namespace, record_id) in dedup(writes) {
             let Some(collection) = self.existing_mut(&namespace) else { continue };
             let Some(record) = collection.records.get_mut(&record_id) else { continue };
@@ -705,13 +695,6 @@ impl State {
             if owner != id {
                 record.pending = Some((owner, document));
                 continue;
-            }
-            if reconstruct && collection.timeseries.is_none() {
-                let previous = record.latest().cloned();
-                let images = collection.images;
-                if let Some(change) = change_of(previous, document.clone(), None, images) {
-                    changes.push((namespace.clone(), Some(collection.uuid), change));
-                }
             }
             let before: Vec<Stored> = record.latest().cloned().into_iter().chain(document.clone()).collect();
             record.versions.push((time, document));
@@ -722,10 +705,10 @@ impl State {
                 self.unpruned.push((namespace, record_id));
             }
         }
-        if (recorded || reconstruct) && !changes.is_empty() {
+        if self.oplog.recording() && !transaction.changes.is_empty() {
             let time = self.update_clock.tick();
             let wall = bson::DateTime::now();
-            for (namespace, uuid, change) in changes {
+            for (namespace, uuid, change) in transaction.changes {
                 self.oplog.push(time, wall, namespace, uuid, change, Some(Arc::clone(&transaction.txn)));
             }
         }
@@ -780,9 +763,9 @@ impl State {
     }
 
     /// Records the creation of `collection` (which a write of `writer` makes, in its transaction
-    /// if it runs in one), when the oplog records writes.
+    /// if it runs in one, which keeps it for its commit), when the oplog records writes.
     fn log_creation(&mut self, namespace: &Namespace, collection: &Collection, writer: Writer) {
-        if !self.oplog.recording() {
+        if writer == Writer::Direct && !self.oplog.recording() {
             return;
         }
         let (description, kind) = collection.creation(&namespace.collection);
@@ -790,9 +773,7 @@ impl State {
         match writer {
             Writer::Direct => self.log_now(logged),
             Writer::Transaction { id, .. } => {
-                if let Some(transaction) = self.transactions.get_mut(&id)
-                    && transaction.logged
-                {
+                if let Some(transaction) = self.transactions.get_mut(&id) {
                     transaction.changes.push(logged);
                 }
             }

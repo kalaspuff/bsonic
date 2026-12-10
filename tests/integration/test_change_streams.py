@@ -138,6 +138,28 @@ async def test_the_resume_token_follows_each_change_read(items: bsonic.Collectio
 
 
 @pytest.mark.usefixtures("replicated")
+async def test_a_transaction_open_as_a_stream_starts_reports_each_of_its_writes(
+    client: bsonic.Client, items: bsonic.Collection
+) -> None:
+    # Its writes come before the stream (on the in-memory MongoDB, before the first stream of the
+    # store), its commit after: each write is an event, an update an update.
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await items.update_one({"_id": 0}, {"$set": {"a": 1}}, session=session)
+        await items.insert_one({"_id": 1}, session=session)
+        await items.update_one({"_id": 1}, {"$set": {"b": 2}}, session=session)
+        async with items.watch(max_await_time=WAIT) as stream:
+            await session.commit_transaction()
+            seen = await changes(stream, 3)
+    assert kinds(seen) == [("update", 0), ("insert", 1), ("update", 1)]
+    assert seen[0]["updateDescription"]["updatedFields"] == {"a": 1}
+    assert seen[1]["fullDocument"] == {"_id": 1}
+    assert seen[2]["updateDescription"]["updatedFields"] == {"b": 2}
+    assert len({change["clusterTime"] for change in seen}) == 1
+    assert all("lsid" in change and "txnNumber" in change for change in seen)
+
+
+@pytest.mark.usefixtures("replicated")
 async def test_database_and_deployment_streams(items: bsonic.Collection) -> None:
     database = items.database
     client = database.client
