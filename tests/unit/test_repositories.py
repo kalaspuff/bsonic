@@ -809,9 +809,20 @@ async def test_upserts_refuse_a_dict_of_fewer_keys_than_its_min_length() -> None
         await tagged.update_many(
             (Tagged.key == "j") & (Tagged.labels == {"a": 1, "b": 2}), Tagged.labels["de"].set(1), upsert=True
         )
+        # A filter's equality of one key gives that key alone: with the action's, one key is too few.
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update_many(Tagged.labels["de"] == 3, Tagged.labels["de"].increment(), upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update(
+                ObjectId(), Tagged.labels["de"].increment(), condition=Tagged.labels["de"] == 3, upsert=True
+            )
+        await tagged.update_many(
+            (Tagged.key == "i") & (Tagged.labels["de"] == 3), Tagged.labels["en"].set(1), upsert=True
+        )
         assert {doc.key: doc.labels for doc in await Tagged.find(client).all()} == {
             "k": {"de": 1, "en": 2},
             "j": {"a": 1, "b": 2, "de": 1},
+            "i": {"de": 3, "en": 1},
         }
 
 
