@@ -10,7 +10,7 @@ import pytest
 
 import bsonic
 import bsonic.testing
-from bsonic import Attr, field
+from bsonic import Attr, expr, field
 from bsonic._core import EncodedValue
 from bsonic._joins import compile_join
 from bsonic.expressions import compile_filter, compile_update
@@ -667,6 +667,67 @@ def test_an_aggregation_and_a_join_compare_the_meta_field_with_its_documents_sor
     assert keys(compiled["p"]["$eq"]) == SORTED
 
 
+class Card(bsonic.Document):
+    kind: Attr[str] = field(stored_name="_id")
+    count: Attr[int]
+
+
+def test_expressions_compare_the_meta_field_with_its_documents_sorted(client: bsonic.Client) -> None:
+    # The constants that an expression compares the meta field with, or that an if_null() or a
+    # cond() gives in its place, are sorted as its stored documents are (#450).
+    spot = Spot(z=1, B=2)
+    (left, right) = compile_filter(Measured.probe.if_null(PROBE) == PROBE, Measured)["$expr"]["$eq"]
+    assert keys(left["$ifNull"][1]["$literal"]) == SORTED
+    assert keys(right["$literal"]) == SORTED
+    (left, _) = compile_filter(expr.cond(Measured.probe == PROBE, then=1, otherwise=0) == 1, Measured)["$expr"]["$eq"]
+    assert keys(left["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
+    (left, _) = compile_filter(expr.cond(Measured.probe.is_in([PROBE]), then=1, otherwise=0) == 1, Measured)["$expr"][
+        "$eq"
+    ]
+    assert [keys(value) for value in left["$cond"]["if"]["$in"][1]["$literal"]] == [SORTED]
+    (left, right) = compile_filter(
+        expr.cond(Measured.at > START, then=Measured.probe, otherwise=PROBE) != PROBE, Measured
+    )["$expr"]["$ne"]
+    assert keys(left["$cond"]["else"]["$literal"]) == SORTED
+    assert keys(right["$literal"]) == SORTED
+    (_, right) = compile_filter(Measured.probe.labels["y"].if_null(spot) == spot, Measured)["$expr"]["$eq"]
+    assert keys(right["$literal"]) == [("B", 2), ("z", 1)]
+    # Under & and |, and in an aggregation's match(), group() and project().
+    condition = (Measured.probe.if_null(PROBE) == PROBE) | (Measured.at > START)
+    (compared, _) = compile_filter(condition, Measured)["$or"]
+    assert keys(compared["$expr"]["$eq"][1]["$literal"]) == SORTED
+    pipeline = (
+        client.model(Measured)
+        .aggregate()
+        .match(Measured.probe.if_null(PROBE) == PROBE)
+        .group(expr.cond(Measured.probe == PROBE, then="a", otherwise="b"), count=bsonic.count())
+        .to_pipeline()
+    )
+    assert keys(pipeline[0]["$match"]["$expr"]["$eq"][1]["$literal"]) == SORTED
+    assert keys(pipeline[1]["$group"]["_id"]["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
+    pipeline = (
+        client.model(Measured)
+        .aggregate()
+        .project(Card, kind=expr.cond(Measured.probe == PROBE, then="a", otherwise="b"), count=bsonic.F("x"))
+        .to_pipeline()
+    )
+    assert keys(pipeline[0]["$project"]["_id"]["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
+    # Another field of the model (a measurement), and the meta field of a plain model, keep their order.
+    (_, right) = compile_filter(Measured.spot.if_null(spot) == spot, Measured)["$expr"]["$eq"]
+    assert keys(right["$literal"]) == [("z", 1), ("B", 2)]
+    (_, right) = compile_filter(Located.probe.if_null(PROBE) == PROBE, Located)["$expr"]["$eq"]
+    assert keys(right["$literal"])[0] == ("site", "roof")
+    # After a group(), the documents are no longer the collection's.
+    pipeline = (
+        client.model(Measured)
+        .aggregate()
+        .group(Measured.probe, count=bsonic.count())
+        .match(bsonic.F("_id").if_null(PROBE) == PROBE)
+        .to_pipeline()
+    )
+    assert keys(pipeline[1]["$match"]["$expr"]["$eq"][1]["$literal"])[0] == ("site", "roof")
+
+
 class Recent(
     bsonic.Model,
     collection="recent",
@@ -699,7 +760,7 @@ class Watched(bsonic.Model, collection="watched"):
 def test_an_aggregation_compares_the_meta_field_of_the_documents_it_looked_up_with_its_documents_sorted(
     client: bsonic.Client,
 ) -> None:
-    looked_up = client.model(Located).aggregate().lookup(Located.measured, into="m")
+    looked_up = client.model(Located).aggregate().lookup(Located.measured, into="m").unwind(bsonic.F("m"))
     pipeline = looked_up.match(Measured.probe == PROBE).match(Located.probe == PROBE).to_pipeline()
     assert keys(pipeline[-2]["$match"]["m.p"]["$eq"]) == SORTED
     assert keys(pipeline[-1]["$match"]["probe"]["$eq"])[0] == ("site", "roof")  # Located's own: as declared
@@ -714,6 +775,21 @@ def test_an_aggregation_compares_the_meta_field_of_the_documents_it_looked_up_wi
         .to_pipeline()
     )
     assert keys(pipeline[-1]["$match"]["probe.p"]["$eq"]) == SORTED
+
+
+class Hit(bsonic.Model, collection="hits"):
+    hit: Attr[int] = field(default=0)
+
+
+def test_group_and_project_compare_the_meta_field_of_looked_up_documents_with_its_documents_sorted(
+    client: bsonic.Client,
+) -> None:
+    looked_up = client.model(Located).aggregate().lookup(Located.measured, into="m").unwind(bsonic.F("m"))
+    hit = expr.cond(Measured.probe == PROBE, then=1, otherwise=0)
+    grouped = looked_up.group(hit, count=bsonic.count()).to_pipeline()
+    assert keys(grouped[-1]["$group"]["_id"]["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
+    projected = looked_up.project(Hit, hit=hit).to_pipeline()
+    assert keys(projected[-1]["$project"]["hit"]["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
 
 
 def test_a_view_of_a_time_series_collection_compares_the_meta_field_with_its_documents_sorted(
@@ -733,6 +809,42 @@ def test_a_view_of_a_time_series_collection_compares_the_meta_field_with_its_doc
     compiled = compile_join(join)
     assert compiled is not None
     assert keys(compiled["p"]["$eq"]) == SORTED
+
+
+def test_a_comparison_of_the_meta_field_s_documents_with_another_field_is_refused() -> None:
+    # The meta field's documents are stored with their fields sorted, another field's as declared:
+    # no constant to sort, so such a comparison could never find what it means (#466).
+    refused = r"the meta field .* stores its embedded documents with their fields sorted .* compare their fields one"
+    for build in (
+        lambda: Measured.probe.spots[0] == Measured.spot,
+        lambda: Measured.spot != Measured.probe.spots[0],
+        lambda: Measured.probe.labels["x"] == Measured.spot,
+        lambda: Measured.spot.if_null(Spot(z=0, B=0)) == Measured.probe.labels["x"],
+        lambda: Measured.probe.labels["x"].if_null(Spot(z=0, B=0)) == Measured.spot,
+        lambda: Recent.probe.spots[0] == Recent.spot,  # a view reads them as the collection stores them
+        lambda: expr.cond(Measured.probe.spots[0] == Measured.spot, then=1, otherwise=0),
+        # an if_null() or a cond() that gives the meta field's documents or another field's
+        lambda: Measured.probe.labels["x"].if_null(Measured.spot) == Spot(z=0, B=0),
+        lambda: expr.cond(Measured.at > START, then=Measured.probe.spots[0], otherwise=Measured.spot) != Spot(z=0, B=0),
+    ):
+        with pytest.raises(TypeError, match=refused):
+            build()
+    # Fields of the documents, documents of the meta field alone, and constants compare as before.
+    assert isinstance(Measured.probe.spots[0].z == Measured.spot.z, bsonic.Condition)
+    assert isinstance(Measured.probe.spots[0] == Measured.probe.labels["x"], bsonic.Condition)
+    assert isinstance(Measured.probe == PROBE, bsonic.Condition)
+    assert isinstance(Located.probe.spots[0] == Measured.spot, bsonic.Condition)  # not a meta field
+    assert isinstance(Measured.probe.labels["x"].if_null(Spot(z=0, B=0)) == Spot(z=1, B=1), bsonic.Condition)
+    assert isinstance(Measured.probe.labels["x"].if_null(Measured.probe.spots[0]) == Spot(z=1, B=1), bsonic.Condition)
+    assert isinstance(Measured.probe.site.if_null(Measured.probe.name) == Measured.probe.name, bsonic.Condition)
+    assert isinstance(Measured.probe.site == Located.probe.site, bsonic.Condition)  # no documents
+    # An element's path (where(), elem_match()) is refused as before: $expr reads the document's fields.
+    for build in (
+        lambda: Measured.probe.spots.where(lambda spot: spot == Measured.spot),
+        lambda: Measured.probe.spots.elem_match(lambda spot: spot == Measured.probe.spots[0]),
+    ):
+        with pytest.raises(TypeError, match="element"):
+            build()
 
 
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(

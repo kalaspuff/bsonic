@@ -752,6 +752,24 @@ async def test_upserts_by_a_unique_key_take_guards_whose_insert_the_index_refuse
         assert [(quota.key, quota.used) for quota in await Quota.find(client).all()] == [("a", 2)]
 
 
+class Score(bsonic.Model, collection="scores"):
+    key: Attr[str] = field(default="")
+    points: Attr[int] = field(default=0, read_names=("pts",))
+
+
+async def test_upserts_by_filter_refuse_actions_on_a_field_with_old_names(client: bsonic.Client) -> None:
+    # A document that holds the field under an old name is skipped by the action's guard, and the
+    # upsert would insert another beside it; an equality on the field holds its key.
+    scores = client.model(Score)
+    refused = r"update_many\(upsert=True\) of Score: points: the document holds it under an old name"
+    with pytest.raises(ValueError, match=refused):
+        await scores.update_many(Score.key == "a", Score.points.increment(), upsert=True)
+    async with bsonic.testing.memory_client() as memory:
+        scores = memory.model(Score)
+        await scores.update_many((Score.key == "a") & (Score.points == 3), Score.points.increment(), upsert=True)
+        assert [(score.key, score.points) for score in await Score.find(memory).all()] == [("a", 4)]
+
+
 class Visitor(bsonic.Model, collection="visitors"):
     email: Attr[str | None] = field(default=None, unique=True)
     tags: Attr[list[str]] = field(default_factory=list, unique=True)
@@ -834,6 +852,58 @@ async def test_upserts_refuse_inserts_that_the_model_cannot_read_or_refuses(clie
     ):
         with pytest.raises(ValueError, match=r"upsert of Bag: an insert would store 1 element of pair, .*min_length=2"):
             await bags.find_one_and_update(Bag.key == "a", action, *required, upsert=True)
+
+
+class Shelf(bsonic.Model, collection="shelves"):
+    key: Attr[str] = field(unique=True)
+    most: Attr[dict[str, int]] = field(default_factory=dict, max_length=1)
+    least: Attr[dict[str, int]] = field(default_factory=lambda: {"a": 1, "b": 2}, min_length=2)
+    lines: Attr[list[Address]] = field(default_factory=list, max_length=3)
+
+
+async def test_upserts_count_the_keys_that_an_insert_gets_from_key_actions(client: bsonic.Client) -> None:
+    # Actions on keys of a dict that a new document lacks create it with those keys only.
+    shelves = client.model(Shelf)
+    for actions, problem in (
+        # (set_on_insert() takes no guard: other actions on a key of most are refused for theirs, below)
+        ((Shelf.most["x"].set_on_insert(1), Shelf.most["y"].set_on_insert(2)), "2 keys of most, .* max_length=1"),
+        ((Shelf.least["x"].set(1),), "1 key of least, which takes at least min_length=2"),
+    ):
+        refused = rf"upsert of Shelf: an insert would store {problem}; create the document first"
+        with pytest.raises(ValueError, match=refused):
+            await shelves.update(ObjectId(), *actions, upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await shelves.update_many(Shelf.key == "a", *actions, upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await shelves.find_one_and_update(Shelf.key == "a", *actions, upsert=True)
+    # The filter's equalities of a dict's keys give the insert those keys: counted against max_length= too.
+    refused = r"upsert of Shelf: an insert would store 2 keys of most, which takes at most max_length=1"
+    two = (Shelf.key == "a") & (Shelf.most["x"] == 1) & (Shelf.most["y"] == 2)
+    with pytest.raises(ValueError, match=refused):
+        await shelves.update_many(two, Shelf.lines.set([]), upsert=True)
+    with pytest.raises(ValueError, match=refused):
+        await shelves.find_one_and_update(two, Shelf.lines.set([]), upsert=True)
+    beside = (Shelf.key == "a") & (Shelf.most["x"] == 1)
+    with pytest.raises(ValueError, match=refused):
+        await shelves.update_many(beside, Shelf.most["y"].set_on_insert(2), upsert=True)
+    # The room of a dict with max_length= for a key is counted by $expr, which MongoDB refuses in an
+    # upsert's filter.
+    refused = r"most: would have more keys than max_length=1, which the update checks in its filter with \$expr"
+    with pytest.raises(ValueError, match=rf"^update\(upsert=True\) of Shelf: {refused}"):
+        await shelves.update(ObjectId(), Shelf.key.set_on_insert("a"), Shelf.most["x"].set(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"^update_many\(upsert=True\) of Shelf: {refused}"):
+        await shelves.update_many(Shelf.key == "a", Shelf.most["x"].max(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"^find_one_and_update\(upsert=True\) of Shelf: {refused}"):
+        await shelves.find_one_and_update(Shelf.key == "a", Shelf.most["x"].increment(), upsert=True)
+    # So is the room of a list of embedded documents with max_length= for what append() adds.
+    refused = r"lines: would have more elements than max_length=3, which the update checks in its filter with \$expr"
+    append = Shelf.lines.append([Address(street="Main", city="Oslo")])
+    with pytest.raises(ValueError, match=rf"^update\(upsert=True\) of Shelf: {refused}"):
+        await shelves.update(ObjectId(), Shelf.key.set_on_insert("a"), append, upsert=True)
+    with pytest.raises(ValueError, match=rf"^update_many\(upsert=True\) of Shelf: {refused}"):
+        await shelves.update_many(Shelf.key == "a", append, upsert=True)
+    with pytest.raises(ValueError, match=rf"^find_one_and_update\(upsert=True\) of Shelf: {refused}"):
+        await shelves.find_one_and_update(Shelf.key == "a", append, upsert=True)
 
 
 class Tagged(bsonic.Model, collection="tagged"):

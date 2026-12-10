@@ -210,3 +210,48 @@ async def test_the_field_that_chooses_set_alone_where_the_union_has_an_old_name(
     assert card.back == Stack()
     with pytest.raises(bsonic.ValidationError, match=r"layout: the document's back is a member that 'grid'"):
         await repository.update(card, Card.layout.set("grid"))
+
+
+class Tiles(bsonic.Document):
+    size: Attr[int] = field(default=1)
+    columns: Attr[int] = field(default=2, ge=1)
+
+
+class Flow(bsonic.Document):
+    size: Attr[int] = field(default=1)
+    gap: Attr[int] = field(default=0)
+
+
+class Section(bsonic.Document):
+    layout: Attr[Literal["tiles", "flow"]] = field(default="tiles")
+    body: Attr[Tiles | Flow] = field(default_factory=Tiles, chosen_by=("layout", {"tiles": Tiles, "flow": Flow}))
+
+
+class Layout(bsonic.Model, collection="chosen_layouts"):
+    layout: Attr[Literal["tiles", "flow"]]
+    body: Attr[Tiles | Flow] = field(chosen_by=("layout", {"tiles": Tiles, "flow": Flow}))
+    sections: Attr[list[Section]] = field(default_factory=list)
+
+
+async def test_a_part_of_one_member_changes_where_the_field_chooses_it(models: bsonic.Client) -> None:
+    repository = models.model(Layout)
+    collection = models.collection("chosen_layouts")
+    flow = await Layout.create(models, layout="flow", body=Flow())
+    tiles = await Layout.create(
+        models, layout="tiles", body=Tiles(), sections=[Section(), Section(layout="flow", body=Flow())]
+    )
+    # A section stored without layout reads as tiles, its default.
+    await collection.update_one({"_id": tiles.id}, {"$unset": {"sections.0.layout": ""}})
+    before = await collection.find_one({"_id": flow.id})
+    with pytest.raises(
+        bsonic.ValidationError, match=r"^Layout\.body\.columns: the document's body is a Flow \(layout chooses it\)"
+    ):
+        await repository.update(flow, Layout.body.columns.increment())
+    result = await repository.update_many(Layout.id.is_in([flow.id, tiles.id]), Layout.body.columns.set(3))
+    assert result.modified_count == 1
+    assert await collection.find_one({"_id": flow.id}) == before
+    tiles = await repository.update(tiles, Layout.sections.each().body.columns.set(4))
+    assert [section.body for section in tiles.sections] == [Tiles(columns=4), Flow()]
+    tiles = await repository.update(tiles, Layout.sections.where(Section.body["size"] == 1).body.gap.set(5))
+    assert [section.body for section in tiles.sections] == [Tiles(columns=4), Flow(gap=5)]
+    assert tiles.body == Tiles(columns=3)

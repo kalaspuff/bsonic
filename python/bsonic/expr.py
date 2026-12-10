@@ -55,6 +55,8 @@ from bsonic.expressions import (
     _type_at,
     _unwrap,
     _Value,
+    sorted_meta,
+    sorts_meta,
 )
 
 if TYPE_CHECKING:
@@ -740,6 +742,7 @@ def _comparison(operator: str, left: object, right: object) -> Condition:
     if other is not None:
         _refuse_forms(other, right, shown)
         _check_alike(info, other, shown)
+        _refuse_unsorted_documents(left, right, shown)
         return _Comparison(operator, left, right, info.nullable, other.nullable)
     if right is None:
         if operator not in ("$eq", "$ne"):
@@ -747,12 +750,99 @@ def _comparison(operator: str, left: object, right: object) -> Condition:
         return _Comparison(operator, left, None, info.nullable, False)
     if isinstance(right, Condition):
         raise TypeError(f"{shown}: a condition is no value; use expr.cond(condition, then=..., otherwise=...)")
+    if isinstance(left, Expression) and left._operator in ("$ifNull", "$cond"):
+        _refuse_unsorted_documents(left, None, shown)  # a branch of the meta field's documents, one of another's
     form = _form_of_constant(right)
     if info.form in _NUMBERS and form in _NUMBERS:
         constant = _constant(right, form, shown)  # a number of another type compares as it is
     else:
         constant = _like(right, info.spec, shown)
     return _Comparison(operator, left, constant, info.nullable, False)
+
+
+def _refuse_unsorted_documents(left: object, right: object, shown: _Text) -> None:
+    """Refuses a comparison of the documents of a time series meta field with those of another field.
+
+    A time series collection stores the embedded documents of its meta field with their fields
+    sorted by name (ADR 0053), and MongoDB compares documents field by field, in order: the same
+    values elsewhere, in the order their class declares, would compare as other documents (#466).
+    The constants beside such a value are sorted when compiled (:func:`sort_meta_expression`);
+    another field's documents cannot be. ``right`` is ``None`` for a comparison with a constant,
+    where an ``if_null()`` or a ``cond()`` may still give documents of both.
+    """
+    meta = _meta_documents(left) or _meta_documents(right)
+    if meta is None:
+        return
+    unsorted = _unsorted_documents(left) or _unsorted_documents(right)
+    if unsorted is not None:
+        raise TypeError(
+            f"{shown}: the meta field of {_model_name(meta)}'s time series collection stores its embedded "
+            f"documents with their fields sorted by name, and {unsorted!r} may hold its documents in the order "
+            "their class declares, which MongoDB compares as other documents: compare their fields one by one "
+            f"({meta!r}.<field> == {unsorted!r}.<field>)"
+        )
+
+
+def _model_name(path: Path[Any]) -> str:
+    return path._model.__name__ if path._model is not None else "Model"
+
+
+def _meta_path(path: Path[Any]) -> bool:
+    """Whether ``path`` reads the meta field of a time series collection (a time series model's, or a view's)."""
+    model = path._model
+    return model is not None and bool(path._stored) and sorts_meta(model) and sorted_meta(model) == path._stored[0]
+
+
+def _meta_documents(value: object) -> Path[Any] | None:
+    """The path of a time series meta field whose embedded documents ``value`` may give (a path, if_null(), cond())."""
+    if isinstance(value, Path):
+        return value if _meta_path(value) and _may_hold_documents(value._type()) else None
+    if isinstance(value, Expression):
+        for branch in _branches(value):
+            found = _meta_documents(branch)
+            if found is not None:
+                return found
+    return None
+
+
+def _unsorted_documents(value: object) -> Path[Any] | Expression[Any] | None:
+    """The operand of ``value`` that may give documents not sorted as a meta field's (``None``: none does).
+
+    A path of the meta field gives sorted ones, a constant is sorted when compiled beside one, and
+    if_null() and cond() give their branches'.
+    """
+    if isinstance(value, Path):
+        if not value._stored or _meta_path(value) or not _may_hold_documents(value._type()):
+            return None  # (an element's path, of where() or elem_match(): refused where it is compiled)
+        return value
+    if isinstance(value, Expression):
+        branches = _branches(value)
+        if not branches:
+            return value if _may_hold_documents(value._type) else None
+        for branch in branches:
+            found = _unsorted_documents(branch)
+            if found is not None:
+                return found
+    return None
+
+
+def _branches(expression: Expression[Any]) -> tuple[Any, ...]:
+    """The operands whose values ``expression`` gives as they are: if_null()'s, cond()'s ``then`` and ``otherwise``."""
+    if expression._operator == "$ifNull":
+        return cast("tuple[Any, ...]", expression._arguments)
+    if expression._operator == "$cond":
+        arguments = cast("dict[str, Any]", expression._arguments)
+        return (arguments["then"], arguments["else"])
+    return ()
+
+
+def _may_hold_documents(spec: TypeSpec | None) -> bool:
+    """Whether values of ``spec`` may be or hold embedded documents (``None``: any value may)."""
+    if spec is None or {"object", "*"} & spec.bson:
+        return True
+    return any(
+        _may_hold_documents(part) for part in (spec.inner, spec.element, *(spec.members or ())) if part is not None
+    )
 
 
 # ---- set(): updates that MongoDB computes -------------------------------------------------------
@@ -839,6 +929,7 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
         guard = _Guard(condition, error)
     else:
         guard = path._parent_guard()
+    guarded = path._key_room(guard, "set")
     target_type = path._type()
     if target_type is not None and target_type.holds_choices():
         # The constants it stores (a branch of cond(), the default of if_null()) were encoded as
@@ -856,7 +947,7 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
             stored = Expression("$ifNull", (operand, "$$REMOVE"), result.spec)
         else:
             stored = Expression("$ifNull", (operand, None), result.spec)
-    return UpdateAction("$set", path, _Computed(stored), guard)
+    return UpdateAction("$set", path, _Computed(stored), guarded)
 
 
 def _stored_constants(operand: object) -> Iterator[_Literal]:
