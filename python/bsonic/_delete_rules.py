@@ -342,6 +342,8 @@ class Rule:
         many: The field holds several references (a list, tuple or set), or several file ids.
         bucket: For ``"files"``: the logical name of the files' GridFS bucket.
         hooks: The rule runs the hooks of the documents it deletes or changes (``hooks=True``, ADR 0059).
+        read_names: For ``"files"``: the field's old keys (``read_names=``), where a document
+            written before a rename holds the file ids (as reads take them).
     """
 
     holder: weakref.ref[type]
@@ -352,6 +354,7 @@ class Rule:
     many: bool
     bucket: str | None = None
     hooks: bool = False
+    read_names: tuple[str, ...] = ()
 
     def related(self, model: type) -> list[type]:
         """The models the field refers to whose documents may be of ``model`` (bases or subclasses of it).
@@ -455,6 +458,7 @@ def _find() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
                 (weakref.ref(holder),),
                 many,
                 declared.info.owns_files,
+                read_names=tuple(declared.info.read_names),
             )
             by_root.setdefault(collection_root(holder), []).append(rule)
     return weakref.WeakKeyDictionary({root: tuple(rules) for root, rules in by_root.items()})
@@ -651,6 +655,24 @@ def _listed(rules: Sequence[Rule]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
+def _entities(rule: Rule) -> frozenset[str | None] | None:
+    """The entities (type attribute values) of the documents whose files a rule of files deletes.
+
+    ``None`` for every document of the collection: the rule of the class that declares it (whose
+    subclasses keep it). A class without an entity of its own stores its documents without the
+    type attribute: ``None`` among the entities stands for them.
+    """
+    from bsonic._schema import subclasses
+    from bsonic.indexes import collection_root
+
+    holder = rule.holder()
+    if holder is None or collection_root(holder) is holder:
+        return None
+    return frozenset(
+        type.__getattribute__(klass, "__bsonic_options__").entity for klass in (holder, *subclasses(holder))
+    )
+
+
 def files_only(rules: Sequence[Rule]) -> bool:
     """Whether ``rules`` are all fields that own files: a delete applies them without a transaction."""
     return all(rule.action == "files" for rule in rules)
@@ -795,8 +817,12 @@ class Applying:
         ahead: bool = False,
         skip: HookSkips = None,
         before: bool = True,
+        gone: bool = False,
     ) -> None:
         self.client = client
+        #: The plan follows the delete of its documents (a plan again without a transaction): a
+        #: failure of it leaves them deleted.
+        self.gone = gone
         self.session = session
         self.method = method
         self.model = model
@@ -826,6 +852,7 @@ class Applying:
         self._confirmed: dict[type, set[bytes]] = {}
         #: The rules of fields that own files, by the model whose documents are read.
         self._owners: dict[type, tuple[Rule, ...]] = {}
+        self._scopes: dict[type, tuple[str, tuple[frozenset[str | None] | None, ...]]] = {}
         #: The hooks of the documents that rules with ``hooks=True`` reach (ADR 0059): which the
         #: delete skips (``skip_hooks()``), whether their ``before_*`` hooks run (not when a plan
         #: again of what a delete without a transaction deleted follows one that ran them), and the
@@ -1001,12 +1028,52 @@ class Applying:
 
                         self._add(deleted, part, cascade, (repository, found_part) if followed else None)
 
-    async def _read_whole(self, repository: Repository[Any], condition: Condition) -> list[Any]:
-        """The documents of ``repository`` that meet ``condition``, read whole (as instances)."""
-        query = stored(repository, condition)
+    async def _read_whole(
+        self, repository: Repository[Any], condition: Condition, *, planning: bool = True
+    ) -> list[Any]:
+        """The documents of ``repository`` that meet ``condition``, read whole (as instances).
+
+        Every one of them, whatever the model's ``on_decode_error=``: the rule's writes reach the
+        ids read only, so one left out (``"skip"``) would be neither deleted nor changed, and its
+        hooks cannot run on what does not fit the model.
+
+        Raises:
+            DocumentDecodeError: A document does not fit the model (as the rules are planned: nothing
+                of the delete is applied).
+        """
+        from bsonic.errors import DocumentDecodeError
+
+        # A function of the model's may repair a document; what it leaves out, or any document under
+        # "raise" or "skip", is refused, with the document's id as reads say it (and no advice to skip).
+        given = repository._on_decode_error
+        repair = given if callable(given) else None
+
+        def policy(error: DocumentDecodeError) -> Any:
+            repaired = repair(error) if repair is not None else None
+            if repaired is None:
+                raise repository._located(error, policy=False)
+            return repaired
+
+        query = stored(repository, condition).on_decode_error(policy)
         if not self.transaction:
             query = query.read_preference("primary")  # what is stored now
-        return await query.all()
+        try:
+            return await query.all()
+        except DocumentDecodeError as error:
+            if not planning:  # (read again after the writes: those are told of by the caller's notes)
+                raise
+            reads = (
+                f"{self.method}() of {_a(self.model)}: a delete rule with hooks=True reads the "
+                f"{repository.model_class.__name__} documents it reaches whole to run their hooks, and this one does "
+                "not fit the model"
+            )
+            if self.gone:  # (the caller's note says what was deleted)
+                error.add_note(f"{reads}, so the rules were not applied: fix or delete the document")
+            else:
+                error.add_note(
+                    f"{reads}, so nothing was deleted: fix or delete the document, or delete with rules=False"
+                )
+            raise
 
     async def _cascade_hooked(
         self,
@@ -1139,7 +1206,7 @@ class Applying:
             key = self._key(root)
             id_name = repository._id_name
             for part in _chunks(list(ids.values())):
-                for instance in await self._read_whole(repository, repository._id_path.is_in(part)):
+                for instance in await self._read_whole(repository, repository._id_path.is_in(part), planning=False):
                     marked = ("after_update", root, key(_get(instance, id_name)))
                     if marked not in self._hooked:
                         self._hooked.add(marked)
@@ -1175,6 +1242,10 @@ class Applying:
                 if not self.transaction and marked not in self._removed.get(root, ()):
                     continue  # kept: a cascade without a transaction deletes what still refers only
                 object.__setattr__(instance, "_bsonic_raw", None)
+            if repository.session is not None and repository.session.ended:
+                # The session of the transaction bsonic opened, which ended with it: the hooks run
+                # outside it, as the deleted document's own after_delete hooks do (HookContext.session).
+                repository = repository._outside()
             try:
                 await self._hook(repository, instance, kind, skip)
             except Exception as error:  # noqa: BLE001 - raised once every hook ran
@@ -1269,12 +1340,33 @@ class Applying:
             self._owners[model] = found
         return found
 
+    def _scope(self, model: type) -> tuple[str, tuple[frozenset[str | None] | None, ...]]:
+        """The type attribute of ``model``'s collection, and the entities each rule of :meth:`owned` applies to.
+
+        ``None``: every document of the collection (a rule of the class that declares it). A
+        subclass's field owns the files of its own documents only: another subclass may store
+        the ids of files it does not own under the same name.
+        """
+        from bsonic.indexes import collection_root
+
+        found = self._scopes.get(model)
+        if found is None:
+            attribute = type.__getattribute__(collection_root(model), "__bsonic_options__").type_attribute or "_type"
+            found = (attribute, tuple(_entities(rule) for rule in self.owned(model)))
+            self._scopes[model] = found
+        return found
+
     def projection(self, model: type) -> dict[str, int] | None:
-        """What a read of the documents of ``model`` that the delete deletes reads: their ids, and their files'."""
+        """What a read of the documents of ``model`` that the delete deletes reads: their ids, and their files'.
+
+        With the type attribute when a subclass's field owns files, which its documents' alone do.
+        """
         owned = self.owned(model)
         if not owned:
             return None
-        return {"_id": 1, **{rule.stored: 1 for rule in owned}}
+        attribute, scopes = self._scope(model)
+        tagged = {attribute: 1} if any(scope is not None for scope in scopes) else {}
+        return {"_id": 1, **{key: 1 for rule in owned for key in (rule.stored, *rule.read_names)}, **tagged}
 
     async def read_ids(self, query: Query[Any], *, confirmed: bool) -> list[Any]:
         """The ids of the documents ``query`` finds (as ``Query.ids()`` reads them), noting their files.
@@ -1323,12 +1415,20 @@ class Applying:
         root = collection_root(model)
         files = self._files.setdefault(root, {})
         marked = self._confirmed.setdefault(root, set()) if confirmed else None
+        attribute, scopes = self._scope(model)
         for data in documents:
             document = _core.RawDocument(data)
             key = _core.encode({"_id": document["_id"]})
             found = files.setdefault(key, [])
-            for rule in owned:
-                value = document.get(rule.stored)
+            entity = document.get(attribute) if any(scope is not None for scope in scopes) else None
+            for rule, scope in zip(owned, scopes, strict=True):
+                if scope is not None and entity not in scope:
+                    continue  # a document of another class of the collection, which does not own them
+                # Where reads take the field from: its key, else the first old name the document has.
+                name = rule.stored
+                if name not in document:
+                    name = next((old for old in rule.read_names if old in document), name)
+                value = document.get(name)
                 for item in value if isinstance(value, list) else (value,):
                     if item is not None:
                         found.append((rule, item))
@@ -1857,7 +1957,7 @@ async def delete_many(
             gone = await _gone(repository, ids)
             first.confirm(model, gone)
             # (Their before_* hooks ran as the first plan read them.)
-            applying = Applying(client, session, method, model, skip=skip, before=False)
+            applying = Applying(client, session, method, model, skip=skip, before=False, gone=True)
             # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
             await applying.plan(model, gone)
         except (Exception, asyncio.CancelledError) as error:

@@ -85,6 +85,31 @@ they are always a mistake; combine conditions with `&`, `|` and `~`.
 `to_filter()` gives the filter with values as bsonic reads them back, for logs and tests, and
 `repr(condition)` shows it.
 
+### Subclasses of a polymorphic model
+
+A query of a [polymorphic model](modeling.md#polymorphic-models) takes the paths of its
+subclasses, and a condition on a field that a subclass declares means that subclass's field: other
+subclasses may store a field of the same name with another type (`Dog.toy: Ref[Ball]`,
+`Cat.toy: Ref[Mouse]`). So the condition carries the type attribute of that class's entities (and
+of its subclasses') beside it, where it stands
+([ADR 0061](../adr/0061-conditions-on-a-subclass-field-through-its-base.md)):
+
+| In a query of `Pet` | MongoDB filter | Finds |
+| --- | --- | --- |
+| `Dog.toy == ball` | `{"toy": {"$eq": 1}, "kind": {"$in": ["dog"]}}` | the dogs with that toy |
+| `Dog.toy != ball` | `{"toy": {"$ne": 1}, "kind": {"$in": ["dog"]}}` | the dogs whose toy is another |
+| `~(Dog.toy == ball)` | `{"$nor": [{"toy": {"$eq": 1}, "kind": {"$in": ["dog"]}}]}` | every pet but a dog with that toy |
+| `(Dog.toy == ball) \| (Cat.toy == mouse)` | `$or` of each, with its own entities | those dogs and those cats |
+| `Dog.name == "rex"` (a field `Pet` declares) | `{"name": {"$eq": "rex"}}` | any pet of that name |
+| `bsonic.F("toy") == 1` | `{"toy": {"$eq": 1}}` | any pet that stores it, whatever its class |
+
+It holds wherever the condition goes: reads, counts, `update()` and `delete()` through the query,
+`update_many()` and `delete_many()`, `join(Dog.toy, ...)` (dogs only) and an aggregation's
+`match()`; an aggregation's `lookup(Dog.toy, ...)` adds balls to the dogs' documents only. A field
+of an intermediate class (`Mammal.legs`, reached as `Dog.legs`) is every mammal's, and a query of
+the subclass itself (`client.model(Dog)`) finds its own documents only already. Update actions are
+not scoped: `Pet.find(...).update(Dog.toy.set(ball))` sets the field on every pet the filter finds.
+
 ## References
 
 A condition on a reference field (`Attr[bsonic.Ref[Customer]]`,
@@ -550,9 +575,11 @@ when the action is built, before any I/O:
   the field was declared has no dict) is refused unless the filter's equalities hold the
   fields of a unique index: a document that the filter finds and the guard skips would not match,
   and the upsert would insert another beside it, which only a unique index refuses
-  (`UniqueConstraintError`). What an upsert inserts from an action is checked against the field
+  (`UniqueConstraintError`); an equality with `None` (or `[]`) on an optional (or list) field
+  does not count, since its unique index leaves such documents out. What an upsert inserts from an action is checked against the field
   too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
-  that `append()` adds under `min_length=`, and a required field that only `pull()`, `discard()`
+  that `append()` adds under `min_length=` (and the keys that actions on a dict's keys give it),
+  and a required field that only `pull()`, `discard()`
   or a pop names (the insert would have none).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
@@ -606,6 +633,16 @@ await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
   `ValidationError`, and `update_many()` leaves those documents as they are. A field with
   validators or a `pattern=` (or pydantic constraints) refuses an expression, since bsonic never
   sees the value to check; so does a field with a codec.
+* **Fields read as reads take them.** An expression reads a field's stored key, where a document
+  stored before the field was declared has none (reads give the field's default) or has it under
+  an old name (`read_names=`): it would compute with null. So a field that it reads whose default
+  is not `None` (`Item.qty`, `default=0`), or that has old names, adds a guard that the document
+  holds its key: an `update()` of a document without it raises `ValidationError` (write the field
+  first), and `update_many()` leaves those documents as they are. A field under an embedded
+  document that has a default (`home = field(default_factory=Address)`) takes a guard that the
+  document holds that one, whose default reads give the field a value. Lists and dicts take none:
+  `sum_of()` and `size()` count nothing of a missing array; nor does a field that `if_null()` gives
+  a default (`Item.qty.if_null(0)`), unless it has old names, whose value the default would hide.
 * **Only `set()` and `remove()` join it.** A pipeline takes no update operators: an increment,
   `append()` or `raw_update()` beside a `set()` of an expression is refused (write the increment as
   `Item.qty.set(Item.qty + 1)`), as are positions and paths through arrays, which a stage reads

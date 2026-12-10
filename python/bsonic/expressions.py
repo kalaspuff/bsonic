@@ -24,7 +24,7 @@ import itertools
 import math
 import re
 import uuid as _uuid
-from collections.abc import Callable, Iterable, Mapping, MutableSequence, MutableSet, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from decimal import Decimal
 from typing import (
@@ -41,9 +41,9 @@ from typing import (
     override,
 )
 
-from bsonic import _core
+from bsonic import _core, _delete_rules
 from bsonic._core import EncodedValue, Ref, ValueKind
-from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of
+from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of, subclasses
 from bsonic.errors import FieldError, validation_error
 from bsonic.geo import EARTH_RADIUS, Geometry, GeometryCodec, MultiPolygon, Point, Polygon
 from bsonic.refs import find_unwritten
@@ -675,7 +675,7 @@ class Path[T](_Operand[T]):
     ``"_id"``). Paths are immutable; ``==`` builds a condition, so paths are hashed by identity.
     """
 
-    __slots__ = ("_array", "_chooser", "_field", "_model", "_python", "_root", "_spec", "_stored", "_unique")
+    __slots__ = ("_array", "_chooser", "_field", "_model", "_python", "_root", "_scope", "_spec", "_stored", "_unique")
 
     _model: type | None
     _python: str
@@ -687,6 +687,9 @@ class Path[T](_Operand[T]):
     #: The path of a union told apart by a discriminator function that this path goes into a member
     #: of (``None``: none), whose parts update actions leave alone (:meth:`_writable`).
     _chooser: Path[Any] | None
+    #: What limits conditions on the path in queries of a model (:meth:`_Context.scope`): the model,
+    #: the token of the model classes, and the scope. Unset until a query of a base asks.
+    _scope: tuple[type, object, dict[str, Any] | None]
 
     def __init__(self, model: type, name: str, stored: str, *, relative: bool = False) -> None:
         """The path of the field ``name`` of ``model``, stored as ``stored`` (models create these).
@@ -2513,7 +2516,7 @@ class _Context:
         filters: The array filters of an update, by the ``where()`` they come from.
     """
 
-    __slots__ = ("documents", "element", "filters", "lenient", "model", "prefix", "seen", "update")
+    __slots__ = ("documents", "element", "filters", "lenient", "model", "prefix", "scopes", "seen", "update")
 
     def __init__(
         self,
@@ -2534,6 +2537,9 @@ class _Context:
         self.filters = filters
         #: The models whose absolute paths were compiled, when asked for (:func:`models_of`).
         self.seen: set[type] | None = None
+        #: The scopes of the paths that :meth:`operand` compiles, when a condition of several paths
+        #: (an expression's comparison) collects them (:meth:`scope`).
+        self.scopes: list[dict[str, Any]] | None = None
 
     def inside(self, element: TypeSpec | None, prefix: str = "") -> _Context:
         """The context of the conditions on the elements of an array whose elements are of type ``element``."""
@@ -2573,6 +2579,36 @@ class _Context:
             return f"{self.prefix}.{key}" if key else self.prefix
         return key
 
+    def note_scope(self, path: Path[Any]) -> None:
+        """Adds the scope of ``path`` to :attr:`scopes`, where a comparison of expressions collects them."""
+        scopes = self.scopes
+        if scopes is not None:
+            scope = self.scope(path)
+            if scope is not None and scope not in scopes:
+                scopes.append(scope)
+
+    def scope(self, path: Path[Any]) -> dict[str, Any] | None:
+        """What limits a condition on ``path`` to the documents that have its field (``None``: nothing).
+
+        A path of a subclass of the query's model whose field the subclass declares (``Dog.toy``
+        in a query of ``Pet``): the condition on the type attribute that keeps the entities of the
+        class that declares it, and of its subclasses (ADR 0061). A condition on such a field means
+        that class's field: other classes of the hierarchy may store another field of the same name.
+        """
+        owner = path._model
+        model = self.model
+        if owner is model or model is None or self.documents is not None or path._root != _ABSOLUTE:
+            return None  # (the paths of the query's own model: an identity test is all they pay)
+        assert owner is not None
+        generation = _delete_rules._generation  # read first: a class created meanwhile makes the answer stale
+        known: tuple[type, object, dict[str, Any] | None] | None = getattr(path, "_scope", None)
+        if known is not None and known[0] is model and known[1] is generation:
+            return known[2]
+        # A base's path, or one of documents that an aggregation looked up, have none.
+        found = _subclass_scope(model, owner, path._stored[0]) if issubclass(owner, model) else None
+        path._scope = (model, generation, found)  # replaced whole
+        return found
+
     def operand(self, path: Path[Any], what: str) -> str:
         """``"$stored.path"``: the path as a field path of an aggregation expression, checked for this context.
 
@@ -2593,6 +2629,8 @@ class _Context:
         if path._positional():
             raise TypeError(f"{what}: {path!r} names elements for updates (each(), where()), not a value")
         key = self.key(path)
+        if self.scopes is not None:
+            self.note_scope(path)
         if not self.lenient:
             stored = path._stored
             for depth in range(1, len(stored)):
@@ -2663,6 +2701,89 @@ def _compile(condition: Condition, context: _Context) -> dict[str, Any]:
     return condition._compile(context)
 
 
+def declaring_class(model: type, name: str) -> type:
+    """The class that declares the field ``name`` of ``model``: its most basic class that has it as ``model`` does.
+
+    A path reached through a subclass (``Bird.vet`` of a field that ``Animal`` declares) is the
+    field of every class that has it. A subclass that declares the field again with another type
+    (``Ref[Dog]`` where its base has ``Ref[Pet]``) declares a field of its own.
+    """
+    own = schema_of(model).declared.get(name)  # a field, or a stored property
+    if own is None:
+        return model
+    kind = own.type.kind
+    for klass in reversed(model.__mro__):
+        if "__bsonic_infos__" not in type.__getattribute__(klass, "__dict__"):
+            continue
+        field = schema_of(klass).declared.get(name)
+        if field is not None and field.type.kind == kind:
+            return klass
+    return model
+
+
+def _subclass_scope(model: type, owner: type, stored: object) -> dict[str, Any] | None:
+    """:meth:`_Context.scope` of a path of ``owner``, a subclass of ``model``, whose top-level stored key is ``stored``.
+
+    Found once per pair of classes and key, and again once a model class is created (a new
+    subclass is one more entity).
+    """
+    schema = schema_of(owner)
+    generation = _delete_rules._generation  # read first: a class created meanwhile makes the answer stale
+    known = schema.scopes
+    if known[0] is not generation:
+        known = (generation, {})
+        schema.scopes = known  # replaced whole: a thread never pairs one generation with another's scopes
+    key = (model, stored)
+    found = known[1].get(key, _UNRESOLVED)
+    if found is _UNRESOLVED:
+        found = None
+        field = schema.by_stored.get(stored) if isinstance(stored, str) else None
+        if field is not None:
+            declaring = declaring_class(owner, field.name)
+            if declaring is not model and issubclass(declaring, model):
+                attribute = type.__getattribute__(model, "__bsonic_options__").type_attribute or "_type"
+                entities = sorted(
+                    {
+                        entity
+                        for klass in (declaring, *subclasses(declaring))
+                        if (entity := type.__getattribute__(klass, "__bsonic_options__").entity) is not None
+                    }
+                )
+                # No entities: the classes store no type attribute to tell them apart (no scope, as
+                # their repository has none).
+                found = {attribute: {"$in": entities}} if entities else None
+        known[1][key] = found
+    return found
+
+
+def _scoped(document: dict[str, Any], scope: dict[str, Any] | None) -> dict[str, Any]:
+    """A leaf condition's ``document`` limited by ``scope`` (:meth:`_Context.scope`), where the condition stands.
+
+    ``document`` is one the condition just built, which this changes.
+    """
+    if scope is None:
+        return document
+    for attribute in scope:  # one: the type attribute
+        if attribute in document:
+            return {"$and": [document, scope]}
+    document.update(scope)  # (a document the condition just built)
+    return document
+
+
+def _scoped_all(document: dict[str, Any], scopes: list[dict[str, Any]]) -> dict[str, Any]:
+    """``document`` limited by each of ``scopes`` (an expression of the fields of several classes)."""
+    if len(scopes) > 1:  # those of the narrowest classes: Dog.toy > Dog.legs (Mammal's) needs dogs only
+        entities = [set(next(iter(scope.values()))["$in"]) for scope in scopes]  # {attribute: {"$in": [...]}}
+        scopes = [
+            scope for scope, own in zip(scopes, entities, strict=True) if not any(other < own for other in entities)
+        ]
+    if not scopes:
+        return document
+    if len(scopes) == 1:
+        return _scoped(document, scopes[0])
+    return {"$and": [document, *scopes]}  # (of disjoint classes: no document has both fields)
+
+
 def models_of(condition: Condition | bool | None, actions: Iterable[Any] = ()) -> set[type]:
     """The models that the absolute paths of a condition and of update actions are of (none: no paths)."""
     context = _Context(None)
@@ -2697,11 +2818,22 @@ def compile_searched(condition: Condition, model: type | None = None) -> tuple[d
     checked = _condition(condition)
     text, near = searches((checked,))
     compiled = _compile(checked, _Context(model))
-    if model is not None and model.__bsonic_options__.timeseries is not None:  # (~10 ns: other models pay no more)
+    if model is not None and (  # (inlined sorts_meta(): ~20 ns, which other models pay)
+        (options := model.__bsonic_options__).timeseries is not None or options.view_on is not None
+    ):
         meta = sorted_meta(model)
         if meta is not None:
             compiled = sort_meta(compiled, meta)
     return compiled, text, near
+
+
+def sorts_meta(model: type) -> bool:
+    """Whether ``model`` may read a time series collection's meta field: a time series model's, or a view's.
+
+    A quick check before :func:`sorted_meta`, which tells.
+    """
+    options = model.__bsonic_options__
+    return options.timeseries is not None or options.view_on is not None
 
 
 def sorted_meta(model: type | None) -> str | None:
@@ -2709,17 +2841,26 @@ def sorted_meta(model: type | None) -> str | None:
 
     MongoDB stores the embedded documents of that field with their fields sorted (ADR 0053), so
     the documents that conditions compare it with and that updates set it to are sorted too
-    (:func:`sort_meta`).
+    (:func:`sort_meta`). A view of a time series collection (or of such a view) reads the
+    documents as the collection stores them: its field of the meta field's stored name is sorted
+    alike, and none of its fields when it has none of that name.
     """
     if model is None:
         return None
     options = getattr(model, "__bsonic_options__", None)
+    source = model
+    while options is not None and options.view_on is not None:
+        source = options.view_on
+        options = type.__getattribute__(source, "__bsonic_options__")
     timeseries = options.timeseries if options is not None else None
     if timeseries is None or timeseries.meta_field is None:
         return None
     from bsonic.indexes import collection_root, timeseries_fields
 
-    return timeseries_fields(collection_root(model))[1]
+    meta = timeseries_fields(collection_root(source))[1]
+    if source is not model and all(spec.stored != meta for spec in schema_of(model).fields.values()):
+        return None
+    return meta
 
 
 def sort_meta(compiled: dict[str, Any], meta: str) -> dict[str, Any]:
@@ -2776,7 +2917,11 @@ class _Field(Condition):
             document = {name: value if name == "$exists" else _SECRET for name, value in self.operators}
         else:
             document = dict(self.operators)
-        return {key: document} if key else document
+        if not key:
+            return document
+        if self.path._model is context.model:
+            return {key: document}
+        return _scoped({key: document}, context.scope(self.path))
 
 
 class _Equal(_Field):
@@ -3017,7 +3162,7 @@ class _NonEmpty(Condition):
 
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
-        return {f"{context.key(self.path)}.0": {"$exists": True}}
+        return _scoped({f"{context.key(self.path)}.0": {"$exists": True}}, context.scope(self.path))
 
 
 class _ElemMatch(Condition):
@@ -3036,7 +3181,7 @@ class _ElemMatch(Condition):
         inner = context.inside(self.element)
         merged = _merge([_compile(part, inner) for part in self.parts], f"{self.path!r}.elem_match()")
         document = {"$elemMatch": merged}
-        return {key: document} if key else document
+        return _scoped({key: document}, context.scope(self.path)) if key else document
 
 
 class _And(Condition):
@@ -3158,7 +3303,8 @@ class _Shorter(Condition):
             # The element itself, inside elem_match(): its fields' form considers the elements that are
             # arrays (as these are) or documents only, so no $type, which could not stand beside it.
             return {str(self.length): {"$exists": False}}
-        return {key: {"$type": "array"}, f"{key}.{self.length}": {"$exists": False}}
+        document = {key: {"$type": "array"}, f"{key}.{self.length}": {"$exists": False}}
+        return _scoped(document, context.scope(self.path))
 
 
 class _SizeExpression(Condition):
@@ -3181,7 +3327,8 @@ class _SizeExpression(Condition):
             )
         field = f"${key}"
         bound = {"$literal": self.length}  # constants in expressions are literals (api.md 4.2)
-        return {"$expr": {"$and": [{"$isArray": field}, {self.operator: [{"$size": field}, bound]}]}}
+        document = {"$expr": {"$and": [{"$isArray": field}, {self.operator: [{"$size": field}, bound]}]}}
+        return _scoped(document, context.scope(self.path))
 
 
 def raw_filter(document: Mapping[str, Any]) -> Condition:
@@ -3957,6 +4104,121 @@ def _read_as(paths: Sequence[Path[Any]], holds: Callable[[Path[Any]], Condition]
     return condition | rest
 
 
+def _paths_read(value: object) -> Iterator[tuple[Path[Any], bool]]:
+    """The paths of the document that an expression (or a path, or a condition of ``cond()``) reads.
+
+    Each with whether an ``if_null()`` gives its value a default (``{"$ifNull": [path, default]}``):
+    the expression then never computes with its null.
+    """
+    expression_class = _expressions().Expression
+    pending: list[tuple[object, bool]] = [(value, False)]
+    while pending:
+        item, defaulted = pending.pop()
+        if isinstance(item, Path):
+            yield item, defaulted
+        elif isinstance(item, (list, tuple)):
+            pending.extend((part, False) for part in item)
+        elif isinstance(item, dict):
+            pending.extend((part, False) for part in item.values())
+        elif isinstance(item, _Field):
+            pending.append((item.path, False))
+        elif isinstance(item, (_And, _Or)):
+            pending.extend((part, False) for part in item.parts)
+        elif isinstance(item, _Not):
+            pending.append((item.inner, False))
+        elif isinstance(item, expression_class):
+            children = item._children()  # (sum_of()'s value reads the elements: its child is the array)
+            fallback = children[1] if item._operator == "$ifNull" and len(children) == 2 else None
+            # (by identity: == of a path or an expression builds a condition)
+            if fallback is not None and not (isinstance(fallback, str) and fallback == "$$REMOVE"):
+                pending.extend(((children[0], True), (children[1], False)))
+            else:
+                pending.extend((child, False) for child in children)
+        elif isinstance(item, _expressions()._Comparison):
+            pending.extend(((item.left, False), (item.right, False)))
+        elif isinstance(item, _expressions()._Test):  # cond()'s condition
+            pending.append((item.condition, False))
+
+
+def _read_guards(
+    operand: object,
+    target: Path[Any],
+    guards: list[tuple[Condition, FieldError]],
+    read: set[tuple[_Segment, ...]],
+) -> None:
+    """Adds the guards that the fields a computed value reads hold what reads take, to ``guards``.
+
+    An expression reads a field's stored key: where a document lacks it, reads give the field's
+    default (or the value of an old key, ``read_names=``), and the expression computes with null,
+    which a field that takes no ``None`` would then store, and every read of it fail. A document
+    without the key is left alone where the default is not ``None``, and one that holds the field
+    under an old name only. A field under an optional document is the expression's to handle
+    (``if_null()``).
+    """
+    for path, defaulted in _paths_read(operand):
+        stored = path._stored
+        if path._root != _ABSOLUTE or path._positional() or stored in read:
+            continue
+        field = path._field_spec()
+        if field is None:
+            continue
+        old = field.info.read_names
+        if defaulted and not old:
+            continue  # (if_null() gives it a value where the document lacks it)
+        base = _unwrap(field.type)
+        if base is not None and (base.form in _ARRAYS or base.form == "dict"):
+            continue  # (sum_of() and size() count nothing of a missing array)
+        if any((spec := _type_at(path, stored[:end])) is None or spec.nullable for end in range(1, len(stored))):
+            continue
+        # The documents the path is under whose defaults reads give where a document lacks them
+        # (home = field(default_factory=Address): home.zip has a value though the document has no home).
+        parents: list[Path[Any]] = []
+        names: list[str] = []
+        for end in range(1, len(stored)):
+            parent = _field_at(path, stored[:end])
+            if parent is None:
+                break
+            names.append(parent.name)
+            if parent.missing[0] != "required" and parent.missing != ("value", None):
+                parents.append(
+                    Path._make(path._model, path._root, ".".join(names), stored[:end], parent, parent.type, path._array)
+                )
+        absent = field.missing == ("value", None) or field.missing[0] == "required"  # what reads give: None
+        if absent and not old and not parents:
+            continue
+        read.add(stored)
+        # (the key of a field with a default implies those of the documents it is under)
+        conditions: list[Condition] = [path.exists()] if not absent else [parent.exists() for parent in parents]
+        if absent and old:  # reads give None, as the expression computes with, unless an old key holds a value
+            conditions.append(_old_names_held(path, field, path.exists()))
+        condition = conditions[0] if len(conditions) == 1 else _And(tuple(conditions))
+        names_held = f" (or holds it under an old name: {', '.join(old)})" if old else ""
+        advice = "" if old else f", or give the expression its default ({path!r}.if_null(...))"
+        guards.append(
+            (
+                condition,
+                FieldError(
+                    path._python,
+                    f"a document without it{names_held} reads its default, and {target!r}.set() would compute with "
+                    f"null: write {path._python} first{advice}",
+                ),
+            )
+        )
+
+
+def _old_names_held(path: Path[Any], field: FieldSpec, condition: Condition) -> Condition:
+    """``condition``, or a document that holds none of the field's old names (``read_names``)."""
+    parent = path._stored[:-1]
+    prefix = path._python.rpartition(".")[0]
+    none: Condition | None = None
+    for old in field.info.read_names:
+        stored = Path._make(
+            path._model, path._root, f"{prefix}.{old}" if prefix else old, (*parent, old), None, None, path._array
+        )
+        none = stored.not_exists() if none is None else none & stored.not_exists()
+    return condition if none is None else condition | none
+
+
 def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:
     """The pipeline of an update whose actions set expressions: one ``$set`` stage, then one ``$unset``.
 
@@ -3975,6 +4237,7 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
     guards: list[tuple[Condition, FieldError]] = []
     written: list[tuple[tuple[str, ...], Path[Any]]] = []
     computed = next(action for action in actions if type(action._value) is _Computed)
+    read: set[tuple[_Segment, ...]] = set()  # the fields whose guards are in (_read_guards)
     for action in actions:
         if not isinstance(action, UpdateAction):
             raise TypeError(f"expected update actions (User.name.set(...)), got {type(action).__name__}")
@@ -4007,6 +4270,8 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
             sets[key] = context.operand(operand, "set()") if isinstance(operand, Path) else operand._compile(context)
         else:
             sets[key] = {"$literal": _SECRET if lenient and _hides(path) else value}
+        if type(value) is _Computed and not lenient:  # (first: a missing field explains a failed bound)
+            _read_guards(value.value, path, guards, read)
         if action._guard is not None:
             guards.append((action._guard.condition, action._guard.error))
     stages: list[dict[str, Any]] = []

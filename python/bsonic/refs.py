@@ -699,6 +699,18 @@ async def fetch_refs[M](
     through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
 @overload
+async def fetch_refs[M](
+    instances: Iterable[object],
+    path: Path[set[Ref[M]] | None]
+    | Path[tuple[Ref[M], ...] | None]
+    | Path[frozenset[Ref[M]]]
+    | Path[frozenset[Ref[M]] | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[M], M]: ...
+@overload
 async def fetch_refs[R: Ref[Any]](
     instances: Iterable[object],
     path: Path[R],
@@ -725,6 +737,30 @@ async def fetch_refs[R: Ref[Any]](
     client: Client | Session | None = None,
     through: Sequence[_RefPath] = (),
 ) -> dict[R, Any]: ...
+@overload
+async def fetch_refs[R: Ref[Any]](
+    instances: Iterable[object],
+    path: Path[list[R] | None]
+    | Path[tuple[R, ...]]
+    | Path[tuple[R, ...] | None]
+    | Path[set[R]]
+    | Path[set[R] | None]
+    | Path[frozenset[R]]
+    | Path[frozenset[R] | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[R, Any]: ...
+@overload
+async def fetch_refs[R: Ref[Any] | None](
+    instances: Iterable[object],
+    path: Path[R],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[Any], Any]: ...
 async def fetch_refs(
     items: Iterable[Any],
     path: Path[Any] | None = None,

@@ -450,11 +450,21 @@ answers with a guess.
 - **Time series collections** are stored as plain collections that keep their options: their
   documents are not bucketed (their fields keep their order), and the collection's own
   `expire_after=` (`expireAfterSeconds`) never deletes any; a TTL index whose partial filter reads
-  the meta field does, when `testing.purge_expired()` is called.
+  the meta field does, when `testing.purge_expired()` is called. `list_collection_names()` lists the
+  collections that MongoDB 7.0 and 8.0 list besides them (`system.buckets.<name>` and
+  `system.views`, which exists from the first view or time series collection on), with options but
+  no UUIDs.
 - **Change streams**: resume tokens are its own (a server's means nothing to it), and it keeps what
   the writes changed from the first stream opened on the store on, the most recent 64 MiB of it: an
   older resume point fails with `ChangeStreamHistoryLost` (286), as on a server whose oplog rolled
-  over ([Change streams](change-streams.md#testing)).
+  over ([Change streams](change-streams.md#testing)). A token of another store is read as a server
+  reads another deployment's: an event's fails with `ChangeStreamFatalError` (280) at the first
+  event after its cluster time, and a batch's resumes from that time on. Beyond that:
+  - the `txnNumber` of a transaction's events counts the session's transactions only (1, 2, ...),
+    where a server's driver also spends a number on each retryable write of the session (3, 5,
+    ...);
+  - `testing.purge_expired()` deletes expired documents one by one, each delete with a cluster
+    time of its own, where a server's TTL monitor may delete them in batches that share one.
 - **Databases**: `list_database_names()` leaves out `admin`, `config` and `local`, which a
   server lists.
 - **Indexes with a collation**: `list_indexes()` shows the collation as it was given (a server

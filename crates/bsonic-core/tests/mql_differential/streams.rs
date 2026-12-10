@@ -54,6 +54,10 @@ pub enum Resume {
     AfterBatch,
     /// A `$changeStream` field given as it is (`resumeAfter: {_data: 1}`).
     Raw(Document),
+    /// `resumeAfter` (or `startAfter`, `true`) the token of the first stream's event with its
+    /// cluster time moved by seconds and increments: a token of another deployment, which this
+    /// one does not have (the cluster time is the first part of every deployment's tokens).
+    Moved { index: usize, seconds: i64, increments: i64, start_after: bool },
 }
 
 /// A case.
@@ -72,6 +76,8 @@ pub struct StreamCase {
     pub steps: Vec<Step>,
     /// A second stream, after the first one read its events.
     pub resume: Option<Resume>,
+    /// What the second stream watches, when not what the first does (and its collection).
+    pub resume_on: Option<(Watch, &'static str)>,
     /// The events of each batch (none: the server's default).
     pub batch_size: Option<i32>,
     /// The in-memory MongoDB refuses it on purpose (`ErrorKind::Unsupported`).
@@ -89,6 +95,7 @@ pub fn stream(name: impl Into<String>, steps: Vec<Step>) -> StreamCase {
         setup: vec![Step::Command(doc! {"create": "c"})],
         steps,
         resume: None,
+        resume_on: None,
         batch_size: None,
         refused: false,
     }
@@ -123,6 +130,22 @@ impl StreamCase {
     pub fn resume(mut self, resume: Resume) -> Self {
         self.resume = Some(resume);
         self
+    }
+
+    /// The second stream watches `watch` (`collection` for a collection stream).
+    pub fn resume_on(mut self, watch: Watch, collection: &'static str) -> Self {
+        self.resume_on = Some((watch, collection));
+        self
+    }
+
+    /// The case of the second stream: what it watches.
+    fn resumed(&self) -> StreamCase {
+        let mut case = self.clone();
+        if let Some((watch, collection)) = self.resume_on {
+            case.watch = watch;
+            case.collection = collection;
+        }
+        case
     }
 
     pub fn batch_size(mut self, size: i32) -> Self {
@@ -206,7 +229,12 @@ fn server_step(client: &Client, database: &Database, step: &Step) -> Option<(i32
     match step {
         Step::Command(command) => {
             let mut command = command.clone();
-            if !matches!(command.keys().next().map(String::as_str), Some("create" | "collMod" | "createIndexes")) {
+            // Not on a command that does not write: a server refuses a write concern there (72).
+            let reads = ["listCollections", "listIndexes", "count", "distinct"];
+            let name = command.keys().next().map(String::as_str);
+            if !matches!(name, Some("create" | "collMod" | "createIndexes"))
+                && !name.is_some_and(|name| reads.contains(&name))
+            {
                 command.insert("writeConcern", doc! {"w": "majority"});
             }
             match server_command(database, command) {
@@ -391,9 +419,12 @@ pub fn run_on_server(client: &Client, database: &Database, case: &StreamCase) ->
             transcript.push(Bson::Document(doc! {"missing": "the first stream had no such event"}));
             return transcript;
         };
-        match server_open(&mut session, database, &admin, case, Some((start.0, start.1))) {
+        let second = case.resumed();
+        let on = if second.watch == Watch::Deployment { &admin } else { database };
+        let collection = if second.watch == Watch::Collection { second.collection } else { "$cmd.aggregate" };
+        match server_open(&mut session, database, &admin, &second, Some((start.0, start.1))) {
             Ok((id, mut again)) => {
-                server_read(&mut session, on, collection, id, case, &mut again);
+                server_read(&mut session, on, collection, id, &second, &mut again);
                 again.transcribe(&mut transcript);
             }
             Err((code, message)) => transcript.push(error_entry(code, &message)),
@@ -411,6 +442,15 @@ fn start_of(resume: &Resume, read: &Read) -> Option<(&'static str, Bson)> {
         Resume::StartAfter(index) => ("startAfter", event(*index)?.get("_id")?.clone()),
         Resume::At(index) => ("startAtOperationTime", event(*index)?.get("clusterTime")?.clone()),
         Resume::AfterBatch => ("resumeAfter", Bson::Document(read.token.clone()?)),
+        Resume::Moved { index, seconds, increments, start_after } => {
+            let name = if *start_after { "startAfter" } else { "resumeAfter" };
+            (
+                name,
+                moved(event(*index)?.get_document("_id").ok()?, |(time, increment)| {
+                    ((i64::from(time) + seconds) as u32, (i64::from(increment) + increments) as u32)
+                })?,
+            )
+        }
         Resume::Raw(spec) => {
             let (name, value) = spec.iter().next()?;
             let name: &'static str = match name.as_str() {
@@ -421,6 +461,15 @@ fn start_of(resume: &Resume, read: &Read) -> Option<(&'static str, Bson)> {
             (name, value.clone())
         }
     })
+}
+
+/// A token with its cluster time (the 8 bytes after `82` at the start of its `_data`) changed.
+fn moved(token: &Document, change: impl Fn((u32, u32)) -> (u32, u32)) -> Option<Bson> {
+    let data = token.get_str("_data").ok()?;
+    let time = u32::from_str_radix(data.get(2..10)?, 16).ok()?;
+    let increment = u32::from_str_radix(data.get(10..18)?, 16).ok()?;
+    let (time, increment) = change((time, increment));
+    Some(Bson::Document(doc! {"_data": format!("82{time:08X}{increment:08X}{}", data.get(18..)?)}))
 }
 
 // ---- the in-memory MongoDB ---------------------------------------------------------------------
@@ -679,7 +728,7 @@ async fn memory_transcript(case: &StreamCase, version: mql::Version, database: &
             transcript.push(Bson::Document(doc! {"missing": "the first stream had no such event"}));
             return transcript;
         };
-        match memory_open(&backend, database, case, Some(start)).await {
+        match memory_open(&backend, database, &case.resumed(), Some(start)).await {
             Ok((mut port, mut again)) => {
                 memory_read(&mut port, &mut again).await;
                 again.transcribe(&mut transcript);
@@ -1225,6 +1274,63 @@ pub fn cases() -> Vec<StreamCase> {
             vec![insert(vec![doc! {"_id": 1}]), command(doc! {"drop": "c"}), insert(vec![doc! {"_id": 2}])],
         )
         .resume(Resume::After(1)),
+        // Tokens this deployment did not give (another deployment's, #447): an event's is not found
+        // at the first event after its cluster time, and one later than every event waits. (A
+        // batch's token resumes from its cluster time on, but 7.0 gives the last event's token as
+        // the batch's where 8.0 gives a high-water mark, so no case moves one.)
+        stream(
+            "stream/resumeAfter an event token of another deployment",
+            vec![insert(vec![doc! {"_id": 1}, doc! {"_id": 2}, doc! {"_id": 3}])],
+        )
+        .resume(Resume::Moved { index: 0, seconds: 0, increments: 1, start_after: false }),
+        stream(
+            "stream/startAfter an event token of another deployment",
+            vec![insert(vec![doc! {"_id": 1}, doc! {"_id": 2}, doc! {"_id": 3}])],
+        )
+        .resume(Resume::Moved { index: 1, seconds: 0, increments: -1, start_after: true }),
+        stream(
+            "stream/resumeAfter an event token of another deployment later than every event",
+            vec![insert(vec![doc! {"_id": 1}, doc! {"_id": 2}])],
+        )
+        .resume(Resume::Moved { index: 1, seconds: 100_000, increments: 0, start_after: false }),
+        // startAfter an invalidation: of a stream of the same kind and target only.
+        stream(
+            "stream/startAfter a database stream's invalidate on a collection",
+            vec![insert(vec![doc! {"_id": 1}]), command(doc! {"dropDatabase": 1}), command(doc! {"create": "c"})],
+        )
+        .watch(Watch::Database)
+        .resume(Resume::StartAfter(3))
+        .resume_on(Watch::Collection, "c"),
+        stream(
+            "stream/startAfter a collection stream's invalidate on its database",
+            vec![
+                insert(vec![doc! {"_id": 1}]),
+                command(doc! {"drop": "c"}),
+                command(doc! {"insert": "d", "documents": [{"_id": 2}]}),
+            ],
+        )
+        .resume(Resume::StartAfter(2))
+        .resume_on(Watch::Database, "c"),
+        stream(
+            "stream/startAfter a collection stream's invalidate on the deployment",
+            vec![
+                insert(vec![doc! {"_id": 1}]),
+                command(doc! {"drop": "c"}),
+                command(doc! {"insert": "d", "documents": [{"_id": 2}]}),
+            ],
+        )
+        .resume(Resume::StartAfter(2))
+        .resume_on(Watch::Deployment, "c"),
+        stream(
+            "stream/startAfter a collection stream's invalidate on another collection",
+            vec![
+                insert(vec![doc! {"_id": 1}]),
+                command(doc! {"drop": "c"}),
+                command(doc! {"insert": "d", "documents": [{"_id": 2}]}),
+            ],
+        )
+        .resume(Resume::StartAfter(2))
+        .resume_on(Watch::Collection, "d"),
         stream("stream/a resume token without _data", vec![insert(vec![doc! {"_id": 1}])])
             .resume(Resume::Raw(doc! {"resumeAfter": {"x": 1}})),
         stream("stream/a resume token of other text", vec![insert(vec![doc! {"_id": 1}])])

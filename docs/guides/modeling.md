@@ -1149,6 +1149,11 @@ assert unindexed == ["Launch"]
   read whole (in the delete's transaction, when there is one); `after_delete` the same instance,
   which no longer counts as stored; `after_update` the document as the rules' writes left it, read
   again once they were all sent (several rules that change one document: once, with every change).
+  A document that does not fit its model refuses the delete with `DocumentDecodeError`, though
+  the model's `on_decode_error=` is `"skip"` (its hooks cannot run, and a rule with hooks writes to
+  the documents it read only): fix it, or delete with `rules=False`. A function there that returns
+  an instance in its place is taken (its hooks run on that instance), and one it leaves out
+  (`None`) refuses the delete.
 - **When they run.** The `before_*` hooks run as the rules are planned, level by level, before any
   write of the documents they reach: in the transaction that bsonic opens for the delete, after the
   document the call deletes was deleted in it (and again in each attempt, when MongoDB has the
@@ -1222,7 +1227,8 @@ application commits it (an abort, or a commit whose outcome stays unknown, delet
 one, after the delete. A delete reads the file ids of the documents it deletes with them, not more:
 `delete()` asks `findAndModify` for the document (with `returning=False`, for the fields of the
 files alone), `delete_many()` reads them with the ids it reads anyway, and a cascade reads them with
-the ids of the documents it deletes (a projection, not whole documents). Then it deletes the files
+the ids of the documents it deletes (a projection, not whole documents), under an old key of
+`read_names=` too, as reads take them. Then it deletes the files
 of each bucket a thousand at a time: their files documents, then their chunks. A model whose only
 rules are its files needs no transaction for them (a standalone server takes its deletes).
 
@@ -1237,8 +1243,10 @@ left, never their ids. A file that is gone already is no error.
 file ids stored as they are: refused when the class is created are the option on a field of other
 values, on a field with a [codec](#codecs), on an embedded document, on a [view](#views) or a
 [time series](#time-series-collections) model, and a subclass that changes the bucket of a field
-of its base. A delete through a base of entities that store file ids of different buckets under
-one name raises `TypeError`. [ADR 0058](../adr/0058-files-that-documents-own.md) has the reasons.
+of its base. A subclass's field owns the files of that subclass's documents only: a delete through
+the base of a document of another subclass that stores ids under the same name deletes none. A
+delete through a base of entities that store file ids of different buckets under one name raises
+`TypeError`. [ADR 0058](../adr/0058-files-that-documents-own.md) has the reasons.
 
 ## Enums and literals
 
@@ -1317,6 +1325,13 @@ Payment.from_document(document)  # a Card or an Invoice, as the document's "kind
 
 A document whose entity no class declares reads as the base, keeping its type attribute with
 the undeclared keys; when the base is `abstract=True`, such a document cannot be read.
+
+`client.model(Payment)` reads every entity, and `client.model(Card)` cards only (`{"kind": {"$in":
+["card"]}}`, with the entities of `Card`'s subclasses). A query of the base takes the subclasses'
+paths, and a condition on a field that a subclass declares finds that subclass's documents only:
+`client.model(Payment).find(Card.last4 == "4242")` adds `"kind": {"$in": ["card"]}` beside the
+condition, since another subclass may store a `last4` of its own
+([conditions on subclasses](queries.md#subclasses-of-a-polymorphic-model)).
 
 ## The same shape in two collections
 
@@ -1765,7 +1780,7 @@ await readings.delete(latest, returning=False)  # deleteOne
 | `TimeSeries(...)` | What it sets |
 | --- | --- |
 | `time_field` | The field of each document's time: a required `datetime` field (MongoDB refuses a document without one) |
-| `meta_field=` | The field that tells the series apart; any field but the id and the time field, an embedded document as often as not |
+| `meta_field=` | The field that tells the series apart; any field but the id, the time field and a reference to one of several models (`Ref[A] \| Ref[B]`), an embedded document as often as not |
 | `granularity=` | `"seconds"` (MongoDB's default), `"minutes"` or `"hours"`: how far apart a series' documents usually are |
 | `bucket_max_span=` | The longest time a bucket holds (whole seconds or a `timedelta`, at most a year), in place of a granularity |
 | `expire_after=` | Delete documents this long after their time (whole seconds or a `timedelta`; MongoDB takes no longer than the time since 1970) |
@@ -1813,9 +1828,15 @@ await readings.delete(latest, returning=False)  # deleteOne
   declares them in. bsonic sorts the documents it compares the meta field with the same way
   (`Reading.sensor == Sensor(...)`, `!=`, `is_in()`, `not_in()`, a list's `contains()`, a
   `Reading.sensor.location == Location(...)` of a document inside it; in queries, `update_many()`,
-  `delete_many()`, `distinct()`, aggregations' `match()` and joins), and those that its updates
+  `delete_many()`, `distinct()`, aggregations' `match()`, of the documents `lookup()` added too,
+  and joins), and those that its updates
   set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
-  agree. An update that another tool sent (`$set` of the meta field) stores the order it was given,
+  agree. A view of a time series collection (`view_on=Reading`) reads the documents as the
+  collection stores them, so its field of the meta field's stored name is compared the same way.
+  A meta field that holds a reference to one of several models (`Ref[A] | Ref[B]`, stored, read
+  and joined as `{"model": name, "id": id}` in that order) is refused when the class is created,
+  since its documents would not read back: hold such a reference in another field.
+  An update that another tool sent (`$set` of the meta field) stores the order it was given,
   which a condition on the whole document then does not find: compare its fields one by one
   (`Reading.sensor.name == "t1"`), which match whatever the order, or set the field again with
   bsonic. Raw filters and updates (`bsonic.raw_filter()`, `raw_update()`) are sent as they are.

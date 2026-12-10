@@ -325,6 +325,58 @@ def test_delete_rules_other_than_deny_are_refused_on_a_time_series_model() -> No
     assert bsonic.schema_of(Denied).fields["station"].on_delete == "deny"
 
 
+class Post(bsonic.Model, collection="posts"):
+    title: Attr[str] = field(default="")
+
+
+class Photo(bsonic.Model, collection="photos"):
+    url: Attr[str] = field(default="")
+
+
+class Source(bsonic.Document):
+    name: Attr[str]
+    of: Attr[list[bsonic.Ref[Post] | bsonic.Ref[Photo]]] = field(default_factory=list)
+
+
+def test_a_meta_field_that_holds_a_union_of_references_is_refused() -> None:
+    # MongoDB stores the meta field's documents with their fields sorted ({"id", "model"}), and a
+    # union of references is read and joined as {"model", "id"}, in that order: its documents
+    # could never be read back (#412).
+    message = r"meta field .* sorted by name.* \{\"model\": name, \"id\": id\}, in that order"
+    with pytest.raises(TypeError, match=rf"Viewed\.on: .*{message}"):
+
+        class Viewed(bsonic.Model, collection="viewed", timeseries=bsonic.TimeSeries("at", meta_field="on")):
+            at: Attr[datetime]
+            on: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo] | None] = field(default=None)
+
+    with pytest.raises(TypeError, match=rf"Tagged\.source: .*{message}"):
+
+        class Tagged(bsonic.Model, collection="tagged", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+            at: Attr[datetime]
+            source: Attr[Source]
+
+    # Also as a member of a plain union, and in a plain union's embedded document.
+    with pytest.raises(TypeError, match=rf"Mixed\.on: .*{message}"):
+
+        class Mixed(bsonic.Model, collection="mixed", timeseries=bsonic.TimeSeries("at", meta_field="on")):
+            at: Attr[datetime]
+            on: Attr[list[bsonic.Ref[Post] | bsonic.Ref[Photo]] | str] = field(default="")
+
+    with pytest.raises(TypeError, match=rf"Either\.source: .*{message}"):
+
+        class Either(bsonic.Model, collection="either", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+            at: Attr[datetime]
+            source: Attr[Source | str] = field(default="")
+
+    # A reference to one model is stored as its id, and a union beside the meta field is stored as given.
+    class Seen(bsonic.Model, collection="seen", timeseries=bsonic.TimeSeries("at", meta_field="post")):
+        at: Attr[datetime]
+        post: Attr[bsonic.Ref[Post]]
+        on: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo] | None] = field(default=None)
+
+    assert bsonic.schema_of(Seen).fields["on"].type is not None
+
+
 def test_pydantic_models_declare_time_series_collections_too() -> None:
     pydantic = pytest.importorskip("pydantic")
     assert pydantic
@@ -610,6 +662,74 @@ def test_an_aggregation_and_a_join_compare_the_meta_field_with_its_documents_sor
     assert keys(pipeline[0]["$match"]["p"]["$eq"]) == SORTED
     query = client.model(Located).find().join(Located.measured, Measured.probe == PROBE)
     (join,) = query._joins
+    compiled = compile_join(join)
+    assert compiled is not None
+    assert keys(compiled["p"]["$eq"]) == SORTED
+
+
+class Recent(
+    bsonic.Model,
+    collection="recent",
+    view_on=Measured,
+    pipeline=lambda measured: measured.match(Measured.at > START),
+):
+    """A view of a time series collection: it reads the meta field as the collection stores it."""
+
+    at: Attr[datetime]
+    probe: Attr[Probe] = field(stored_name="p")
+    spot: Attr[Spot | None] = field(default=None)
+
+
+class Latest(bsonic.Model, collection="latest", view_on=Recent):
+    """A view of that view."""
+
+    probe: Attr[Probe] = field(stored_name="p")
+
+
+class Renamed(bsonic.Model, collection="renamed", view_on=Measured):
+    """A view whose model names no field as the meta field is stored: none of its fields is sorted."""
+
+    probe: Attr[Probe]
+
+
+class Watched(bsonic.Model, collection="watched"):
+    recent: Attr[bsonic.Ref[Recent] | None] = field(default=None)
+
+
+def test_an_aggregation_compares_the_meta_field_of_the_documents_it_looked_up_with_its_documents_sorted(
+    client: bsonic.Client,
+) -> None:
+    looked_up = client.model(Located).aggregate().lookup(Located.measured, into="m")
+    pipeline = looked_up.match(Measured.probe == PROBE).match(Located.probe == PROBE).to_pipeline()
+    assert keys(pipeline[-2]["$match"]["m.p"]["$eq"]) == SORTED
+    assert keys(pipeline[-1]["$match"]["probe"]["$eq"])[0] == ("site", "roof")  # Located's own: as declared
+    by_paths = client.model(Located).aggregate().lookup(Measured, local=Located.id, foreign=Measured.spot, into="n")
+    pipeline = by_paths.match(Measured.probe.spots.contains(Spot(z=1, B=2))).to_pipeline()
+    assert keys(pipeline[-1]["$match"]["n.p.spots"]["$eq"]) == [("B", 2), ("z", 1)]
+    pipeline = (
+        client.model(Located)
+        .aggregate()
+        .lookup(Located.measured, into="probe")
+        .match(Measured.probe == PROBE)
+        .to_pipeline()
+    )
+    assert keys(pipeline[-1]["$match"]["probe.p"]["$eq"]) == SORTED
+
+
+def test_a_view_of_a_time_series_collection_compares_the_meta_field_with_its_documents_sorted(
+    client: bsonic.Client,
+) -> None:
+    assert keys(compile_filter(Recent.probe == PROBE, Recent)["p"]["$eq"]) == SORTED
+    assert keys(compile_filter(Recent.probe.spots.contains(Spot(z=1, B=2)), Recent)["p.spots"]["$eq"]) == [
+        ("B", 2),
+        ("z", 1),
+    ]
+    assert keys(compile_filter(Latest.probe == PROBE, Latest)["p"]["$eq"]) == SORTED
+    assert keys(compile_filter(Recent.spot == Spot(z=1, B=2), Recent)["spot"]["$eq"]) == [("z", 1), ("B", 2)]
+    assert keys(compile_filter(Renamed.probe == PROBE, Renamed)["probe"]["$eq"])[0] == ("site", "roof")
+    pipeline = client.model(Recent).aggregate().match(Recent.probe == PROBE).to_pipeline()
+    assert keys(pipeline[0]["$match"]["p"]["$eq"]) == SORTED
+    (join,) = client.model(Watched).find().join(Watched.recent, Recent.probe == PROBE)._joins
     compiled = compile_join(join)
     assert compiled is not None
     assert keys(compiled["p"]["$eq"]) == SORTED

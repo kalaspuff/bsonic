@@ -124,13 +124,20 @@ pub(super) struct Transaction {
     pub aborted: Option<Aborted>,
     /// Its session and number, which its change events carry.
     txn: Arc<Txn>,
-    /// Whether the oplog recorded writes when it started: its changes wait in `changes` until
-    /// it commits.
-    logged: bool,
-    /// Its changes, in the order of its writes, for the oplog.
+    /// Its changes, in the order of its writes, which the oplog records as it commits when it
+    /// records writes then: kept whether or not it did as the transaction wrote, so that one
+    /// open as the first stream starts reports each write as a server does.
     changes: Vec<Logged>,
     /// The collections its writes created (with their UUIDs), which an abort undoes.
     created: Vec<(Namespace, Uuid)>,
+}
+
+#[cfg(test)]
+impl Transaction {
+    /// How many changes it holds for the oplog to record as it commits.
+    pub(super) fn recorded(&self) -> usize {
+        self.changes.len()
+    }
 }
 
 /// A record: the versions of one document.
@@ -458,6 +465,20 @@ impl Collection {
 pub(super) struct Database {
     /// Its collections.
     pub collections: BTreeMap<String, Collection>,
+    /// Whether a view was created in it, which creates `system.views` (listed from then on, even
+    /// after the views are dropped).
+    pub views_made: bool,
+    /// Whether a time series collection was created in it, which MongoDB 7.0 and 8.0 keep a view
+    /// of in `system.views` (and 9.0 does not).
+    pub timeseries_made: bool,
+}
+
+impl Database {
+    /// Whether the database has nothing to keep it: no collection, and no `system.views` that a
+    /// view or a time series collection created.
+    pub(super) fn is_empty(&self) -> bool {
+        self.collections.is_empty() && !self.views_made && !self.timeseries_made
+    }
 }
 
 /// The data of a deployment.
@@ -498,11 +519,10 @@ impl State {
     /// Adds `collection` as `namespace` (which does not exist).
     pub(super) fn insert_collection(&mut self, namespace: &Namespace, collection: Collection) {
         self.log_creation(namespace, &collection, Writer::Direct);
-        self.databases
-            .entry(namespace.database.clone())
-            .or_default()
-            .collections
-            .insert(namespace.collection.clone(), collection);
+        let database = self.databases.entry(namespace.database.clone()).or_default();
+        database.views_made |= collection.view.is_some();
+        database.timeseries_made |= collection.timeseries.is_some();
+        database.collections.insert(namespace.collection.clone(), collection);
     }
 
     /// The collection, created (with the index of `_id`) when it does not exist.
@@ -610,9 +630,10 @@ impl State {
         if let Some(document) = &document {
             collection.check(id, document, writer)?;
         }
-        // What the oplog records: the change of the document the writer sees. Time series
-        // collections are written as their buckets, which change streams leave out.
-        let change = (recording && collection.timeseries.is_none()).then(|| {
+        // What the oplog records: the change of the document the writer sees (a transaction's
+        // waits for its commit). Time series collections are written as their buckets, which
+        // change streams leave out.
+        let change = ((recording || transaction.is_some()) && collection.timeseries.is_none()).then(|| {
             let previous = collection.records.get(&id).and_then(|record| record.read(writer.reader())).cloned();
             change_of(previous, document.clone(), delta, collection.images)
         });
@@ -645,11 +666,7 @@ impl State {
             Writer::Transaction { id: transaction, .. } => {
                 if let Some(transaction) = self.transactions.get_mut(&transaction) {
                     transaction.writes.push((namespace.clone(), id));
-                    // A transaction that began before the oplog recorded writes reports its
-                    // documents' changes from their versions at its commit ([`Self::commit`]).
-                    if transaction.logged
-                        && let Some(Some(change)) = change
-                    {
+                    if let Some(Some(change)) = change {
                         transaction.changes.push((namespace.clone(), Some(uuid), change));
                     }
                 }
@@ -670,7 +687,6 @@ impl State {
             writes: Vec::new(),
             aborted: None,
             txn: Arc::new(txn),
-            logged: self.oplog.recording(),
             changes: Vec::new(),
             created: Vec::new(),
         };
@@ -693,11 +709,6 @@ impl State {
         let time = self.clock + 1;
         self.clock = time;
         let oldest = self.snapshots.keys().next().copied();
-        // The changes of a transaction that started before the oplog recorded writes are those
-        // of its documents, each from the version before it to its last.
-        let mut changes = transaction.changes;
-        let recorded = self.oplog.recording() && transaction.logged;
-        let reconstruct = self.oplog.recording() && !transaction.logged;
         for (namespace, record_id) in dedup(writes) {
             let Some(collection) = self.existing_mut(&namespace) else { continue };
             let Some(record) = collection.records.get_mut(&record_id) else { continue };
@@ -705,13 +716,6 @@ impl State {
             if owner != id {
                 record.pending = Some((owner, document));
                 continue;
-            }
-            if reconstruct && collection.timeseries.is_none() {
-                let previous = record.latest().cloned();
-                let images = collection.images;
-                if let Some(change) = change_of(previous, document.clone(), None, images) {
-                    changes.push((namespace.clone(), Some(collection.uuid), change));
-                }
             }
             let before: Vec<Stored> = record.latest().cloned().into_iter().chain(document.clone()).collect();
             record.versions.push((time, document));
@@ -722,10 +726,10 @@ impl State {
                 self.unpruned.push((namespace, record_id));
             }
         }
-        if (recorded || reconstruct) && !changes.is_empty() {
+        if self.oplog.recording() && !transaction.changes.is_empty() {
             let time = self.update_clock.tick();
             let wall = bson::DateTime::now();
-            for (namespace, uuid, change) in changes {
+            for (namespace, uuid, change) in transaction.changes {
                 self.oplog.push(time, wall, namespace, uuid, change, Some(Arc::clone(&transaction.txn)));
             }
         }
@@ -780,9 +784,9 @@ impl State {
     }
 
     /// Records the creation of `collection` (which a write of `writer` makes, in its transaction
-    /// if it runs in one), when the oplog records writes.
+    /// if it runs in one, which keeps it for its commit), when the oplog records writes.
     fn log_creation(&mut self, namespace: &Namespace, collection: &Collection, writer: Writer) {
-        if !self.oplog.recording() {
+        if writer == Writer::Direct && !self.oplog.recording() {
             return;
         }
         let (description, kind) = collection.creation(&namespace.collection);
@@ -790,9 +794,7 @@ impl State {
         match writer {
             Writer::Direct => self.log_now(logged),
             Writer::Transaction { id, .. } => {
-                if let Some(transaction) = self.transactions.get_mut(&id)
-                    && transaction.logged
-                {
+                if let Some(transaction) = self.transactions.get_mut(&id) {
                     transaction.changes.push(logged);
                 }
             }
@@ -835,6 +837,8 @@ impl State {
         transaction.aborted = Some(why);
         let writes = std::mem::take(&mut transaction.writes);
         let created = std::mem::take(&mut transaction.created);
+        // What the oplog would have recorded as it committed: nothing will (its documents go too).
+        transaction.changes = Vec::new();
         let snapshot = transaction.snapshot;
         self.release(snapshot);
         for (namespace, record_id) in dedup(writes) {
@@ -852,16 +856,14 @@ impl State {
         }
         // The collections it created are gone with it, as on a server, whose next write creates
         // one again (a new UUID, and a `create` event). One that others wrote to or indexed since
-        // stays.
+        // stays. Their database stays, even without collections, as on a server: dropping it is
+        // an event of change streams.
         for (namespace, uuid) in created {
             let Some(database) = self.databases.get_mut(&namespace.database) else { continue };
             if database.collections.get(&namespace.collection).is_some_and(|collection| {
                 collection.uuid == uuid && collection.records.is_empty() && collection.indexes.len() <= 1
             }) {
                 database.collections.remove(&namespace.collection);
-                if database.collections.is_empty() {
-                    self.databases.remove(&namespace.database);
-                }
             }
         }
         self.prune();
