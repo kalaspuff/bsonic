@@ -1782,7 +1782,7 @@ def refuse_none_default(
     if (
         default is None
         and (spec.form == "codec" or (unchecked and not spec.nullable and spec.kind != "any"))
-        and _bare(annotation) not in (Any, object)
+        and not takes_none(annotation)
     ):
         shown = _annotation_text(_bare(annotation))
         raise TypeError(
@@ -1806,36 +1806,43 @@ def takes_none(annotation: Any) -> bool:
     """Whether a type takes ``None`` as one of its own values, at any depth of aliases and unions.
 
     ``None`` in a union (``str | None``, also through an alias that a union names, as a recursive
-    ``type Json = Scalar | list[Json]`` does), ``Literal[None]``, an enum with a member whose value is
-    ``None``, and ``Any`` or ``object``: the types whose fields store ``None`` as null.
+    ``type Json = Scalar | list[Json]`` does, or the argument of a generic alias, ``Tree[int | None]``),
+    ``Literal[None]``, an enum with a member whose value is ``None``, and ``Any`` or ``object``: the
+    types whose fields store ``None`` as null.
     """
-    seen: set[int] = set()
-    pending = [annotation]
+    seen: set[tuple[int, ...]] = set()
+    # Each with what the type parameters of the aliases around it stand for.
+    pending: list[tuple[Any, dict[Any, Any]]] = [(annotation, {})]
     while pending:
-        current = pending.pop()
-        if id(current) in seen:
+        current, bound = pending.pop()
+        if isinstance(current, typing.TypeVar) and current in bound:
+            current, bound = bound[current], {}
+        key = (id(current), *map(id, bound.values()))
+        if key in seen:
             continue
-        seen.add(id(current))
+        seen.add(key)
         if current is None or current is type(None) or current is Any or current is object:
             return True
         if isinstance(current, typing.TypeAliasType):
-            pending.append(current.__value__)
+            pending.append((current.__value__, {}))
         elif isinstance(current, typing.NewType):
-            pending.append(current.__supertype__)
+            pending.append((current.__supertype__, bound))
         elif isinstance(current, type) and issubclass(current, enum.Enum):
             if any(member.value is None for member in current):
                 return True
         else:
             origin = typing.get_origin(current)
+            arguments = typing.get_args(current)
             if origin is typing.Annotated:
-                pending.append(typing.get_args(current)[0])
+                pending.append((arguments[0], bound))
             elif origin is types.UnionType or origin is typing.Union:
-                pending.extend(typing.get_args(current))
+                pending.extend((argument, bound) for argument in arguments)
             elif origin is typing.Literal:
-                if None in typing.get_args(current):
+                if None in arguments:
                     return True
-            elif isinstance(origin, typing.TypeAliasType):  # a generic alias, parameterized
-                pending.append(origin.__value__)
+            elif isinstance(origin, typing.TypeAliasType):  # a generic alias, parameterized: Tree[int | None]
+                given = [bound.get(argument, argument) for argument in arguments]
+                pending.append((origin.__value__, dict(zip(origin.__type_params__, given, strict=False))))
     return False
 
 

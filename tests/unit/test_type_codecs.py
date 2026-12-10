@@ -1120,6 +1120,23 @@ class Loose(bsonic.PydanticModel, collection="type_codec_loose"):
     data: Json
 
 
+type Tree[T] = T | list[Tree[T]]
+
+
+class Grove(bsonic.PydanticModel, collection="type_codec_loose"):
+    """A generic recursive alias that takes None through its argument (or not)."""
+
+    some: Tree[int | None] = None
+    exact: Tree[int] = 0
+
+
+def test_a_generic_alias_takes_none_through_its_argument() -> None:
+    assert Grove(some=None).some is None
+    assert Grove.model_validate({"some": [1, None]}).to_document()["some"] == [1, None]
+    with pytest.raises(pydantic.ValidationError, match=r"exact: got None, which \S*Tree\[int\] does not allow"):
+        Grove(exact=None)  # type: ignore[arg-type]
+
+
 async def test_a_recursive_alias_that_takes_none_through_a_nested_alias_takes_none() -> None:
     assert Loose(data=None).data is None
     assert Loose.model_validate({"data": None}).data is None

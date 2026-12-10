@@ -14,8 +14,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
   refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
   names (`type Json = Scalar | list[Json] | dict[str, Json]` with `type Scalar = str | ... | None`),
-  whose documents holding `null` were read but could not be written back, and an enum with a member
-  whose value is `None`. A `BeforeValidator` (or wrap or plain) in a type alias's metadata may turn
+  whose documents holding `null` were read but could not be written back, a generic alias given
+  `None` in its argument (`Tree[int | None]`), and an enum with a member whose value is `None`
+  (such fields also take a default of `None`). A `BeforeValidator` (or wrap or plain) in a type alias's metadata may turn
   `None` into a value, as one in the field's own `Annotated` metadata may, and the check of input
   reads the keys pydantic reads (a field's name, when it has an alias, only with
   `validate_by_name=True`).
