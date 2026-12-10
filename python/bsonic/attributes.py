@@ -41,6 +41,7 @@ __all__ = [
     "Indexed",
     "OnDelete",
     "OnDeleteRule",
+    "OwnsFiles",
     "StoreNone",
     "Stored",
     "StoredName",
@@ -147,6 +148,27 @@ def check_on_delete(value: object, where: str) -> OnDeleteRule:
     return cast("OnDeleteRule", value)
 
 
+def check_owns_files(value: object, where: str) -> str | None:
+    """``value`` as the logical name of a GridFS bucket, or ``None``.
+
+    Raises:
+        TypeError: Not a str.
+        ValueError: A name that names no bucket's collections (empty, ``$``, a NUL, ``system.``).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(
+            f"{where} takes the logical name of a GridFS bucket (client.gridfs(name)'s), got {type(value).__name__}"
+        )
+    if not value or "$" in value or "\0" in value or value.startswith("system."):
+        raise ValueError(
+            f"{where} takes the logical name of a GridFS bucket, whose collections are <name>.files and "
+            f"<name>.chunks, got {value!r}"
+        )
+    return value
+
+
 #: What a field is to bsonic: a plain field, the id, a value bsonic sets on writes, the date that
 #: expires the document, or a value a property computes, stored on writes (:func:`stored`).
 type Role = Literal["id", "created_at", "updated_at", "version", "ttl", "computed"]
@@ -176,6 +198,7 @@ class FieldInfo:
         "max_length",
         "min_length",
         "on_delete",
+        "owns_files",
         "pattern",
         "read_names",
         "repr",
@@ -216,6 +239,7 @@ class FieldInfo:
         role: Role | None = None,
         init: bool = True,
         on_delete: OnDeleteRule = "ignore",
+        owns_files: str | None = None,
         store_none: bool | None = None,
     ) -> None:
         if store_none is not None and not isinstance(store_none, bool):
@@ -265,6 +289,9 @@ class FieldInfo:
         self.role: Role | None = role
         self.init = init
         self.on_delete: OnDeleteRule = check_on_delete(on_delete, "on_delete=")
+        #: The GridFS bucket (its logical name) of the files whose ids the field holds, which a
+        #: delete of the document deletes once it is applied (``None``: no files).
+        self.owns_files = check_owns_files(owns_files, "owns_files=")
         #: ``False``: a ``None`` leaves the key out; ``True``: stored as null; ``None``: the class's choice.
         self.store_none = store_none
 
@@ -307,6 +334,7 @@ def field(
     description: str | None = None,
     repr: bool = True,
     on_delete: OnDeleteRule = "ignore",
+    owns_files: str | None = None,
     store_none: bool | None = None,
 ) -> Any:
     """Declares a field of a model or an embedded document.
@@ -371,6 +399,12 @@ def field(
             reference); ``"pull"`` removes the reference from the list; ``"deny"`` refuses the
             delete while one holds it (:class:`bsonic.ReferencedError`). Deletes apply the rules in
             a transaction with the delete (see the modeling guide).
+        owns_files: For a model's field of GridFS file ids (``ObjectId``, ``str``, ``int`` or
+            ``uuid.UUID``, optional, or a list, tuple or set of them): the logical name of their
+            bucket (``client.gridfs(name)``'s, in the model's database). The document owns the
+            files: a delete of it by the model layer (cascades of delete rules included) deletes
+            them once the delete is applied (after its transaction commits). A file that cannot
+            be deleted then is left behind, and a ``gridfs.files_left`` event says so.
         store_none: ``False`` leaves the key out of the stored document while the value is
             ``None`` (an optional field with no default, or ``None`` as its default): ``save()``
             and ``update()`` remove the key, and reads give ``None`` for it. ``True`` stores a
@@ -404,6 +438,7 @@ def field(
         description=description,
         repr=repr,
         on_delete=on_delete,
+        owns_files=owns_files,
         store_none=store_none,
     )
 
@@ -817,6 +852,29 @@ class OnDelete:
 
     def __post_init__(self) -> None:
         check_on_delete(self.rule, "bsonic.OnDelete()")
+
+
+@dataclass(frozen=True, slots=True)
+class OwnsFiles:
+    """The pydantic model's documents own the GridFS files whose ids the field holds.
+
+    The marker of ``field(owns_files=...)``, for a field of file ids (``ObjectId``, ``str``,
+    ``int`` or ``uuid.UUID``, optional, or a list, tuple or set of them)::
+
+        class Attachment(bsonic.PydanticModel, collection="attachments"):
+            file_id: Annotated[bsonic.ObjectId, bsonic.OwnsFiles("attachments")]
+
+    A delete of a document by the model layer (cascades of delete rules included) deletes its
+    files from the bucket once the delete is applied.
+
+    Attributes:
+        bucket: The bucket's logical name (``client.gridfs(name)``'s), in the model's database.
+    """
+
+    bucket: str
+
+    def __post_init__(self) -> None:
+        check_owns_files(self.bucket, "bsonic.OwnsFiles()")
 
 
 def check_chosen_by(chosen_by: object, spelled: str) -> tuple[str, Mapping[Any, type]]:

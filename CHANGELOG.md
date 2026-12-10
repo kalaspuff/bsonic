@@ -44,6 +44,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (checked) or one alone, guarded by the stored field. pydantic validation builds the chosen member
   from a dict of input. `schema_of()` shows it as `FieldSchema.chosen_by`
   ([#325](https://github.com/kalaspuff/bsonic/issues/325)).
+- **Files that documents own** (#287): `file_id: Attr[bsonic.ObjectId] =
+  field(owns_files="attachments")` (pydantic: `Annotated[..., bsonic.OwnsFiles("attachments")]`),
+  on a field of GridFS file ids (`ObjectId`, `str`, `int` or `uuid.UUID`, optional or in a list),
+  has every delete of the model layer delete the files of the documents it deletes, once the delete
+  is applied: `delete()`, `delete_many()`, `find_one_and_delete()`, `tx.delete()`, and the cascades
+  of delete rules that reach such documents, which read the file ids with the ids they read anyway.
+  The files go after the transaction commits (an abort keeps them), and a model whose only rules are
+  its files deletes without a transaction. A file that cannot be deleted then is left behind and
+  reported with a `gridfs.files_left` event; `rules=False` leaves the files
+  ([ADR 0058](docs/adr/0058-files-that-documents-own.md)).
 - **Views declared on models, created by `ensure_indexes()`**: `class ActiveProduct(bsonic.Model,
   collection="active_products", view_on=Product, pipeline=lambda products:
   products.match(Product.active == True))` declares a view, whose pipeline is built with the

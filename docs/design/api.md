@@ -417,6 +417,11 @@ pydantic model's `Annotated`). `"cascade"` deletes them, `"nullify"` sets an opt
 `None`, `"pull"` removes the reference from a list, `"deny"` refuses the delete while one holds it
 (`ReferencedError`), and `"ignore"`, the default, leaves it dangling. Every delete of the referenced
 model applies them in one transaction with it ([section 6.1](#61-create-put-save-and-delete)).
+A field of GridFS file ids may say that its documents own the files,
+`file_id: Attr[ObjectId] = field(owns_files="attachments")` (or `bsonic.OwnsFiles("attachments")`):
+every delete of the model layer, cascades included, deletes the files of the documents it deleted
+once it is applied, outside its transaction
+([ADR 0058](../adr/0058-files-that-documents-own.md)).
 
 ### 3.7 Validation and hooks
 

@@ -372,9 +372,9 @@ adas = await (
   start-up (`bsonic.import_models("app.models")`), or a process that never imported a referring
   model skips its rule.
 - A cascade deletes (and `"nullify"`/`"pull"` change) the referring documents by filter: their
-  hooks do not run, the model's or the client's (no `after_delete`, no audit entry), and nothing
-  deletes the GridFS files they name. Read what they hold before the delete: section 12, "Files
-  (GridFS)", deletes a folder's documents and their files.
+  hooks do not run, the model's or the client's (no `after_delete`, no audit entry). The GridFS
+  files they own go with them when the field says so, `field(owns_files="attachments")`: section
+  12, "Files (GridFS)".
 - `fetch()` reads through the client passed, else what read the holder, else the default client;
   a dangling reference fetches `None`. `ref.value` without a fetch raises `RefNotFetchedError`.
 - Fields also take the instance or the id at run time (`Order(customer=ada)`), checked against the
@@ -972,11 +972,14 @@ generic in the bucket's id type: annotate `bsonic.GridFSFile[bsonic.ObjectId]` (
 `id_type=str`), as strict type checkers refuse the bare name. The first write of an empty bucket
 creates its indexes; `await bucket.ensure_indexes()` as a deployment step.
 
-A model refers to a file with an `ObjectId` field; deleting the document does not delete the file,
-and neither does an `after_delete` hook when a delete rule deletes the document (a cascade runs no
-hooks). Delete the files where the documents are deleted, after them (a file left over is garbage a
-cleanup can find; a document whose file is gone is a broken link), reading their ids first when a
-cascade deletes the documents:
+A model refers to a file with an `ObjectId` field; deleting the document does not delete the file
+unless the field says the document owns it, `field(owns_files="bucket")`
+(`Annotated[..., bsonic.OwnsFiles("bucket")]` in a pydantic model). Then every delete of the
+model layer, and the cascade of a delete rule that reaches the documents, deletes their files once
+it is applied (after its transaction commits); `rules=False` and changes of the field leave them.
+A file it fails to delete is left behind (garbage a cleanup can find) with a `gridfs.files_left`
+event, and the delete still returns. Don't delete files in an `after_delete` hook: a cascade runs
+no hooks.
 
 <!-- check-setup
 from bsonic import Attr, field
@@ -989,21 +992,13 @@ class Folder(bsonic.Model, collection="folders"):
 
 class Attachment(bsonic.Model, collection="attachments"):
     folder: Attr[bsonic.Ref[Folder]] = field(on_delete="cascade", index=True)
-    file_id: Attr[bsonic.ObjectId]
-
-
-async def delete_folder(client: bsonic.Client, folder: Folder) -> None:
-    files = client.gridfs("attachments")
-    file_ids = await Attachment.find(client, Attachment.folder == folder).distinct(Attachment.file_id)
-    await folder.delete()  # the cascade deletes its attachments, by filter: no hook of theirs runs
-    for file_id in file_ids:  # then their files
-        await files.delete(file_id)
+    file_id: Attr[bsonic.ObjectId] = field(owns_files="attachments")
 
 
 folder = await Folder.create(client, name="Q4")
 file_id = await client.gridfs("attachments").upload("report.pdf", b"%PDF...")
 await Attachment.create(client, folder=bsonic.Ref(folder), file_id=file_id)
-await delete_folder(client, folder)
+await folder.delete()  # the folder, its attachments (a cascade), then their files
 ```
 
 ## 13. Read preference and concerns

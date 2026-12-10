@@ -12,7 +12,8 @@
 //! - [`gridfs`]: GridFS buckets: files stored as chunks, uploaded and downloaded in batches.
 //! - [`mql`]: the in-memory query engine (filters, updates, sorts, projections and aggregation
 //!   pipelines) that answers like a real mongod, and refuses what it does not implement.
-//! - [`config`], [`datetime`], [`events`], [`metrics`], [`oid`] (fork-safe ObjectIds) and [`validate`].
+//! - [`config`], [`datetime`], [`events`], [`metrics`], [`oid`] (fork-safe ObjectIds), [`timeseries`] (the
+//!   meta field's documents as a time series collection stores them) and [`validate`].
 //!
 //! Documents are raw BSON ([`bson::RawDocumentBuf`]) from end to end: the Python binding encodes
 //! them and decodes the server's replies in place.
@@ -28,6 +29,7 @@ pub mod gridfs;
 pub mod metrics;
 pub mod mql;
 pub mod oid;
+pub mod timeseries;
 pub mod tracker;
 pub mod validate;
 

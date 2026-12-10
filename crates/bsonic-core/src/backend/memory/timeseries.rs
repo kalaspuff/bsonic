@@ -24,7 +24,7 @@
 //!   field but ascending and descending ones and of measurement fields but those and `2dsphere`
 //!   (67), and TTL indexes but those of the time field filtered on the meta field alone (72).
 
-use bson::{RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
+use bson::{RawBson, RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
 
 use super::oplog::Change;
 use super::state::{Collection, State};
@@ -421,35 +421,12 @@ pub(super) fn stored(series: &TimeSeries, document: &RawDocument) -> Option<RawD
     let mut stored = RawDocumentBuf::new();
     for (key, value) in document.iter().flatten() {
         if key.as_str() == meta {
-            stored.append(key, sorted(value));
+            stored.append(key, crate::timeseries::sorted_fields(value));
         } else {
             stored.append(key, RawBson::from(value));
         }
     }
     Some(stored)
-}
-
-/// `value` with the fields of each document in it sorted by name, byte by byte.
-fn sorted(value: RawBsonRef<'_>) -> RawBson {
-    match value {
-        RawBsonRef::Document(document) => {
-            let mut fields: Vec<_> = document.iter().flatten().collect();
-            fields.sort_by(|(a, _), (b, _)| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
-            let mut sorted_document = RawDocumentBuf::new();
-            for (key, value) in fields {
-                sorted_document.append(key, sorted(value));
-            }
-            RawBson::Document(sorted_document)
-        }
-        RawBsonRef::Array(array) => {
-            let mut sorted_array = RawArrayBuf::new();
-            for value in array.into_iter().flatten() {
-                sorted_array.push(sorted(value));
-            }
-            RawBson::Array(sorted_array)
-        }
-        other => RawBson::from(other),
-    }
 }
 
 /// The refusals of writes in a transaction (263, a command error): inserts, and the updates and
@@ -497,6 +474,12 @@ pub(super) fn check_update(
     }
     let named = meta.map(|meta| format!(" '{meta}'")).unwrap_or_default();
     if read.iter().any(|field| !under(field, meta)) {
+        return refused(format!(
+            "Cannot perform an update or delete on a time-series collection when querying on a field that is not \
+             the metaField{named}"
+        ));
+    }
+    if compares_documents_in_arrays(filter) {
         return refused(format!(
             "Cannot perform an update or delete on a time-series collection when querying on a field that is not \
              the metaField{named}"
@@ -629,6 +612,54 @@ fn filter_fields(filter: &RawDocument, into: &mut Vec<String>) {
             ("$comment", _) => {}
             (key, _) => into.push(key.to_owned()),
         }
+    }
+}
+
+/// Whether a condition of an update's `filter` compares with a value that holds a document inside
+/// an array: `$in` or `$nin` of documents, an equality with a list of documents (or a document that
+/// holds one), an `$elemMatch` of `$or`. MongoDB 7.0-9.0 refuse such an update of a time series
+/// collection as if it read another field than the meta field (72); a `$all` of `$elemMatch`
+/// conditions is taken, and deletes and reads take all of them.
+fn compares_documents_in_arrays(filter: &RawDocument) -> bool {
+    filter.into_iter().flatten().any(|(key, value)| match (key.as_str(), value) {
+        ("$and" | "$or" | "$nor", RawBsonRef::Array(parts)) => parts
+            .into_iter()
+            .flatten()
+            .any(|part| matches!(part, RawBsonRef::Document(part) if compares_documents_in_arrays(part))),
+        ("$comment", _) => false,
+        (_, value) => nests_documents(value),
+    })
+}
+
+/// Whether `value` holds a document as an element of an array, at any depth (the documents of a
+/// `$all` of `$elemMatch` conditions aside: their conditions are looked into).
+fn nests_documents(value: RawBsonRef<'_>) -> bool {
+    match value {
+        RawBsonRef::Document(document) => {
+            document.into_iter().flatten().any(|(key, value)| match (key.as_str(), value) {
+                ("$all", RawBsonRef::Array(elements))
+                    if elements.into_iter().flatten().all(|element| element_match(element).is_some()) =>
+                {
+                    elements.into_iter().flatten().filter_map(element_match).any(nests_documents)
+                }
+                (_, value) => nests_documents(value),
+            })
+        }
+        RawBsonRef::Array(elements) => elements
+            .into_iter()
+            .flatten()
+            .any(|element| matches!(element, RawBsonRef::Document(_)) || nests_documents(element)),
+        _ => false,
+    }
+}
+
+/// The condition of `{"$elemMatch": condition}`, an element of a `$all`.
+fn element_match(element: RawBsonRef<'_>) -> Option<RawBsonRef<'_>> {
+    let RawBsonRef::Document(document) = element else { return None };
+    let mut fields = document.into_iter().flatten();
+    match (fields.next(), fields.next()) {
+        (Some((key, condition)), None) if key.as_str() == "$elemMatch" => Some(condition),
+        _ => None,
     }
 }
 

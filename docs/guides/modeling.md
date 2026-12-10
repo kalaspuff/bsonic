@@ -64,6 +64,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `immutable=` | The value cannot change once stored. |
 | `store_none=` | `False` leaves the key out of the stored document while the value is `None`; `True` stores a null, where the class says `store_none=False` (see [Leaving None out](#leaving-none-out-of-stored-documents)). |
 | `on_delete=` | On a field of references: what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` (the default; see [Delete rules](#delete-rules)). |
+| `owns_files=` | On a field of GridFS file ids: the bucket of the files, which a delete of the document deletes once it is applied, cascades of delete rules included (see [Files that documents own](#files-that-documents-own)). |
 | `secret=` | Keep the value out of `repr()`, and out of the reprs of conditions, updates, queries and change descriptions (they show `<secret>`), of page cursors and of paths that API clients choose. |
 | `repr=` | Whether `repr()` shows the field (default `True`). |
 | `codec=` | How a type bsonic does not store itself is stored (see [Codecs](#codecs)). |
@@ -1057,6 +1058,66 @@ Each delete looks for the documents that hold a reference by its field, so give 
 index (`index=True`); [the index lint](#the-index-lint) warns about one without.
 [ADR 0038](../adr/0038-delete-rules-of-references.md) has the reasons.
 
+### Files that documents own
+
+A field of GridFS file ids (`ObjectId`, `str`, `int` or `uuid.UUID`, optional, or a list, tuple or
+set of them) may say that its document owns the files, with `field(owns_files="bucket")` (in a
+pydantic model, `Annotated[..., bsonic.OwnsFiles("bucket")]`): a delete of the document deletes
+them from the bucket, once the delete is applied. The bucket is the one `client.gridfs("bucket")`
+names (`collection_prefix` and `collection_names` apply), in the model's database:
+
+<!-- check -->
+```python
+class Folder(bsonic.Model, collection="folders"):
+    name: Attr[str]
+
+
+class Attachment(bsonic.Model, collection="attachments"):
+    folder: Attr[bsonic.Ref[Folder]] = field(on_delete="cascade", index=True)
+    file_id: Attr[bsonic.ObjectId] = field(owns_files="attachments")
+    previews: Attr[list[bsonic.ObjectId]] = field(default_factory=list, owns_files="attachments")
+
+
+attachments = client.gridfs("attachments")
+folder = await Folder.create(client, name="Q4")
+report = await Attachment.create(
+    client, folder=bsonic.Ref(folder), file_id=await attachments.upload("report.pdf", b"%PDF...")
+)
+await folder.delete()  # the folder, its attachments (a cascade), then their files
+assert [file async for file in attachments.find()] == []
+```
+
+**Every delete that applies delete rules deletes them**, and only those: `delete()` of an instance
+or by id, `find_one_and_delete()`, `delete_many()`, `find(...).delete()`, `tx.delete()` and
+`tx.delete_many()`, and the cascades of [delete rules](#delete-rules) that reach the documents.
+`rules=False` leaves the files, and batches refuse such a delete as they refuse delete rules. A
+change of the field (`save()` of another file id, an update) deletes nothing, and neither do
+writes outside the model layer (a collection's `delete_many()`, a TTL index).
+
+**After the delete is applied.** The files go once the delete commits: in the transaction that
+bsonic opens for delete rules, as it commits; in a transaction of the application's, as the
+application commits it (an abort, or a commit whose outcome stays unknown, deletes none); without
+one, after the delete. A delete reads the file ids of the documents it deletes with them, not more:
+`delete()` asks `findAndModify` for the document (with `returning=False`, for the fields of the
+files alone), `delete_many()` reads them with the ids it reads anyway, and a cascade reads them with
+the ids of the documents it deletes (a projection, not whole documents). Then it deletes the files
+of each bucket a thousand at a time: their files documents, then their chunks. A model whose only
+rules are its files needs no transaction for them (a standalone server takes its deletes).
+
+**Files left behind are the safe side.** The files are not in the delete's transaction: a process
+that stops between the commit and the files' deletes, or a failure of those deletes, leaves them
+in the bucket with no document that names them, which a cleanup can find; a document never names
+a file that is gone. The delete then returns as applied, and a `gridfs.files_left` event (a
+warning, [Observability](observability.md)) names the model, the bucket and how many files were
+left, never their ids. A file that is gone already is no error.
+
+**What may declare it.** A model's own field (an abstract base may declare it for its models), of
+file ids stored as they are: refused when the class is created are the option on a field of other
+values, on a field with a [codec](#codecs), on an embedded document, on a [view](#views) or a
+[time series](#time-series-collections) model, and a subclass that changes the bucket of a field
+of its base. A delete through a base of entities that store file ids of different buckets under
+one name raises `TypeError`. [ADR 0058](../adr/0058-files-that-documents-own.md) has the reasons.
+
 ## Enums and literals
 
 An `Enum` field stores its members' values (`str`, `int` or `bool`), and reads them back as
@@ -1622,10 +1683,23 @@ await readings.delete(latest, returning=False)  # deleteOne
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.
-- MongoDB, and the in-memory MongoDB, store the embedded documents of the meta field with their
-  fields sorted by name, whatever order the model declares them in: a condition on the whole
-  embedded document (`Reading.sensor == Sensor(...)`) matches only where the model declares its
-  fields in that order, so compare its fields one by one (`Reading.sensor.name == "t1"`).
+- **The meta field's documents are stored with their fields sorted.** MongoDB, and the in-memory
+  MongoDB, store the embedded documents of the meta field with their fields sorted by name (byte
+  by byte, at every level, in lists too) when a document is inserted, whatever order the model
+  declares them in. bsonic sorts the documents it compares the meta field with the same way
+  (`Reading.sensor == Sensor(...)`, `!=`, `is_in()`, `not_in()`, a list's `contains()`, a
+  `Reading.sensor.location == Location(...)` of a document inside it; in queries, `update_many()`,
+  `delete_many()`, `distinct()`, aggregations' `match()` and joins), and those that its updates
+  set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
+  agree. An update that another tool sent (`$set` of the meta field) stores the order it was given,
+  which a condition on the whole document then does not find: compare its fields one by one
+  (`Reading.sensor.name == "t1"`), which match whatever the order, or set the field again with
+  bsonic. Raw filters and updates (`bsonic.raw_filter()`, `raw_update()`) are sent as they are.
+- **`update_many()` takes no filter that compares the meta field with documents in a list**:
+  `is_in()` or `not_in()` of documents, `==` of a list of documents or of a document that holds
+  one, an `elem_match()` of `|`. MongoDB refuses such an update (72) as if it read another field,
+  so bsonic raises `TypeError` before any request; compare the documents' fields instead.
+  `delete_many()` and reads take these filters.
 
 ## Codecs
 
@@ -1985,7 +2059,7 @@ print(schema)  # a table of the fields, the indexes, the shard key and the entit
 | Part | What it holds |
 | --- | --- |
 | `ModelSchema` | `model`, `kind` (`"model"` or `"document"`), `collection`, `database`, `id`, `fields`, `properties` (stored properties), `indexes`, `shard_key`, `entity`, `type_attribute`, `entities` and the class options |
-| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory` / `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `store_none`, `reference`, `description` |
+| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory` / `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `owns_files`, `store_none`, `reference`, `description` |
 | `TypeSchema` | `kind` (`"str"`, `"list"`, `"document"`, `"union"`, `"enum"`, `"ref"`, `"refs"`, `"codec"`, ...), `name`, `nullable`, `bson` (the BSON types it is stored as), and by kind `element`, `members`, `classes`, `model`, `models` (of `"refs"`: each model by the name its references store), `enum`, `values`, `codec` |
 | `IndexSchema`, `ShardKeySchema` | The indexes `ensure_indexes()` creates (stored keys, unique, TTL, partial filter, who declares them) and the shard key |
 

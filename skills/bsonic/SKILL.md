@@ -81,10 +81,11 @@ each command).
 11. Files stored in MongoDB go in a GridFS bucket (`client.gridfs("avatars")`): upload a file or an
     async iterator of its bytes (`await bucket.upload(name, source)`) and stream downloads
     (`async for chunk in bucket.download(file_id)`) rather than holding whole files; a model keeps
-    the id in an `Attr[bsonic.ObjectId]` field, and the code that deletes the document deletes the
-    file too, after it. Hooks (`after_delete`, `client.hook()`) run for writes of instances only:
-    never for writes by id or filter, nor for the documents a delete rule (`on_delete="cascade"`)
-    deletes, so read their file ids before such a delete (`bsonic guide gridfs#files-and-models`).
+    the id in an `Attr[bsonic.ObjectId]` field. A document that owns its file says so,
+    `field(owns_files="avatars")`: every delete of the model layer, a delete rule's cascade too,
+    deletes the files of the documents it deletes once it is applied (`bsonic guide
+    gridfs#files-and-models`). Don't delete such files in an `after_delete` hook: hooks run for
+    writes of instances only, never for writes by id or filter or a cascade's documents.
 
 ## Skeleton
 

@@ -30,7 +30,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, override
 
 from bsonic._core import DocumentPlan, EncodedValue, ObjectId, Ref, ValueKind
-from bsonic._delete_rules import check_fields
+from bsonic._delete_rules import check_fields, check_files
 from bsonic.attributes import MISSING, ChosenBy, FieldInfo, Role
 from bsonic.codecs import EpochMillisCodec, type_codec
 from bsonic.errors import FieldError, problem_text, validation_error
@@ -2151,6 +2151,7 @@ class Schema:
         "id",
         "init_fields",
         "init_steps",
+        "owned_files",
         "plan",
         "pydantic",
         "upgrades",
@@ -2188,6 +2189,8 @@ class Schema:
         self._forms: tuple[tuple[str, Any], ...] | None = None
         #: The fields that declare a delete rule (``field(on_delete=...)``), checked: see ``bsonic._delete_rules``.
         self.delete_rules: tuple[FieldSpec, ...] = ()
+        #: The fields whose documents own GridFS files (``field(owns_files=...)``), checked: ADR 0058.
+        self.owned_files: tuple[FieldSpec, ...] = ()
 
     @property
     def forms(self) -> tuple[tuple[str, Any], ...]:
@@ -2599,6 +2602,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
             f"{name}: the type attribute {entity_key!r} is also the stored name of {stored_names[entity_key]}"
         )
     delete_rules = check_fields(cls, specs, computed, is_model=is_model, pydantic=False)
+    owned_files = check_files(cls, specs, is_model=is_model, pydantic=False)
     plan: DocumentPlan = type.__getattribute__(cls, "__bsonic_plan__")
     if not plan.defined:
         plan.define(
@@ -2617,6 +2621,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
     validators, upgrades, hooks = models.collect_methods(cls)
     schema = Schema(cls, specs, plan, validators, upgrades, hooks, computed)
     schema.delete_rules = delete_rules
+    schema.owned_files = owned_files
     type.__setattr__(cls, "__bsonic_schema__", schema)
     finish(cls, schema, nested)
     return schema

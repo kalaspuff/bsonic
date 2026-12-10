@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from bsonic._core import Ref
-from bsonic.expressions import _ABSOLUTE, Condition, Path, _compile, _Context, and_, searches
+from bsonic.expressions import _ABSOLUTE, Condition, Path, _compile, _Context, and_, searches, sort_meta, sorted_meta
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -194,7 +194,12 @@ def compile_join(join: Join) -> dict[str, Any] | None:
     """The conditions of a join, as the filter of one of the documents it looked up (``None``: none)."""
     if not join.conditions:
         return None
-    return _compile(and_(*join.conditions), _Context(join.reference.target))
+    target = join.reference.target
+    compiled = _compile(and_(*join.conditions), _Context(target))
+    if target.__bsonic_options__.timeseries is None:
+        return compiled
+    meta = sorted_meta(target)  # documents as a time series collection stores its meta field (#412)
+    return sort_meta(compiled, meta) if meta is not None else compiled
 
 
 def check_conditions(target: type, conditions: Sequence[object], shown: str) -> tuple[Condition, ...]:

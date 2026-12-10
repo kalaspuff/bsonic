@@ -483,13 +483,17 @@ def _forget(instance: Any) -> None:
         object.__setattr__(instance, "_bsonic_unresolved", None)
 
 
-async def _remove(collection: Collection, filter: dict[str, Any], returning: bool) -> bytes | bool | None:
+async def _remove(
+    collection: Collection, filter: dict[str, Any], returning: bool, projection: dict[str, Any] | None = None
+) -> bytes | bool | None:
     """Deletes the document ``filter`` matches: its bytes (``findAndModify``), or ``True`` (``deleteOne``).
 
-    ``None`` or ``False``: it matched nothing (gone, or its version or condition does not hold).
+    ``projection`` (without ``returning``): the fields of it to return, by ``findAndModify`` (the
+    ids of the files it owns, ADR 0058). ``None`` or ``False``: it matched nothing (gone, or its
+    version or condition does not hold).
     """
-    if returning:
-        return await collection._find_and_modify_raw(filter)
+    if returning or projection is not None:
+        return await collection._find_and_modify_raw(filter, projection=None if returning else projection)
     return (await collection.delete_one(filter)).deleted_count > 0
 
 
@@ -981,6 +985,15 @@ class Repository[M: _Persistence]:
                 method,
                 f"and MongoDB updates its documents by a filter on {about} alone, and this one reads {what} (72): "
                 "delete the documents and create them again to change them",
+            )
+        nested = _nested_documents(query)
+        if nested is not None:
+            self._refuse_timeseries(
+                method,
+                f"and MongoDB refuses an update of its documents whose filter compares {nested!r} with documents in "
+                "a list (is_in() or not_in() of documents, == of a list of documents or of a document holding one) "
+                "(72): compare their fields (Reading.sensor.name == ...), or delete the documents and create them "
+                "again",
             )
         for operator, changes in update.items():
             paths = list(changes) if isinstance(changes, Mapping) else []
@@ -3036,6 +3049,9 @@ class Repository[M: _Persistence]:
             return
         deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
         applying = _rules.Applying(self.client, self.session, "delete", cls)
+        raw = _get(instance, "_bsonic_raw")
+        if raw is not None and raw is not MISSING and applying.owned(cls):
+            applying.own(cls, [bytes(raw)])  # the files of the document as it was read
         try:
             await applying.plan(cls, [_get(instance, self._id_name)])
         except Exception as error:
@@ -3044,7 +3060,10 @@ class Repository[M: _Persistence]:
                 "remain); apply them by hand, or delete with atomic=True on a replica set"
             )
             raise
-        await _rules._write_after(applying, deleted)
+        try:
+            await _rules._write_after(applying, deleted)
+        finally:
+            await applying.delete_files()
 
     def _plan_delete(
         self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str
@@ -4540,6 +4559,53 @@ def _filter_fields(query: Mapping[str, Any]) -> list[str]:
         else:
             found.append(key)
     return found
+
+
+def _nested_documents(query: Mapping[str, Any]) -> str | None:
+    """The first field of a filter compared with a value that holds a document inside an array, if any.
+
+    ``is_in()`` or ``not_in()`` of documents, an equality with a list of documents or a document
+    that holds one: MongoDB 7.0-9.0 refuse such a filter in an update of a time series collection
+    (72), as if it read another field than the meta field (a ``$all`` of ``$elemMatch`` conditions
+    aside).
+    """
+    for key, value in query.items():
+        if key in ("$and", "$or", "$nor") and isinstance(value, list):
+            for part in value:
+                if isinstance(part, Mapping):
+                    found = _nested_documents(part)
+                    if found is not None:
+                        return found
+        elif key != "$comment" and _nests_documents(value):
+            return key
+    return None
+
+
+def _nests_documents(value: Any) -> bool:
+    if type(value) is _core.EncodedValue:
+        value = value.decode()
+    if isinstance(value, Mapping):
+        for key, part in value.items():
+            if key == "$all" and isinstance(part, list) and part and all(_element_match(e) is not None for e in part):
+                if any(_nests_documents(_element_match(element)) for element in part):
+                    return True
+            elif _nests_documents(part):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        for element in value:
+            if type(element) is _core.EncodedValue:
+                element = element.decode()
+            if isinstance(element, Mapping) or _nests_documents(element):
+                return True
+    return False
+
+
+def _element_match(element: Any) -> Any:
+    """The condition of ``{"$elemMatch": condition}`` (an element of a ``$all``), else ``None``."""
+    if isinstance(element, Mapping) and len(element) == 1 and "$elemMatch" in element:
+        return element["$elemMatch"]
+    return None
 
 
 def _under(path: str, field: str | None) -> bool:
