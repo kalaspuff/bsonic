@@ -86,10 +86,10 @@ asyncio.run(main())
 
 - **Observable.** Structured events and logs, OpenTelemetry spans and metrics in the database
   conventions, usage records per request, and middleware. Document contents are never logged.
-- **Fast.** Reading 100,000 documents into models takes nearly 30% less client CPU than PyMongo's
-  dicts of them, and under a quarter of what pydantic's validation takes. Every read and single
-  insert measured costs less than PyMongo's dicts; inserting 1,000 checked models costs more than
-  inserting dicts, and less than PyMongo with dataclasses ([numbers](#performance)).
+- **Fast.** Reading 100,000 documents into models takes about 30% less client CPU than PyMongo's
+  dicts of them, and under a quarter of what pydantic's validation takes. Every read, update and
+  single insert measured costs less than PyMongo's dicts; inserting 1,000 checked models costs more
+  than inserting dicts, and less than PyMongo with dataclasses ([numbers](#performance)).
 - **No required dependencies.** pydantic and OpenTelemetry are optional extras.
 
 Also covered: references between models, loaded with the read (`fetch()`, `join()`) and declaring
@@ -212,16 +212,19 @@ same server, with documents of 10 fields and an embedded document:
 
 | | bsonic models | bsonic + pydantic | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 80 µs | 80 µs | 137 µs | 140 µs | 142 µs |
-| find 100 | 263 µs | 295 µs | 336 µs | 459 µs | 524 µs |
-| find 10,000 | 20.3 ms | 30.0 ms | 25.9 ms | 41.5 ms | 61.1 ms |
-| find 100,000 | 239 ms | 369 ms | 339 ms | 503 ms | 1,019 ms |
-| insert one | 81 µs | 88 µs | 126 µs | 144 µs | 136 µs |
-| insert 1,000 in one call | 6.1 ms | 8.0 ms | 3.8 ms | 11.8 ms | 7.5 ms |
+| get one by id | 79 µs | 80 µs | 136 µs | 137 µs | 140 µs |
+| find 100 | 263 µs | 298 µs | 332 µs | 454 µs | 517 µs |
+| find 10,000 | 20.7 ms | 29.9 ms | 26.0 ms | 41.6 ms | 60.9 ms |
+| find 100,000 | 243 ms | 379 ms | 351 ms | 514 ms | 1,047 ms |
+| update one by id | 89 µs |  | 120 µs |  |  |
+| update one by id, computed | 117 µs |  | 121 µs |  |  |
+| insert one | 82 µs | 87 µs | 124 µs | 143 µs | 134 µs |
+| insert 1,000 in one call | 6.1 ms | 8.1 ms | 3.8 ms | 11.8 ms | 7.4 ms |
 
 "bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does
-(those that pydantic validates on reads take 499 ms for 100,000); writes include building the
-objects, which bsonic's models and pydantic's check as they are made.
+(those that pydantic validates on reads take 512 ms for 100,000); writes include building the
+objects, which bsonic's models and pydantic's check as they are made. An update changes one field by
+its id, with `$inc` or with a value MongoDB computes from the document (an update pipeline).
 
 Against the other ODMs, on the same documents and server, client CPU per call (the
 [performance guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/performance.md#against-other-odms)
@@ -229,13 +232,13 @@ has every row, the versions and how to measure it again):
 
 | | bsonic models | MongoEngine (sync) | Beanie | odmantic |
 | --- | ---: | ---: | ---: | ---: |
-| get one by id | 82 µs | 182 µs | 228 µs | 207 µs |
-| find 100,000 | 234 ms | 3,319 ms | 1,654 ms | 2,039 ms |
-| insert one | 81 µs | 155 µs | 234 µs | 235 µs |
-| insert 1,000 in one call | 6.6 ms | 36.5 ms | 26.6 ms | 166 ms |
-| change a field, save | 96 µs | 146 µs | 313 µs | 223 µs |
+| get one by id | 81 µs | 181 µs | 225 µs | 205 µs |
+| find 100,000 | 234 ms | 3,343 ms | 1,674 ms | 2,073 ms |
+| insert one | 82 µs | 153 µs | 230 µs | 233 µs |
+| insert 1,000 in one call | 6.2 ms | 36.3 ms | 26.9 ms | 165 ms |
+| change a field, save | 96 µs | 145 µs | 311 µs | 221 µs |
 
-Measured in December 2026 with bsonic 0.3.0, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15,
+Measured on 10 December 2026 with bsonic's main before the 0.6.0 release (after [#471](https://github.com/kalaspuff/bsonic/pull/471) and [#472](https://github.com/kalaspuff/bsonic/pull/472)), PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15,
 against a standalone MongoDB 9.0.8 on the same machine (a VM on Apple silicon with 4 CPUs), with
 bsonic built as it is published. Your hardware will differ:
 [`scripts/benchmark.py`](https://github.com/kalaspuff/bsonic/blob/main/scripts/benchmark.py)

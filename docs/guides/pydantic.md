@@ -633,8 +633,8 @@ Pickling leaves the repository out: an unpickled instance is unbound. In JSON (a
 ## Performance
 
 Reading 100,000 documents of the benchmark's model (10 fields and an embedded document) costs the
-client 369 ms of CPU for an exact model, and 499 ms when pydantic validates them
-(`validate_reads=True`), against 1,019 ms for PyMongo's dicts validated with `model_validate()`
-and 239 ms for a native `bsonic.Model`. Writes cost about a third more than native models': 8.0 ms
-to build and insert 1,000 instances in one call, against 6.1 ms for native models and 7.5 ms for
+client 379 ms of CPU for an exact model, and 512 ms when pydantic validates them
+(`validate_reads=True`), against 1,047 ms for PyMongo's dicts validated with `model_validate()`
+and 243 ms for a native `bsonic.Model`. Writes cost about a third more than native models': 8.1 ms
+to build and insert 1,000 instances in one call, against 6.1 ms for native models and 7.4 ms for
 PyMongo with `model_dump()`. [Performance](performance.md) has every measurement and how to take it again.
