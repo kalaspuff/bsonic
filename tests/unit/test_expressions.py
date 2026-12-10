@@ -822,6 +822,11 @@ def test_a_path_of_a_sibling_model_names_the_path_of_their_abstract_base() -> No
     )
     with pytest.raises(TypeError, match=r"not of Archived: a query orders \(and pages\) by the fields of Archived"):
         Archived.find(client).sort(Current.note)
+    # The refused key decides: an unrelated model's path first gets the advice, whatever follows it.
+    with pytest.raises(TypeError, match=r"^Post\.title is a path of Post, not of Archived: a query orders"):
+        Archived.find(client).sort(Post.title, Current.title)
+    with pytest.raises(TypeError, match=r"Shared\.title, is a path of both$"):
+        Archived.find(client).sort(Current.title, Post.title)
 
 
 def test_free_paths() -> None:

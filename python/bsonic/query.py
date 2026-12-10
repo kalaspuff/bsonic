@@ -300,9 +300,10 @@ class Query[M: _Persistence]:
                 and key.path._model is not None
                 and not (issubclass(key.path._model, model) or issubclass(model, key.path._model))
             ]
-            # A path of a sibling model (one abstract base of both declares it): the error names the
-            # base's path, which this query orders by.
-            if others and not any(_shared(path, model) for path in others):
+            # The keys are checked in order, so the first of `others` is the one refused. A path of a
+            # sibling model (an abstract base of both declares it): the error names the base's path,
+            # which this query orders by.
+            if others and not _shared(others[0], model):
                 raise TypeError(
                     f"{error}: a query orders (and pages) by the fields of {model.__name__}; to order by the fields "
                     "of the documents its references point to, sort in Python after fetch() or join(), or use an "
