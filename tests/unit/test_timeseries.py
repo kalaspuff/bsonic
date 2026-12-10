@@ -345,7 +345,7 @@ def test_a_meta_field_that_holds_a_union_of_references_is_refused() -> None:
 
         class Viewed(bsonic.Model, collection="viewed", timeseries=bsonic.TimeSeries("at", meta_field="on")):
             at: Attr[datetime]
-            on: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo] | None] = None
+            on: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo] | None] = field(default=None)
 
     with pytest.raises(TypeError, match=rf"Tagged\.source: .*{message}"):
 
@@ -357,7 +357,7 @@ def test_a_meta_field_that_holds_a_union_of_references_is_refused() -> None:
     class Seen(bsonic.Model, collection="seen", timeseries=bsonic.TimeSeries("at", meta_field="post")):
         at: Attr[datetime]
         post: Attr[bsonic.Ref[Post]]
-        on: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo] | None] = None
+        on: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo] | None] = field(default=None)
 
     assert bsonic.schema_of(Seen).fields["on"].type is not None
 
