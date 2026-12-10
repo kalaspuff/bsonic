@@ -392,7 +392,6 @@ async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_
     assert await repository.delete_many(Sample.probe == roof) == 1
 
 
-@pytest.mark.server("the in-memory MongoDB takes any expiry up to 2147483647 seconds")
 async def test_the_server_refuses_an_expiry_longer_than_the_time_since_1970(models: bsonic.Client) -> None:
     # 7.0: "must be within an acceptable range"; 8.0 and later: "cannot exceed time since last epoch".
     database = models.model(Reading).collection.database
