@@ -54,7 +54,7 @@ the code said. The changes that may break a caller are listed first.
   raises `ValueError`; give the field an element, or look the document up with `find_one()` and
   `create()` it where callers cannot race.
 - **An increment, append or other action that reads a field with `read_names=` needs the document
-  under the field's key** ([#PRNUM](https://github.com/kalaspuff/bsonic/pull/PRNUM)):
+  under the field's key** ([#467](https://github.com/kalaspuff/bsonic/pull/467)):
   `points.increment()` (or `append()`, `max()`, `pull()`, ...) of a document that still holds the
   field under an old name (`{"pts": 7}`) raises `ValidationError` (`update()`) or leaves it as it is
   (`update_many()`), and an upsert by filter of such an action
@@ -315,7 +315,7 @@ the code said. The changes that may break a caller are listed first.
   key or none of its old keys (an update of such a document raises `ValidationError`, saying to
   `set()` the field or `save()` the document first), and `remove()` unsets the old keys too.
   Through `each()` or `where()`, which a filter cannot name, nothing changes
-  ([#PRNUM](https://github.com/kalaspuff/bsonic/pull/PRNUM), [#446](https://github.com/kalaspuff/bsonic/issues/446)).
+  ([#467](https://github.com/kalaspuff/bsonic/pull/467), [#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **`bsonic.strawberry` says what to do with a native model**: `refs={"customer": CustomerType}`
   whose target is a native `bsonic.Model` advised `@bsonic.strawberry.type(model=Customer)`, which
   refuses native models, so the two messages sent the reader in a circle. Both now say that
