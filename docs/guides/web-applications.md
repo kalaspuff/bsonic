@@ -544,6 +544,61 @@ The function takes the target's document and may build any object type; a type o
 can also stay a `strawberry.Private` field with a resolver of its own, as in the `CommentType`
 example above.
 
+A [union of references](modeling.md#a-reference-to-one-of-several-models) (`Ref[Author] |
+Ref[Note]`, optional, or a list of them) takes one Strawberry type per model, in the union's order
+(a native model's as a `(type, function)` pair), and becomes a GraphQL union of those types, which
+Strawberry names after them (`AuthorTypeNoteType`). Each reference is read through the loader of
+the model it names, so a request still reads each model's documents with one query, and a query
+asks for each type's fields with `... on`:
+
+<!-- check -->
+```python
+class Note(bsonic.PydanticModel, collection="notes"):
+    text: str
+
+
+class Bookmark(bsonic.PydanticModel, collection="bookmarks"):
+    label: str
+    target: bsonic.Ref[Author] | bsonic.Ref[Note]
+
+
+@bsonic_strawberry.type(model=Note)
+class NoteType:
+    text: strawberry.auto
+
+
+@bsonic_strawberry.type(model=Bookmark, refs={"target": (AuthorType, NoteType)})
+class BookmarkType:
+    label: strawberry.auto
+    target: strawberry.auto  # AuthorType | NoteType, read by the loader of the model each names
+
+
+@strawberry.type
+class BookmarkQuery:
+    @strawberry.field
+    async def bookmarks(self) -> list[BookmarkType]:
+        found = await Bookmark.find().sort(bsonic.attr(Bookmark.label)).all()
+        return [BookmarkType.from_pydantic(bookmark) for bookmark in found]  # type: ignore[attr-defined]
+
+
+note = await Note.create(client, text="Read later")
+author = await Author.create(client, name="Bookmarked")
+await Bookmark.create(client, label="a", target=bsonic.Ref(note))
+await Bookmark.create(client, label="b", target=bsonic.Ref(author))
+bookmark_schema = strawberry.Schema(BookmarkQuery)
+assert "union AuthorTypeNoteType = AuthorType | NoteType" in str(bookmark_schema)
+result = await bookmark_schema.execute(
+    "{ bookmarks { label target { ... on NoteType { text } ... on AuthorType { name } } } }", context_value={}
+)
+assert result.errors is None
+assert result.data is not None
+assert [b["target"] for b in result.data["bookmarks"]] == [{"text": "Read later"}, {"name": "Bookmarked"}]
+```
+
+Without `refs=`, such a field declared `strawberry.auto` is refused, since an id alone does not say
+which model it is of: give it `refs=`, or keep it a `strawberry.Private` field with a resolver of
+its own.
+
 The type of a target must be declared before the type that refers to it. `refs=` is for object
 types: an input type (`bsonic_strawberry.input()`) takes the ids, which `to_pydantic()` turns
 into references.

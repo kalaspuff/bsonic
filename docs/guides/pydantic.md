@@ -280,7 +280,9 @@ asyncio.run(main())
   In `Sequence[...]`, `Mapping[...]`, `OrderedDict[...]` or another container of `collections`, types
   bsonic does not know, it is stored as pydantic dumps
   it to JSON (the id as text), as a single reference there is: declare a `list` or a `dict` to
-  store the ids as they are. A plain pydantic model that a model embeds refuses such a union.
+  store the ids as they are. A plain pydantic model that a model embeds marks such a union itself,
+  `Annotated[Ref[Post] | Ref[Photo], bsonic.RefUnion()]` (bsonic does not change classes it does not
+  own), and is refused without the mark.
 - **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
   `dict[int, str]`, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON
   (`TypeAdapter(T).dump_python(value, mode="json")`), and validated back when read. Conditions on
