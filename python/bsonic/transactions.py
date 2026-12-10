@@ -660,7 +660,18 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
     errors: dict[int, tuple[str, BsonicError]] = {}
     gone: set[int] = set()
     ruled = _ruled(planned)
-    applying = _rules.Applying(client, session, "tx.delete", planned[min(ruled)][2].cls) if ruled else None
+    applying = (
+        _rules.Applying(
+            client,
+            session,
+            "tx.delete",
+            planned[min(ruled)][2].cls,
+            # (A collection that a write creates is not listed outside the transaction before its commit.)
+            written={".".join(write.repository._namespace()) for _, _, write in planned},
+        )
+        if ruled
+        else None
+    )
     #: The deletes whose documents own GridFS files (owns_files=): their files are read before them.
     owning = {index for index in ruled if applying is not None and applying.owned(planned[index][2].cls)}
     #: The ids that each write by filter with rules deletes, read in the transaction before it.
