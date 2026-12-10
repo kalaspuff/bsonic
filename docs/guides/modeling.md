@@ -1149,6 +1149,11 @@ assert unindexed == ["Launch"]
   read whole (in the delete's transaction, when there is one); `after_delete` the same instance,
   which no longer counts as stored; `after_update` the document as the rules' writes left it, read
   again once they were all sent (several rules that change one document: once, with every change).
+  A document that does not fit its model refuses the delete with `DocumentDecodeError`, though
+  the model's `on_decode_error=` is `"skip"` (its hooks cannot run, and a rule with hooks writes to
+  the documents it read only): fix it, or delete with `rules=False`. A function there that returns
+  an instance in its place is taken (its hooks run on that instance), and one it leaves out
+  (`None`) refuses the delete.
 - **When they run.** The `before_*` hooks run as the rules are planned, level by level, before any
   write of the documents they reach: in the transaction that bsonic opens for the delete, after the
   document the call deletes was deleted in it (and again in each attempt, when MongoDB has the

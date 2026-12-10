@@ -817,8 +817,12 @@ class Applying:
         ahead: bool = False,
         skip: HookSkips = None,
         before: bool = True,
+        gone: bool = False,
     ) -> None:
         self.client = client
+        #: The plan follows the delete of its documents (a plan again without a transaction): a
+        #: failure of it leaves them deleted.
+        self.gone = gone
         self.session = session
         self.method = method
         self.model = model
@@ -1024,12 +1028,52 @@ class Applying:
 
                         self._add(deleted, part, cascade, (repository, found_part) if followed else None)
 
-    async def _read_whole(self, repository: Repository[Any], condition: Condition) -> list[Any]:
-        """The documents of ``repository`` that meet ``condition``, read whole (as instances)."""
-        query = stored(repository, condition)
+    async def _read_whole(
+        self, repository: Repository[Any], condition: Condition, *, planning: bool = True
+    ) -> list[Any]:
+        """The documents of ``repository`` that meet ``condition``, read whole (as instances).
+
+        Every one of them, whatever the model's ``on_decode_error=``: the rule's writes reach the
+        ids read only, so one left out (``"skip"``) would be neither deleted nor changed, and its
+        hooks cannot run on what does not fit the model.
+
+        Raises:
+            DocumentDecodeError: A document does not fit the model (as the rules are planned: nothing
+                of the delete is applied).
+        """
+        from bsonic.errors import DocumentDecodeError
+
+        # A function of the model's may repair a document; what it leaves out, or any document under
+        # "raise" or "skip", is refused, with the document's id as reads say it (and no advice to skip).
+        given = repository._on_decode_error
+        repair = given if callable(given) else None
+
+        def policy(error: DocumentDecodeError) -> Any:
+            repaired = repair(error) if repair is not None else None
+            if repaired is None:
+                raise repository._located(error, policy=False)
+            return repaired
+
+        query = stored(repository, condition).on_decode_error(policy)
         if not self.transaction:
             query = query.read_preference("primary")  # what is stored now
-        return await query.all()
+        try:
+            return await query.all()
+        except DocumentDecodeError as error:
+            if not planning:  # (read again after the writes: those are told of by the caller's notes)
+                raise
+            reads = (
+                f"{self.method}() of {_a(self.model)}: a delete rule with hooks=True reads the "
+                f"{repository.model_class.__name__} documents it reaches whole to run their hooks, and this one does "
+                "not fit the model"
+            )
+            if self.gone:  # (the caller's note says what was deleted)
+                error.add_note(f"{reads}, so the rules were not applied: fix or delete the document")
+            else:
+                error.add_note(
+                    f"{reads}, so nothing was deleted: fix or delete the document, or delete with rules=False"
+                )
+            raise
 
     async def _cascade_hooked(
         self,
@@ -1162,7 +1206,7 @@ class Applying:
             key = self._key(root)
             id_name = repository._id_name
             for part in _chunks(list(ids.values())):
-                for instance in await self._read_whole(repository, repository._id_path.is_in(part)):
+                for instance in await self._read_whole(repository, repository._id_path.is_in(part), planning=False):
                     marked = ("after_update", root, key(_get(instance, id_name)))
                     if marked not in self._hooked:
                         self._hooked.add(marked)
@@ -1198,6 +1242,10 @@ class Applying:
                 if not self.transaction and marked not in self._removed.get(root, ()):
                     continue  # kept: a cascade without a transaction deletes what still refers only
                 object.__setattr__(instance, "_bsonic_raw", None)
+            if repository.session is not None and repository.session.ended:
+                # The session of the transaction bsonic opened, which ended with it: the hooks run
+                # outside it, as the deleted document's own after_delete hooks do (HookContext.session).
+                repository = repository._outside()
             try:
                 await self._hook(repository, instance, kind, skip)
             except Exception as error:  # noqa: BLE001 - raised once every hook ran
@@ -1909,7 +1957,7 @@ async def delete_many(
             gone = await _gone(repository, ids)
             first.confirm(model, gone)
             # (Their before_* hooks ran as the first plan read them.)
-            applying = Applying(client, session, method, model, skip=skip, before=False)
+            applying = Applying(client, session, method, model, skip=skip, before=False, gone=True)
             # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
             await applying.plan(model, gone)
         except (Exception, asyncio.CancelledError) as error:
