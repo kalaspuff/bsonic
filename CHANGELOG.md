@@ -8,6 +8,66 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:
+`save()` never wrote what a validated read's validators changed, and a codec field handed `None` to
+`encode()` where its type does not allow it. Code written for PyMongo's async API keeps its spellings
+(`async with session.start_transaction():`, a raw collection's positional projection and cursor
+`sort()`, `skip()` and `limit()`), and refusals name bsonic's spelling of what other ODMs write
+(`ref.value.name`, `contains()`, `bsonic.raw_filter()`). New are `bsonic.ref_paths()`, which lists
+the references of a model for `fetch()`, and an `int` or `str` field that chooses the member of a
+union (`chosen_by=`).
+
+**Upgrading from 0.6.** Check these (details below, under "Bug fixes" and "Features"):
+
+- **`save()` writes what a validated read's validators changed**
+  ([#477](https://github.com/kalaspuff/bsonic/issues/477)): the first `save()` of a document read
+  through a `bsonic.PydanticModel` that pydantic validates (or a model that embeds one) may now write
+  fields that 0.6.0 left alone (a value a validator normalized, a flag it derived, a default it filled
+  in for a document stored before the field existed), with a new `version`. Tests that count writes or
+  versions after a validated read, or that expect `bsonic.changed()` to be empty (also in
+  `after_load`, `before_update` and `after_update` hooks), may notice, and `Client(unsaved_refs=...)`
+  now reports a fetched reference whose validators changed it on the read. Exact models are unchanged.
+- **A field stored by a codec refuses `None` when its type does not allow it**
+  ([#478](https://github.com/kalaspuff/bsonic/issues/478)): `sku: Sku` (not `Sku | None`) whose
+  schema or codec `validate()` takes `None` handed `None` to the codec's `encode()` in 0.6.0, and now
+  the constructor, `model_validate()`, assignments and update actions (`set(None)`) refuse it
+  (`ValidationError`), as does any write (`InvalidDocumentError` or `ValidationError`, where the
+  codec's own error came before). Declare `Sku | None` to store `null`; fields of `Any` or `object`
+  are as they were.
+- **`Session.start_transaction()` returns a `bsonic.SessionTransaction`** instead of `None`
+  ([#486](https://github.com/kalaspuff/bsonic/issues/486)), checks its options when it is called
+  rather than when it is awaited, and warns when it is neither awaited nor entered and garbage
+  collected (0.6.0's coroutine was never awaited, with Python's own `RuntimeWarning`).
+  `await session.start_transaction()` works as before.
+- **A delete asks `listCollections` once** about the collections its delete rules reach that the
+  client has not found to exist ([#440](https://github.com/kalaspuff/bsonic/issues/440)): a test
+  that counts or pins the commands of a delete sees that command, once for each such database, and
+  the rules of a collection that does not exist are left out (a sharded cluster aborted the
+  transaction for them).
+- **Messages changed wording**, which tests that match on them need to follow (the exception types
+  are the same, except where noted):
+  - Reading, setting or deleting a field of a reference's target through a `Ref`
+    (`order.customer.name`) raises an `AttributeError` that names `ref.value.name` and the fetch it
+    needs ([#480](https://github.com/kalaspuff/bsonic/issues/480)); a `Ref` now has `__getattr__`,
+    `__setattr__` and `__delattr__` hooks set from Python, which cost about 5 ns more per attribute
+    read.
+  - A list field compared with an element (`==`, `!=`) or a few (`is_in()`, `not_in()`) says to use
+    `contains()` or `contains_any()` in its `ValidationError`
+    ([#481](https://github.com/kalaspuff/bsonic/issues/481)).
+  - A dict given where a condition goes, or a path given alone, raises the `TypeError` with new text
+    ([#482](https://github.com/kalaspuff/bsonic/issues/482)), and the "did you compare two values"
+    hint appears only for a `bool`.
+  - Other ODMs' names of conditions on a path (`in_`, `nin`, `match`, `startswith`, `gte`, ...) get
+    bsonic's name before the closest-name guess (`in_` suggested `min()`), and `bsonic.desc()`,
+    `hashed()`, `text()` and `geosphere()` given a path say what to write
+    ([#483](https://github.com/kalaspuff/bsonic/issues/483)).
+  - A subclass that names another collection is refused with a message that fits its model
+    (a `bsonic.PydanticModel` is shown `class Shared(bsonic.PydanticModel, abstract=True)`, where it
+    was told to use `bsonic.Model`) and cites `bsonic guide modeling#the-same-shape-in-two-collections`; a path of a sibling model
+    given to a query adds a hint with the path of their abstract base
+    ([#484](https://github.com/kalaspuff/bsonic/issues/484)).
+  - `bsonic guide --help` cites `patterns#soft-deletes`, where it cited a section that does not exist.
+
 ### Features
 
 - **Refusals point code moved from other ODMs at bsonic's spellings**: a field of the target read or
@@ -57,7 +117,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   them (with a new `version`), `changed()` listing them in `after_load`, `before_update` and
   `after_update` hooks, and `unsaved_refs=` reporting a fetched reference whose validators changed
   it; `update()` still lets them through, and exact models are unchanged
-  ([#477](https://github.com/kalaspuff/bsonic/issues/477), [ADR 0062](docs/adr/0062-what-a-validated-read-changes-is-saved.md)).
+  ([#477](https://github.com/kalaspuff/bsonic/issues/477), [ADR 0062](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0062-what-a-validated-read-changes-is-saved.md)).
 
 - **A field stored by a codec refuses `None` when its type does not allow it**: a field declared
   without `| None` (`sku: Sku`) whose type's own pydantic schema, or whose codec's `validate()`,
@@ -78,7 +138,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   hooks of `hooks=True` rules ran in each attempt. A delete now asks `listCollections` once about
   the collections its rules reach that the client has not found to exist, and leaves the rules of
   those that do not exist out
-  ([#440](https://github.com/kalaspuff/bsonic/issues/440), [ADR 0059](docs/adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md)).
+  ([#440](https://github.com/kalaspuff/bsonic/issues/440), [ADR 0059](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md)).
+
+### Documentation
+
+- **The moving guide covers `validate_default`, which some ODMs turn on for every model**: a
+  validator that fills a field from its `None` default stops running after a port to
+  `bsonic.PydanticModel`, which follows pydantic's default (`False`). `bsonic guide
+  moving-from-another-odm` says how to tell, shows the abstract base with
+  `ConfigDict(validate_default=True)` in a checked example, and notes that it makes the models
+  validated on reads and what that costs ([#479](https://github.com/kalaspuff/bsonic/issues/479)).
 
 ## [0.6.0] - 2026-12-10
 
