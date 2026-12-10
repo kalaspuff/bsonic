@@ -260,3 +260,38 @@ async def unions(client: bsonic.Client, notes: list[Note], ada: Customer, produc
     assert_type(Note.about != product, bsonic.Condition)
     assert_type(Note.pinned == ada, bsonic.Condition)
     assert_type(Note.pinned == None, bsonic.Condition)  # noqa: E711
+
+
+# ---- references in tuples, sets and frozensets, and unions of four models --------------------------
+
+
+class Shelf(bsonic.Model, collection="shelves"):
+    tags: Attr[frozenset[bsonic.Ref[Tag]]] = field(default=frozenset())
+    maybe_tags: Attr[set[bsonic.Ref[Tag]] | None] = field(default=None)
+    ordered: Attr[tuple[bsonic.Ref[Tag], ...] | None] = field(default=None)
+    held: Attr[tuple[bsonic.Ref[Customer] | bsonic.Ref[Product], ...]] = field(default=())
+    seen: Attr[set[bsonic.Ref[Customer] | bsonic.Ref[Product]]] = field(default_factory=set)
+    kept: Attr[list[bsonic.Ref[Customer] | bsonic.Ref[Product]] | None] = field(default=None)
+    about: Attr[bsonic.Ref[Customer] | bsonic.Ref[Product] | bsonic.Ref[Tag] | bsonic.Ref[Region] | None] = field(
+        default=None
+    )
+
+
+async def collections(client: bsonic.Client, shelves: list[Shelf]) -> None:
+    # fetch_refs() takes every field of references that fetch() takes (one model: typed by it).
+    assert_type(await bsonic.fetch_refs(shelves, Shelf.tags), dict[bsonic.Ref[Tag], Tag])
+    assert_type(await bsonic.fetch_refs(shelves, Shelf.maybe_tags), dict[bsonic.Ref[Tag], Tag])
+    assert_type(await bsonic.fetch_refs(shelves, Shelf.ordered), dict[bsonic.Ref[Tag], Tag])
+    held: dict[bsonic.Ref[Customer] | bsonic.Ref[Product], Any] = await bsonic.fetch_refs(shelves, Shelf.held)
+    seen: dict[bsonic.Ref[Customer] | bsonic.Ref[Product], Any] = await bsonic.fetch_refs(shelves, Shelf.seen)
+    kept: dict[bsonic.Ref[Customer] | bsonic.Ref[Product], Any] = await bsonic.fetch_refs(shelves, Shelf.kept)
+    assert_type(min(held.keys() | seen.keys() | kept.keys(), key=id), bsonic.Ref[Customer] | bsonic.Ref[Product])
+    await bsonic.fetch_refs(shelves, Shelf.about)
+    # A union of four models, optional: the overloads of two and three models do not hold it.
+    assert_type(Shelf.find(client).join(Shelf.about), bsonic.Query[Shelf])
+    assert_type(Shelf.find(client).join(Shelf.about, Region.name == "north"), bsonic.Query[Shelf])
+    assert_type(Shelf.find(client).fetch(Shelf.about), bsonic.Query[Shelf])
+    assert_type(Shelf.find(client).join(Shelf.kept).join(Shelf.held).join(Shelf.seen), bsonic.Query[Shelf])
+    assert_type(Shelf.aggregate(client).lookup(Shelf.about, into="about"), bsonic.Aggregation[dict[str, Any]])
+    await bsonic.fetch_refs(shelves, Region.name)  # type: ignore[arg-type]
+    Shelf.find(client).join(Region.name)  # type: ignore[arg-type]
