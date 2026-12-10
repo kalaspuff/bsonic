@@ -98,7 +98,10 @@ reads of many at once, delete rules, or conditions that check what they compare.
 
 * A `PydanticModel`'s union of references is validated and dumped as one value: bsonic marks the
   field's annotation (`Annotated[..., RefUnion()]`) and rebuilds the class, as it does for
-  `AwareDatetime`.
+  `AwareDatetime`. A class whose annotations name classes defined later is marked when pydantic
+  completes it (`PydanticModel.model_rebuild()`, which pydantic calls on the class's first use, and
+  `__get_pydantic_core_schema__`, which completes it first where another schema holds it: a
+  `TypeAdapter`, a FastAPI body).
 
 * Renaming a member's class changes the name its references store: documents written before name a
   model the union no longer declares and fail to read, until an `@bsonic.upgrade` (or `entity=` of a

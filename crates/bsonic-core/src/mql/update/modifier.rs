@@ -8,7 +8,6 @@ use bson::{Bson, Document, doc};
 use super::Clock;
 use super::number::Num;
 use super::storage::element_string;
-use crate::mql::Options;
 use crate::mql::collation::Collator;
 use crate::mql::compare::{compare, identical};
 use crate::mql::display::{self, Length};
@@ -16,6 +15,7 @@ use crate::mql::error::{Error, Result, codes};
 use crate::mql::filter::{Filter, integer_to_long, is_path_accepting_keyword};
 use crate::mql::sort;
 use crate::mql::value::{Value, type_name};
+use crate::mql::{Options, Version};
 
 /// An update operator applied to one path.
 #[derive(Clone, Debug)]
@@ -120,6 +120,20 @@ pub(crate) struct Target<'a> {
 pub(crate) struct Env<'a> {
     pub(crate) collator: &'a Collator,
     pub(crate) clock: &'a mut dyn Clock,
+    /// The release, whose oplog records some changes differently.
+    pub(crate) version: Version,
+}
+
+/// How a modifier changed an existing value (`ModifyResult`), which decides how the oplog
+/// records the change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Modified {
+    /// Nothing changed.
+    Nothing,
+    /// The value changed: the oplog records its new value.
+    Value,
+    /// Elements were appended to the array: the oplog records each of them at its index.
+    Appended(usize),
 }
 
 /// The update operators, as the server's `modifiertable` names them.
@@ -263,21 +277,22 @@ impl Modifier {
         }
     }
 
-    /// `updateExistingElement`: changes an existing value; `false` when nothing changes.
+    /// `updateExistingElement`: changes an existing value, and says how.
     /// `$unset`, `$rename` and the placeholder are applied by the tree.
     pub(crate) fn update_existing(
         &self,
         element: &mut Bson,
         target: &Target<'_>,
         env: &mut Env<'_>,
-    ) -> Result<bool, Fault> {
+    ) -> Result<Modified, Fault> {
+        let changed = |changed: bool| if changed { Modified::Value } else { Modified::Nothing };
         match self {
             Modifier::Set(value) | Modifier::SetOnInsert(value) => {
                 if identical(Value::from(&*element), Value::from(value)) {
-                    return Ok(false);
+                    return Ok(Modified::Nothing);
                 }
                 *element = value.clone();
-                Ok(true)
+                Ok(Modified::Value)
             }
             Modifier::Inc(operand) | Modifier::Mul(operand) => {
                 let Some(original) = Num::from_value(Value::from(&*element)) else {
@@ -294,10 +309,10 @@ impl Modifier {
                 let result =
                     if matches!(self, Modifier::Inc(_)) { operand.add(original) } else { operand.mul(original) };
                 match result {
-                    Some(result) if result.identical(original) => Ok(false),
+                    Some(result) if result.identical(original) => Ok(Modified::Nothing),
                     Some(result) => {
                         *element = result.to_bson();
-                        Ok(true)
+                        Ok(Modified::Value)
                     }
                     None => {
                         let operator = self.name();
@@ -317,14 +332,14 @@ impl Modifier {
                     _ => order != Ordering::Greater,
                 };
                 if keep {
-                    return Ok(false);
+                    return Ok(Modified::Nothing);
                 }
                 *element = value.clone();
-                Ok(true)
+                Ok(Modified::Value)
             }
             Modifier::CurrentDate { date } => {
                 *element = current_date(*date, env);
-                Ok(true)
+                Ok(Modified::Value)
             }
             Modifier::Push(push) => {
                 let Bson::Array(array) = element else {
@@ -357,10 +372,15 @@ impl Modifier {
                     .cloned()
                     .collect();
                 if added.is_empty() {
-                    return Ok(false);
+                    return Ok(Modified::Nothing);
                 }
+                let count = added.len();
                 array.extend(added);
-                Ok(true)
+                // 7.0 records the whole array, 8.0 the elements appended.
+                Ok(match env.version {
+                    Version::V7_0 => Modified::Value,
+                    Version::V8_0 => Modified::Appended(count),
+                })
             }
             Modifier::Pull(_) | Modifier::PullAll(_) => {
                 let Bson::Array(array) = element else {
@@ -374,7 +394,7 @@ impl Modifier {
                         array.push(item);
                     }
                 }
-                Ok(array.len() != before)
+                Ok(changed(array.len() != before))
             }
             Modifier::Pop { front } => {
                 let Bson::Array(array) = element else {
@@ -386,14 +406,14 @@ impl Modifier {
                     .into());
                 };
                 if array.is_empty() {
-                    return Ok(false);
+                    return Ok(Modified::Nothing);
                 }
                 if *front {
                     array.remove(0);
                 } else {
                     array.pop();
                 }
-                Ok(true)
+                Ok(Modified::Value)
             }
             Modifier::Unset | Modifier::Rename { .. } | Modifier::Placeholder => {
                 unreachable!("applied by the update tree")
@@ -584,12 +604,19 @@ impl Push {
         Ok(Push { values: each.iter().map(|value| value.to_bson()).collect(), slice, sort, position })
     }
 
-    /// `performPush`: inserts, sorts and slices; whether the array changed.
-    fn perform(&self, array: &mut Vec<Bson>, collator: &Collator) -> bool {
-        let mut changed = false;
+    /// `performPush`: inserts, sorts and slices; how the array changed.
+    fn perform(&self, array: &mut Vec<Bson>, collator: &Collator) -> Modified {
+        let mut changed = Modified::Nothing;
         if !self.values.is_empty() {
-            changed = true;
             let size = array.len() as i64;
+            // `insertElementsWithPosition`: values pushed at the end of a non-empty array are
+            // appended.
+            changed = match self.position {
+                _ if size == 0 => Modified::Value,
+                None => Modified::Appended(self.values.len()),
+                Some(position) if position > size => Modified::Appended(self.values.len()),
+                Some(_) => Modified::Value,
+            };
             let at = match self.position {
                 _ if size == 0 => 0,
                 None => size,
@@ -602,13 +629,13 @@ impl Push {
             array.splice(at..at, self.values.iter().cloned());
         }
         if let Some(order) = &self.sort {
-            changed = true;
+            changed = Modified::Value;
             sort_elements(array, order, collator);
         }
         if let Some(slice) = self.slice {
             let keep = approximate_abs(slice);
             if array.len() as i64 > keep {
-                changed = true;
+                changed = Modified::Value;
                 let keep = keep as usize;
                 if slice >= 0 {
                     array.truncate(keep);

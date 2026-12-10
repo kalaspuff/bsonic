@@ -4,23 +4,29 @@
 //! The in-memory MongoDB stores a time series collection as a plain collection that keeps its
 //! options: it does not bucket documents (their fields keep their order, and a second document
 //! with an `_id` is stored, as MongoDB stores it), nor expire them (`expireAfterSeconds` is kept
-//! and listed). What MongoDB checks, it checks:
+//! and listed). An insert stores the embedded documents of the meta field with their fields sorted
+//! by name, as MongoDB stores a bucket's meta field, so that conditions on it match as they do on a
+//! server. What MongoDB checks, it checks:
 //!
 //! * `create` refuses what MongoDB refuses of the options (40414, 40415, 2, 72, and the range
 //!   of `bucketMaxSpanSeconds`, 51024 on 7.0 and 2 on 8.0), creates the index of the meta and
 //!   time fields that MongoDB creates, and refuses a name that exists otherwise (48);
 //!   `listCollections` lists it as `type: "timeseries"` with its options as MongoDB does;
 //! * `collMod` changes `expireAfterSeconds` (or `"off"`), makes the granularity coarser and the
-//!   bucket span longer, and refuses the rest (72);
+//!   bucket span longer, and a bucket span of its own a granularity whose span and rounding are
+//!   at least as long, and refuses the rest (72);
 //! * writes: a document without a datetime in the time field is refused (2); an update must be a
 //!   multi-update whose filter reads the meta field alone (no `$expr`) and whose operators
 //!   change it alone, without an upsert or a pipeline (72); `findAndModify` is refused on 7.0
 //!   (166), and on 8.0 but as a delete without retryable writes (72, 7308305); in a transaction,
 //!   inserts and the updates and deletes of many documents are refused (263);
-//! * unique and text indexes are refused, and TTL indexes but those filtered on the meta field (72).
+//! * unique, text and sparse indexes of measurement fields are refused (72), keys of the time
+//!   field but ascending and descending ones and of measurement fields but those and `2dsphere`
+//!   (67), and TTL indexes but those of the time field filtered on the meta field alone (72).
 
-use bson::{RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
+use bson::{RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
 
+use super::oplog::Change;
 use super::state::{Collection, State};
 use crate::backend::{IndexSpec, Namespace, Update};
 use crate::error::{Error, Result};
@@ -29,8 +35,9 @@ use crate::mql;
 /// The longest bucket span MongoDB takes (a year), in seconds.
 const MAX_SPAN: i64 = 31_536_000;
 
-/// The granularities, finest first, and the bucket span of each.
-const GRANULARITIES: [(&str, i64); 3] = [("seconds", 3_600), ("minutes", 86_400), ("hours", 2_592_000)];
+/// The granularities, finest first, and the bucket span and rounding of each.
+const GRANULARITIES: [(&str, i64, i64); 3] =
+    [("seconds", 3_600, 60), ("minutes", 86_400, 3_600), ("hours", 2_592_000, 86_400)];
 
 /// The options of a time series collection, as `create` and `collMod` left them.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +51,9 @@ pub(super) struct TimeSeries {
     pub granularity: Option<&'static str>,
     /// The longest time a bucket holds, in seconds.
     pub span: i64,
+    /// What a bucket's start is rounded down to, in seconds (`bucketRoundingSeconds`; the
+    /// granularity's, which MongoDB lists for a bucket span of its own only).
+    pub rounding: i64,
     /// How long documents are kept after their time (`expireAfterSeconds`).
     pub expire_after: Option<i64>,
 }
@@ -164,7 +174,8 @@ pub(super) fn declared(
         (None, _, None) => Some("seconds"),
         (None, _, Some(_)) => None,
     };
-    Ok(Some(TimeSeries { time_field, meta_field, granularity, span, expire_after: expire }))
+    let rounding = granularity.map_or(span, rounding_of);
+    Ok(Some(TimeSeries { time_field, meta_field, granularity, span, rounding, expire_after: expire }))
 }
 
 /// Creates the time series collection `namespace` (with the index of its meta and time fields,
@@ -287,20 +298,27 @@ pub(super) fn modify(
                     "Time-series 'bucketRoundingSeconds' cannot be set alongside the granularity parameter",
                 ));
             }
-            let coarser = match current.granularity {
-                Some(existing) => rank(granularity) >= rank(existing),
-                None => span_of(granularity) >= current.span,
-            };
-            if !coarser {
-                return Err(invalid_options(if current.granularity.is_some() {
+            // From a bucket span of its own, the span is checked before the rounding (60 s for
+            // seconds, 3600 for minutes, 86400 for hours), as MongoDB checks them.
+            let refusal = match current.granularity {
+                Some(existing) => (rank(granularity) < rank(existing)).then_some(
                     "Invalid transition for timeseries.granularity. Can only transition from 'seconds' to 'minutes' \
-                     or 'minutes' to 'hours'."
-                } else {
-                    "Timeseries 'bucketMaxSpanSeconds' needs to be equal or greater to transition"
-                }));
+                     or 'minutes' to 'hours'.",
+                ),
+                None if span_of(granularity) < current.span => {
+                    Some("Timeseries 'bucketMaxSpanSeconds' needs to be equal or greater to transition")
+                }
+                None if rounding_of(granularity) < current.rounding => {
+                    Some("Timeseries 'bucketRoundingSeconds' needs to be equal or greater to transition")
+                }
+                None => None,
+            };
+            if let Some(message) = refusal {
+                return Err(invalid_options(message));
             }
             changed.granularity = Some(granularity);
             changed.span = span_of(granularity);
+            changed.rounding = rounding_of(granularity);
         } else if span.is_some() || rounding.is_some() {
             let (Some(span), Some(rounding)) = (span, rounding) else {
                 return Err(invalid_options(
@@ -317,12 +335,41 @@ pub(super) fn modify(
                     "Timeseries 'bucketMaxSpanSeconds' needs to be equal or greater to transition",
                 ));
             }
+            if rounding < current.rounding {
+                return Err(invalid_options(
+                    "Timeseries 'bucketRoundingSeconds' needs to be equal or greater to transition",
+                ));
+            }
             changed.granularity = None;
             changed.span = span;
+            changed.rounding = rounding;
         }
     }
-    collection.timeseries = Some(changed);
+    // The server keeps the span in the definition of the view that it reads the buckets
+    // through: changing the span changes the view, which expanded change streams report.
+    let span_changed = changed.span != current.span;
+    collection.timeseries = Some(changed.clone());
+    if span_changed && state.oplog.recording() {
+        let description = definition(&namespace.collection, &changed);
+        state.log_catalog(namespace, None, Change::Modify { description, before: None });
+    }
     Ok(())
+}
+
+/// The definition of the view through which MongoDB reads the time series collection `name`'s
+/// buckets, as the change events of its creation and of a change of its span describe it.
+pub(super) fn definition(name: &str, series: &TimeSeries) -> RawDocumentBuf {
+    let mut unpack = rawdoc! { "timeField": series.time_field.as_str() };
+    if let Some(meta) = &series.meta_field {
+        unpack.append(bson::cstr!("metaField"), meta.as_str());
+    }
+    match i32::try_from(series.span) {
+        Ok(span) => unpack.append(bson::cstr!("bucketMaxSpanSeconds"), span),
+        Err(_) => unpack.append(bson::cstr!("bucketMaxSpanSeconds"), series.span),
+    }
+    let mut pipeline = bson::RawArrayBuf::new();
+    pipeline.push(rawdoc! { "$_internalUnpackBucket": unpack });
+    rawdoc! { "viewOn": format!("system.buckets.{name}"), "pipeline": pipeline }
 }
 
 /// A time series collection's entry of `listCollections`, as MongoDB 7.0 and 8.0 list it.
@@ -340,7 +387,7 @@ pub(super) fn entry(name: &str, series: &TimeSeries, name_only: bool) -> RawDocu
     }
     match series.granularity {
         Some(granularity) => timeseries.append(bson::cstr!("granularity"), granularity),
-        None => timeseries.append(bson::cstr!("bucketRoundingSeconds"), clamp(series.span)),
+        None => timeseries.append(bson::cstr!("bucketRoundingSeconds"), clamp(series.rounding)),
     }
     timeseries.append(bson::cstr!("bucketMaxSpanSeconds"), clamp(series.span));
     options.append(bson::cstr!("timeseries"), timeseries);
@@ -359,6 +406,49 @@ pub(super) fn check_insert(series: &TimeSeries, document: &RawDocument) -> Optio
             None,
             format!("'{}' must be present and contain a valid BSON UTC datetime value", series.time_field),
         )),
+    }
+}
+
+/// `document` as a time series collection stores it, when that differs: the embedded documents of
+/// its meta field (in arrays too, at any depth) with their fields sorted by name, byte by byte, as
+/// MongoDB stores the meta field of a bucket (7.0-9.0). Updates store what they set as it is.
+pub(super) fn stored(series: &TimeSeries, document: &RawDocument) -> Option<RawDocumentBuf> {
+    let meta = series.meta_field.as_deref()?;
+    let value = document.get(meta).ok().flatten()?;
+    if !matches!(value, RawBsonRef::Document(_) | RawBsonRef::Array(_)) {
+        return None;
+    }
+    let mut stored = RawDocumentBuf::new();
+    for (key, value) in document.iter().flatten() {
+        if key.as_str() == meta {
+            stored.append(key, sorted(value));
+        } else {
+            stored.append(key, RawBson::from(value));
+        }
+    }
+    Some(stored)
+}
+
+/// `value` with the fields of each document in it sorted by name, byte by byte.
+fn sorted(value: RawBsonRef<'_>) -> RawBson {
+    match value {
+        RawBsonRef::Document(document) => {
+            let mut fields: Vec<_> = document.iter().flatten().collect();
+            fields.sort_by(|(a, _), (b, _)| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
+            let mut sorted_document = RawDocumentBuf::new();
+            for (key, value) in fields {
+                sorted_document.append(key, sorted(value));
+            }
+            RawBson::Document(sorted_document)
+        }
+        RawBsonRef::Array(array) => {
+            let mut sorted_array = RawArrayBuf::new();
+            for value in array.into_iter().flatten() {
+                sorted_array.push(sorted(value));
+            }
+            RawBson::Array(sorted_array)
+        }
+        other => RawBson::from(other),
     }
 }
 
@@ -463,17 +553,49 @@ pub(super) fn check_find_and_modify(
     })
 }
 
-/// The refusal of an index that a time series collection cannot have (72): unique, text, and
-/// TTL unless filtered on the meta field.
+/// The refusal of an index that a time series collection cannot have, as MongoDB checks them:
+/// text (72); keys of the time field but ascending or descending ones, and of measurement fields
+/// (neither the time nor the meta field) but those and `2dsphere` (67); unique (72); sparse on a
+/// measurement field (72); TTL unless filtered on the meta field alone, and on the time field (72).
 pub(super) fn check_index(series: &TimeSeries, spec: &IndexSpec) -> Option<Error> {
+    let keys = || spec.keys.into_iter().flatten();
+    if keys().any(|(_, kind)| matches!(kind, RawBsonRef::String("text"))) {
+        return Some(invalid_options("Text indexes are not supported on time-series collections"));
+    }
+    let meta = series.meta_field.as_deref();
+    let time = series.time_field.as_str();
+    for (path, kind) in keys() {
+        let number = matches!(
+            kind,
+            RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_) | RawBsonRef::Decimal128(_)
+        );
+        let refused = if path.as_str() == time {
+            (!number).then_some("the time field must be ascending or descending (numbers only)")
+        } else if under(path.as_str(), meta) {
+            None
+        } else {
+            (!number && !matches!(kind, RawBsonRef::String("2dsphere")))
+                .then_some("measurement fields must be ascending or descending (numbers only), or '2dsphere'")
+        };
+        if let Some(rule) = refused {
+            return Some(Error::server(
+                67,
+                Some("CannotCreateIndex".to_owned()),
+                format!(
+                    "BadValue: Invalid index spec for time-series collection: {}. Indexes on {rule}: {}",
+                    mql::display::document(mql::value::Doc::Raw(&spec.keys), mql::display::Length::Short),
+                    mql::display::element(path.as_str(), kind.into(), mql::display::Length::Short)
+                ),
+            ));
+        }
+    }
     if spec.unique == Some(true) {
         return Some(invalid_options("Unique indexes are not supported on time-series collections"));
     }
-    if spec.keys.into_iter().flatten().any(|(_, kind)| matches!(kind, RawBsonRef::String("text"))) {
-        return Some(invalid_options("Text indexes are not supported on time-series collections"));
+    if spec.sparse == Some(true) && keys().any(|(path, _)| path.as_str() != time && !under(path.as_str(), meta)) {
+        return Some(invalid_options("Sparse indexes are not supported on time-series measurements"));
     }
     if spec.expire_after.is_some() {
-        let meta = series.meta_field.as_deref();
         let filtered = spec.partial_filter.as_ref().is_some_and(|filter| {
             let mut read = Vec::new();
             filter_fields(filter, &mut read);
@@ -482,6 +604,11 @@ pub(super) fn check_index(series: &TimeSeries, spec: &IndexSpec) -> Option<Error
         if !filtered {
             return Some(invalid_options(
                 "TTL indexes on time-series collections require a partialFilterExpression on the metaField",
+            ));
+        }
+        if keys().any(|(path, _)| path.as_str() != time) {
+            return Some(invalid_options(
+                "TTL indexes on non-time fields are not supported on time-series collections",
             ));
         }
     }
@@ -513,15 +640,19 @@ fn under(path: &str, meta: Option<&str>) -> bool {
 // ---- options -----------------------------------------------------------------------------------
 
 fn granularity_named(name: &str) -> Option<&'static str> {
-    GRANULARITIES.iter().map(|(granularity, _)| *granularity).find(|granularity| *granularity == name)
+    GRANULARITIES.iter().map(|(granularity, _, _)| *granularity).find(|granularity| *granularity == name)
 }
 
 fn span_of(granularity: &str) -> i64 {
-    GRANULARITIES.iter().find(|(name, _)| *name == granularity).map_or(3_600, |(_, span)| *span)
+    GRANULARITIES.iter().find(|(name, _, _)| *name == granularity).map_or(3_600, |(_, span, _)| *span)
+}
+
+fn rounding_of(granularity: &str) -> i64 {
+    GRANULARITIES.iter().find(|(name, _, _)| *name == granularity).map_or(60, |(_, _, rounding)| *rounding)
 }
 
 fn rank(granularity: &str) -> usize {
-    GRANULARITIES.iter().position(|(name, _)| *name == granularity).unwrap_or(0)
+    GRANULARITIES.iter().position(|(name, _, _)| *name == granularity).unwrap_or(0)
 }
 
 fn clamp(span: i64) -> i32 {

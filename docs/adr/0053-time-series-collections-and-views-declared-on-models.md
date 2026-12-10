@@ -30,8 +30,11 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   creation, `collMod` changes `expireAfterSeconds` (or `"off"`), coarsens the granularity
   (seconds to minutes to hours, never back: 72) and lengthens the bucket span (never shortens it);
   the time and meta fields never change. There is no unique index on `_id` (a second document with
-  an `_id` is stored), and unique and text indexes are refused (72), TTL indexes too unless
-  filtered on the meta field. Change streams are refused (166 on 7.0 and 8.0, 115 on 9.0).
+  an `_id` is stored), and unique and text indexes are refused (72), sparse indexes of
+  measurement fields (72), keys of the time field other than ascending and descending ones (67),
+  keys of measurement fields (all but the time and meta fields) other than those and `2dsphere`
+  (67), and TTL indexes but those of the time field whose partial filter reads only the meta field,
+  through `$and` and `$or` too (72). Change streams are refused (166 on 7.0 and 8.0, 115 on 9.0).
 * **Writes to time series collections** are the same on all three releases: inserts and deletes of
   any filter work; an update works only as a multi-update (`updateMany`) whose filter reads only
   the meta field (no `$expr`) and whose operators change only the meta field, without upsert or a
@@ -68,19 +71,23 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   collection, its kind, the options changed in place), and the command prints them.
 * **Differences are reported like those of indexes.** What MongoDB changes in place is changed by
   `ensure_indexes(modify=True)` through `collMod`, and refused without it: a view's source and
-  pipeline (compared as BSON, as `listCollections` lists them), a time series collection's
+  pipeline (compared as BSON, the declared one decoded first as `listCollections` lists it back: a
+  `bsonic.Int64` that fits in 32 bits reads back as an int), a time series collection's
   `expire_after`, a coarser granularity or a longer bucket span. What MongoDB cannot change raises
   `bsonic.CollectionMismatchError` (a `ConfigurationError`, naming the collection and the options)
   before anything changes: a collection of another kind under the name, other time or meta fields,
-  a finer granularity or a shorter span. A `collMod` of the time series options and one of the
-  expiry are sent apart, since 8.0 refuses them together (72). `verify_indexes()` raises it at
+  a finer granularity, a shorter span, or a granularity in place of a bucket span whose own span
+  or rounding (60 s, 3600 s, 86400 s) is shorter than the collection's. A `collMod` of the time
+  series options and one of the expiry are sent apart, since 8.0 refuses them together (72). `verify_indexes()` raises it at
   start-up for a declared
   view or time series collection that is missing or differs, whatever `strict=` says: writes to a
   missing time series collection would create a plain one.
 * **What MongoDB refuses, refused before any I/O.** When the class is created: indexes, a shard
   key and delete rules on a view's model (it has none, and nothing can write its documents),
-  `change_stream_images=` on either; on a time series model, unique, text and TTL indexes
-  (`expire_after=` of the collection expires documents), `version()` and `updated_at()` (they need
+  `change_stream_images=` on either; on a time series model, unique and text indexes, hashed
+  keys of its time and measurement fields (a hashed key of the meta field is taken), TTL indexes
+  but those of the time field filtered on the meta field alone (`expire_after=` of the collection
+  expires documents), `version()` and `updated_at()` (they need
   updates of one document), a time field that is not a required `datetime` field, a meta field
   that is the id or the time field, a shard key (sharding time series collections is left out
   for now), and delete rules other than `"deny"` on a time series model's fields: a cascade or a
@@ -91,7 +98,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   `get_or_create()`, a `delete()` that returns the document (a `findAndModify`:
   `delete(returning=False)` sends `deleteOne`), upserts and pipeline updates, an `update_many()`
   whose filter or actions touch other fields than the meta field, and in a transaction every write
-  but a delete of one document. The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
+  but a delete of one document: also the transaction of `delete_many()` and `find(...).delete()`
+  that applies the delete rules of references to the model (`atomic=False` applies them after the
+  delete, `rules=False` deletes without them). The rules do not differ by release, so neither do the refusals; `find_one_and_delete()`
   is refused everywhere rather than taken only on 8.0 and later without retryable writes.
 * **The in-memory MongoDB answers views**: a view is its pipeline over its source's documents (a
   view of a view too), for finds, counts, distincts, aggregations and `$lookup`, with the server's
@@ -100,8 +109,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   them as a server does, and checks `create` and `collMod` as a server checks them; it refuses the
   writes a server refuses on one (with the server's codes), so that a test on the in-memory MongoDB
   fails where the server would; it creates the index of the meta and time fields that MongoDB
-  creates. It does not bucket documents (field order and the absence of a unique `_id` are not
-  modelled), nor expire them.
+  creates. As a server does, an insert stores the embedded documents of the meta field with their
+  fields sorted by name (bytewise, at every level). It does not bucket documents (the absence of a
+  unique `_id` is not modelled), nor expire them.
 
 ## Consequences
 

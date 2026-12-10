@@ -8,6 +8,8 @@ the import (``test_strawberry.py`` is the one without).
 
 from __future__ import annotations
 
+import sys
+import types
 from typing import Literal
 
 import pytest
@@ -170,3 +172,28 @@ def test_a_literal_field_as_auto_is_refused_with_what_to_write_instead() -> None
         title: strawberry.auto
         phase: str
         maybe: str | None
+
+
+def test_a_union_of_references_to_models_declared_later_is_refused_by_auto() -> None:
+    # A new module's model is incomplete until something uses it: the decorator completes it first.
+    module = types.ModuleType("tests_strawberry_declared_later")
+    sys.modules[module.__name__] = module
+    source = """
+from __future__ import annotations
+import bsonic
+
+class Pinboard(bsonic.PydanticModel, collection="gql_future_pinboards"):
+    on: bsonic.Ref[Sketch] | bsonic.Ref[Doodle]
+
+class Sketch(bsonic.PydanticModel, collection="gql_future_sketches"):
+    title: str = ""
+
+class Doodle(bsonic.PydanticModel, collection="gql_future_doodles"):
+    title: str = ""
+"""
+    exec(source, module.__dict__)
+    with pytest.raises(TypeError, match=r"Pinboard\.on holds references to one of several models"):
+
+        @bsonic_strawberry.type(model=module.Pinboard)
+        class PinboardType:
+            on: strawberry.auto

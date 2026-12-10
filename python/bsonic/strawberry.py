@@ -47,6 +47,7 @@ from __future__ import annotations
 import ast
 import builtins
 import collections.abc
+import contextlib
 import functools
 import operator
 import sys
@@ -214,6 +215,19 @@ def _resolve_strings(cls: builtins.type[Any], annotations: dict[str, Any], scope
                 ) from error
 
 
+def _complete(model: Any) -> None:
+    """Has pydantic complete a ``PydanticModel`` whose annotations name classes defined after it.
+
+    Its fields are then as bsonic declares them (``Ref[A] | Ref[B]`` validated as one). Names
+    that do not resolve yet stay so: Strawberry says which when it builds the schema.
+    """
+    from bsonic._pydantic import PydanticModel, _resolve_annotations
+
+    if isinstance(model, builtins.type) and issubclass(model, PydanticModel):
+        with contextlib.suppress(NameError):
+            _resolve_annotations(model)
+
+
 def _decorate(
     wrap: Callable[..., Any],
     model: builtins.type[Any],
@@ -226,6 +240,7 @@ def _decorate(
     def decorate(cls: builtins.type[Any]) -> builtins.type[Any]:
         annotations = cls.__annotations__  # the dict Strawberry reads: edited in place
         _resolve_strings(cls, annotations, sys._getframe(1).f_locals)  # the scope of the class statement
+        _complete(model)
         fields = getattr(model, "model_fields", None)
         if fields is None:
             native = ""
@@ -268,7 +283,12 @@ def _decorate(
                 raise TypeError(
                     f"bsonic.strawberry: {model.__qualname__}.{name} holds references to one of several models, which "
                     "strawberry.auto gives no GraphQL type: declare it in the Strawberry type with a resolver of its "
-                    "own (ref.model and ref.key name the document), or leave it out"
+                    "own (ref.model and ref.key name the document)"
+                    + (
+                        ", or declare the type's fields one by one (all_fields=True takes every field) and leave it out"
+                        if all_fields
+                        else ", or leave it out"
+                    )
                 )
             replaced = _graphql(info.annotation)
             if replaced is _MISSING:
@@ -319,6 +339,12 @@ def _check_refs(
         if info is None:
             raise TypeError(f"{shown}: {model.__name__} has no field {name}")
         shape = _ref_shape(info.annotation)
+        if shape is None and _holds_ref_union(info.annotation):
+            raise TypeError(
+                f"{shown}: {model.__name__}.{name} holds references to one of several models, for which refs= gives "
+                "no GraphQL type: declare it in the Strawberry type with a resolver of its own (ref.model and ref.key "
+                "name the document)"
+            )
         if shape is None:
             raise TypeError(
                 f"{shown}: {model.__name__}.{name} is {getattr(info.annotation, '__name__', info.annotation)}, not a "

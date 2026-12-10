@@ -57,6 +57,9 @@ MAX_EXPIRE_AFTER: Final = 2_147_483_647
 MAX_BUCKET_SPAN: Final = 31_536_000
 #: The granularities of time series collections, and the bucket span of each (MongoDB's).
 GRANULARITY_SPANS: Final[Mapping[str, int]] = {"seconds": 3_600, "minutes": 86_400, "hours": 2_592_000}
+#: The bucket rounding of each granularity, in seconds (MongoDB's): a collection with a bucket span of
+#: its own takes a granularity only if its span and rounding are at least as long as the collection's.
+_GRANULARITY_ROUNDINGS: Final[Mapping[str, int]] = {"seconds": 60, "minutes": 3_600, "hours": 86_400}
 #: What a partial filter may use (MongoDB's partial indexes).
 _PARTIAL_OPERATORS: Final = frozenset({"$eq", "$exists", "$gt", "$gte", "$lt", "$lte", "$type", "$in"})
 #: The kinds of keys that model indexes take.
@@ -755,10 +758,12 @@ def _check_timeseries(
     """Refuses what a time series model declares that MongoDB refuses on a time series collection.
 
     The time field must hold a datetime in every document (MongoDB refuses a document without one,
-    2), the meta field cannot be the id; unique and text indexes are refused (72), and TTL indexes
-    unless filtered on the meta field; ``version()`` and ``updated_at()`` need updates of one
-    document, which MongoDB refuses, and so do the delete rules other than ``"deny"`` in the
-    delete's transaction (263). Sharded time series collections are left out.
+    2), the meta field cannot be the id; unique and text indexes are refused (72), keys of the time
+    field but ascending and descending ones and hashed keys of measurement fields (67), and TTL
+    indexes unless they are of the time field and their partial filter reads the meta field alone;
+    ``version()`` and ``updated_at()`` need updates of one document, which MongoDB refuses, and so
+    do the delete rules other than ``"deny"`` in the delete's transaction (263). Sharded time series
+    collections are left out.
     """
     from bsonic.models import schema_of
 
@@ -784,23 +789,41 @@ def _check_timeseries(
             f"(MongoDB refuses a document without one), and {time.name} is {time.type.name}: declare it "
             f"{time.name}: Attr[datetime]"
         )
+    stored_time, meta = timeseries_fields(root)
     for index in declared:
-        problem = (
-            "unique indexes"
-            if index.unique
-            else "text indexes"
-            if index.text
-            else "TTL indexes that are not filtered on the meta field"
-            if index.expire_after is not None and not _on_meta(index, root, timeseries)
-            else None
-        )
-        if problem is not None:
-            how = (
-                "expire documents with TimeSeries(expire_after=...)" if index.expire_after is not None else "remove it"
+        refused = f"{index.declared_by}: {name}'s collection is a time series collection, and MongoDB refuses"
+        if index.text:
+            raise TypeError(f"{refused} text indexes on one (72): remove it")
+        for (path, kind), field_name in zip(index.keys, index.fields, strict=True):
+            if path == stored_time and kind not in (1, -1):
+                raise TypeError(
+                    f"{refused} keys of its time field but ascending and descending ones (67): index "
+                    f"{field_name} ascending (bsonic.Index({field_name!r})) or descending"
+                )
+            if path != stored_time and not _under(path, meta) and kind == "hashed":
+                raise TypeError(
+                    f"{refused} hashed keys of its measurement fields (all but the time and meta fields) (67): "
+                    f"index {field_name} ascending (bsonic.Index({field_name!r})) or descending, or hash a field "
+                    "of the meta field"
+                )
+        if index.unique:
+            raise TypeError(f"{refused} unique indexes on one (72): remove it")
+        if index.expire_after is None:
+            continue
+        expire = "expire documents with TimeSeries(expire_after=...)"
+        if meta is not None:
+            expire = (
+                f"declare it on {timeseries.time_field} with a partial filter on {timeseries.meta_field} alone, "
+                f"or {expire}"
             )
+        if index.keys[0][0] != stored_time:
             raise TypeError(
-                f"{index.declared_by}: {name}'s collection is a time series collection, and MongoDB refuses "
-                f"{problem} on one (72): {how}"
+                f"{refused} TTL indexes of fields other than the time field ({timeseries.time_field}) on one (72): "
+                f"{expire}"
+            )
+        if not _on_meta(index, meta):
+            raise TypeError(
+                f"{refused} TTL indexes unless their partial filter reads the meta field alone on one (72): {expire}"
             )
     if key is not None:
         raise TypeError(
@@ -827,12 +850,29 @@ def _check_timeseries(
                 )
 
 
-def _on_meta(index: DeclaredIndex, root: type, timeseries: TimeSeries) -> bool:
-    """Whether a TTL index's partial filter reads the meta field, as MongoDB requires on a time series collection."""
-    if timeseries.meta_field is None or not index.partial_filter:
-        return False
-    _, meta = timeseries_fields(root)
-    return any(key == meta or key.startswith(f"{meta}.") for key in index.partial_filter)
+def _on_meta(index: DeclaredIndex, meta: str | None) -> bool:
+    """Whether a TTL index's partial filter reads the meta field alone, as MongoDB requires on a time series collection.
+
+    Every field it reads, through ``$and`` and ``$or``, must be the meta field or inside it.
+    """
+    read: list[str] = []
+    _filter_fields(index.partial_filter or {}, read)
+    return bool(read) and all(_under(path, meta) for path in read)
+
+
+def _filter_fields(filter: Mapping[str, Any], into: list[str]) -> None:
+    """The fields a partial filter reads, through ``$and`` and ``$or``."""
+    for key, value in filter.items():
+        if key in ("$and", "$or"):
+            for part in value:
+                _filter_fields(part, into)
+        else:
+            into.append(key)
+
+
+def _under(path: str, meta: str | None) -> bool:
+    """Whether a stored path is the meta field ``meta`` or inside it."""
+    return meta is not None and (path == meta or path.startswith(f"{meta}."))
 
 
 def _abstract(cls: type) -> bool:
@@ -1318,12 +1358,37 @@ def unique_types(cls: type) -> Mapping[str, Any] | None:
 
 
 def declared_index(cls: type, index: Index) -> DeclaredIndex | None:
-    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one."""
-    try:
-        indexes = model_indexes(cls)
-    except TypeError:
-        return None
-    return next((declared for declared in indexes if declared.source is index), None)
+    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one.
+
+    A view's model declares no indexes: its reads use its source's (MongoDB takes their hints on a
+    view), so an index of its source, or of the source's source, is one of the view's.
+    """
+    model: type | None = cls
+    while model is not None:
+        try:
+            indexes = model_indexes(model)
+        except TypeError:
+            return None
+        found = next((declared for declared in indexes if declared.source is index), None)
+        if found is not None:
+            return found
+        model = type.__getattribute__(model, "__bsonic_options__").view_on
+    return None
+
+
+def undeclared_hint(cls: type) -> str:
+    """The refusal of ``hint()`` of an :class:`~bsonic.Index` that :func:`declared_index` does not find on ``cls``."""
+    sources: list[str] = []
+    source = type.__getattribute__(cls, "__bsonic_options__").view_on
+    while source is not None:
+        sources.append(source.__name__)
+        source = type.__getattribute__(source, "__bsonic_options__").view_on
+    if not sources:
+        return f"hint() takes an index declared on {cls.__name__} (or a base), its name, or its keys"
+    return (
+        f"hint() of the view {cls.__name__} takes an index declared on {' or '.join(sources)} (or a base), "
+        "whose indexes its reads use, its name, or its keys"
+    )
 
 
 # ---- comparing with the collections ---------------------------------------------------------
@@ -1348,9 +1413,39 @@ def _same_keys(declared: Sequence[tuple[str, int | str]], existing: Mapping[str,
 
 
 def _same_document(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
+    """Whether a declared partial filter is the one that ``listIndexes`` lists.
+
+    Both are compared as read back (:func:`_as_listed`), and the values of each ``$in`` in any
+    order: the server takes ``{"$in": ["a", "b"]}`` and ``{"$in": ["b", "a"]}`` for the same
+    filter (85 IndexOptionsConflict, "Index already exists with a different name").
+    """
     if declared is None or existing is None:
         return declared is None and existing is None
-    return _core.encode(declared) == _core.encode(existing)
+    return _core.encode(_unordered_in(_as_listed(declared))) == _core.encode(_unordered_in(_as_listed(existing)))
+
+
+def _as_listed(document: Mapping[str, Any]) -> dict[str, Any]:
+    """``document`` as the server lists it back: decoded the way bsonic decodes its replies.
+
+    Decoding is not the identity: a ``bsonic.Int64`` that fits in 32 bits is read back as an
+    ``int``, which encodes as a 32-bit int. A declaration and what the server stores of it compare
+    equal only in that one form.
+    """
+    return _core.decode(_core.encode(document))
+
+
+def _unordered_in(value: Any) -> Any:
+    """A filter with the values of each ``$in`` in an order of their own (that of their BSON)."""
+    if isinstance(value, Mapping):
+        return {
+            key: sorted(item, key=lambda one: _core.encode({"": one}))
+            if key == "$in" and isinstance(item, list)
+            else _unordered_in(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_unordered_in(item) for item in value]
+    return value
 
 
 def _same_collation(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
@@ -1741,6 +1836,54 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
     return plans
 
 
+#: The collation that compares strings by their bytes, the only one a view's reads take (bsonic
+#: creates views without a collation of their own).
+SIMPLE_COLLATION: Final = {"locale": "simple"}
+
+#: What MongoDB does with a text search of a view.
+VIEW_TEXT_SEARCH: Final = (
+    "refuses text_search() on a view (27 in a find, 17313 in an aggregation after the view's stages), whose text "
+    "index is its source's"
+)
+
+#: What MongoDB does with a read of a view in another collation.
+VIEW_COLLATION: Final = "refuses a read in another collation than the view's (167), which is the simple one"
+
+
+def view_refusal(model: type, what: str) -> str | None:
+    """Why a read of ``model`` cannot take ``what``, if ``model`` is a view's (``view_on=``); else ``None``.
+
+    ``what`` says what MongoDB does: ``"refuses a collation other than the view's (167)"``. The
+    refusal names the collection model the view reads in the end, through views of views.
+    """
+    options = type.__getattribute__(model, "__bsonic_options__")
+    if options.view_on is None:
+        return None
+    source = options.view_on
+    while (further := type.__getattribute__(source, "__bsonic_options__").view_on) is not None:
+        source = further
+    return (
+        f"{model.__name__} is a view of {options.view_on.__name__}'s collection, and MongoDB {what}: query "
+        f"{source.__name__} (client.model({source.__name__}).find(...)) with it"
+    )
+
+
+#: The stages that write, which MongoDB refuses in a view's pipeline (167).
+_WRITING_STAGES: Final = ("$out", "$merge")
+
+
+def refuse_writing_stages(where: str, source: str, stages: Sequence[Mapping[str, Any]]) -> None:
+    """Refuses a view's pipeline with a stage that writes (``$out``, ``$merge``), which MongoDB refuses (167)."""
+    for stage in stages:
+        written = next((name for name in _WRITING_STAGES if name in stage), None)
+        if written is not None:
+            raise TypeError(
+                f"{where}: the view's pipeline has a {written} stage, which writes, and MongoDB refuses a view whose "
+                f"pipeline writes (167): leave it out of the view, and write with an aggregation of {source} "
+                f"(client.model({source}).aggregate().stage(bsonic.raw_pipeline([...])))"
+            )
+
+
 def _declared_view(client: Client, collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:
     """The view that the models of one collection declare (``create``'s ``viewOn`` and ``pipeline``), if any.
 
@@ -1796,7 +1939,9 @@ def _declared_view(client: Client, collection: Collection, group: Sequence[type]
                 "its stages only): give the values in the stages"
             )
         aggregation = built
-    return {"viewOn": source.collection.name, "pipeline": aggregation._pipeline()}
+    pipeline = aggregation._pipeline()
+    refuse_writing_stages(root.__name__, options.view_on.__name__, pipeline)
+    return {"viewOn": source.collection.name, "pipeline": pipeline}
 
 
 def _declared_timeseries(collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:
@@ -1846,8 +1991,9 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
 
     Raises:
         CollectionMismatchError: The name holds a collection of another kind, or a time series
-            collection with other time or meta fields, a finer granularity or a shorter bucket
-            span (which MongoDB cannot change), or another expiry, granularity or span (without
+            collection with other time or meta fields, a finer granularity, a shorter bucket
+            span, or a granularity whose span or rounding is shorter than the bucket span of its
+            own (which MongoDB cannot change), or another expiry, granularity or span (without
             ``modify``).
     """
     from bsonic.errors import CollectionMismatchError
@@ -1885,6 +2031,7 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
                 _GRANULARITIES.index(granularity) > _GRANULARITIES.index(current)
                 if current in _GRANULARITIES
                 else GRANULARITY_SPANS[granularity] >= (existing.get("bucketMaxSpanSeconds") or 0)
+                and _GRANULARITY_ROUNDINGS[granularity] >= (existing.get("bucketRoundingSeconds") or 0)
             )
             (changed if coarser else fixed).append("granularity")
             change["timeseries"] = {"granularity": granularity}
@@ -1899,11 +2046,23 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
         changed.append("expireAfterSeconds")
         change["expireAfterSeconds"] = expire if expire is not None else "off"
     if fixed:
-        found = ", ".join(f"{key} {existing.get(key)!r}" for key in fixed if key in existing or key in wanted)
+        found = ", ".join(
+            f"{key} {existing.get(key)!r}"
+            if key != "granularity" or "granularity" in existing
+            else ", ".join(f"{option} {existing.get(option)!r}" for option in _SPAN_OPTIONS)
+            for key in fixed
+            if key in existing or key in wanted
+        )
         raise CollectionMismatchError(
             f"{name}: the time series collection exists with another {' and '.join(fixed)} than its model declares "
             f"({found}), which MongoDB cannot change (it makes a granularity coarser and a bucket span longer "
-            "only): copy its documents into a new time series collection, or declare what exists",
+            "only, and a bucket span of its own a granularity only where the granularity's span and rounding "
+            "are at least as long: "
+            + ", ".join(
+                f"{granularity} {GRANULARITY_SPANS[granularity]} s and {_GRANULARITY_ROUNDINGS[granularity]} s"
+                for granularity in _GRANULARITIES
+            )
+            + "): copy its documents into a new time series collection, or declare what exists",
             collection=name,
             options=fixed,
         )
@@ -1920,6 +2079,8 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
 
 #: The granularities of time series collections, finest first (MongoDB makes them coarser only).
 _GRANULARITIES: Final = ("seconds", "minutes", "hours")
+#: The options of a bucket span of a time series collection's own.
+_SPAN_OPTIONS: Final = ("bucketMaxSpanSeconds", "bucketRoundingSeconds")
 
 
 def _plan_view(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, modify: bool) -> None:
@@ -1949,8 +2110,9 @@ def _plan_view(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, modify:
     differ = []
     if options.get("viewOn") != view["viewOn"]:
         differ.append("viewOn")
-    if _core.encode({"pipeline": list(options.get("pipeline") or [])}) != _core.encode(
-        {"pipeline": list(view["pipeline"])}
+    # Compared as read back: the declared pipeline as the server would list it (a small Int64 is an int).
+    if _core.encode(_as_listed({"pipeline": list(options.get("pipeline") or [])})) != _core.encode(
+        _as_listed({"pipeline": list(view["pipeline"])})
     ):
         differ.append("pipeline")
     if differ and not modify:

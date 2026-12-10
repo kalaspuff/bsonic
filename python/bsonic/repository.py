@@ -22,6 +22,7 @@ import contextlib
 import contextvars
 import copy as _copy
 import dataclasses
+import datetime as _dt
 import difflib
 import inspect
 import secrets
@@ -34,7 +35,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Self,
 from bsonic import _core
 from bsonic import _delete_rules as _rules
 from bsonic._normalize import stored_forms
-from bsonic._schema import epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
+from bsonic._schema import Invalid, epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -75,6 +76,7 @@ from bsonic.expressions import (
     compile_filter,
     compile_sort,
     compile_update,
+    pinned_values,
     raw_filter,
 )
 from bsonic.hooks import HookContext
@@ -313,9 +315,11 @@ class _Prepared:
     conditions: Sequence[dict[str, Any]] = ()
     guards: Sequence[tuple[Condition, FieldError]] = ()
     shard: dict[str, Any] | None = None
+    #: What an upsert's filter gives the fields of ``chosen_by=`` pairs (``pinned_values()``).
+    pinned: Mapping[str, Any] | None = None
     #: References that the actions of an update hold to instances never written, as ``(path, instance)``
     #: (checked again when the write is prepared: a batch or a transaction may write them by then).
-    unwritten: list[tuple[str, Any]] = dataclasses.field(default_factory=list)
+    unwritten: Sequence[tuple[str, Any]] = ()
     #: A delete whose rules are written after it, without a transaction (``atomic=False``).
     rules_after: bool = False
 
@@ -929,6 +933,8 @@ class Repository[M: _Persistence]:
                 another model of the collection, of another class hierarchy, is the target of rules
                 that a delete through this one would skip.
         """
+        if self._read_only is not None:
+            return ()  # a view's documents are deleted as its source's: a rule of a union applies to its other models
         generation = _rules._generation
         at, found = self._rules
         if at is not generation:
@@ -995,6 +1001,23 @@ class Repository[M: _Persistence]:
                 method,
                 "and MongoDB takes no write of one in a transaction but the delete of one document (263): write it "
                 "outside the transaction",
+            )
+
+    def _refuse_timeseries_delete_many(self, method: str, rules: Sequence[_rules.Rule], *, atomic: bool) -> None:
+        """Refuses a delete of many documents of a time series model with delete rules, before any request.
+
+        MongoDB deletes no more than one document of a time series collection in a transaction
+        (263): neither in the application's, nor in the one that applies the rules with the delete.
+        """
+        name = "find(...).delete" if method == "delete" else method
+        self._refuse_timeseries_transaction(name)
+        if atomic:
+            self._refuse_timeseries(
+                name,
+                f"and {_rules.describe(rules)}, whose delete rules run in a transaction with the delete, where "
+                "MongoDB deletes no more than one document of a time series collection (263): say atomic=False to "
+                "apply them after the delete, without a transaction (a failure part way leaves what was written), "
+                "or rules=False to delete without them",
             )
 
     def _namespace(self) -> tuple[str, str]:
@@ -1599,29 +1622,71 @@ class Repository[M: _Persistence]:
         )
 
     async def _prepare_create(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
+        cls, kind = self._creating(instance, method)
+        schema = kind.schema
+        if "before_save" in schema.hooks or (
+            "before_save" in self._hooks.points and self._hooks.matching("before_save", cls)
+        ):
+            await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="create")
+        return self._encode_create(instance, cls, kind, queued)
+
+    def _prepare_create_now(self, instance: Any, queued: Container[int] | None = None) -> _Prepared | None:
+        """:meth:`_prepare_create` of a batch's create without a coroutine: ``None`` when ``before_save`` hooks apply.
+
+        Most models have none: a batch of them then spares a coroutine for each instance (about
+        a tenth of the CPU of ``batch_create()``). For the others, :meth:`_prepare_create` runs the
+        hooks and prepares the write.
+        """
+        # (The batch checked that the instance is of the repository's model: no _own() again.)
+        cls, kind = self._creating(instance, "create", owned=True)
+        if "before_save" in kind.schema.hooks or (
+            "before_save" in self._hooks.points and self._hooks.matching("before_save", cls)
+        ):
+            return None
+        return self._encode_create(instance, cls, kind, queued)
+
+    def _creating(self, instance: Any, method: str, *, owned: bool = False) -> tuple[type, _Kind]:
+        """The class and kind of an instance to create, checked before its hooks run (``owned``: of the model)."""
         if self._read_only is not None:
             self._refuse_write(method)
         if self._timeseries is not None:  # (checked here: a call per write costs models of other collections)
             self._refuse_timeseries_transaction(method)
-        cls = self._own(instance, method)
+        cls = type(instance) if owned else self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
-        kind = self._kind(cls)
+        return cls, self._kind(cls)
+
+    def _encode_create(self, instance: Any, cls: type, kind: _Kind, queued: Container[int] | None) -> _Prepared:
+        """The create of ``instance`` once its ``before_save`` hooks ran: validators, checks, stamps, encoding."""
         schema = kind.schema
-        if "before_save" in schema.hooks or (
-            "before_save" in self._hooks.points and self._hooks.matching("before_save", type(instance))
-        ):
-            await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="create")
         if schema.validators:
             _run_validators(instance, schema)
-        check_written(instance, schema, queued, self.client._unsaved_refs)
-        now = _now() if kind.timed else None
-        stamps = _stamps(kind, now, created=now)
+        if schema.refs:  # (a call less for models without references)
+            check_written(instance, schema, queued, self.client._unsaved_refs)
+        if kind.timed:
+            now = _now()
+            stamps = _stamps(kind, now, created=now)
+        else:  # (a call less for models without created_at() and updated_at())
+            stamps = _stamps(kind, None, created=None) if kind.version is not None else {}
         # What the encoding takes besides the slots: a model without stored properties needs no call.
         values = stored_values(schema, instance, stamps or None) if schema.computed else stamps or None
         document = _core.encode_model(schema.plan, instance, values, True, True)
+        # Positional, up to the document and the stamps (filter, update, array filters, upsert and multi
+        # as their defaults): keywords cost a third of the call, which every create of a batch makes.
         return _Prepared(
-            "create", self, cls, kind, instance, _get(instance, self._id_name), document=document, stamps=stamps
+            "create",
+            self,
+            cls,
+            kind,
+            instance,
+            _get(instance, self._id_name),
+            None,
+            None,
+            None,
+            False,
+            False,
+            document,
+            stamps,
         )
 
     async def _create(self, write: _Prepared, method: str) -> Any:
@@ -1904,7 +1969,10 @@ class Repository[M: _Persistence]:
             return {"$and": [document, *conditions]}
         return document
 
-    def _written(self, instance: Any, document: RawDocument | bytes, stamps: dict[str, Any]) -> None:
+    def _written(
+        self, instance: Any, document: RawDocument | bytes, stamps: dict[str, Any], schema: Schema | None = None
+    ) -> None:
+        """Binds ``instance`` to the document a write left (``schema``: its class's, when the caller has it)."""
         set_slot = object.__setattr__
         for name, value in stamps.items():
             set_slot(instance, name, value)
@@ -1913,7 +1981,8 @@ class Repository[M: _Persistence]:
         read = _read_as(instance)
         if read & _READ_ONLY:  # it keeps the bytes it wrote now, as an instance read for saving does
             set_slot(instance, "_bsonic_read", read & _PARTIAL or None)
-        schema = _schema(instance)
+        if schema is None:
+            schema = _schema(instance)
         extra = schema.pydantic
         if extra is not None:
             # A pydantic model holds its datetimes as validated: now as stored, as a read returns them.
@@ -2280,7 +2349,8 @@ class Repository[M: _Persistence]:
         if instance is None:
             _refuse_stored(kind, cls, f"{method}() by id")
         unwritten: list[tuple[str, Any]] = []
-        update, array_filters, guards = self._compile_update(actions, cls, kind, unwritten, method)
+        pinned = pinned_values(condition) if upsert and isinstance(condition, Condition) else None
+        update, array_filters, guards = self._compile_update(actions, cls, kind, unwritten, method, pinned)
         write = _Prepared(
             "update",
             self,
@@ -2293,6 +2363,7 @@ class Repository[M: _Persistence]:
             conditions=_compiled(condition, model),
             guards=guards,
             unwritten=unwritten,
+            pinned=pinned,
         )
         if instance is None:
             write.id_value = target
@@ -2342,7 +2413,9 @@ class Repository[M: _Persistence]:
                 given |= whole
                 partial.update(parts)
                 nulls |= empty
-            self._complete(write.update, write.cls, kind, instance, frozenset(given), partial, frozenset(nulls))
+            self._complete(
+                write.update, write.cls, kind, instance, frozenset(given), partial, frozenset(nulls), write.pinned
+            )
         return write
 
     def _check_unwritten(self, write: _Prepared, queued: Container[int] | None) -> None:
@@ -2452,11 +2525,13 @@ class Repository[M: _Persistence]:
         kind: _Kind,
         unwritten: list[tuple[str, Any]] | None = None,
         method: str = "update",
+        pinned: Mapping[str, Any] | None = None,
     ) -> tuple[Any, list[dict[str, Any]], list[tuple[Condition, FieldError]]]:
         """The update document (or pipeline), with ``updated_at`` and a new version, its array filters and guards.
 
         Actions that hold a reference to an instance never written are refused, or (with
         ``unwritten``, a list) handed back in it for the caller to refuse when it sends the write.
+        ``pinned``: what an upsert's filter gives the fields of ``chosen_by=`` pairs (``compile_update()``).
 
         Raises:
             TypeError: An action is neither an update action nor a ``raw_pipeline()`` (``method``
@@ -2487,7 +2562,7 @@ class Repository[M: _Persistence]:
             if not stamps:
                 raise ValueError(f"update() of {cls.__name__} needs an action (it has no updated_at or version to set)")
             return {"$set": stamps}, [], []
-        compiled = compile_update(typing.cast("Sequence[UpdateAction]", actions), cls)
+        compiled = compile_update(typing.cast("Sequence[UpdateAction]", actions), cls, pinned=pinned)
         update = compiled.update
         if isinstance(update, list):  # an action sets an expression: a pipeline
             if stamps:
@@ -2510,12 +2585,14 @@ class Repository[M: _Persistence]:
         given: frozenset[str],
         partial: Mapping[str, str] | None = None,
         nulls: frozenset[str] = frozenset(),
+        pinned: Mapping[str, Any] | None = None,
     ) -> None:
         """Completes an upsert's update: what an insert needs and the actions leave alone, by ``$setOnInsert``.
 
         ``given`` are the fields that the insert takes whole from the filter's equalities, and
         ``partial`` those it would make of part of them (``address.city``, or an element of an
-        array), by their stored paths: an action must set those whole.
+        array), by their stored paths: an action must set those whole. ``pinned`` are the values
+        that the equalities give the fields of ``chosen_by=`` pairs (``pinned_values()``).
 
         Raises:
             ValueError: A required field without a default is left alone, or an action or the
@@ -2535,8 +2612,10 @@ class Repository[M: _Persistence]:
                         "rename in an update without upsert"
                     )
         touched: set[str] = set(given)
+        acted: set[str] = set()  # the fields that the actions change
         set_whole: set[str] = set()
         schema = kind.schema
+        _check_inserted(cls, schema, update, given)
         # MongoDB copies an equality with None into the insert as a null: a field that leaves None
         # out has no key then (and documents that match keep none).
         removed = [key for key in sorted(nulls) if not any(key in fields for fields in update.values())]
@@ -2544,6 +2623,7 @@ class Repository[M: _Persistence]:
             for key in fields:
                 top, dot, rest = key.partition(".")
                 touched.add(top)
+                acted.add(top)
                 if not dot:
                     set_whole.add(top)
                 if operator == "$setOnInsert" or not dot:
@@ -2610,7 +2690,7 @@ class Repository[M: _Persistence]:
             if value is None and spec.omit_none:
                 continue  # left out: reads give None
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}", True)
-        _check_chosen_inserts(cls, schema, touched, known)
+        _check_chosen_inserts(cls, schema, touched, acted, known, pinned or {}, update)
         entity = _options(cls).entity
         if entity is not None:
             inserts[_options(cls).type_attribute or "_type"] = entity
@@ -2659,7 +2739,8 @@ class Repository[M: _Persistence]:
             name = model.__name__
             kind = self._kind(model)
             _refuse_stored(kind, model, "get_or_create()")
-            document = compile_filter(_condition(filter), model)
+            condition = _condition(filter)
+            document = compile_filter(condition, model)
             equal = _equal_values(document)
             index = self._unique_index(frozenset(equal)) if equal else None
             if equal is None or index is None:
@@ -2689,7 +2770,8 @@ class Repository[M: _Persistence]:
                 if value is None and field is not None and field.omit_none:
                     continue  # a None that the model leaves out: the new document has no key
                 actions.append(path.set_on_insert(value))
-            compiled = compile_update(actions, model).update if actions else {}
+            pinned = pinned_values(condition)
+            compiled = compile_update(actions, model, pinned=pinned).update if actions else {}
             assert isinstance(compiled, dict)  # set_on_insert() values only
             update: dict[str, Any] = compiled
             inserts = update.setdefault("$setOnInsert", {})
@@ -2698,7 +2780,7 @@ class Repository[M: _Persistence]:
                 if spec is not None:
                     inserts[spec.stored] = _token() if value is None else _stamp(spec, value)
             given, partial, nulls = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial, nulls)
+            self._complete(update, model, kind, None, given, partial, nulls, pinned)
             query = self._scoped(document)
             await self._check_shard_key(query, "get_or_create")
             try:
@@ -2742,6 +2824,42 @@ class Repository[M: _Persistence]:
             ):
                 return index.name
         return None
+
+    def _refuse_guarded_upsert(
+        self, method: str, guards: Sequence[tuple[Condition, FieldError]], given: frozenset[str]
+    ) -> None:
+        """Refuses an upsert by filter whose actions are checked in its filter, unless a unique index holds them.
+
+        A bound or a ``max_length`` that an action keeps is checked in the update's filter, and so
+        is the dict that holds a key an action changes (``labels['de']``: a document stored before
+        the field was declared has none): a document that the filter finds and the check skips
+        does not match, and the upsert would insert another beside it. A unique index of the
+        filter's equalities refuses that insert (``UniqueConstraintError``), as the ``_id`` index
+        refuses that of an update by id.
+
+        Raises:
+            ValueError: The update has such a check, and no unique index of the model holds the
+                fields that the filter's equalities give.
+        """
+        if not guards or "_id" in given:
+            return
+        model = self.model_class
+        for index in model_indexes(model):
+            if (
+                index.unique
+                and frozenset(path for path, _ in index.keys) <= given
+                and (index.model is None or issubclass(model, index.model))
+                and (index.source is None or index.source.partial_filter is None)
+            ):
+                return
+        error = guards[0][1]
+        raise ValueError(
+            f"{method}(upsert=True) of {model.__name__}: {error.path}: {error.message}, which the update checks in its "
+            "filter: a document that the filter finds and the check skips would not match, and the upsert would "
+            "insert another beside it; filter with equalities on the fields of a unique index "
+            f"({self._unique_choices()}), whose index refuses that insert, or create the document first "
+            "(get_or_create()) and update it without upsert=True"
+        )
 
     def _unique_choices(self) -> str:
         model = self.model_class
@@ -3067,7 +3185,10 @@ class Repository[M: _Persistence]:
             DocumentDecodeError: The update was applied, and the document returned does not fit
                 the model (it runs no rules across fields); the message says so.
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
-                equality on the whole shard key.
+                equality on the whole shard key; or an upsert's action has a bound or
+                ``max_length=`` (or the dict that holds a key it changes) checked in the filter
+                and no unique index holds the filter's equalities, or its insert would store what
+                a field refuses or leave a required field out.
         """
         if self._read_only is not None:
             self._refuse_write("find_one_and_update")
@@ -3079,13 +3200,18 @@ class Repository[M: _Persistence]:
             model = self.model_class
             kind = self._kind(model)
             _refuse_stored(kind, model, "find_one_and_update()")
-            update, array_filters, guards = self._compile_update(actions, model, kind, method="find_one_and_update")
-            document = compile_filter(_condition(filter), model)
+            condition = _condition(filter)
+            pinned = pinned_values(condition) if upsert else None
+            update, array_filters, guards = self._compile_update(
+                actions, model, kind, method="find_one_and_update", pinned=pinned
+            )
+            document = compile_filter(condition, model)
             guard_filters = [compile_filter(guard, model) for guard, _ in guards]
             query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
             if upsert:
                 given, partial, nulls = _equalities(document, kind)
-                self._complete(update, model, kind, None, given, partial, nulls)
+                self._complete(update, model, kind, None, given, partial, nulls, pinned)
+                self._refuse_guarded_upsert("find_one_and_update", guards, given)
             await self._check_shard_key(query, "find_one_and_update")
             try:
                 data = await self.collection._find_and_modify_raw(
@@ -3181,7 +3307,12 @@ class Repository[M: _Persistence]:
             UniqueConstraintError: A unique index refused a document's new value (the documents
                 updated before it keep their change).
             ValueError: An upsert would leave a field without a value, or an action or the filter
-                changes part of a field that an insert would create with that part only.
+                changes part of a field that an insert would create with that part only, or an
+                action's bound or ``max_length=`` (or the dict that holds a key it changes) is
+                checked in the filter and no unique index holds the filter's equalities (a
+                document that the check skips would get another beside it), or the insert would
+                store what a field refuses (an increment's amount, too few elements for
+                ``min_length=``) or leave a required field out (``pull()``).
             TypeError: An upsert takes a ``raw_pipeline()``.
         """
         write = self._plan_update_many(filter, actions, upsert, "update_many")
@@ -3207,15 +3338,18 @@ class Repository[M: _Persistence]:
         model = self.model_class
         kind = self._kind(model)
         _refuse_stored(kind, model, f"{method}()")
-        update, array_filters, guards = self._compile_update(actions, model, kind, unwritten, method)
-        document = compile_filter(_condition(filter), model)
+        condition = _condition(filter)
+        pinned = pinned_values(condition) if upsert else None
+        update, array_filters, guards = self._compile_update(actions, model, kind, unwritten, method, pinned)
+        document = compile_filter(condition, model)
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
         if self._timeseries is not None:
             self._check_timeseries_update(method, query, update, upsert)
         if upsert:
             given, partial, nulls = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial, nulls)
+            self._complete(update, model, kind, None, given, partial, nulls, pinned)
+            self._refuse_guarded_upsert(method, guards, given)
         return _Prepared(
             "update",
             self,
@@ -3281,6 +3415,9 @@ class Repository[M: _Persistence]:
             ReferencedError: A reference to a document says ``on_delete="deny"``, or the cascades
                 would delete more than ``max_cascade`` documents (nothing is deleted).
             UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
+            TypeError: The model's collection is a time series collection, rules apply, and
+                ``atomic=False`` or ``rules=False`` is not said: MongoDB deletes many of its
+                documents outside transactions only (also in the application's transaction).
         """
         if max_cascade is not _rules.MAX_CASCADE:
             _rules.check_max_cascade(max_cascade, "delete_many")
@@ -4171,39 +4308,161 @@ def _chooses(schema: Schema) -> bool:
     return walk(schema)
 
 
-def _check_chosen_inserts(cls: type, schema: Schema, touched: set[str], known: Mapping[str, Any]) -> None:
+def _check_chosen_inserts(
+    cls: type,
+    schema: Schema,
+    touched: set[str],
+    acted: set[str],
+    known: Mapping[str, Any],
+    pinned: Mapping[str, Any],
+    update: Mapping[str, Any],
+) -> None:
     """Refuses an upsert whose insert would store a union and the field that chooses its member in disagreement.
 
-    The update's actions set both or neither (the instance's values or the defaults then give both,
-    checked here): one alone would be inserted beside the other's value as the instance or the
-    default has it, which nothing checks against it.
+    The update's actions and the filter's equalities (``touched``; ``acted``: the actions') give
+    both or neither (the instance's values or the defaults then give both, checked here): one alone
+    would be inserted beside the other's value as the instance or the default has it, which nothing
+    checks against it. The exception is ``set_on_insert()`` of the field that chooses alone (from
+    ``update``), whose value the union's, as the instance or its default has it, is checked against
+    here. ``set()`` of that field alone is refused: its guard joins the filter, so a document that
+    the filter matches and whose member the value does not choose would be skipped and another
+    inserted. Where the filter gives either, ``pinned`` has its value
+    (:func:`~bsonic.expressions.pinned_values`); ``compile_update()`` checked one that an action sets
+    against the other's there.
 
     Raises:
-        ValueError: One is set alone, or the values inserted disagree.
+        ValueError: One is given alone, the values inserted disagree, or the filter gives one in a
+            form that bsonic cannot check (a raw filter's, or a union's stored form).
     """
+    name = cls.__name__
     for spec in schema.fields.values():
         chosen = spec.chosen
         if chosen is None:
             continue
         sibling = chosen.sibling
         union_set, sibling_set = spec.stored in touched, sibling.stored in touched
+        if sibling_set and not union_set and spec.name in known:
+            value = known[spec.name]
+            chooser = _set_on_insert(update, sibling.stored)
+            if chooser is not MISSING and (value is None or chosen.member(chooser) is type(value)):
+                continue  # None, which any value of the field takes, or the member the value set chooses
         if union_set != sibling_set:
             given, other = (spec.name, sibling.name) if union_set else (sibling.name, spec.name)
             raise ValueError(
-                f"upsert of {cls.__name__}: {sibling.name} chooses the member of {spec.name}, and the new document "
-                f"would hold the {given} that the actions give beside {other} as the instance or its default has "
-                f"it: give {other} an action too (set_on_insert() for the new document alone)"
+                f"upsert of {name}: {sibling.name} chooses the member of {spec.name}, and the new document would "
+                f"hold the {given} that the actions or the filter's equalities give beside {other} as the instance "
+                f"or its default has it: give {other} an action too (set_on_insert() for the new document alone)"
             )
-        if union_set or spec.name not in known or sibling.name not in known:
+        if not union_set:
+            if spec.name not in known or sibling.name not in known:
+                continue
+            value, chooser = known[spec.name], known[sibling.name]
+            member = chosen.member(chooser)
+            if value is not None and member is not type(value):
+                raise ValueError(
+                    f"upsert of {name}: the new document would hold a {type(value).__name__} as "
+                    f"{spec.name}, and {sibling.name} {chooser!r}, which chooses "
+                    f"{member.__name__ if member is not None else 'no member'}"
+                )
             continue
-        value, chooser = known[spec.name], known[sibling.name]
+        if spec.stored not in acted and spec.stored not in pinned:
+            raise ValueError(
+                f"upsert of {name}: {sibling.name} chooses the member of {spec.name}, and bsonic cannot tell which "
+                f"member of {name}.{spec.name} the filter's equality gives its insert (its stored form does not "
+                f"say): give {spec.name} an action too (set_on_insert() for the new document alone)"
+            )
+        if sibling.stored not in acted and sibling.stored not in pinned:  # a raw filter's equality
+            raise ValueError(
+                f"upsert of {name}: {sibling.name} chooses the member of {spec.name}, and bsonic cannot tell the "
+                f"value of {name}.{sibling.name} that the filter gives its insert: put {name}.{sibling.name} == ... "
+                f"in the filter, or give {sibling.name} an action too (set_on_insert() for the new document alone)"
+            )
+        if spec.stored in acted or sibling.stored in acted:
+            continue  # one set by an action: checked against the other by compile_update()
+        value, chooser = pinned[spec.stored], pinned[sibling.stored]
         member = chosen.member(chooser)
         if value is not None and member is not type(value):
             raise ValueError(
-                f"upsert of {cls.__name__}: the new document would hold a {type(value).__name__} as "
-                f"{spec.name}, and {sibling.name} {chooser!r}, which chooses "
-                f"{member.__name__ if member is not None else 'no member'}"
+                f"upsert of {name}: the filter's equality gives {name}.{spec.name} a {type(value).__name__}, and "
+                f"{name}.{sibling.name} {chooser!r}, which chooses "
+                f"{member.__name__ if member is not None else 'no member'}: put {name}.{sibling.name} == "
+                f"{' or '.join(repr(value) for value in chosen.values_of(type(value)))} in the filter"
             )
+
+
+#: The update operators whose upsert stores nothing in a new document, by the methods that send them.
+_REMOVING: Final = {"$pull": "pull() or discard()", "$pullAll": "pull()", "$pop": "pop_first() or pop_last()"}
+
+
+def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given: frozenset[str]) -> None:
+    """Refuses an upsert whose insert would store, from what its actions give a new document, what the model refuses.
+
+    In a new document, ``$inc`` stores the amount (``increment(1)`` of a field with ``ge=3``
+    would insert 1), ``$push`` and ``$addToSet`` store the elements they add (which
+    ``min_length=`` counts), and ``$pull``, ``$pullAll`` and ``$pop`` store nothing (a required
+    field that only they name would be missing, and every read of the document would fail). A
+    field that the filter's equalities give is left alone: the actions apply to its value.
+
+    Raises:
+        ValueError: The field refuses what the insert would store, or would have no value.
+    """
+    created = {
+        key.partition(".")[0] for operator, fields in update.items() if operator not in _REMOVING for key in fields
+    }
+    for operator, fields in update.items():
+        for key, value in fields.items():
+            spec = schema.by_stored.get(key)
+            if spec is None or key in given:
+                continue
+            if operator == "$inc":
+                amount = value.decode() if isinstance(value, _core.EncodedValue) else value
+                base = _unwrap(spec.type)
+                if base is not None and base.form == "timedelta" and isinstance(amount, int):
+                    amount = _dt.timedelta(milliseconds=amount)  # (stored as milliseconds)
+                try:
+                    spec.check(amount)
+                except Invalid as error:
+                    problem = "; ".join(message for _, message in error.problems)
+                except ValueError as error:
+                    problem = str(error)
+                else:
+                    continue
+                raise ValueError(
+                    f"upsert of {cls.__name__}: an insert would store {spec.name} as the amount of its increment: "
+                    f"{problem}; create the document first (get_or_create()), or give {spec.name} in the filter "
+                    f"({cls.__name__}.{spec.name} == ...)"
+                )
+            if operator in ("$push", "$addToSet"):
+                least = spec.info.min_length
+                if not least or not isinstance(value, Mapping) or "$each" not in value:
+                    continue
+                added = value["$each"]
+                # $addToSet stores each distinct value once (BSON equality: field order counts).
+                count = len({_core.encode({"": item}) for item in added}) if operator == "$addToSet" else len(added)
+                kept = value.get("$slice")
+                if isinstance(kept, int):
+                    count = min(count, abs(kept))
+                if count < least:
+                    raise ValueError(
+                        f"upsert of {cls.__name__}: an insert would store {count} element"
+                        f"{'' if count == 1 else 's'} of {spec.name}, which takes at least min_length={least}; "
+                        "create the document first (get_or_create()), or set() the whole list"
+                    )
+            elif operator in _REMOVING and key not in created and spec.missing == ("required",):
+                raise ValueError(
+                    f"upsert of {cls.__name__}: {_REMOVING[operator]} of {spec.name} leaves a new document without "
+                    f"it, and it is required: create the document first (get_or_create()), or give {spec.name} in "
+                    f"the filter ({cls.__name__}.{spec.name} == ...)"
+                )
+
+
+def _set_on_insert(update: Mapping[str, Any], key: str) -> Any:
+    """The value that a ``$setOnInsert`` of ``update`` gives the top-level field ``key``, or ``MISSING``."""
+    fields = update.get("$setOnInsert")
+    if fields is None or key not in fields:
+        return MISSING
+    value = fields[key]
+    return value.decode() if isinstance(value, _core.EncodedValue) else value
 
 
 def _stored_bytes(instance: Any) -> bytes | None:

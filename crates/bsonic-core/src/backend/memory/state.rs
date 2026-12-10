@@ -22,8 +22,13 @@ use std::time::Instant;
 use bson::{Bson, RawArrayBuf, RawDocument, RawDocumentBuf};
 
 use super::index::Index;
+use super::oplog::{Change, Kind, Oplog, Txn, Uuid, key_of, random_uuid};
 use crate::backend::Namespace;
 use crate::error::{Error, ErrorKind, TRANSIENT_TRANSACTION_ERROR};
+use crate::mql::update::Clock as _;
+
+/// A change for the oplog, with its collection and the collection's UUID.
+type Logged = (Namespace, Option<Uuid>, Change);
 
 /// A stored document, shared by the versions and readers that hold it.
 pub(super) type Stored = Arc<RawDocumentBuf>;
@@ -117,6 +122,15 @@ pub(super) struct Transaction {
     writes: Vec<(Namespace, u64)>,
     /// Why the deployment aborted it, if it did.
     pub aborted: Option<Aborted>,
+    /// Its session and number, which its change events carry.
+    txn: Arc<Txn>,
+    /// Whether the oplog recorded writes when it started: its changes wait in `changes` until
+    /// it commits.
+    logged: bool,
+    /// Its changes, in the order of its writes, for the oplog.
+    changes: Vec<Logged>,
+    /// The collections its writes created (with their UUIDs), which an abort undoes.
+    created: Vec<(Namespace, Uuid)>,
 }
 
 /// A record: the versions of one document.
@@ -200,10 +214,12 @@ pub(super) struct Collection {
     /// pending change, which the indexes hold ([`Collection::read`]). A record of one version is
     /// read as its latest, or not at all.
     versioned: BTreeSet<u64>,
+    /// Its UUID, which change events of expanded streams carry (`collectionUUID`).
+    pub uuid: Uuid,
     /// The indexes, `_id_` first.
     pub indexes: Vec<Index>,
     /// Whether it keeps pre- and post-images for change streams (`changeStreamPreAndPostImages`):
-    /// kept and reported, since the in-memory deployment has no change streams.
+    /// the oplog then keeps the documents before and after each change.
     pub images: bool,
     /// What it is a view of, when it is a view (`create` with `viewOn`): a view has no records
     /// and no indexes, and reads run its pipeline over its source ([`super::views`]).
@@ -229,11 +245,17 @@ impl Collection {
             records: BTreeMap::new(),
             next_record: 1,
             versioned: BTreeSet::new(),
+            uuid: random_uuid(),
             indexes: vec![Index::id()],
             images: false,
             view: None,
             timeseries: None,
         }
+    }
+
+    /// A collection, which keeps pre- and post-images when `images`.
+    pub(super) fn plain(images: bool) -> Self {
+        Collection { images, ..Collection::new() }
     }
 
     /// A view, which holds no documents.
@@ -244,6 +266,29 @@ impl Collection {
     /// A time series collection: no index of `_id` (MongoDB keeps none on one).
     pub(super) fn of_timeseries(series: super::timeseries::TimeSeries) -> Self {
         Collection { indexes: Vec::new(), timeseries: Some(series), ..Collection::new() }
+    }
+
+    /// The UUID its change events carry: none for a view or a time series collection, which
+    /// MongoDB keeps as a view of a collection of buckets.
+    pub(super) fn logged_uuid(&self) -> Option<Uuid> {
+        (self.view.is_none() && self.timeseries.is_none()).then_some(self.uuid)
+    }
+
+    /// What the change event of its creation, named `name`, says (`operationDescription`), and
+    /// what it is.
+    fn creation(&self, name: &str) -> (RawDocumentBuf, Kind) {
+        if let Some(view) = &self.view {
+            return (super::views::definition(view), Kind::View);
+        }
+        if let Some(series) = &self.timeseries {
+            return (super::timeseries::definition(name, series), Kind::Timeseries);
+        }
+        let mut description = RawDocumentBuf::new();
+        if self.images {
+            description.append(bson::cstr!("changeStreamPreAndPostImages"), bson::rawdoc! { "enabled": true });
+        }
+        description.append(bson::cstr!("idIndex"), bson::rawdoc! { "v": 2, "key": { "_id": 1 }, "name": "_id_" });
+        (description, Kind::Collection)
     }
 
     /// The documents `reader` sees, in the collection's order, with their records.
@@ -429,8 +474,14 @@ pub(super) struct State {
     snapshots: BTreeMap<u64, usize>,
     /// Records that may hold versions no reader needs once the oldest snapshot is released.
     unpruned: Vec<(Namespace, u64)>,
-    /// The clock of `$currentDate` and of the timestamps updates fill in.
+    /// The clock of `$currentDate` and of the timestamps updates fill in, and the cluster time of
+    /// the oplog's entries.
     pub update_clock: crate::mql::update::SystemClock,
+    /// What the writes changed, for change streams.
+    pub oplog: Oplog,
+    /// The changes of direct writes that the oplog is to record together, at one cluster time,
+    /// while a batch of writes runs ([`Self::begin_group`]).
+    group: Option<Vec<Logged>>,
 }
 
 impl State {
@@ -446,6 +497,7 @@ impl State {
 
     /// Adds `collection` as `namespace` (which does not exist).
     pub(super) fn insert_collection(&mut self, namespace: &Namespace, collection: Collection) {
+        self.log_creation(namespace, &collection, Writer::Direct);
         self.databases
             .entry(namespace.database.clone())
             .or_default()
@@ -455,6 +507,10 @@ impl State {
 
     /// The collection, created (with the index of `_id`) when it does not exist.
     pub(super) fn collection_mut(&mut self, namespace: &Namespace) -> &mut Collection {
+        // A creation is recorded only while the oplog records: until then, one lookup.
+        if self.oplog.recording() && self.collection(namespace).is_none() {
+            self.insert_collection(namespace, Collection::new());
+        }
         self.databases
             .entry(namespace.database.clone())
             .or_default()
@@ -493,10 +549,43 @@ impl State {
         document: Option<Stored>,
         writer: Writer,
     ) -> Result<u64, Failure> {
+        self.write_logged(namespace, id, document, writer, None)
+    }
+
+    /// [`State::write`] of an update whose changes the oplog records as `delta` (`$v: 2`'s
+    /// `diff`), when it records them; without one, a change of a document is a replacement.
+    pub(super) fn write_logged(
+        &mut self,
+        namespace: &Namespace,
+        id: Option<u64>,
+        document: Option<Stored>,
+        writer: Writer,
+        delta: Option<bson::RawDocumentBuf>,
+    ) -> Result<u64, Failure> {
         self.check_writer(writer)?;
+        // A write creates its collection, in its transaction if it runs in one: an abort undoes
+        // it. A direct write looks only while the oplog records, to record the creation.
+        let transaction = match writer {
+            Writer::Transaction { id, .. } => Some(id),
+            Writer::Direct => None,
+        };
+        if (transaction.is_some() || self.oplog.recording()) && self.collection(namespace).is_none() {
+            let collection = Collection::new();
+            self.log_creation(namespace, &collection, writer);
+            if let Some(transaction) = transaction.and_then(|id| self.transactions.get_mut(&id)) {
+                transaction.created.push((namespace.clone(), collection.uuid));
+            }
+            self.databases
+                .entry(namespace.database.clone())
+                .or_default()
+                .collections
+                .insert(namespace.collection.clone(), collection);
+        }
         let time = self.clock + 1;
         let oldest = self.snapshots.keys().next().copied();
+        let recording = self.oplog.recording();
         let collection = self.collection_mut(namespace);
+        let uuid = collection.uuid;
         let id = match id {
             Some(id) => id,
             None => {
@@ -521,6 +610,12 @@ impl State {
         if let Some(document) = &document {
             collection.check(id, document, writer)?;
         }
+        // What the oplog records: the change of the document the writer sees. Time series
+        // collections are written as their buckets, which change streams leave out.
+        let change = (recording && collection.timeseries.is_none()).then(|| {
+            let previous = collection.records.get(&id).and_then(|record| record.read(writer.reader())).cloned();
+            change_of(previous, document.clone(), delta, collection.images)
+        });
         let before: Vec<Stored> =
             collection.records.get(&id).map(|record| record.current().cloned().collect()).unwrap_or_default();
         let record = collection.records.entry(id).or_default();
@@ -540,24 +635,46 @@ impl State {
                 if oldest.is_some() && !remove {
                     self.unpruned.push((namespace.clone(), id));
                 }
+                if let Some(Some(change)) = change {
+                    match &mut self.group {
+                        Some(group) => group.push((namespace.clone(), Some(uuid), change)),
+                        None => self.log_now((namespace.clone(), Some(uuid), change)),
+                    }
+                }
             }
             Writer::Transaction { id: transaction, .. } => {
                 if let Some(transaction) = self.transactions.get_mut(&transaction) {
                     transaction.writes.push((namespace.clone(), id));
+                    // A transaction that began before the oplog recorded writes reports its
+                    // documents' changes from their versions at its commit ([`Self::commit`]).
+                    if transaction.logged
+                        && let Some(Some(change)) = change
+                    {
+                        transaction.changes.push((namespace.clone(), Some(uuid), change));
+                    }
                 }
             }
         }
         Ok(id)
     }
 
-    /// Starts a transaction whose snapshot is now.
-    pub(super) fn begin(&mut self) -> (u64, u64) {
+    /// Starts a transaction whose snapshot is now (`txn`: its session and number).
+    pub(super) fn begin(&mut self, txn: Txn) -> (u64, u64) {
         self.next_transaction += 1;
         let id = self.next_transaction;
         let snapshot = self.clock;
         self.hold(snapshot);
-        self.transactions
-            .insert(id, Transaction { snapshot, started: Instant::now(), writes: Vec::new(), aborted: None });
+        let transaction = Transaction {
+            snapshot,
+            started: Instant::now(),
+            writes: Vec::new(),
+            aborted: None,
+            txn: Arc::new(txn),
+            logged: self.oplog.recording(),
+            changes: Vec::new(),
+            created: Vec::new(),
+        };
+        self.transactions.insert(id, transaction);
         (id, snapshot)
     }
 
@@ -571,11 +688,16 @@ impl State {
         }
         let writes = std::mem::take(&mut transaction.writes);
         let snapshot = transaction.snapshot;
-        self.transactions.remove(&id);
+        let Some(transaction) = self.transactions.remove(&id) else { return Err(no_such_transaction(id)) };
         self.release(snapshot);
         let time = self.clock + 1;
         self.clock = time;
         let oldest = self.snapshots.keys().next().copied();
+        // The changes of a transaction that started before the oplog recorded writes are those
+        // of its documents, each from the version before it to its last.
+        let mut changes = transaction.changes;
+        let recorded = self.oplog.recording() && transaction.logged;
+        let reconstruct = self.oplog.recording() && !transaction.logged;
         for (namespace, record_id) in dedup(writes) {
             let Some(collection) = self.existing_mut(&namespace) else { continue };
             let Some(record) = collection.records.get_mut(&record_id) else { continue };
@@ -583,6 +705,13 @@ impl State {
             if owner != id {
                 record.pending = Some((owner, document));
                 continue;
+            }
+            if reconstruct && collection.timeseries.is_none() {
+                let previous = record.latest().cloned();
+                let images = collection.images;
+                if let Some(change) = change_of(previous, document.clone(), None, images) {
+                    changes.push((namespace.clone(), Some(collection.uuid), change));
+                }
             }
             let before: Vec<Stored> = record.latest().cloned().into_iter().chain(document.clone()).collect();
             record.versions.push((time, document));
@@ -593,8 +722,107 @@ impl State {
                 self.unpruned.push((namespace, record_id));
             }
         }
+        if (recorded || reconstruct) && !changes.is_empty() {
+            let time = self.update_clock.tick();
+            let wall = bson::DateTime::now();
+            for (namespace, uuid, change) in changes {
+                self.oplog.push(time, wall, namespace, uuid, change, Some(Arc::clone(&transaction.txn)));
+            }
+        }
         self.prune();
         Ok(())
+    }
+
+    /// Starts a batch of direct writes that the server writes in one storage transaction and one
+    /// oplog entry (`applyOps`), whose changes share a cluster time: a batch of a multi-document
+    /// insert on MongoDB 8.0, of a delete of many documents. [`Self::end_group`] records them.
+    pub(super) fn begin_group(&mut self) {
+        if self.oplog.recording() {
+            self.group = Some(Vec::new());
+        }
+    }
+
+    /// Records the changes of the batch [`Self::begin_group`] started at one cluster time, the
+    /// last first when `reverse` (as the server reports a batch of deletes), or a lone one as
+    /// any write.
+    pub(super) fn end_group(&mut self, reverse: bool) {
+        let Some(mut changes) = self.group.take() else { return };
+        if reverse {
+            changes.reverse();
+        }
+        let (time, wall) = (self.update_clock.tick(), bson::DateTime::now());
+        for (namespace, uuid, change) in changes {
+            self.oplog.push(time, wall, namespace, uuid, change, None);
+        }
+    }
+
+    /// Records the changes of the batch [`Self::begin_group`] started one by one: a write of it
+    /// failed, and the server writes the batch again one document at a time.
+    pub(super) fn split_group(&mut self) {
+        for logged in self.group.take().into_iter().flatten() {
+            self.log_now(logged);
+        }
+    }
+
+    /// Records a change at a cluster time of its own.
+    fn log_now(&mut self, (namespace, uuid, change): Logged) {
+        let time = self.update_clock.tick();
+        self.oplog.push(time, bson::DateTime::now(), namespace, uuid, change, None);
+    }
+
+    /// Records a change of the catalog of `namespace` (an index created or dropped, a `collMod`),
+    /// when the oplog records writes: only change streams that show expanded events report it.
+    /// Callers check [`Oplog::recording`] before they make the change's documents.
+    pub(super) fn log_catalog(&mut self, namespace: &Namespace, uuid: Option<Uuid>, change: Change) {
+        if self.oplog.recording() {
+            self.log_now((namespace.clone(), uuid, change));
+        }
+    }
+
+    /// Records the creation of `collection` (which a write of `writer` makes, in its transaction
+    /// if it runs in one), when the oplog records writes.
+    fn log_creation(&mut self, namespace: &Namespace, collection: &Collection, writer: Writer) {
+        if !self.oplog.recording() {
+            return;
+        }
+        let (description, kind) = collection.creation(&namespace.collection);
+        let logged = (namespace.clone(), collection.logged_uuid(), Change::Create { description, kind });
+        match writer {
+            Writer::Direct => self.log_now(logged),
+            Writer::Transaction { id, .. } => {
+                if let Some(transaction) = self.transactions.get_mut(&id)
+                    && transaction.logged
+                {
+                    transaction.changes.push(logged);
+                }
+            }
+        }
+    }
+
+    /// Records the drop of a collection, when the oplog records writes: that of a view or a time
+    /// series collection has no UUID, and only streams that show expanded events report it.
+    pub(super) fn log_drop(&mut self, namespace: &Namespace, collection: &Collection) {
+        if self.oplog.recording() {
+            self.log_now((namespace.clone(), collection.logged_uuid(), Change::Drop));
+        }
+    }
+
+    /// Drops a database: aborts the open transactions that changed it, and records the drop of
+    /// each of its collections, then of the database.
+    pub(super) fn drop_database(&mut self, name: &str) {
+        self.abort_writers(name, None);
+        let Some(database) = self.databases.remove(name) else { return };
+        if !self.oplog.recording() {
+            return;
+        }
+        // Not the views nor the time series collections, which the server drops as documents of
+        // `system.views` and collections of buckets, whose changes streams leave out.
+        for (collection_name, collection) in &database.collections {
+            if collection.logged_uuid().is_some() {
+                self.log_drop(&Namespace::new(name, collection_name.as_str()), collection);
+            }
+        }
+        self.log_now((Namespace::new(name, ""), None, Change::DropDatabase));
     }
 
     /// Aborts a transaction: its changes are discarded. The deployment remembers why (its
@@ -606,6 +834,7 @@ impl State {
         }
         transaction.aborted = Some(why);
         let writes = std::mem::take(&mut transaction.writes);
+        let created = std::mem::take(&mut transaction.created);
         let snapshot = transaction.snapshot;
         self.release(snapshot);
         for (namespace, record_id) in dedup(writes) {
@@ -620,6 +849,20 @@ impl State {
                 collection.records.remove(&record_id);
             }
             collection.reindex(record_id, &before);
+        }
+        // The collections it created are gone with it, as on a server, whose next write creates
+        // one again (a new UUID, and a `create` event). One that others wrote to or indexed since
+        // stays.
+        for (namespace, uuid) in created {
+            let Some(database) = self.databases.get_mut(&namespace.database) else { continue };
+            if database.collections.get(&namespace.collection).is_some_and(|collection| {
+                collection.uuid == uuid && collection.records.is_empty() && collection.indexes.len() <= 1
+            }) {
+                database.collections.remove(&namespace.collection);
+                if database.collections.is_empty() {
+                    self.databases.remove(&namespace.database);
+                }
+            }
         }
         self.prune();
     }
@@ -701,6 +944,30 @@ impl State {
             .map(|(id, _)| *id)
             .collect()
     }
+}
+
+/// What the oplog records of a write that changed `previous` (the document the writer saw) into
+/// `document`: an insert, a deletion, an update (with its `delta`) or a replacement; nothing when
+/// neither exists. `images`: the collection keeps the documents before and after.
+fn change_of(
+    previous: Option<Stored>,
+    document: Option<Stored>,
+    delta: Option<bson::RawDocumentBuf>,
+    images: bool,
+) -> Option<Change> {
+    Some(match (previous, document) {
+        (None, None) => return None,
+        (None, Some(document)) => Change::Insert { document },
+        (Some(previous), None) => Change::Delete { key: key_of(&previous), before: images.then_some(previous) },
+        (Some(previous), Some(document)) => match delta {
+            Some(delta) => Change::Update {
+                key: key_of(&document),
+                delta,
+                images: images.then(|| (previous, Arc::clone(&document))),
+            },
+            None => Change::Replace { key: key_of(&document), document, before: images.then_some(previous) },
+        },
+    })
 }
 
 /// The records in the order they were first written, each once.

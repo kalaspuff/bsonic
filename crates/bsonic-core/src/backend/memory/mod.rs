@@ -4,7 +4,9 @@
 //! gives clients of it. It runs what bsonic sends as a MongoDB 7.0 or 8.0 server runs it, on the
 //! query engine ([`crate::mql`]): documents, unique, sparse, partial and TTL indexes, cursors,
 //! sessions, transactions (snapshot isolation, write conflicts, and writes outside a transaction
-//! that wait for the transactions whose changes they meet), and snapshot reads. Errors are
+//! that wait for the transactions whose changes they meet), snapshot reads, and change streams
+//! (from an oplog that the deployment keeps from its first stream on: `oplog.rs`,
+//! `change_stream.rs`). Errors are
 //! MongoDB's, with its codes, labels and the kinds the driver gives them, so that callers see the
 //! same errors as from a server. What it does not implement it refuses with
 //! [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported), naming the operator, stage, option
@@ -19,11 +21,13 @@
 //! that meets a transaction's change waits outside it, until the transaction ends (or runs past
 //! the deployment's transaction lifetime, when it is aborted as MongoDB aborts it).
 
+mod change_stream;
 mod commands;
 mod cursor;
 mod faults;
 mod index;
 mod namespaces;
+mod oplog;
 mod session;
 mod state;
 mod timeseries;
@@ -125,6 +129,9 @@ struct Shared {
     state: Mutex<State>,
     /// Woken when a transaction ends (or the backend closes): writes that wait for one try again.
     changed: Notify,
+    /// Woken when the oplog records changes (or the backend closes): change streams that wait for
+    /// events read again.
+    events: Notify,
     options: MemoryOptions,
     /// The query engine's options: the release, and the simple collation.
     engine: mql::Options,
@@ -172,6 +179,7 @@ impl MemoryStore {
             shared: Arc::new(Shared {
                 state: Mutex::new(State::default()),
                 changed: Notify::new(),
+                events: Notify::new(),
                 engine: mql::Options::new(release),
                 options,
                 faults: Mutex::new(Faults::default()),
@@ -266,6 +274,11 @@ impl MemoryStore {
                 deleted += 1;
             }
         }
+        let recorded = deleted > 0 && state.oplog.recording();
+        drop(state);
+        if recorded {
+            self.shared.events.notify_waiters();
+        }
         deleted
     }
 
@@ -277,8 +290,10 @@ impl MemoryStore {
             state.abort(id, Aborted::Failed);
         }
         state.databases.clear();
+        state.oplog.clear();
         drop(state);
         self.shared.changed.notify_waiters();
+        self.shared.events.notify_waiters();
     }
 }
 
@@ -625,6 +640,7 @@ impl MemoryBackend {
             }
             let (mut notified, owner, deadline) = {
                 let mut state = self.store.state.lock();
+                let recorded = state.oplog.next();
                 self.expire(&mut state);
                 let refused = command
                     .namespace
@@ -635,6 +651,12 @@ impl MemoryBackend {
                     Some(error) => Step::Done(Err(error)),
                     None => attempt(&mut state, session.as_deref_mut()),
                 };
+                // A batch that a step left open (it waits for a transaction): its writes are
+                // recorded one by one.
+                state.split_group();
+                if state.oplog.next() != recorded {
+                    self.store.events.notify_waiters();
+                }
                 match step {
                     Step::Done(result) => {
                         if let Err(error) = &result
@@ -1116,9 +1138,42 @@ fn insert(
             state.check_writer(writer)?;
             return Err(Failure::Refused(error));
         }
+        if let Some(stored) = timeseries::stored(series, document) {
+            return state.write(namespace, None, Some(Arc::new(stored)), writer);
+        }
     }
     state.write(namespace, None, Some(Arc::clone(document)), writer)
 }
+
+/// The most documents MongoDB 8.0 inserts in one batch, and one oplog entry
+/// (`internalInsertMaxBatchSize`).
+const INSERT_BATCH_DOCUMENTS: usize = 500;
+
+/// The size from which MongoDB 8.0 inserts the documents of a batch (`insertVectorMaxBytes`).
+const INSERT_BATCH_BYTES: usize = 256 * 1024;
+
+/// The end of the batch of inserts that starts at `start`, as MongoDB 8.0 writes them in one
+/// storage transaction and oplog entry (`insertBatchAndHandleErrors`): documents are added until
+/// there are 500, or they hold 256 KiB. `sizes` are those of the inserts from `start` on.
+fn insert_batch_end(sizes: impl Iterator<Item = usize>, start: usize) -> usize {
+    let (mut end, mut bytes) = (start, 0);
+    for size in sizes {
+        end += 1;
+        bytes += size;
+        if end - start >= INSERT_BATCH_DOCUMENTS || bytes >= INSERT_BATCH_BYTES {
+            break;
+        }
+    }
+    end
+}
+
+/// The most documents a delete of many documents deletes in one batch, and one oplog entry
+/// (`batchedDeletesTargetBatchDocs`).
+const DELETE_BATCH_DOCUMENTS: usize = 10;
+
+/// The size of the documents from which a batch of deletes is written
+/// (`batchedDeletesTargetStagedDocBytes`).
+const DELETE_BATCH_BYTES: usize = 2 * 1024 * 1024;
 
 /// Whether a write's refusal fails the whole command rather than as a write error: a transaction
 /// that is gone (251), or a write MongoDB takes in no transaction (263).
@@ -1255,6 +1310,23 @@ fn unknown_commit_result(error: &Error) -> bool {
     error.kind == ErrorKind::Network
         || error.has_label(RETRYABLE_WRITE_ERROR)
         || error.code.is_some_and(|code| matches!(code, 50 | 64 | 91))
+}
+
+/// Applies an update to a stored document: the updated document, with the delta the oplog
+/// records of it when it records writes (none for a change it records as a replacement).
+fn apply_update(
+    state: &mut State,
+    update: &mql::update::Update,
+    document: &RawDocument,
+) -> mql::Result<Option<(bson::Document, Option<RawDocumentBuf>)>> {
+    let document = Doc::Raw(document).to_document();
+    if !state.oplog.recording() {
+        return Ok(update.apply(&document, &mut state.update_clock)?.map(|updated| (updated, None)));
+    }
+    Ok(update.apply_logged(&document, &mut state.update_clock)?.map(|(updated, logged)| match logged {
+        mql::update::Logged::Delta(delta) => (updated, Some(delta)),
+        mql::update::Logged::Replacement => (updated, None),
+    }))
 }
 
 /// The stages of a pipeline-style update as one array.
@@ -1406,16 +1478,18 @@ impl MemoryBackend {
             if progress.done.contains(&record) {
                 continue;
             }
-            let updated = match update.apply(&Doc::Raw(&document).to_document(), &mut state.update_clock) {
+            let updated = match apply_update(state, update, &document) {
                 Ok(updated) => updated,
                 Err(error) => return Step::Done(Err(as_write_error(engine_error(error), None))),
             };
-            if let Some(updated) = updated {
+            if let Some((updated, delta)) = updated {
                 let updated = match raw(&updated) {
                     Ok(updated) => updated,
                     Err(error) => return Step::Done(Err(error)),
                 };
-                if let Err(failure) = state.write(namespace, Some(record), Some(Arc::new(updated)), writer) {
+                if let Err(failure) =
+                    state.write_logged(namespace, Some(record), Some(Arc::new(updated)), writer, delta)
+                {
                     return refused(failure, None);
                 }
                 progress.modified += 1;
@@ -1479,15 +1553,34 @@ impl MemoryBackend {
             Ok(found) => found,
             Err(error) => return Step::Done(Err(as_write_error(error, None))),
         };
-        for (record, _) in found {
+        // A delete of many documents deletes them in batches, each one oplog entry, but on a
+        // collection that keeps pre-images (`BatchedDeleteStage`; its limit on the time a batch
+        // takes, 5 ms, is left out).
+        let batched = many
+            && writer == Writer::Direct
+            && found.len() > 1
+            && state.collection(namespace).is_some_and(|collection| !collection.images);
+        let (mut in_batch, mut batch_bytes) = (0, 0);
+        for (record, document) in found {
+            if batched && in_batch == 0 {
+                state.begin_group();
+            }
             if let Err(failure) = state.write(namespace, Some(record), None, writer) {
+                state.split_group();
                 return refused(failure, None);
             }
             *deleted += 1;
             if !many {
                 break;
             }
+            in_batch += 1;
+            batch_bytes += document.as_bytes().len();
+            if in_batch >= DELETE_BATCH_DOCUMENTS || batch_bytes >= DELETE_BATCH_BYTES {
+                state.end_group(true);
+                (in_batch, batch_bytes) = (0, 0);
+            }
         }
+        state.end_group(true);
         Step::Done(Ok(*deleted))
     }
 
@@ -1641,8 +1734,7 @@ impl Backend for MemoryBackend {
         let command = self.write_command("dropDatabase", None, Retry::Never);
         let store = &self.store;
         self.run(command, None, |state, _| {
-            state.abort_writers(database, None);
-            state.databases.remove(database);
+            state.drop_database(database);
             store.changed.notify_waiters();
             Step::Done(Ok(()))
         })
@@ -1704,15 +1796,26 @@ impl Backend for MemoryBackend {
         // Where the insert is, across waits for transactions, and the documents refused so far.
         let mut next = 0;
         let mut write_errors: Vec<Error> = Vec::new();
+        let version = self.engine().version;
         self.run(command, session, |state, session| {
             let writer = match writer_of(state, session) {
                 Ok(writer) => writer,
                 Err(error) => return Step::Done(Err(error)),
             };
+            // MongoDB 8.0 writes each batch of the documents in one oplog entry.
+            let grouped = writer == Writer::Direct && version >= mql::Version::V8_0;
+            let mut batch_end = next;
             while next < documents.len() {
-                match insert(state, namespace, &documents[next], writer, self.engine().version) {
+                if grouped && next == batch_end {
+                    batch_end =
+                        insert_batch_end(documents[next..].iter().map(|document| document.as_bytes().len()), next);
+                    state.begin_group();
+                }
+                match insert(state, namespace, &documents[next], writer, version) {
+                    Ok(_) if next + 1 == batch_end => state.end_group(false),
                     Ok(_) => {}
                     Err(Failure::Refused(error)) if !command_level(&error) => {
+                        state.split_group();
                         write_errors.push(as_write_error(named_only(error), Some(next)));
                         // In a transaction, the first error aborts it.
                         if ordered || writer != Writer::Direct {
@@ -2001,6 +2104,9 @@ impl Backend for MemoryBackend {
                 if let Some(error) = refusal {
                     return Step::Done(Err(error.clone()));
                 }
+                // MongoDB 8.0 writes each batch of consecutive inserts into a collection in one
+                // oplog entry.
+                let mut batch_end = next;
                 while next < count {
                     let Write { namespace, model } = &writes[next];
                     let writer = match writer_of(state, session.as_deref_mut()) {
@@ -2025,12 +2131,37 @@ impl Backend for MemoryBackend {
                                 None,
                             ))
                         }
-                        (Ok(Planned::Insert(document)), _) => match insert(state, namespace, document, writer, version)
-                        {
-                            Ok(_) => Ok(WriteOutcome::Inserted),
-                            Err(Failure::Refused(error)) if !command_level(&error) => Err(as_write_error(error, None)),
-                            Err(failure) => return refused(failure, Some(next)),
-                        },
+                        (Ok(Planned::Insert(document)), _) => {
+                            if writer == Writer::Direct && version >= mql::Version::V8_0 && next >= batch_end {
+                                let inserts =
+                                    writes[next..].iter().zip(&planned[next..]).map_while(|(write, planned)| {
+                                        match planned {
+                                            Ok(Planned::Insert(document))
+                                                if write.namespace == *namespace
+                                                    && document.as_bytes().len() <= MAX_BSON_OBJECT_SIZE =>
+                                            {
+                                                Some(document.as_bytes().len())
+                                            }
+                                            _ => None,
+                                        }
+                                    });
+                                batch_end = insert_batch_end(inserts, next);
+                                state.begin_group();
+                            }
+                            match insert(state, namespace, document, writer, version) {
+                                Ok(_) => {
+                                    if next + 1 == batch_end {
+                                        state.end_group(false);
+                                    }
+                                    Ok(WriteOutcome::Inserted)
+                                }
+                                Err(Failure::Refused(error)) if !command_level(&error) => {
+                                    state.split_group();
+                                    Err(as_write_error(error, None))
+                                }
+                                Err(failure) => return refused(failure, Some(next)),
+                            }
+                        }
                         (Ok(Planned::Update { find, update }), WriteModel::Update(request)) => {
                             let hint = request.options.hint.as_ref();
                             let (upsert, many) = (request.upsert, request.many);
@@ -2239,19 +2370,23 @@ impl Backend for MemoryBackend {
                 };
                 match found.into_iter().next() {
                     Some((record, document)) => {
-                        let updated = match update.apply(&Doc::Raw(&document).to_document(), &mut state.update_clock) {
+                        let updated = match apply_update(state, update, &document) {
                             Ok(updated) => updated,
                             Err(error) => return Step::Done(Err(engine_error(find_and_modify_error(error)))),
                         };
                         let after = match updated {
-                            Some(updated) => {
+                            Some((updated, delta)) => {
                                 let updated = match raw(&updated) {
                                     Ok(updated) => Arc::new(updated),
                                     Err(error) => return Step::Done(Err(error)),
                                 };
-                                if let Err(failure) =
-                                    state.write(namespace, Some(record), Some(Arc::clone(&updated)), writer)
-                                {
+                                if let Err(failure) = state.write_logged(
+                                    namespace,
+                                    Some(record),
+                                    Some(Arc::clone(&updated)),
+                                    writer,
+                                    delta,
+                                ) {
                                     return refused_command(failure);
                                 }
                                 updated
@@ -2513,16 +2648,17 @@ impl Backend for MemoryBackend {
     }
 
     async fn watch(&self, target: WatchTarget, request: WatchRequest) -> Result<Box<dyn ChangeStreamPort>> {
-        let _ = (target, request);
         if self.store.options.topology == Topology::Standalone {
             return Err(Error::standalone_change_streams());
         }
-        Err(not_implemented("change streams"))
+        check_collation(request.collation.as_ref())?;
+        Ok(Box::new(change_stream::MemoryChangeStream::open(self.clone(), target, request).await?))
     }
 
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
         self.store.changed.notify_waiters();
+        self.store.events.notify_waiters();
     }
 }
 
@@ -2619,6 +2755,100 @@ mod tests {
         assert_eq!((all, ids.len()), (None, 40));
     }
 
+    /// Dropping every index (`"*"`) of a collection without indexes (a time series collection
+    /// without a meta field) drops none.
+    #[test]
+    fn dropping_every_index_of_a_collection_without_indexes_drops_none() {
+        let mut state = State::default();
+        let namespace = Namespace::new("test", "series");
+        let series = timeseries::TimeSeries {
+            time_field: "t".to_owned(),
+            meta_field: None,
+            granularity: Some("seconds"),
+            span: 3600,
+            rounding: 60,
+            expire_after: None,
+        };
+        state.insert_collection(&namespace, state::Collection::of_timeseries(series));
+        state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
+        assert_eq!(commands::drop_indexes(&mut state, &namespace, "*").expect("dropped"), 0);
+        assert_eq!(state.oplog.next(), 0);
+    }
+
+    /// An abort undoes the collections the transaction's writes created, as on a server: the next
+    /// write creates the collection again, with a new UUID, and records its creation. The database
+    /// goes with its last collection.
+    #[test]
+    fn an_aborted_transaction_undoes_the_collections_it_created() {
+        let mut state = State::default();
+        let namespace = Namespace::new("test", "n");
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 1})), writer).expect("an insert");
+        let created = state.collection(&namespace).expect("created in the transaction").uuid;
+        state.abort(transaction, state::Aborted::Replaced);
+        assert!(state.collection(&namespace).is_none());
+        assert!(!state.databases.contains_key("test"));
+
+        state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
+        state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 2})), Writer::Direct).expect("an insert");
+        let uuid = state.collection(&namespace).expect("created again").uuid;
+        assert_ne!(uuid, created);
+        let changes: Vec<(String, Option<oplog::Uuid>)> = (state.oplog.first()..state.oplog.next())
+            .filter_map(|seq| state.oplog.get(seq))
+            .map(|entry| {
+                let kind = match &entry.change {
+                    oplog::Change::Create { .. } => "create",
+                    oplog::Change::Insert { .. } => "insert",
+                    _ => "other",
+                };
+                (kind.to_owned(), entry.uuid)
+            })
+            .collect();
+        assert_eq!(changes, vec![("create".to_owned(), Some(uuid)), ("insert".to_owned(), Some(uuid))]);
+    }
+
+    /// A collection an aborted transaction created stays when another writer stored a document
+    /// in it meanwhile.
+    #[test]
+    fn a_collection_an_aborted_transaction_created_stays_with_other_writes() {
+        let mut state = State::default();
+        let namespace = Namespace::new("test", "n");
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 1})), writer).expect("an insert");
+        state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 2})), Writer::Direct).expect("an insert");
+        state.abort(transaction, state::Aborted::Replaced);
+        assert!(state.collection(&namespace).is_some());
+        assert_eq!(state.scan(&namespace, Reader::Latest).len(), 1);
+    }
+
+    /// A transaction that began before the oplog recorded writes reports each document it changed
+    /// once, at its commit: those it wrote before the oplog started and after.
+    #[test]
+    fn a_transaction_older_than_the_oplog_reports_each_change_once() {
+        let (mut state, namespace) = collection_of(2);
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        let before = Arc::new(bson::rawdoc! {"_id": 10});
+        state.write(&namespace, None, Some(before), writer).expect("an insert before the oplog");
+        state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
+        let after = Arc::new(bson::rawdoc! {"_id": 11});
+        state.write(&namespace, None, Some(after), writer).expect("an insert after it started");
+        let changed = Arc::new(bson::rawdoc! {"_id": 0, "key": 1});
+        state.write(&namespace, Some(1), Some(changed), writer).expect("an update after it started");
+        state.commit(transaction).expect("committed");
+        let changes: Vec<String> = (state.oplog.first()..state.oplog.next())
+            .filter_map(|seq| state.oplog.get(seq))
+            .map(|entry| match &entry.change {
+                oplog::Change::Insert { document } => format!("insert {:?}", document.get_i32("_id")),
+                oplog::Change::Replace { key, .. } => format!("replace {key:?}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(changes.len(), 3, "{changes:?}");
+    }
+
     /// A transaction reads the version of its snapshot, which a later write (or another
     /// transaction's commit) may have changed or deleted, and its own writes: the records whose
     /// version it reads are not those the indexes hold, which only records of several versions
@@ -2627,7 +2857,7 @@ mod tests {
     #[test]
     fn a_transaction_reads_the_versions_of_its_snapshot_through_an_index() {
         let (mut state, namespace) = collection_of(200);
-        let (transaction, snapshot) = state.begin();
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
         // Record n + 1 holds the document of `_id` n.
         let changed = Arc::new(bson::rawdoc! {"_id": 3, "key": 50, "plain": 3, "version": 2});
         state.write(&namespace, Some(4), Some(changed), Writer::Direct).expect("an update");
@@ -2638,7 +2868,7 @@ mod tests {
         let writer = Writer::Transaction { id: transaction, snapshot };
         state.write(&namespace, Some(6), Some(own), writer).expect("the transaction's update");
         // Another transaction moves `_id` 7 from key 7 to key 3, and commits.
-        let (other, other_snapshot) = state.begin();
+        let (other, other_snapshot) = state.begin(oplog::Txn::new([1; 16], 1));
         let moved = Arc::new(bson::rawdoc! {"_id": 7, "key": 3, "plain": 7, "version": 2});
         let other_writer = Writer::Transaction { id: other, snapshot: other_snapshot };
         state.write(&namespace, Some(8), Some(moved), other_writer).expect("the other's update");
