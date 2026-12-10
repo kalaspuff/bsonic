@@ -1198,6 +1198,10 @@ class Applying:
                 if not self.transaction and marked not in self._removed.get(root, ()):
                     continue  # kept: a cascade without a transaction deletes what still refers only
                 object.__setattr__(instance, "_bsonic_raw", None)
+            if repository.session is not None and repository.session.ended:
+                # The session of the transaction bsonic opened, which ended with it: the hooks run
+                # outside it, as the deleted document's own after_delete hooks do (HookContext.session).
+                repository = repository._outside()
             try:
                 await self._hook(repository, instance, kind, skip)
             except Exception as error:  # noqa: BLE001 - raised once every hook ran

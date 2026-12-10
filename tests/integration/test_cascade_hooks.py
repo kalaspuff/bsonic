@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 
@@ -349,6 +349,36 @@ async def test_the_client_hooks_of_the_documents_a_rule_reaches_run(library: bso
     finally:
         remove()
     assert seen == [("one", "delete")]
+
+
+@pytest.mark.parametrize("writer", [False, True], ids=["delete", "client_transaction"])
+async def test_the_after_hooks_that_run_after_bsonics_commit_are_told_of_no_session(
+    library: bsonic.Client, log: list[str], writer: bool
+) -> None:
+    board = await board_with_cards(library, "b", "one")
+    pin = await library.model(Pin).create(Pin(board=Ref(board), label="p"))
+    log.clear()
+    seen: list[tuple[str, bool]] = []
+
+    async def audit(instance: Any, context: bsonic.HookContext) -> None:
+        # Writes in the operation's session when there is one, as HookContext.session says.
+        where = context.session if context.session is not None else context.client
+        seen.append((type(instance).__name__, context.session is None))
+        await where.model(Board).find().count()
+
+    removes = [library.hook(point, None, audit) for point in ("after_delete", "after_update")]
+    try:  # the transaction bsonic opens has committed, and its session ended
+        if writer:
+            async with library.transaction() as tx:
+                tx.delete(board)
+        else:
+            await board.delete()
+    finally:
+        for remove in removes:
+            remove()
+    assert sorted(seen) == [("Board", True), ("Card", True), ("Comment", True), ("Pin", True)]
+    # A model's own after_* hooks write through the instance's repository: not the ended session's.
+    assert (await library.model(Pin).get_or_raise(pin.id)).board is None
 
 
 async def test_a_cascade_with_hooks_deletes_the_files_its_documents_own(library: bsonic.Client, log: list[str]) -> None:
