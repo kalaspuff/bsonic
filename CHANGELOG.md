@@ -57,6 +57,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the transaction commits, and an explicit `create` in a transaction stayed when it aborted. Both
   are as on MongoDB 7.0-9.0 now ([#504](https://github.com/kalaspuff/bsonic/issues/504)).
 
+- **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
+  in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
+  union with a discriminator) was left out, though `fetch()` takes such paths, so a port that
+  fetched `ref_paths()` loaded none of them. Each field name of the members is listed once, as
+  `Post.attachment.owner`. `depth=` refuses what is not an int (`TypeError`), where `1.5` read as
+  2 and `True` as 1.
+
 ### Documentation
 
 - **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
@@ -71,13 +78,6 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   schema (its JSON form, which `arbitrary_types_allowed=True` does not give)
   ([#515](https://github.com/kalaspuff/bsonic/issues/515)). The checked blocks marked `strict`
   are type-checked with `mypy --strict` too, as well as pyright's strict mode.
-
-- **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
-  in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
-  union with a discriminator) was left out, though `fetch()` takes such paths, so a port that
-  fetched `ref_paths()` loaded none of them. Each field name of the members is listed once, as
-  `Post.attachment.owner`. `depth=` refuses what is not an int (`TypeError`), where `1.5` read as
-  2 and `True` as 1.
 
 ### Performance
 
