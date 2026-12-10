@@ -246,6 +246,41 @@ async def test_save_writes_renamed_fields_under_their_stored_name(models: bsonic
     assert await stored(models, Renamed, both_id) == {"_id": both_id, "email": "new@example.com", "name": "B"}
 
 
+class Tally(bsonic.Model, collection="tallies"):
+    points: Attr[int] = field(default=0, read_names=("pts",))
+    tags: Attr[list[str]] = field(default_factory=list, stored_name="t", read_names=("labels", "lbl"))
+
+
+async def test_updates_of_a_field_read_under_an_old_name(models: bsonic.Client) -> None:
+    # An update operator changes the field's key alone: of a document that holds the value under an
+    # old name, an increment would store the amount and lose the value read. Its guard leaves it alone.
+    tallies = models.model(Tally)
+    oid = ObjectId()
+    await tallies.collection.insert_one({"_id": oid, "pts": 7, "labels": ["a"]})
+    assert await tallies.get_or_raise(oid) == Tally(id=oid, points=7, tags=["a"])
+    with pytest.raises(bsonic.ValidationError, match=r"points: the document holds it under an old name \(pts\)"):
+        await tallies.update(oid, Tally.points.increment())
+    with pytest.raises(bsonic.ValidationError, match=r"tags: the document holds it under an old name \(labels, lbl\)"):
+        await tallies.update(oid, Tally.tags.append(["b"]))
+    assert (await tallies.update_many(Tally.id == oid, Tally.points.increment())).modified_count == 0
+    assert await stored(models, Tally, oid) == {"_id": oid, "pts": 7, "labels": ["a"]}
+    # set() writes the key, which reads take from then on; remove() takes the old keys too, so
+    # that reads give the default rather than an old value.
+    tally = await tallies.update(oid, Tally.points.set(8))
+    assert tally is not None
+    tally = await tallies.update(tally, Tally.points.increment(), Tally.tags.remove())
+    assert tally is not None
+    assert (tally.points, tally.tags) == (9, [])
+    assert await stored(models, Tally, oid) == {"_id": oid, "pts": 7, "points": 9}
+    # So does a remove() beside an expression, which makes the update a pipeline.
+    other = ObjectId()
+    await tallies.collection.insert_one({"_id": other, "points": 1, "labels": ["a"]})
+    tally = await tallies.update(other, Tally.tags.remove(), Tally.points.set(Tally.points + 1))
+    assert tally is not None
+    assert (tally.points, tally.tags) == (2, [])
+    assert await stored(models, Tally, other) == {"_id": other, "points": 2}
+
+
 class Versioned(bsonic.Model, collection="versioned"):
     age: Attr[int]
 
@@ -388,6 +423,87 @@ async def test_an_instance_updates_without_reading_back_with_returning_false(mod
     assert (await stored(models, User, ada.id))["visits"] == 1
     assert await ada.refresh() is ada
     assert ada.visits == 1
+
+
+class Bin(bsonic.Document):
+    counts: Attr[dict[str, int]] = field(default_factory=dict, max_length=2)
+
+
+class Rack(bsonic.Model, collection="racks"):
+    name: Attr[str]
+    counts: Attr[dict[str, int]] = field(default_factory=dict, max_length=2)
+    lists: Attr[dict[str, list[int]]] = field(default_factory=dict, max_length=1)
+    bin: Attr[Bin] = field(default_factory=Bin)
+    bins: Attr[list[Bin]] = field(default_factory=list, max_length=3)
+
+
+async def test_key_actions_keep_the_max_length_of_a_dict(models: bsonic.Client) -> None:
+    racks = models.model(Rack)
+    full = await racks.create(Rack(name="full", counts={"a": 1, "b": 2}, lists={"a": [1]}, bin=Bin(counts={"a": 1})))
+    # A key the dict holds changes; a new key is refused, naming the bound.
+    await racks.update(full.id, Rack.counts["a"].increment(), Rack.lists["a"].append([2]), returning=False)
+    for action in (
+        Rack.counts["c"].set(3),
+        Rack.counts["c"].increment(),
+        Rack.counts["c"].max(3),
+        Rack.lists["b"].append([1]),
+    ):
+        with pytest.raises(bsonic.ValidationError, match="more keys than max_length") as refused:
+            await racks.update(full.id, action)
+        name = refused.value.errors[0].path
+        assert name in ("counts", "lists")
+        assert str(refused.value).startswith(f"Rack.{name}: would have more keys than max_length")
+    assert (await stored(models, Rack, full.id))["counts"] == {"a": 2, "b": 2}
+    # Inside an embedded document, and where the dict has room.
+    await racks.update(full.id, Rack.bin.counts["b"].set(2), returning=False)
+    with pytest.raises(bsonic.ValidationError, match=r"Rack\.bin\.counts: would have more keys than max_length=2"):
+        await racks.update(full.id, Rack.bin.counts["c"].set(3))
+    # A dict a document lacks has room (the guard of the dict that holds the key refuses it first).
+    empty = await racks.create(Rack(name="empty"))
+    await racks.collection.update_one({"_id": empty.id}, {"$unset": {"counts": ""}})
+    with pytest.raises(bsonic.ValidationError, match="the document that holds the field is missing or null"):
+        await racks.update(empty.id, Rack.counts["a"].set(1))
+    await racks.collection.update_one({"_id": empty.id}, {"$set": {"counts": {}}})
+    updated = await racks.update(empty.id, Rack.counts["a"].set(1), Rack.counts["b"].set(2))
+    assert updated is not None
+    assert updated.counts == {"a": 1, "b": 2}
+    # Updates by filter leave the full dicts alone.
+    result = await racks.update_many(Rack.name.is_in(["full", "empty"]), Rack.counts["z"].set(9))
+    assert (result.matched_count, result.modified_count) == (0, 0)
+    result = await racks.update_many(Rack.name.is_in(["full", "empty"]), Rack.counts["a"].set(9))
+    assert result.modified_count == 2
+
+
+async def test_upserts_of_a_key_of_a_dict_with_max_length_are_refused(models: bsonic.Client) -> None:
+    # The room for the key is counted by $expr, which MongoDB refuses in the filter of an upsert:
+    # such upserts are refused before anything is sent.
+    racks = models.model(Rack)
+    refused = r"counts: would have more keys than max_length=2, which the update checks in its filter with \$expr"
+    with pytest.raises(ValueError, match=rf"update\(upsert=True\) of Rack: {refused}"):
+        await racks.update(ObjectId(), Rack.name.set_on_insert("new"), Rack.counts["a"].set(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"update_many\(upsert=True\) of Rack: {refused}"):
+        await racks.update_many(Rack.name == "new", Rack.counts["a"].set(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"find_one_and_update\(upsert=True\) of Rack: {refused}"):
+        await racks.find_one_and_update(Rack.name == "new", Rack.counts["a"].increment(), upsert=True)
+    with pytest.raises(ValueError, match=rf"update\(upsert=True\) of Rack: {refused}"):
+        async with models.batch_writer() as batch:
+            batch.update(Rack(name="new"), Rack.counts["a"].set(1), upsert=True)
+    # So is an append() to a list of embedded documents with max_length=, whose room $expr counts.
+    with pytest.raises(ValueError, match=r"update\(upsert=True\) of Rack: bins: would have more elements .* \$expr"):
+        await racks.update(ObjectId(), Rack.name.set_on_insert("new"), Rack.bins.append([Bin()]), upsert=True)
+    assert await racks.find(Rack.name == "new").count() == 0
+    # What MongoDB answers such an upsert (as it answered these before they were refused).
+    with pytest.raises((bsonic.WriteError, bsonic.CommandError), match=r"\$expr is not allowed in the query predicate"):
+        await racks.collection.update_one(
+            {"$expr": {"$lt": [{"$size": {"$objectToArray": "$counts"}}, 2]}}, {"$set": {"counts.a": 1}}, upsert=True
+        )
+    # Whether the document exists or not (MongoDB refuses the filter either way); without upsert it works.
+    created = await racks.create(Rack(name="new"))
+    with pytest.raises(ValueError, match=r"bin\.counts: would have more keys"):
+        await racks.update(created.id, Rack.bin.counts["b"].set(1), upsert=True)
+    updated = await racks.update(created.id, Rack.counts["a"].set(1))
+    assert updated is not None
+    assert updated.counts == {"a": 1}
 
 
 async def test_update_explains_what_did_not_hold(models: bsonic.Client) -> None:
@@ -2242,6 +2358,40 @@ async def test_an_increment_that_overflows_an_int64_names_the_model_and_the_fiel
     with pytest.raises(bsonic.WriteError, match=r"update_many\(\) of Counter: adding to hits overflows"):
         await counters.find(Counter.id == full.id).update(Counter.hits.increment(2))
     assert (await counters.get_or_raise(full.id)).hits == 2**63 - 1
+
+
+class Level(bsonic.Model, collection="levels"):
+    name: Attr[str] = field(default="")
+    level: Attr[int] = field(default=5, ge=5)
+    views: Attr[int] = field(default=0, le=3)
+    pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
+
+
+async def test_updates_of_a_field_that_a_document_lacks_keep_its_bounds(models: bsonic.Client) -> None:
+    # $inc of a field that a document lacks (read as its default) stores the amount, and $push the
+    # elements it adds: where that breaks a bound, the guard leaves the document alone.
+    levels = models.model(Level)
+    collection = models.collection("levels")
+    oid = ObjectId()
+    await collection.insert_one({"_id": oid})
+    assert await levels.get_or_raise(oid) == Level(id=oid)
+    with pytest.raises(bsonic.ValidationError, match=r"level: a document without it .* would store 1, out of its"):
+        await levels.update(oid, Level.level.increment())
+    with pytest.raises(bsonic.ValidationError, match=r"pair: a document without it .* would store 1 element, fewer"):
+        await levels.update(oid, Level.pair.append(["x"]))
+    assert (await levels.update_many(Level.id == oid, Level.level.increment())).modified_count == 0
+    assert (await levels.update_many(Level.id == oid, Level.pair.add_to_set(["x", "x"]))).modified_count == 0
+    assert await collection.find_one({"_id": oid}) == {"_id": oid}
+    # Where the amount keeps the bounds, the document takes it.
+    updated = await levels.update(
+        oid, Level.views.increment(2), Level.level.increment(6), Level.pair.append(["x", "y"])
+    )
+    assert updated is not None
+    assert (updated.views, updated.level, updated.pair) == (2, 6, ["x", "y"])
+    assert (await levels.update_many(Level.id == oid, Level.level.increment())).modified_count == 1
+    # An upsert whose filter gives the field holds it: its guard is met.
+    await levels.update_many((Level.name == "new") & (Level.level == 5), Level.level.increment(), upsert=True)
+    assert (await Level.find(models, Level.name == "new").one()).level == 6
 
 
 class Upgradable(bsonic.Model, collection="upgradable_notes"):

@@ -421,8 +421,8 @@ answers with a guess.
   trigonometric ones; the string operators `$split`, `$substr`, `$substrBytes`, `$substrCP`,
   `$trim`, `$ltrim`, `$rtrim`, `$regexMatch`, `$regexFind`, `$regexFindAll`, `$replaceOne`,
   `$replaceAll`, `$indexOfBytes`, `$indexOfCP` and `$strcasecmp`; the set operators (`$setUnion`,
-  `$setIntersection`, ...); and `$objectToArray`, `$arrayToObject`, `$zip`, `$range`, `$reduce`,
-  `$sortArray`, `$indexOfArray`, `$getField`, `$setField`, `$rand` and `$function`.
+  `$setIntersection`, ...); and `$arrayToObject`, `$zip`, `$range`, `$reduce`, `$sortArray`,
+  `$indexOfArray`, `$getField`, `$setField`, `$rand` and `$function`.
 - Regular expressions that use what PCRE has and the engine does not: `\C`, `\G`, `\K`,
   `\X`, recursion, subroutine calls, conditional groups, backtracking control verbs, branch
   reset groups, the inline options `(?n)`, `(?U)`, `(?J)` and `(?xx)`, and more than about 60

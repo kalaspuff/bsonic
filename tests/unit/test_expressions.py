@@ -800,10 +800,17 @@ def test_positional_updates() -> None:
 
 def test_guards_keep_bounds_that_depend_on_the_stored_value() -> None:
     assert guards(User.age.decrement(5)) == [({"age": {"$gte": 5}}, "age", "would be below its bound ge=0")]
-    assert guards(User.age.increment(10)) == [({"age": {"$lte": 140}}, "age", "would be above its bound le=150")]
+    # A document without the field (read as its default) gets the amount, which keeps the bounds.
+    assert guards(User.age.increment(10)) == [
+        ({"$or": [{"age": {"$lte": 140}}, {"age": {"$exists": False}}]}, "age", "would be above its bound le=150")
+    ]
     assert guards(User.age.increment(-1)) == [({"age": {"$gte": 1}}, "age", "would be below its bound ge=0")]
     assert guards(User.session.increment(timedelta(minutes=1))) == [
-        ({"session": {"$lte": 3540000}}, "session", "would be above its bound le=datetime.timedelta(seconds=3600)")
+        (
+            {"$or": [{"session": {"$lte": 3540000}}, {"session": {"$exists": False}}]},
+            "session",
+            "would be above its bound le=datetime.timedelta(seconds=3600)",
+        )
     ]
     assert guards(User.balance.decrement(Decimal("2.5"))) == [
         ({"balance": {"$gte": Decimal("2.5")}}, "balance", "would be below its bound ge=0")
@@ -818,6 +825,112 @@ def test_guards_keep_bounds_that_depend_on_the_stored_value() -> None:
     ]
 
 
+class Level(bsonic.Model, collection="levels"):
+    level: Attr[int] = field(default=5, ge=5)
+    wait: Attr[timedelta] = field(default=timedelta(seconds=10), ge=timedelta(seconds=5), le=timedelta(minutes=1))
+    pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
+    ranged: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2, max_length=5)
+    roles: Attr[set[str]] = field(default_factory=lambda: {"a", "b"}, min_length=2)
+    needed: Attr[int] = field(ge=5)
+
+
+class Span(bsonic.Document):
+    wait: Attr[timedelta] = field(
+        default=timedelta(days=1, seconds=1), ge=timedelta(days=1, seconds=1), le=timedelta(days=2, seconds=1)
+    )
+
+
+class Spans(bsonic.Model, collection="spans"):
+    items: Attr[list[Span]] = field(default_factory=list)
+    one: Attr[Span] = field(default_factory=Span)
+
+
+def test_guards_leave_out_documents_without_the_field_where_the_amount_alone_breaks_a_bound() -> None:
+    # $inc of a field that a document lacks stores the amount, and $push or $addToSet the elements
+    # added: a document without the field (read as its default) would get what the field refuses.
+    assert guards(Level.level.increment(1)) == [
+        (
+            {"level": {"$exists": True}},
+            "level",
+            "a document without it (read as its default) would store 1, out of its bound ge=5",
+        )
+    ]
+    assert guards(Level.level.increment(5)) == []  # 5 keeps ge=5
+    assert guards(Level.needed.increment(1)) == []  # required: every document has it
+    assert guards(Level.wait.increment(timedelta(seconds=1))) == [
+        (
+            {"wait": {"$lte": 59000}},
+            "wait",
+            "would be above its bound le=datetime.timedelta(seconds=60), or a document without it (read as its "
+            "default) would store datetime.timedelta(seconds=1), out of its bound ge=datetime.timedelta(seconds=5)",
+        )
+    ]
+    # A bound whose repr holds spaces is told apart whole.
+    assert guards(Spans.one.wait.increment(timedelta(seconds=1)))[0][2] == (
+        "would be above its bound le=datetime.timedelta(days=2, seconds=1), or a document without it (read as its "
+        "default) would store datetime.timedelta(seconds=1), out of its bound ge=datetime.timedelta(days=1, seconds=1)"
+    )
+    with pytest.raises(
+        bsonic.ValidationError, match=re.escape("the bounds (le=datetime.timedelta(days=2, seconds=1)) cannot")
+    ):
+        Spans.items.each().wait.increment(timedelta(seconds=1))
+    assert guards(Level.pair.append(["x"])) == [
+        (
+            {"pair": {"$exists": True}},
+            "pair",
+            "a document without it (read as its default) would store 1 element, fewer than min_length=2",
+        )
+    ]
+    assert guards(Level.pair.append(["x", "y"])) == []
+    # Either reason may be why the guard failed: a full list, or one that a document lacks.
+    assert guards(Level.ranged.append(["x"]))[0][2] == (
+        "would have more elements than max_length=5, or a document without it (read as its default) would store 1 "
+        "element, fewer than min_length=2"
+    )
+    assert guards(Level.pair.add_to_set(["x", "x"])) == [
+        (
+            {"pair": {"$exists": True}},
+            "pair",
+            "a document without it (read as its default) would store 1 element, fewer than min_length=2",
+        )
+    ]
+    assert guards(Level.roles.add(["x"]))[0][0] == {"roles": {"$exists": True}}
+
+
+class Moved(bsonic.Document):
+    count: Attr[int] = field(default=0, read_names=("n",))
+
+
+class Tally(bsonic.Model, collection="tallies"):
+    points: Attr[int] = field(default=0, stored_name="p", read_names=("pts", "score"))
+    moved: Attr[Moved] = field(default_factory=Moved)
+    lines: Attr[list[Moved]] = field(default_factory=list)
+
+
+def test_actions_that_read_a_field_with_old_names_need_its_key_or_none_of_them() -> None:
+    # Reads take an old key where the document lacks the field's: an operator would change the
+    # field's key alone, as if the document had no value.
+    message = "the document holds it under an old name (pts, score), which the update would not read"
+    old = {"$or": [{"p": {"$exists": True}}, {"$and": [{"pts": {"$exists": False}}, {"score": {"$exists": False}}]}]}
+    for action in (Tally.points.increment(), Tally.points.max(3), Tally.points.min(3)):
+        assert [(condition, path, text.partition(":")[0]) for condition, path, text in guards(action)] == [
+            (old, "points", message)
+        ]
+    assert guards(Tally.points.set(3)) == []  # reads take the key it writes
+    ((condition, path, _),) = guards(Tally.moved.count.increment())[1:]
+    assert (condition, path) == (
+        {"$or": [{"moved.count": {"$exists": True}}, {"moved.n": {"$exists": False}}]},
+        "moved.count",
+    )
+    assert guards(Tally.lines.each().count.increment()) == []  # (no filter names those elements)
+    # remove() takes the old keys too: reads would give their value rather than the default.
+    assert compile_update([Tally.points.remove()], Tally).update == {"$unset": {"p": "", "pts": "", "score": ""}}
+    assert compile_update([Tally.moved.count.remove()], Tally).update == {"$unset": {"moved.count": "", "moved.n": ""}}
+    # So does a remove() beside an expression, which makes the update a pipeline.
+    pipeline: Any = compile_update([Tally.points.remove(), Tally.moved.count.set(Tally.moved.count + 1)], Tally).update
+    assert pipeline[-1] == {"$unset": ["p", "pts", "score"]}
+
+
 def test_guards_keep_embedded_documents_whole() -> None:
     assert guards(User.address.city.set("Bergen")) == [
         ({"address": {"$type": "object"}}, "address.city", "the document that holds the field is missing or null")
@@ -829,6 +942,100 @@ def test_guards_keep_embedded_documents_whole() -> None:
         ({"lines.0": {"$type": "object"}}, "lines[0].qty", "the document that holds the field is missing or null")
     ]
     assert guards(User.lines.each().qty.set(1)) == []
+
+
+class Wallet(bsonic.Model, collection="wallets"):
+    payments: Attr[list[Card | Invoice]] = field(default_factory=list)  # the discriminator kind, inferred
+    by_name: Attr[dict[str, Card | Invoice]] = field(default_factory=dict)
+
+
+def test_guards_keep_a_part_of_one_member_of_a_union_in_documents_that_hold_it() -> None:
+    card = (
+        "the document's payment is an Invoice (by its kind), and last4 is a field of Card: set User.payment whole, to "
+        "a Card"
+    )
+    # The member's guard comes first, and passes a document without the union (the next guard says so).
+    absent = {"payment": {"$not": {"$type": "object"}}}
+    assert guards(User.payment.last4.set("1234")) == [
+        ({"$or": [absent, {"payment.kind": {"$in": ["card"]}}]}, "payment.last4", card),
+        ({"payment": {"$type": "object"}}, "payment.last4", "the document that holds the field is missing or null"),
+    ]
+    assert guards(User.payment.number.increment())[:1] == [
+        (
+            {"$or": [absent, {"payment.kind": {"$in": ["invoice"]}}]},
+            "payment.number",
+            "the document's payment is a Card (by its kind), and number is a field of Invoice: set User.payment "
+            "whole, to an Invoice",
+        )
+    ]
+    # In a computed update too: before the guards of the fields its expression reads, and its own.
+    assert [(condition, field) for condition, field, _ in guards(User.payment.last4.set(User.name))] == [
+        ({"$or": [absent, {"payment.kind": {"$in": ["card"]}}]}, "payment.last4"),
+        ({"n": {"$exists": True}}, "name"),
+        ({"payment": {"$type": "object"}}, "payment.last4"),
+    ]
+    assert [condition for condition, _, _ in guards(Wallet.payments[2].last4.set("1"))][:1] == [
+        {"$or": [{"payments.2": {"$not": {"$type": "object"}}}, {"payments.2.kind": {"$in": ["card"]}}]}
+    ]
+    assert [condition for condition, _, _ in guards(Wallet.by_name["a"].number.set(1))][:1] == [
+        {"$or": [{"by_name.a": {"$not": {"$type": "object"}}}, {"by_name.a.kind": {"$in": ["invoice"]}}]}
+    ]
+    # each() and where() change the elements that hold the member.
+    compiled = compile_update([Wallet.payments.each().last4.set("0")])
+    assert plain(compiled.update) == {"$set": {"payments.$[l0].last4": "0"}}
+    assert plain(compiled.array_filters) == [{"l0.kind": {"$in": ["card"]}}]
+    assert compiled.guards == []
+    compiled = compile_update([Wallet.payments.where(Invoice.number > 1).number.set(0)])
+    assert plain(compiled.array_filters) == [{"l0.number": {"$gt": 1}, "l0.kind": {"$in": ["invoice"]}}]
+    # Conditions as before.
+    assert where(User.payment.last4 == "1234") == {"payment.last4": {"$eq": "1234"}}
+
+
+class Shelf(bsonic.Document):
+    counts: Attr[dict[str, int]] = field(default_factory=dict, max_length=2)
+
+
+class Store(bsonic.Model, collection="stores"):
+    counts: Attr[dict[str, int]] = field(default_factory=dict, max_length=2)
+    lists: Attr[dict[str, list[int]]] = field(default_factory=dict, max_length=2)
+    times: Attr[dict[str, datetime]] = field(default_factory=dict, max_length=2)
+    free: Attr[dict[str, int]] = field(default_factory=dict)
+    shelf: Attr[Shelf | None] = field(default=None)
+    shelves: Attr[list[Shelf]] = field(default_factory=list)
+
+
+def _key_room(dict_key: str, key: str, length: int) -> dict[str, Any]:
+    count = {"$size": {"$objectToArray": {"$ifNull": [f"${dict_key}", {"$literal": {}}]}}}
+    return {"$or": [{f"{dict_key}.{key}": {"$exists": True}}, {"$expr": {"$lt": [count, {"$literal": length}]}}]}
+
+
+def test_key_actions_keep_the_max_length_of_a_dict() -> None:
+    # An action that may add a key to a dict with max_length= checks in the filter that the dict
+    # holds the key already, or has room for it.
+    holder = ({"counts": {"$type": "object"}}, "counts['c']", "the document that holds the field is missing or null")
+    room = (_key_room("counts", "c", 2), "counts", "would have more keys than max_length=2")
+    key = Store.counts["c"]
+    for action in (key.set(1), key.increment(), key.decrement(2), key.min(1), key.max(1), key.mul(2)):
+        assert guards(action) == [holder, room]
+    lists = (_key_room("lists", "c", 2), "lists", "would have more keys than max_length=2")
+    assert guards(Store.lists["c"].append([1]))[1:] == [lists]
+    assert guards(Store.lists["c"].add_to_set([1]))[1:] == [lists]
+    assert guards(Store.times["c"].set_now())[1:] == [(_key_room("times", "c", 2), "times", room[2])]
+    # A value MongoDB computes (a pipeline update) too.
+    assert guards(key.set(Store.counts["a"].if_null(0)))[1:] == [room]
+    # Inside an embedded document, the dict's path from the top.
+    assert guards(Store.shelf.counts["c"].set(1))[1:] == [
+        (_key_room("shelf.counts", "c", 2), "shelf.counts", "would have more keys than max_length=2")
+    ]
+    # What adds no key, and dicts without max_length=, take no such guard.
+    for action in (key.remove(), Store.lists["c"].pull(1), Store.lists["c"].pop_last(), Store.free["c"].set(1)):
+        assert len(guards(action)) <= 1
+    assert guards(key.set_on_insert(1)) == []
+    # $expr reads no dict that an array holds.
+    with pytest.raises(ValidationError, match=r"set\(\) cannot check max_length=2 of shelves\[0\]\.counts"):
+        Store.shelves[0].counts["c"].set(1)
+    with pytest.raises(ValidationError, match=r"increment\(\) cannot check max_length=2 of shelves\.each\(\)"):
+        Store.shelves.each().counts["c"].increment()
 
 
 def test_updates_refused_before_any_request() -> None:
