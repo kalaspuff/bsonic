@@ -190,20 +190,47 @@ def _pydantic_schema(source: Any, handler: Any) -> Any:
 
 
 class RefUnion:
-    """The pydantic schema of a union of references (``Ref[Post] | Ref[Photo]``), which bsonic puts on such fields.
+    """Pydantic validates a union of references (``Ref[Post] | Ref[Photo]``) as one value with this mark.
 
     Pydantic would validate each member alone, taking an id as the first member's, and dump the id
-    alone: this validates the union as a native model's field does (a reference, an instance, or
-    ``{"model": name, "id": id}``; never an id alone) and dumps ``{"model": name, "id": id}``, in
-    JSON with the id as its model's id has it (ADR 0056).
+    alone: with the mark, it validates the union as a native model's field does (a reference, an
+    instance, or ``{"model": name, "id": id}``; never an id alone) and dumps ``{"model": name, "id":
+    id}``, in JSON with the id as its model's id has it (ADR 0056).
+
+    bsonic puts the mark on the fields of a :class:`bsonic.PydanticModel` itself. A plain pydantic
+    model that a model embeds is not bsonic's to change: its unions of references take the mark in
+    their annotation, which validates them the same way wherever the class is used::
+
+        class Pin(pydantic.BaseModel):
+            target: Annotated[bsonic.Ref[Post] | bsonic.Ref[Photo], bsonic.RefUnion()]
+            also: list[Annotated[bsonic.Ref[Post] | bsonic.Ref[Photo], bsonic.RefUnion()]] = []
+
+    Raises:
+        TypeError: When pydantic builds the schema of a class whose marked annotation is not a union
+            of two or more ``Ref[...]`` (and ``None``, which it may hold).
     """
 
     __slots__ = ()
 
+    def __repr__(self) -> str:
+        return "RefUnion()"
+
     def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
         from pydantic_core import core_schema
 
-        targets = [typing.get_args(member)[0] for member in typing.get_args(source)]
+        union = _aliased(source)
+        arguments = typing.get_args(union) if typing.get_origin(union) in _UNIONS else ()
+        members = [argument for argument in arguments if argument is not type(None)]
+        if len(members) < 2 or not all(typing.get_origin(member) is Ref for member in members):
+            raise TypeError(
+                f"RefUnion() marks a union of references (Ref[A] | Ref[B]), not {_named(source)}: "
+                "put it on the union alone (Annotated[Ref[A] | Ref[B], bsonic.RefUnion()])"
+            )
+        if len(members) != len(arguments):  # Annotated[Ref[A] | Ref[B] | None, RefUnion()]
+            source = functools.reduce(operator.or_, members)
+            return core_schema.nullable_schema(self.__get_pydantic_core_schema__(source, handler))
+        source = union
+        targets = [typing.get_args(member)[0] for member in members]
         spec: list[Any] = []
 
         def check(value: Any) -> Any:
@@ -279,6 +306,9 @@ def ref_union(annotation: Any) -> Any:
     ``builtins``, ``collections`` and ``collections.abc`` (lists, sets, tuples, dicts, ``OrderedDict``,
     ``Sequence``, ``Mapping``, ``Iterable``, ...) too; other annotations are returned as they are.
     """
+    if isinstance(annotation, typing.TypeAliasType):  # type Target = Ref[A] | Ref[B]
+        expanded = ref_union(annotation.__value__)
+        return annotation if expanded is annotation.__value__ else expanded
     origin = typing.get_origin(annotation)
     arguments = typing.get_args(annotation)
     if not arguments:
@@ -312,6 +342,16 @@ def ref_union(annotation: Any) -> Any:
     return annotation
 
 
+_UNIONS: Final = (typing.Union, types.UnionType)
+
+
+def _aliased(annotation: Any) -> Any:
+    """``annotation``, or what a ``type`` statement names (``type Target = Ref[A] | Ref[B]``)."""
+    while isinstance(annotation, typing.TypeAliasType):
+        annotation = annotation.__value__
+    return annotation
+
+
 def _bare(annotation: Any) -> Any:
     """``annotation`` without its ``Annotated`` metadata."""
     while typing.get_origin(annotation) is typing.Annotated:
@@ -323,6 +363,22 @@ def _shown(member: Any) -> str:
     """``Ref[Post]`` of a member of a union of references, as its model's name shows it."""
     target = typing.get_args(_bare(member))[0]
     return f"Ref[{getattr(target, '__name__', target)}]"
+
+
+def _named(annotation: Any) -> str:
+    """An annotation as messages show it: ``Ref[Post] | None``, ``list[int]``."""
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin in _UNIONS:
+        return " | ".join(_named(argument) for argument in arguments)
+    if origin is typing.Annotated:
+        return f"Annotated[{_named(arguments[0])}, ...]"
+    if annotation is type(None):
+        return "None"
+    if origin is not None and arguments:
+        name = getattr(origin, "__name__", None) or repr(origin)
+        return f"{name}[{', '.join(_named(argument) for argument in arguments)}]"
+    return getattr(annotation, "__name__", None) or repr(annotation)
 
 
 def _id_of(ref: Any) -> Any:

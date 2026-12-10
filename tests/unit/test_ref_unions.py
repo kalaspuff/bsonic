@@ -560,3 +560,77 @@ def test_a_member_with_metadata_in_a_plain_pydantic_model_names_its_field() -> N
 
         class Holder(bsonic.PydanticModel, collection="union_odd_holders"):
             inner: EmbeddedOdd
+
+
+type Shown = Ref[Article] | Ref[Video]
+
+
+class Pinned(pydantic.BaseModel):
+    on: Annotated[Ref[Article] | Ref[Video], bsonic.RefUnion()]
+    also: list[Annotated[Shown, bsonic.RefUnion()]] = pydantic.Field(default_factory=list)
+    maybe: Annotated[Ref[Article] | Ref[Video] | None, bsonic.RefUnion()] = None
+
+
+class Pinboard(bsonic.PydanticModel, collection="union_pinboards"):
+    pin: Pinned
+    pins: list[Pinned] = pydantic.Field(default_factory=list)
+
+
+def test_a_plain_pydantic_model_takes_a_union_marked_ref_union() -> None:
+    article = Article(title="a")
+    pinned = Pinned(on=Ref(Video, 4), also=[article], maybe={"model": "Article", "id": str(article.id)})  # type: ignore[arg-type]
+    assert (pinned.on, pinned.also, pinned.maybe) == (Ref(Video, 4), [Ref(article)], Ref(article))
+    assert Pinned(on=Ref(Video, 4)).maybe is None
+    data = json.loads(pinned.model_dump_json())
+    assert data["on"] == {"model": "Video", "id": 4}
+    assert data["maybe"] == {"model": "Article", "id": str(article.id)}
+    assert Pinned.model_validate_json(pinned.model_dump_json()) == pinned
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Pinned(on=4)  # type: ignore[arg-type]
+    board = Pinboard(pin=pinned, pins=[Pinned(on=Ref(article))])
+    stored = board.to_document()
+    assert stored["pin"]["on"] == {"model": "Video", "id": 4}
+    assert stored["pin"]["also"] == [{"model": "Article", "id": article.id}]
+    assert stored["pins"][0]["on"] == {"model": "Article", "id": article.id}
+    assert Pinboard.from_document(stored) == board
+    filter_ = compile_filter(bsonic.attr(Pinboard.pin).on == Ref(Video, 4), Pinboard)
+    assert _plain(filter_) == {"pin.on": {"$eq": {"model": "Video", "id": 4}}}
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Pinboard.model_validate({"pin": {"on": 4}})
+
+
+def test_a_union_named_by_a_type_statement_validates_as_one() -> None:
+    class Aliased(bsonic.PydanticModel, collection="union_aliased"):
+        on: Shown
+
+    assert Aliased(on=Ref(Video, 4)).model_dump()["on"] == {"model": "Video", "id": 4}
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Aliased(on=4)  # type: ignore[arg-type]
+
+
+class EmbeddedAliased(pydantic.BaseModel):
+    on: Shown
+
+
+def test_a_plain_pydantic_model_refuses_an_unmarked_union_named_by_a_type_statement() -> None:
+    with pytest.raises(TypeError, match=r"EmbeddedAliased.on: a union of references .* bsonic.RefUnion\(\)"):
+
+        class Holder(bsonic.PydanticModel, collection="union_aliased_holders"):
+            inner: EmbeddedAliased
+
+
+def test_a_pydantic_model_may_mark_its_own_unions() -> None:
+    class Marked(bsonic.PydanticModel, collection="union_marked"):
+        on: Annotated[Ref[Article] | Ref[Video], bsonic.RefUnion()]
+
+    assert Marked(on=Ref(Video, 4)).model_dump()["on"] == {"model": "Video", "id": 4}
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Marked(on=4)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("annotation", [int, Ref[Article], Ref[Article] | int, Ref[Article] | None])
+def test_ref_union_marks_only_a_union_of_references(annotation: object) -> None:
+    with pytest.raises(TypeError, match=r"RefUnion\(\) marks a union of references \(Ref\[A\] \| Ref\[B\]\), not "):
+
+        class Wrong(pydantic.BaseModel):
+            on: Annotated[annotation, bsonic.RefUnion()]  # type: ignore[valid-type]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 import pydantic
 import pytest
@@ -105,6 +105,39 @@ async def test_a_pydantic_union_of_references(models: bsonic.Client) -> None:
     assert read.model_dump(mode="json")["on"] == {"model": "Video", "id": str(video.id)}
     with pytest.raises(pydantic.ValidationError):
         Reaction.model_validate({"on": video.id})
+
+
+class Pinned(pydantic.BaseModel):
+    on: Annotated[Ref[Article] | Ref[Video], bsonic.RefUnion()]
+    also: list[Annotated[Ref[Article] | Ref[Video], bsonic.RefUnion()]] = pydantic.Field(default_factory=list)
+
+
+class Pinboard(bsonic.PydanticModel, collection="ref_union_pinboards"):
+    name: str = ""
+    pin: Pinned
+
+
+async def test_a_union_marked_in_a_plain_pydantic_model_that_a_model_embeds(models: bsonic.Client) -> None:
+    article = await models.model(Article).create(Article(title="a"))
+    video = await models.model(Video).create(Video(url="v"))
+    boards = models.model(Pinboard)
+    await boards.create(Pinboard(name="a", pin=Pinned(on=Ref(video), also=[Ref(article), Ref(video)])))
+    await boards.create(Pinboard(name="b", pin=Pinned(on=Ref(article))))
+    stored = await models.collection("ref_union_pinboards").find_one({"name": "a"})
+    assert stored is not None
+    assert stored["pin"] == {
+        "on": {"model": "Video", "id": video.id},
+        "also": [
+            {"model": "Article", "id": article.id},
+            {"model": "Video", "id": video.id},
+        ],
+    }
+    pin = bsonic.attr(Pinboard.pin)
+    found = await boards.find(pin.on == Ref(article)).all()
+    assert [board.name for board in found] == ["b"]
+    joined = await boards.find().sort(bsonic.attr(Pinboard.name)).join(pin.on).join(pin.also).all()
+    assert [board.pin.on.value for board in joined] == [video, article]
+    assert [ref.value for ref in joined[0].pin.also] == [article, video]
 
 
 class Animal(bsonic.Model, collection="ref_union_animals"):
