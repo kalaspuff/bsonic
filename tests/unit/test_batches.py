@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -12,6 +13,7 @@ from bsonic import Attr, field
 from bsonic._core import decode, encode
 from bsonic.batch import Answered, Part, Queued, prepare, requests, write_batch
 from bsonic.repository import _Prepared, _Unresolved
+from bsonic.testing import memory_client
 
 URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
 
@@ -605,3 +607,36 @@ def test_batch_write_errors_pickle_with_their_writes() -> None:
     assert copy.unsent == error.unsent
     assert copy.result == error.result
     assert copy.write_concern_error is None
+
+
+class Stamped(bsonic.Model, collection="stamped"):
+    email: Attr[str] = field(validators=(str.lower,))
+    created_at: Attr[datetime] = bsonic.created_at()
+    version: Attr[str] = bsonic.version()
+
+
+async def test_creates_without_before_save_hooks_are_prepared_as_those_with_them() -> None:
+    """A batch prepares creates of models without ``before_save`` hooks without a coroutine (#139): the same writes."""
+    async with memory_client() as client:
+        plain, hooked = [Note(title=str(n)) for n in range(3)], [Member(email=f"{n}@x") for n in range(3)]
+        stamped = [Stamped(email="ADA@X")]
+        seen: list[str] = []
+
+        def clients(instance: Note, context: bsonic.HookContext) -> None:
+            seen.append(f"{context.operation} {instance.title}")
+
+        assert (await client.model(Note).batch_create(plain)).created == 3
+        assert client.model(Note)._prepare_create_now(Note(title="x")) is not None  # no coroutine
+        client.hook("before_save", Note, clients)  # a client's hook of the model makes it take the coroutine
+        assert client.model(Note)._prepare_create_now(Note(title="x")) is None
+        more = [Note(title="a"), Note(title="b")]
+        assert (await client.model(Note).batch_create(more)).created == 2
+        assert seen == ["create a", "create b"]
+        assert (await client.model(Member).batch_create(hooked)).created == 3
+        assert [member.events for member in hooked] == [["before_save", "after_save"]] * 3
+        assert (await client.model(Stamped).batch_create(stamped)).created == 1
+        [read] = await client.model(Stamped).find().all()
+        assert (read.email, read.version, read.created_at) == ("ada@x", stamped[0].version, stamped[0].created_at)
+        assert await client.model(Note).find().count() == 5
+        with pytest.raises(TypeError, match=r"use client\.model"):
+            await client.model(Note).batch_create([Member(email="a@x")])  # type: ignore[list-item]

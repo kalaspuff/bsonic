@@ -163,6 +163,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
     from pydantic import ValidationInfo
+    from pydantic._internal._namespace_utils import MappingNamespace
 
     from bsonic._core import DocumentPlan
     from bsonic.aggregation import Aggregation
@@ -214,6 +215,9 @@ _TIME_KINDS: Final = frozenset({"datetime", "timedelta", "any"})
 
 #: Whether pydantic is building a ``PydanticModel`` class in this context (see ``_ModelMetaclass``).
 _BUILDING: ContextVar[bool] = ContextVar("bsonic_pydantic_building", default=False)
+#: The classes that ``PydanticModel.model_rebuild()`` builds in this context: their schemas may name
+#: them again (``parent: Ref[Node] | None``), which must not rebuild them once more.
+_REBUILDING: ContextVar[frozenset[type]] = ContextVar("bsonic_pydantic_rebuilding", default=frozenset())
 
 
 # Type checkers apply a metaclass's `dataclass_transform` only to classes built by that very
@@ -392,8 +396,8 @@ def _resolve_annotations(model: type[BaseModel]) -> None:
     Raises:
         NameError: An annotation names a class that does not exist (yet).
     """
-    if model.__pydantic_complete__:
-        return
+    if model.__pydantic_complete__ or model in _REBUILDING.get():
+        return  # (a class being rebuilt has its fields resolved: pydantic builds its schema from them)
     try:
         # The namespace the class was declared in, not this function's.
         model.model_rebuild(raise_errors=True, _parent_namespace_depth=0)
@@ -598,7 +602,8 @@ def _install(cls: type[PydanticModel]) -> None:
                 if top not in infos:
                     raise TypeError(f"{name}: the shard key names {key!r}, which is not a field")
     if not cls.__pydantic_complete__:
-        _require_aware_datetimes(cls, rebuild=False)  # (pydantic builds its validator from the fields later)
+        # The fields that resolve; the others when pydantic completes the class (`model_rebuild()`).
+        _require_aware_datetimes(cls, rebuild=False)
     if cls.__pydantic_complete__:
         # An annotation that names a class defined later: the schema is built on first use.
         with contextlib.suppress(NameError):
@@ -1365,8 +1370,8 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
     as declared: ``Annotated`` metadata (constraints, a codec), and fields with a
     ``@field_validator`` or ``validate_default`` (a validator may make a naive value aware, which
     pydantic's type check would refuse before it runs). ``rebuild=False`` (a class whose
-    annotations name classes defined later) changes the annotations only: pydantic builds the
-    validator from them when the class is complete.
+    annotations name classes defined later) changes the annotations that resolve only, and
+    ``PydanticModel.model_rebuild()`` calls it again when pydantic completes the class.
     """
     validated: set[str] = set()
     for decorator in cls.__pydantic_decorators__.field_validators.values():  # pyrefly: ignore[missing-attribute]
@@ -1885,6 +1890,53 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         _drop_default_id(cls)
         _install(cls)
         model_created(cls)  # the delete rules of references are found again (bsonic._delete_rules)
+
+    @classmethod
+    @override
+    def model_rebuild(
+        cls,
+        *,
+        force: bool = False,
+        raise_errors: bool = True,
+        _parent_namespace_depth: int = 2,
+        _types_namespace: MappingNamespace | None = None,
+    ) -> bool | None:
+        """Pydantic's ``model_rebuild()``, which also completes what bsonic declares of the fields.
+
+        A class whose annotations name classes defined later is incomplete when it is created,
+        and pydantic completes it here, explicitly or on its first use: bsonic then declares its
+        unions of references (``Ref[A] | Ref[B]``) and its plain datetimes as they are validated
+        (``AwareDatetime``), and has pydantic build the validator from them, before any instance
+        is made.
+        """
+        complete = cls.__pydantic_complete__
+        token = _REBUILDING.set(_REBUILDING.get() | {cls})
+        try:
+            built = super().model_rebuild(
+                force=force,
+                raise_errors=raise_errors,
+                # The caller's frame is one further away from pydantic's method.
+                _parent_namespace_depth=_parent_namespace_depth + 1 if _parent_namespace_depth > 0 else 0,
+                _types_namespace=_types_namespace,
+            )
+        finally:
+            _REBUILDING.reset(token)
+        if not complete and cls.__pydantic_complete__ and "__bsonic_plan__" in type.__getattribute__(cls, "__dict__"):
+            _require_aware_datetimes(cls)  # rebuilds the class when it changes a field
+        return built
+
+    @classmethod
+    @override
+    def __get_pydantic_core_schema__(cls, source: type[BaseModel], handler: GetCoreSchemaHandler, /) -> CoreSchema:
+        # The schema of the class in another one (a TypeAdapter, a FastAPI body): pydantic builds
+        # an incomplete class's from its annotations as declared, so the class is completed first.
+        if (
+            not cls.__pydantic_complete__
+            and cls not in _REBUILDING.get()
+            and "__bsonic_plan__" in type.__getattribute__(cls, "__dict__")
+        ):
+            cls.model_rebuild(raise_errors=False, _parent_namespace_depth=0)  # names it cannot resolve stay so
+        return handler(source)
 
     def to_document(self) -> dict[str, Any]:
         """The document as bsonic stores it: stored names, and values as stored (see :meth:`bsonic.Model.to_document`).
