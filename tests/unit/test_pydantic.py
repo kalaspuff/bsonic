@@ -1915,3 +1915,42 @@ def test_a_default_of_none_that_pydantic_validates_is_left_to_the_validators() -
     # Without a validator that takes None, pydantic refuses the instance, not the class.
     with pytest.raises(pydantic.ValidationError):
         Configured()
+
+
+type _Tree = int | list[_Tree] | None
+type _Even = int | list[_Odd]
+type _Odd = str | list[_Even]
+type _Json = dict[str, _Json] | list[_Json] | str | int | float | bool | None
+
+
+def test_a_recursive_type_alias_is_stored_as_pydantic_dumps_it() -> None:
+    # The class raised RecursionError: resolve_type expanded the alias for ever (#431).
+    class Grove(bsonic.PydanticModel, collection="pydantic_recursive_aliases"):
+        tree: _Tree = None
+        forest: list[_Tree] = Field(default_factory=list)
+        even: _Even = 0
+        data: Annotated[_Json, Field(description="any JSON")] = None
+        by_name: dict[str, _Tree] | None = None
+
+    grove = Grove(
+        tree=[1, [2, None]], forest=[3, [4]], even=["a", [1]], data={"a": [1, {"b": None}]}, by_name={"k": [5]}
+    )
+    document = grove.to_document()
+    assert {key: value for key, value in document.items() if key != "_id"} == {
+        "tree": [1, [2, None]],
+        "forest": [3, [4]],
+        "even": ["a", [1]],
+        "data": {"a": [1, {"b": None}]},
+        "by_name": {"k": [5]},
+    }
+    assert Grove.from_document(document) == grove
+    assert Grove.from_document({"_id": grove.id}) == Grove(id=grove.id)
+    with pytest.raises(pydantic.ValidationError):
+        Grove(tree=[1, ["two"]])  # type: ignore[list-item]
+    fields = {name: field.type.name for name, field in bsonic.schema_of(Grove).fields.items()}
+    assert (fields["tree"], fields["forest"], fields["even"], fields["data"]) == (
+        "_Tree | None",
+        "list[_Tree | None]",
+        "_Even",
+        "_Json | None",
+    )

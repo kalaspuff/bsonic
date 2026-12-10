@@ -201,6 +201,11 @@ A field's annotation decides how its values are stored:
 | `bsonic.geo.Point`, `bsonic.geo.Polygon`, ... | GeoJSON object ([GeoJSON values](#geojson-values)) | its GeoJSON object, as a mapping |
 | `Any`, `bsonic.JsonValue` | any BSON value, as the client decodes it | |
 
+A recursive type alias of your own (`type Tree = int | list[Tree]`) is refused in a native model,
+whose fields bsonic checks without recursion: declare `Attr[bsonic.JsonValue]`, or a
+`bsonic.Document` with a field that holds a list of its own class. A pydantic model stores one as
+pydantic dumps it ([pydantic models](pydantic.md)).
+
 Datetimes must be aware (`datetime.now(UTC)`), and like timedeltas they keep milliseconds, as
 BSON does: an instance holds what a read returns (assigning a field normalizes it, and a write does
 the same for a list or dict edited in place, such as `item.times.append(moment)`, or an `int` in a

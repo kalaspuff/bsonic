@@ -197,6 +197,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
   projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
   project the score into a field before it and group by or accumulate that field ([#365](https://github.com/kalaspuff/bsonic/pull/365)).
+- **A recursive type alias on a model field no longer raises `RecursionError`** (#431): a
+  `PydanticModel` field of `type Tree = int | list[Tree] | None` is stored as pydantic dumps it to
+  JSON, and a native model's `Attr[Tree]` is refused with a `TypeError` that names the field and says
+  what to declare instead (`Attr[bsonic.JsonValue]`, or a `bsonic.Document` that holds a list of
+  itself).
 - **A `PydanticModel` whose annotations name a class defined later refuses naive datetimes from its
   first instance**: in such a class (`stop: tuple[datetime, Stop] | None` with `Stop` declared
   below it, often under `from __future__ import annotations`), the fields that named the later

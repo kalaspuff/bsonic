@@ -1467,6 +1467,27 @@ def _misplaced_chosen_by(annotation: Any, where: str, *, native: bool, optional:
     )
 
 
+def _names_itself(alias: typing.TypeAliasType) -> bool:
+    """Whether a type alias's value names the alias again, at any depth (``type Tree = int | list[Tree]``)."""
+    seen: set[int] = set()
+    pending: list[Any] = [alias.__value__]
+    while pending:
+        current = pending.pop()
+        if current is alias or typing.get_origin(current) is alias:
+            return True
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, typing.TypeAliasType):
+            pending.append(current.__value__)
+        else:
+            origin = typing.get_origin(current)
+            if isinstance(origin, typing.TypeAliasType):
+                pending.append(origin)
+            pending.extend(argument for argument in typing.get_args(current) if not isinstance(argument, list))
+    return False
+
+
 def resolve_type(
     annotation: Any,
     where: str,
@@ -1493,6 +1514,19 @@ def resolve_type(
         if isinstance(annotation, typing.TypeAliasType):
             if annotation.__name__ == "JsonValue" and annotation.__module__ == "bsonic.types":
                 return ANY
+            if _names_itself(annotation):
+                if fallback is not None:  # stored as pydantic dumps it, recursion and all
+                    value = _bare(annotation)
+                    union = typing.get_origin(value) in (types.UnionType, typing.Union)
+                    spec = fallback(original, where)
+                    return _optional_spec(spec) if union and type(None) in typing.get_args(value) else spec
+                name = annotation.__name__
+                raise TypeError(
+                    f"{where}: {name} is a recursive type alias (its value names {name} again), which a native model "
+                    f"cannot check: declare Attr[bsonic.JsonValue] for any JSON value, a bsonic.Document with a "
+                    f"field that holds a list of its own class for a tree, or make the model a bsonic.PydanticModel, "
+                    f"which stores {name} as pydantic dumps it"
+                )
             annotation = annotation.__value__
         elif typing.get_origin(annotation) is typing.Annotated:
             if any(isinstance(item, ChosenBy) for item in typing.get_args(annotation)[1:]):
