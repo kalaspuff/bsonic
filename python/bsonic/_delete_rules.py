@@ -953,7 +953,7 @@ class Applying:
                 if rule.action == "cascade":
                     await self._cascade_hooked(rule, holder, repository, deleted, part, referring, depth, following)
                 else:
-                    await self._update_hooked(holder, repository, deleted, part, referring, changing)
+                    await self._update_hooked(rule, holder, repository, deleted, part, referring, changing)
             return
         for part in _chunks(ids):
             condition = referring(part)
@@ -1078,6 +1078,7 @@ class Applying:
 
     async def _update_hooked(
         self,
+        rule: Rule,
         holder: type,
         repository: Repository[Any],
         deleted: type,
@@ -1090,7 +1091,9 @@ class Applying:
         The documents it changes are read whole, and their ``before_update`` hooks run now; their
         ``after_update`` hooks run once the delete applied (:meth:`run_after`), on the documents
         read again once every write of the rules was sent (in the transaction, when there is one):
-        see :meth:`_read_updated`.
+        see :meth:`_read_updated`. Without a transaction, a cascade may keep some of the documents
+        of ``part`` (:meth:`write`): the update then changes, and runs the hooks of, those that
+        refer to the others only.
         """
         from bsonic.expressions import and_
         from bsonic.indexes import collection_root
@@ -1103,6 +1106,17 @@ class Applying:
         key = self._key(root)
         id_name = repository._id_name
         found = [_get(instance, id_name) for instance in instances]
+        # What each document refers to (by the key of the id), to tell which an update for fewer
+        # of part's ids changes.
+        target = self._key(collection_root(deleted))
+        targets = rule.related(deleted) if rule.union else None
+        refers: dict[bytes, set[bytes]] = {}
+        for instance in instances:
+            value = _get(instance, rule.field)
+            held = value if rule.many and isinstance(value, list | tuple | set | frozenset) else (value,)
+            refers[key(_get(instance, id_name))] = {
+                target(ref.id) for ref in held if isinstance(ref, Ref) and (targets is None or ref.model in targets)
+            }
         if self._before:
             for instance in instances:
                 marked = ("before_update", root, key(_get(instance, id_name)))
@@ -1115,12 +1129,18 @@ class Applying:
         updated = self._updated.setdefault((id(repository), self.skip), (repository, root, self.skip, {}))[3]
         for found_part in _chunks(found):
 
-            def update(part: Sequence[Any], found_part: Sequence[Any] = found_part) -> Callable[[], Awaitable[object]]:
+            def update(
+                part: Sequence[Any], found_part: Sequence[Any] = found_part, planned: int = len(part)
+            ) -> Callable[[], Awaitable[object]]:
                 send = self._update(repository, and_(referring(part), id_path.is_in(found_part)), changing(part))
+                changed: Sequence[Any] = found_part
+                if len(part) < planned:  # some of what they refer to was kept: those that refer to the rest
+                    sent_ids = {target(value) for value in part}
+                    changed = [value for value in found_part if refers[key(value)] & sent_ids]
 
                 async def sent() -> object:
                     result = await send()
-                    updated.update((key(value), value) for value in found_part)
+                    updated.update((key(value), value) for value in changed)
                     return result
 
                 return sent

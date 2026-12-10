@@ -9,6 +9,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, Ref, field
+from bsonic._delete_rules import Applying
 from bsonic.testing import capture_events
 
 #: What the hooks of the tests' models did, in order (cleared before each test).
@@ -408,3 +409,66 @@ async def test_a_document_that_a_cascade_without_hooks_reaches_too_runs_its_hook
         await board.delete(atomic=mode == "atomic")
     assert [entry for entry in log if "clip" in entry] == ["before_delete clip", "after_delete clip"]
     assert await ready.model(Clip).find().count() == 0
+
+
+# ---- without a transaction, a write between bsonic's read and its delete ----------------------
+
+
+class Route(bsonic.Model, collection="ch_routes"):
+    name: Attr[str] = field(default="")
+
+
+class Stop(bsonic.Model, collection="ch_stops"):
+    """A cascade without hooks: a stop moved to another route between the plan and the delete is kept."""
+
+    route: Attr[Ref[Route]] = field(on_delete="cascade", index=True)
+    name: Attr[str] = field(default="")
+
+
+class Ticket(bsonic.Model, collection="ch_tickets"):
+    stop: Attr[Ref[Stop] | None] = field(default=None, on_delete="nullify", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+    @bsonic.after_update
+    def changed(self) -> None:
+        LOG.append(f"after_update ticket {self.label} stop={self.stop is not None}")
+
+
+class Pass(bsonic.Model, collection="ch_passes"):
+    stops: Attr[list[Ref[Stop]]] = field(default_factory=list, on_delete="pull", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+    @bsonic.after_update
+    def changed(self) -> None:
+        LOG.append(f"after_update pass {self.label} stops={len(self.stops)}")
+
+
+async def test_atomic_false_runs_after_update_only_on_the_documents_a_rule_changed(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch, log: list[str]
+) -> None:
+    routes, stops = ready.model(Route), ready.model(Stop)
+    route, other = await routes.create(Route(name="r")), await routes.create(Route(name="o"))
+    gone = await stops.create(Stop(route=Ref(route), name="gone"))
+    moved = await stops.create(Stop(route=Ref(route), name="moved"))
+    for stop in (gone, moved):
+        await ready.model(Ticket).create(Ticket(stop=Ref(stop), label=stop.name))
+        await ready.model(Pass).create(Pass(stops=[Ref(stop)], label=stop.name))
+    check_denies = Applying.check_denies
+
+    async def moving_a_stop(self: Applying) -> None:  # another writer, between the plan and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await stops.update(moved.id, Stop.route.set(Ref(other)))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", moving_a_stop)
+    log.clear()
+    await route.delete(atomic=False)
+    assert await stops.get(gone.id) is None
+    assert await stops.get(moved.id) is not None  # kept: so are the references to it
+    tickets = {ticket.label: ticket.stop for ticket in await ready.model(Ticket).find().all()}
+    assert tickets == {"gone": None, "moved": Ref(moved)}
+    # The rules changed the documents that referred to the stop deleted, and only their hooks ran.
+    assert sorted(entry for entry in log if entry.startswith("after_update")) == [
+        "after_update pass gone stops=0",
+        "after_update ticket gone stop=False",
+    ]
