@@ -154,10 +154,18 @@ def test_plain_decoding_raises_a_typed_error(data: bytes) -> None:
 
 
 @settings(max_examples=settings().max_examples * 2)
-@given(data=_inputs(), cls=st.sampled_from(MODELS), keep_raw=st.booleans(), partial=st.booleans())
-def test_model_decoding_raises_a_typed_error(data: bytes, cls: type[Any], keep_raw: bool, partial: bool) -> None:
+@given(
+    data=_inputs(),
+    cls=st.sampled_from(MODELS),
+    keep_raw=st.booleans(),
+    partial=st.booleans(),
+    construct=st.booleans(),
+)
+def test_model_decoding_raises_a_typed_error(
+    data: bytes, cls: type[Any], keep_raw: bool, partial: bool, construct: bool
+) -> None:
     plan = schema_of(cls).plan
-    _typed(lambda: _core.decode_model(plan, data, keep_raw=keep_raw, partial=partial))
+    _typed(lambda: _core.decode_model(plan, data, keep_raw=keep_raw, partial=partial, construct=construct))
     _typed(lambda: cls.from_document(_core.decode(data)))
 
 
