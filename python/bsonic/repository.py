@@ -2856,7 +2856,11 @@ class Repository[M: _Persistence]:
         return None
 
     def _refuse_guarded_upsert(
-        self, method: str, guards: Sequence[tuple[Condition, FieldError]], given: frozenset[str]
+        self,
+        method: str,
+        guards: Sequence[tuple[Condition, FieldError]],
+        given: frozenset[str],
+        document: Mapping[str, Any],
     ) -> None:
         """Refuses an upsert by filter whose actions are checked in its filter, unless a unique index holds them.
 
@@ -2865,7 +2869,9 @@ class Repository[M: _Persistence]:
         the field was declared has none): a document that the filter finds and the check skips
         does not match, and the upsert would insert another beside it. A unique index of the
         filter's equalities refuses that insert (``UniqueConstraintError``), as the ``_id`` index
-        refuses that of an update by id.
+        refuses that of an update by id. The unique index of an optional field, or of a list,
+        holds the documents with a value (an element) only: an equality with ``None`` (an empty
+        list) gives an insert that it leaves out, and so does not refuse.
 
         Raises:
             ValueError: The update has such a check, and no unique index of the model holds the
@@ -2874,6 +2880,8 @@ class Repository[M: _Persistence]:
         if not guards or "_id" in given:
             return
         model = self.model_class
+        values: dict[str, Any] | None = None
+        left_out: list[str] = []  # the keys whose equality the unique index leaves out (None, [])
         for index in model_indexes(model):
             if (
                 index.unique
@@ -2881,13 +2889,26 @@ class Repository[M: _Persistence]:
                 and (index.model is None or issubclass(model, index.model))
                 and (index.source is None or index.source.partial_filter is None)
             ):
+                if index.types:
+                    if values is None:
+                        values = _equal_values(document, only=False) or {}
+                    missing = [key for key, types in index.types.items() if not _held(types, values.get(key))]
+                    if missing:
+                        left_out.extend(key for key in missing if key not in left_out)
+                        continue
                 return
         error = guards[0][1]
+        held = (
+            f" (an equality of {', '.join(left_out)} with None or an empty list does not count: the unique index "
+            "holds only the documents with a value, so it would not refuse that insert)"
+            if left_out
+            else ""
+        )
         raise ValueError(
             f"{method}(upsert=True) of {model.__name__}: {error.path}: {error.message}, which the update checks in its "
             "filter: a document that the filter finds and the check skips would not match, and the upsert would "
             "insert another beside it; filter with equalities on the fields of a unique index "
-            f"({self._unique_choices()}), whose index refuses that insert, or create the document first "
+            f"({self._unique_choices()}), whose index refuses that insert{held}, or create the document first "
             "(get_or_create()) and update it without upsert=True"
         )
 
@@ -3075,7 +3096,7 @@ class Repository[M: _Persistence]:
         if not self._delete_rules(cls):
             return
         deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
-        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip)
+        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip, gone=True)
         if raw is not None and applying.owned(cls):
             applying.own(cls, [raw])  # the files of the document as it was read
         try:
@@ -3257,7 +3278,7 @@ class Repository[M: _Persistence]:
             if upsert:
                 given, partial, nulls = _equalities(document, kind)
                 self._complete(update, model, kind, None, given, partial, nulls, pinned)
-                self._refuse_guarded_upsert("find_one_and_update", guards, given)
+                self._refuse_guarded_upsert("find_one_and_update", guards, given, document)
             await self._check_shard_key(query, "find_one_and_update")
             try:
                 data = await self.collection._find_and_modify_raw(
@@ -3395,7 +3416,7 @@ class Repository[M: _Persistence]:
         if upsert:
             given, partial, nulls = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial, nulls, pinned)
-            self._refuse_guarded_upsert(method, guards, given)
+            self._refuse_guarded_upsert(method, guards, given, document)
         return _Prepared(
             "update",
             self,

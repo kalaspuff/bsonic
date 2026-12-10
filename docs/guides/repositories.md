@@ -884,7 +884,9 @@ upsert=True)` does: the filter's equalities, the actions and the defaults of the
 an action that would make only part of a field (`ValueError`). So is an action that a guard
 checks in the filter (a bound of an increment, the room of an `append()` under `max_length=`,
 the dict that holds a key it sets, `User.labels["de"]`) unless the filter's equalities hold the fields of a unique index, which refuses the second
-document that the upsert would insert beside one the guard skips
+document that the upsert would insert beside one the guard skips (an equality with `None`, or
+`[]`, holds no field of the unique index of an optional or list field, which leaves such
+documents out)
 ([guards](queries.md#update-actions)). What the actions give a new document is checked as the
 field's value: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the
 elements that `append()` or `add_to_set()` add (`min_length=` counts them), and a required field
