@@ -1165,3 +1165,11 @@ def test_pydantic_models_ask_for_hooks_with_their_on_delete_marker() -> None:
 
         class Denied(bsonic.PydanticModel, collection="dr_unit_denied_pydantic"):
             writer: Annotated[Ref[Writer], bsonic.OnDelete("deny", hooks=True)]
+
+
+async def test_a_misconfigured_cascade_is_refused_while_its_collection_does_not_exist() -> None:
+    async with memory_client() as client:
+        ada = await client.model(Owner).create(Owner(name="Ada"))
+        assert "dr_unit_bags" not in await client.model(Bag).collection.database.list_collection_names()
+        with pytest.raises(TypeError, match=r"cascades through Bag.owner to Bag documents: BagLabel is a model"):
+            await client.model(Owner).delete(ada.id)

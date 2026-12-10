@@ -948,6 +948,10 @@ class Applying:
                 for rule, holder in reached:
                     if holder not in absent:
                         await self._plan_rule(rule, holder, deleted, deleted_ids, depth, following)
+                    elif rule.action == "cascade":
+                        self._check_cascade(
+                            holder, rule
+                        )  # (a misconfigured cascade is refused whether or not it reaches documents)
             level = following
             depth += 1
 
