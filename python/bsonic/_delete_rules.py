@@ -342,6 +342,8 @@ class Rule:
         many: The field holds several references (a list, tuple or set), or several file ids.
         bucket: For ``"files"``: the logical name of the files' GridFS bucket.
         hooks: The rule runs the hooks of the documents it deletes or changes (``hooks=True``, ADR 0059).
+        read_names: For ``"files"``: the field's old keys (``read_names=``), where a document
+            written before a rename holds the file ids (as reads take them).
     """
 
     holder: weakref.ref[type]
@@ -352,6 +354,7 @@ class Rule:
     many: bool
     bucket: str | None = None
     hooks: bool = False
+    read_names: tuple[str, ...] = ()
 
     def related(self, model: type) -> list[type]:
         """The models the field refers to whose documents may be of ``model`` (bases or subclasses of it).
@@ -455,6 +458,7 @@ def _find() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
                 (weakref.ref(holder),),
                 many,
                 declared.info.owns_files,
+                read_names=tuple(declared.info.read_names),
             )
             by_root.setdefault(collection_root(holder), []).append(rule)
     return weakref.WeakKeyDictionary({root: tuple(rules) for root, rules in by_root.items()})
@@ -1316,7 +1320,7 @@ class Applying:
             return None
         attribute, scopes = self._scope(model)
         tagged = {attribute: 1} if any(scope is not None for scope in scopes) else {}
-        return {"_id": 1, **{rule.stored: 1 for rule in owned}, **tagged}
+        return {"_id": 1, **{key: 1 for rule in owned for key in (rule.stored, *rule.read_names)}, **tagged}
 
     async def read_ids(self, query: Query[Any], *, confirmed: bool) -> list[Any]:
         """The ids of the documents ``query`` finds (as ``Query.ids()`` reads them), noting their files.
@@ -1374,7 +1378,11 @@ class Applying:
             for rule, scope in zip(owned, scopes, strict=True):
                 if scope is not None and entity not in scope:
                     continue  # a document of another class of the collection, which does not own them
-                value = document.get(rule.stored)
+                # Where reads take the field from: its key, else the first old name the document has.
+                name = rule.stored
+                if name not in document:
+                    name = next((old for old in rule.read_names if old in document), name)
+                value = document.get(name)
                 for item in value if isinstance(value, list) else (value,):
                     if item is not None:
                         found.append((rule, item))

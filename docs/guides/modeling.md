@@ -1222,7 +1222,8 @@ application commits it (an abort, or a commit whose outcome stays unknown, delet
 one, after the delete. A delete reads the file ids of the documents it deletes with them, not more:
 `delete()` asks `findAndModify` for the document (with `returning=False`, for the fields of the
 files alone), `delete_many()` reads them with the ids it reads anyway, and a cascade reads them with
-the ids of the documents it deletes (a projection, not whole documents). Then it deletes the files
+the ids of the documents it deletes (a projection, not whole documents), under an old key of
+`read_names=` too, as reads take them. Then it deletes the files
 of each bucket a thousand at a time: their files documents, then their chunks. A model whose only
 rules are its files needs no transaction for them (a standalone server takes its deletes).
 
