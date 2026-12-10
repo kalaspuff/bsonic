@@ -3809,8 +3809,9 @@ class Repository[M: _Persistence]:
             current = _core.decode(data).get(kind.version.stored)
             if current != expected:
                 return VersionConflictError(
-                    f"{name} was written by another writer since this instance was read; refresh() it, apply the "
-                    f"change again and {what}() again",
+                    f"{name} was written by another writer since this instance was read (or by this program: "
+                    "update(returning=False) and batch.update() leave the instance as it was); refresh() it, apply "
+                    f"the change again and {what}() again",
                     expected_version=expected,
                     document=stored,
                 )
