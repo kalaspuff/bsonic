@@ -88,6 +88,39 @@ const GENERIC_FIELDS: &[&str] = &[
     "apiDeprecationErrors",
 ];
 
+/// The commands that read, answer or manage the session: a server refuses a write concern on them
+/// (72), and on every other command that does not write. `create`, `collMod`, `drop` and
+/// `dropDatabase` take one. (Those that check their arguments before it, `listCollections`,
+/// `listDatabases` and `configureFailPoint`, refuse it where they have.)
+const NO_WRITE_CONCERN: &[&str] = &[
+    "ping",
+    "buildInfo",
+    "buildinfo",
+    "hello",
+    "isMaster",
+    "ismaster",
+    "count",
+    "distinct",
+    "listIndexes",
+    "dbStats",
+    "endSessions",
+    "killSessions",
+    "killAllSessions",
+    "killCursors",
+    "getMore",
+];
+
+/// The refusal of a write concern on a command that does not write, as a server refuses it
+/// (72, whatever the write concern says).
+fn refuse_write_concern(command: &RawDocument) -> Result<()> {
+    match command.get("writeConcern") {
+        Ok(Some(_)) => {
+            Err(Error::server(72, Some("InvalidOptions".to_owned()), "Command does not support writeConcern"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Runs a database command.
 pub(super) async fn run(
     backend: &MemoryBackend,
@@ -99,6 +132,9 @@ pub(super) async fn run(
         return Err(Error::invalid_argument("a command is a document whose first field names it"));
     };
     let name = name.as_str();
+    if NO_WRITE_CONCERN.contains(&name) {
+        refuse_write_concern(command)?;
+    }
     let argument = RawBson::from(argument);
     let namespace = argument.as_str().map(|collection| Namespace::new(database, collection));
     let store = &backend.store;
@@ -284,6 +320,7 @@ pub(super) async fn run(
                 Ok(None) => None,
                 _ => return Err(type_mismatch("listCollections' filter must be a document")),
             };
+            refuse_write_concern(command)?;
             backend
                 .run(call(Retry::Never), session, |state, _| {
                     let entries = listed(state.databases.get(database), name_only);
@@ -308,6 +345,7 @@ pub(super) async fn run(
             if database != "admin" {
                 return Err(unauthorized("listDatabases may only be run against the admin database."));
             }
+            refuse_write_concern(command)?;
             let name_only = command.get_bool("nameOnly").unwrap_or(false);
             backend
                 .run(call(Retry::Never), session, |state, _| {
@@ -358,6 +396,7 @@ pub(super) async fn run(
             if database != "admin" {
                 return Err(unauthorized("configureFailPoint may only be run against the admin database."));
             }
+            refuse_write_concern(command)?;
             let fault = Fault::from_fail_point(command)?;
             backend
                 .run(call(Retry::Never), session, |_, _| {
