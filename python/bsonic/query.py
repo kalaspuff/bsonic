@@ -684,9 +684,10 @@ class Query[M: _Persistence]:
         path); a model that none loads, and paths that lead back to their own model
         (``Region.parent``, which would read level after level), are refused.
 
-        Two fields of references to one of several models (``Ref[Post] | Ref[Photo]``, of two or
-        three models) that name different models go in calls of their own for pyright, which
-        solves the models once per call: ``.fetch(Note.about).fetch(Note.filed)``.
+        Two fields of references to one of several models (``Ref[Post] | Ref[Photo]``) that name
+        different models go in calls of their own for pyright, which solves the models once per
+        call: ``.fetch(Note.about).fetch(Note.filed)``. Unions of four models or more are typed
+        by their references, their documents ``Any``.
 
         Raises:
             TypeError: A path is not a field of references of the model, or names elements
