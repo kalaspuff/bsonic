@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -530,3 +531,299 @@ async def test_the_command_line_creates_and_changes_time_series_collections(
     out = io.StringIO()
     assert await cli.ensure_indexes(models, ["app"], modify=True, out=out, err=err) == cli.IN_SYNC
     assert f"modified  {name}  (timeseries: granularity, expireAfterSeconds)" in out.getvalue().splitlines()
+
+
+# ---- where the in-memory MongoDB answered another rule than the servers (#415-#418) ----------------
+
+NO_META = "Cannot perform an update on a time-series collection that does not have a metaField"
+UPSERT = "Cannot perform an upsert on a time-series collection"
+NON_MULTI = "Cannot perform a non-multi update on a time-series collection"
+EXPR = "Cannot use $expr when performing an update or delete on a time-series collection"
+NOT_META_FIELD = (
+    "Cannot perform an update or delete on a time-series collection when querying on a field that is not the "
+    "metaField 'm'"
+)
+PIPELINE = "Cannot perform an update on a time-series collection using a pipeline update"
+SETS_NOT_META = (
+    "Cannot perform an update on a time-series collection which updates a field that is not the metaField 'm'"
+)
+
+
+async def _series(database: bsonic.Database, name: str, **options: Any) -> bsonic.Collection:
+    await database.command({"create": name, "timeseries": {"timeField": "t", **options}})
+    return database[name]
+
+
+async def _refusal(write: Any) -> str:
+    with pytest.raises(bsonic.WriteError) as refused:
+        await write()
+    assert refused.value.code == 72
+    return str(refused.value).partition(": ")[2]
+
+
+async def test_an_update_of_a_time_series_collection_is_refused_by_the_rule_a_server_checks_first(
+    database: bsonic.Database, client: bsonic.Client, topology: str
+) -> None:
+    # Probed on 7.0.48, 8.0.38 and 9.0.8. 7.0 checks for a meta field before anything, then a
+    # non-multi update, an upsert, $expr, the fields of the filter, a pipeline and the fields of the
+    # update; 8.0 and later check the non-multi update and the upsert before the meta field. A
+    # retryable non-multi update fails inside an internal transaction on 8.0 and later (on a replica set;
+    # a 9.0 mongos reports it plainly).
+    version = await client.server_version()
+    meta = await _series(database, "with_meta", metaField="m")
+    plain = await _series(database, "without_meta")
+    set_meta, set_other = {"$set": {"m.z": 1}}, {"$set": {"v": 2}}
+    expr = {"$expr": {"$eq": ["$v", 1]}}
+    retried = f"Command error committing internal transaction :: caused by :: {NON_MULTI}"
+    one = retried if version >= (8, 0) and topology == "replset" else NON_MULTI
+    without_meta_one = NO_META if version < (8, 0) else one
+    without_meta_upsert = NO_META if version < (8, 0) else UPSERT
+    cases: list[tuple[str, Any, str]] = [
+        ("upsert, a field outside the meta field", lambda: meta.update_many({"v": 1}, set_meta, upsert=True), UPSERT),
+        ("upsert, $expr", lambda: meta.update_many(expr, set_meta, upsert=True), UPSERT),
+        ("upsert, a pipeline", lambda: meta.update_many({"m": 1}, [{"$set": {"m": 1}}], upsert=True), UPSERT),
+        ("no meta field", lambda: plain.update_many({}, set_other), NO_META),
+        ("no meta field, $expr", lambda: plain.update_many(expr, set_other), NO_META),
+        ("no meta field, a pipeline", lambda: plain.update_many({}, [{"$set": {"v": 1}}]), NO_META),
+        ("no meta field, upsert", lambda: plain.update_many({}, set_other, upsert=True), without_meta_upsert),
+        ("no meta field, one", lambda: plain.update_one({}, set_other), without_meta_one),
+        ("one", lambda: meta.update_one({"m": 1}, set_meta), one),
+        ("one, upsert", lambda: meta.update_one({"m": 1}, set_meta, upsert=True), one),
+        ("one, $expr", lambda: meta.update_one(expr, set_meta), one),
+        ("a replacement", lambda: meta.replace_one({"m": 1}, {"m": 2}), one),
+        ("$expr, a field outside the meta field", lambda: meta.update_many({**expr, "v": 1}, set_meta), EXPR),
+        ("$expr, a pipeline", lambda: meta.update_many(expr, [{"$set": {"m": 1}}]), EXPR),
+        (
+            "a field outside the meta field, a pipeline",
+            lambda: meta.update_many({"v": 1}, [{"$set": {"m": 1}}]),
+            NOT_META_FIELD,
+        ),
+        ("a field outside the meta field", lambda: meta.update_many({"v": 1}, set_other), NOT_META_FIELD),
+        ("a pipeline", lambda: meta.update_many({"m": 1}, [{"$set": {"v": 1}}]), PIPELINE),
+        ("a field of the update outside the meta field", lambda: meta.update_many({"m": 1}, set_other), SETS_NOT_META),
+    ]
+    if topology == "sharded" and (8, 0) <= version < (9, 0):
+        # An 8.0 mongos fails a retryable non-multi update with 6638800, "Transaction API does not
+        # currently support use within operations with shard or database versions".
+        cases = [case for case in cases if case[2] not in (one, without_meta_one)]
+    for rule, write, expected in cases:
+        assert await _refusal(write) == expected, rule
+
+
+async def test_list_collections_lists_what_a_time_series_collection_and_views_bring(
+    database: bsonic.Database, client: bsonic.Client
+) -> None:
+    # 7.0 and 8.0 list the collection of a time series collection's buckets, and system.views, which
+    # they keep for the view of each time series collection; 9.0 lists neither until a view exists.
+    # system.views stays after the views and time series collections are dropped.
+    legacy = await client.server_version() < (9, 0)
+
+    async def names() -> list[str]:
+        listed = await database.command({"listCollections": 1, "nameOnly": True})
+        return sorted(entry["name"] for entry in listed["cursor"]["firstBatch"])
+
+    await _series(database, "readings", metaField="m")
+    assert await names() == (["readings", "system.buckets.readings", "system.views"] if legacy else ["readings"])
+    assert sorted(await database.list_collection_names()) == await names()
+    await database.command({"create": "plain"})
+    await database.command({"create": "vw", "viewOn": "plain", "pipeline": []})
+    assert await names() == sorted(
+        ["plain", "readings", "system.views", "vw", *(["system.buckets.readings"] if legacy else [])]
+    )
+    await database.command({"drop": "vw"})
+    assert "system.views" in await names()
+    await database.command({"drop": "readings"})
+    assert await names() == ["plain", "system.views"]
+    await database.command({"drop": "plain"})
+    assert await names() == ["system.views"]
+
+
+async def test_the_collection_of_a_time_series_collections_buckets_is_listed_with_its_options(
+    database: bsonic.Database, client: bsonic.Client
+) -> None:
+    if await client.server_version() >= (9, 0):
+        pytest.skip("9.0 does not list the collection of the buckets")
+    await database.command(
+        {
+            "create": "readings",
+            "timeseries": {
+                "timeField": "at",
+                "metaField": "m",
+                "bucketMaxSpanSeconds": 100,
+                "bucketRoundingSeconds": 100,
+            },
+            "expireAfterSeconds": 50,
+        }
+    )
+    await database.command({"create": "plain"})
+    listed = await database.command({"listCollections": 1, "filter": {"name": {"$regex": "^system"}}})
+    entries = {entry["name"]: entry for entry in listed["cursor"]["firstBatch"]}
+    assert sorted(entries) == ["system.buckets.readings", "system.views"]
+    buckets = entries["system.buckets.readings"]
+    assert buckets["type"] == "collection"
+    assert buckets["info"]["readOnly"] is False
+    assert "idIndex" not in buckets
+    bound = {"bsonType": "object", "required": ["at"], "properties": {"at": {"bsonType": "date"}}}
+    assert buckets["options"] == {
+        "validator": {
+            "$jsonSchema": {
+                "bsonType": "object",
+                "required": ["_id", "control", "data"],
+                "properties": {
+                    "_id": {"bsonType": "objectId"},
+                    "control": {
+                        "bsonType": "object",
+                        "required": ["version", "min", "max"],
+                        "properties": {
+                            "version": {"bsonType": "number"},
+                            "min": bound,
+                            "max": bound,
+                            "closed": {"bsonType": "bool"},
+                            "count": {"bsonType": "number", "minimum": 1},
+                        },
+                        "additionalProperties": False,
+                    },
+                    "data": {"bsonType": "object"},
+                    "meta": {},
+                },
+                "additionalProperties": False,
+            }
+        },
+        "clusteredIndex": True,
+        "expireAfterSeconds": 50,
+        "timeseries": {"timeField": "at", "metaField": "m", "bucketRoundingSeconds": 100, "bucketMaxSpanSeconds": 100},
+    }
+    views = entries["system.views"]
+    assert (views["type"], views["options"], views["idIndex"]["key"]) == ("collection", {}, {"_id": 1})
+    assert views["info"]["readOnly"] is False
+
+
+async def test_a_2dsphere_index_of_a_time_series_collection_lists_its_version_as_the_server_does(
+    database: bsonic.Database, client: bsonic.Client
+) -> None:
+    # 7.0 leaves 2dsphereIndexVersion out of an index with a 2dsphere key of a measurement field (not
+    # of the meta field); 8.0 and later list it, as for any collection.
+    version = await client.server_version()
+    expected = 4 if version >= (9, 0) else 3
+    readings = await _series(database, "readings", metaField="m")
+    await readings.create_index([("loc", "2dsphere")], name="measured")
+    await readings.create_index([("m.loc", "2dsphere")], name="metered")
+    await readings.create_index([("m.a", 1), ("m.loc", "2dsphere"), ("t", 1)], name="metered_compound")
+    await readings.create_index([("loc", "2dsphere"), ("m.a", 1)], name="measured_compound")
+    await readings.create_index([("m.a", 1), ("loc", "2dsphere")], name="measured_after_meta")
+    await readings.create_index([("m", "2dsphere")], name="whole_meta")
+    plain = database["plain"]
+    await plain.create_index([("loc", "2dsphere")], name="loc")
+    listed = {index["name"]: index.get("2dsphereIndexVersion") for index in await readings.list_indexes()}
+    measured = None if version < (8, 0) else expected
+    assert listed == {
+        "m_1_t_1": None,
+        "measured": measured,
+        "metered": expected,
+        "metered_compound": expected,
+        "measured_compound": measured,
+        "measured_after_meta": measured,
+        "whole_meta": expected,
+    }
+    assert {index["name"]: index.get("2dsphereIndexVersion") for index in await plain.list_indexes()}["loc"] == expected
+
+
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        (1.5, 1),
+        (2.7, 2),
+        (100.0, 100),
+        (3599.99, 3599),
+        (31_536_000.5, 31_536_000),
+        (Decimal("4.5"), 4),
+        (Decimal("5.5"), 6),
+        (Decimal("0.6"), 1),
+        (Decimal("31536000.4"), 31_536_000),
+        (7, 7),
+    ],
+)
+async def test_a_bucket_span_that_is_not_an_integer_is_truncated_or_rounded_as_the_server_does(
+    database: bsonic.Database, given: Any, stored: int
+) -> None:
+    # A double is truncated towards zero, a decimal rounded to the nearest (half to even): 5.5 is
+    # stored as 6, 4.5 as 4. The span and the rounding must be equal once converted.
+    await _series(database, "readings", bucketMaxSpanSeconds=given, bucketRoundingSeconds=given)
+    listed = await database.command({"listCollections": 1, "filter": {"name": "readings"}})
+    series = listed["cursor"]["firstBatch"][0]["options"]["timeseries"]
+    assert (series["bucketMaxSpanSeconds"], series["bucketRoundingSeconds"]) == (stored, stored)
+    assert "granularity" not in series
+    await database.command({"drop": "readings"})
+    await _series(
+        database, "readings", bucketMaxSpanSeconds=given, bucketRoundingSeconds=stored
+    )  # equal once converted
+    await database.command({"drop": "readings"})
+    await _series(database, "readings", granularity="seconds", bucketMaxSpanSeconds=float(3600) + 0.5)
+
+
+async def test_a_bucket_span_out_of_range_is_refused_as_the_server_refuses_it(
+    database: bsonic.Database, client: bsonic.Client
+) -> None:
+    # The value is converted to 32 bits first (saturating, NaN is 0) and the message says the result.
+    code = 51024 if await client.server_version() < (8, 0) else 2
+    low, high = "must be >= 1", "must be <= 31536000"
+    for given, rule, shown in [
+        (0.5, low, "0"),
+        (float("nan"), low, "0"),
+        (-1.5, low, "-1"),
+        (Decimal("0.5"), low, "0"),
+        (-1_000_000_000_000, low, "-2147483648"),
+        (5_000_000_000.0, high, "2147483647"),
+        (float("inf"), high, "2147483647"),
+        (31_536_001.0, high, "31536001"),
+        (Decimal("31536000.6"), high, "31536001"),
+    ]:
+        with pytest.raises(bsonic.CommandError) as refused:
+            await _series(database, "readings", bucketMaxSpanSeconds=given, bucketRoundingSeconds=given)
+        assert refused.value.code == code, given
+        assert (refused.value.message or "").endswith(f"value {rule}, actual value '{shown}'"), (given, refused.value)
+    for wrong in ("5", True):
+        with pytest.raises(
+            bsonic.CommandError, match=r"create\.timeseries\.bucketMaxSpanSeconds' is the wrong type"
+        ) as bad:
+            await _series(database, "readings", bucketMaxSpanSeconds=wrong, bucketRoundingSeconds=5)
+        assert bad.value.code == 14
+
+
+async def test_a_bucket_span_of_a_collmod_is_checked_for_the_version(
+    database: bsonic.Database, client: bsonic.Client
+) -> None:
+    code = 51024 if await client.server_version() < (8, 0) else 2
+    await _series(database, "readings", bucketMaxSpanSeconds=100, bucketRoundingSeconds=100)
+    for given in (0, 99_999_999, 0.4):
+        with pytest.raises(bsonic.CommandError) as refused:
+            await database.command(
+                {"collMod": "readings", "timeseries": {"bucketMaxSpanSeconds": given, "bucketRoundingSeconds": given}}
+            )
+        assert refused.value.code == code, given
+    await database.command(
+        {"collMod": "readings", "timeseries": {"bucketMaxSpanSeconds": 150.5, "bucketRoundingSeconds": 150.5}}
+    )
+    listed = await database.command({"listCollections": 1, "filter": {"name": "readings"}})
+    assert listed["cursor"]["firstBatch"][0]["options"]["timeseries"]["bucketMaxSpanSeconds"] == 150
+
+
+async def test_an_aborted_transaction_leaves_system_views_where_a_time_series_collection_was_dropped(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # MongoDB 7.0 and 8.0 keep system.views (and so the database) once a time series collection
+    # existed in it, whatever is dropped or aborted after.
+    if topology != "replset":
+        pytest.skip(
+            "a transaction that creates a collection needs a replica set (a sharded 7.0 wants it created first)"
+        )
+    if await client.server_version() >= (9, 0):
+        pytest.skip("9.0 keeps no system.views for a time series collection")
+    await _series(database, "readings")
+    await database.command({"drop": "readings"})
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await database["created"].insert_one({"_id": 1}, session=session)
+        await session.abort_transaction()
+    assert await database.list_collection_names() == ["system.views"]
+    assert database.name in await client.list_database_names()
