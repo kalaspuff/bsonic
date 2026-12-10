@@ -10,6 +10,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A field stored by a codec refuses `None` when its type does not allow it**: a field declared
+  without `| None` (`sku: Sku`) whose type's own pydantic schema, or whose codec's `validate()`,
+  takes `None` let `None` through, and the write handed it to the codec's `encode()`, which failed
+  with whatever it raised (`'NoneType' object has no attribute 'value'`). The constructor and
+  assignments now refuse it (pydantic's `ValidationError` on a `bsonic.PydanticModel`,
+  `bsonic.ValidationError` on a native model), and so do writes and update actions, at any depth,
+  with a message that names the field and the type to declare (`LineItem.sku: got None, which Sku
+  does not allow: declare Sku | None to store None as null`). Fields of `Any` or `object` still
+  hand `None` to their codec ([#478](https://github.com/kalaspuff/bsonic/issues/478)).
+
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that
   does not exist (`TransientTransactionError`, 13388, "sharding status of collection ... is not
   currently known"), which bsonic's transaction answered by running again, once for each such

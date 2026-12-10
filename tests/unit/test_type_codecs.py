@@ -6,6 +6,7 @@ import enum
 from datetime import timedelta
 from typing import Annotated, Any, ClassVar, override
 
+import pydantic
 import pytest
 
 import bsonic
@@ -905,7 +906,6 @@ def test_a_pydantic_codec_field_whose_default_is_none_must_allow_none() -> None:
 
 def test_a_pydantic_field_stored_as_pydantic_dumps_it_whose_default_is_none_must_allow_none() -> None:
     # A write of None failed with InvalidDocumentError (expected str, got NoneType).
-    import pydantic
 
     with pytest.raises(TypeError, match=r"Site\.website: the default is None, .*declare it HttpUrl \| None"):
 
@@ -969,3 +969,62 @@ class ListCodec(bsonic.Codec[list[Moment]]):
     def decode(self, value: object) -> list[Moment]:
         assert isinstance(value, list)
         return [Moment(item) for item in value]
+
+
+# ---- None given to a codec field whose type takes no None (#478) ---------------------------------
+
+
+class Line(bsonic.PydanticModel, collection="type_codec_lines"):
+    """A field of a type whose own pydantic schema takes None, declared without ``| None``."""
+
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    due: Moment
+    later: list[Moment] = pydantic.Field(default_factory=list)
+    maybe: Moment | None = None
+    anything: Annotated[Any, bsonic.UseCodec(AnyCodec())] = None
+
+
+_REFUSED = r"got None, which Moment does not allow: declare Moment \| None to store None as null"
+
+
+def test_a_pydantic_codec_field_refuses_none_where_the_instance_is_built() -> None:
+    with pytest.raises(pydantic.ValidationError, match=rf"(?s)Line\ndue\n  {_REFUSED}"):
+        Line(due=None)  # type: ignore[arg-type]
+    line = Line(due=Moment("a"))
+    with pytest.raises(pydantic.ValidationError, match=rf"(?s)Line\ndue\n  {_REFUSED}"):
+        line.due = None  # type: ignore[assignment]
+    assert line.due == Moment("a")
+    line.maybe = None  # `Moment | None` takes it, and so does a codec of Any
+    line.anything = None
+    assert line.to_document()["maybe"] is None
+    assert line.to_document()["anything"] == "none"
+
+
+async def test_a_write_refuses_none_in_a_codec_field_whose_type_takes_no_none() -> None:
+    # model_validate() builds the instance without __init__, and an element of a list is the
+    # type's: the write refuses None before the codec's encode() sees it.
+    built = Line.model_validate({"due": None})
+    with pytest.raises(InvalidDocumentError, match=rf"Line\.due: {_REFUSED}"):
+        built.to_document()
+    listed = Line(due=Moment("a"), later=[Moment("b"), None])  # type: ignore[list-item]
+    with pytest.raises(InvalidDocumentError, match=rf"Line\.later\[1\]: {_REFUSED}"):
+        listed.to_document()
+    async with bsonic.testing.memory_client() as client:
+        with pytest.raises(InvalidDocumentError, match=rf"Line\.due: {_REFUSED}"):
+            await client.model(Line).create(built)
+        assert await client.model(Line).find().count() == 0
+
+
+def test_a_native_codec_field_refuses_none_where_the_instance_is_built() -> None:
+    class Due(bsonic.Model, collection="type_codec_lines"):
+        due: Attr[Moment]
+        own: Attr[Moment] = field(codec=MomentCodec(), default_factory=lambda: Moment("x"))
+        anything: Attr[Any] = field(default=None, codec=AnyCodec())
+
+    with pytest.raises(ValidationError, match=rf"Due is invalid: due: {_REFUSED}"):
+        Due(due=None)  # type: ignore[arg-type]
+    due = Due(due=Moment("a"))
+    with pytest.raises(ValidationError, match=rf"Due is invalid: own: {_REFUSED}"):
+        due.own = None  # type: ignore[assignment]
+    due.anything = None
+    assert due.to_document()["anything"] == "none"

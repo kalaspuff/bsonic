@@ -106,6 +106,7 @@ from bsonic._schema import (
     chosen_union,
     epoch_millis,
     finish,
+    none_refused,
     omits_none,
     raise_invalid,
     refuse_none_default,
@@ -563,6 +564,24 @@ def _drop_default_id(cls: type[BaseModel]) -> None:
         return  # a field id of the class's own: resolve_id refuses two ids, or keeps it as a field
     type.__setattr__(cls, "__pydantic_fields__", {name: field for name, field in fields.items() if name != "id"})
     cls.model_rebuild(force=True, raise_errors=False, _parent_namespace_depth=0)
+
+
+def _refuses_none(cls: type) -> dict[str, str]:
+    """The fields of a model that refuse ``None`` (by name: the type shown), its schema built if it is not yet."""
+    refused = type.__getattribute__(cls, "__dict__").get("__bsonic_refuses_none__")
+    if refused is None:
+        with contextlib.suppress(NameError):  # an annotation that names a class not defined yet
+            schema_of(cls)
+        refused = type.__getattribute__(cls, "__dict__").get("__bsonic_refuses_none__", {})
+    return refused
+
+
+def _none_refused(cls: type, name: str, shown: str) -> PydanticValidationError:
+    """The pydantic error of ``None`` in a field whose codec's type does not allow it."""
+    return PydanticValidationError.from_exception_data(
+        cls.__name__,
+        [{"type": PydanticCustomError("none_refused", none_refused(shown)), "loc": (name,), "input": None}],
+    )
 
 
 def _install(cls: type[PydanticModel]) -> None:
@@ -1066,8 +1085,9 @@ class _Fallback:
         origin = typing.get_origin(base)
         if held is None and isinstance(origin, type) and origin.__module__ != "builtins":
             held = origin  # a generic class, parameterized (Box[int]): a codec of Box would store it
-        # The class last: bsonic.register_codec() refuses a class that a model stores as pydantic dumps it.
-        return TypeSpec(name, ("codec", name, inner, form, held), form.validate, accepts, bson)
+        # The class fifth: bsonic.register_codec() refuses a class that a model stores as pydantic dumps it.
+        # Then the type, which takes no None (a union with None is optional around it), even when its schema does.
+        return TypeSpec(name, ("codec", name, inner, form, held, name), form.validate, accepts, bson)
 
 
 # ---- validation outside pydantic's own calls -----------------------------------------------------
@@ -1617,6 +1637,15 @@ def build_schema(cls: type) -> Schema:
     extra = PydanticSchema(exact=exact, reasons=reasons, inputs=inputs, times=())
     schema.pydantic = extra
     type.__setattr__(cls, "__bsonic_schema__", schema)
+    if is_model:
+        # The fields stored by a codec whose type takes no None (its own schema may): construction
+        # and assignments refuse None, rather than the write that would hand it to encode().
+        refused = {
+            spec.name: spec.type.kind[5]
+            for spec in specs
+            if spec.type.form == "codec" and len(spec.type.kind) > 5 and spec.type.kind[5] is not None
+        }
+        type.__setattr__(cls, "__bsonic_refuses_none__", refused)
     finish(cls, schema, nested)
     extra.times = tuple(spec.name for spec in specs if _holds_times(spec.type.kind, {cls}))
     return schema
@@ -1808,11 +1837,18 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                     "#model-validators) for more details.",
                     stacklevel=2,
                 )
+            refused = _refuses_none(type(self))  # (a codec's type whose own schema takes None)
+            if refused:
+                for name, shown in refused.items():
+                    if self.__dict__.get(name, 0) is None:
+                        raise _none_refused(type(self), name, shown)
 
         # pydantic's mark of its own `__init__`: `model_validate()` and nested models skip it.
         __init__.__pydantic_base_init__ = True
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if value is None and (shown := _refuses_none(type(self)).get(name)) is not None:
+            raise _none_refused(type(self), name, shown)
         token = _ASSIGNING.set(type(self))
         try:
             super().__setattr__(name, value)
