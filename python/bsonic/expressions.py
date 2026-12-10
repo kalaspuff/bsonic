@@ -2749,7 +2749,9 @@ def _subclass_scope(model: type, owner: type, stored: object) -> dict[str, Any] 
                         if (entity := type.__getattribute__(klass, "__bsonic_options__").entity) is not None
                     }
                 )
-                found = {attribute: {"$in": entities}}
+                # No entities: the classes store no type attribute to tell them apart (no scope, as
+                # their repository has none).
+                found = {attribute: {"$in": entities}} if entities else None
         known[1][key] = found
     return found
 

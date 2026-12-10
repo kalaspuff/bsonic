@@ -1330,3 +1330,15 @@ def test_the_scope_of_a_subclass_field_takes_subclasses_created_later() -> None:
         "toy": {"$eq": "x"},
         "kind": {"$in": ["cat", "kitten"]},
     }
+
+
+class UnscopedUser(bsonic.Model, collection="unit_unscoped_users"):
+    name: Attr[str]
+
+
+class UnscopedAdmin(UnscopedUser):  # no entity=: its documents carry no type attribute
+    perms: Attr[int] = field(default=0)
+
+
+def test_a_subclass_without_entities_is_not_scoped() -> None:
+    assert plain(compile_filter(UnscopedAdmin.perms == 1, UnscopedUser)) == {"perms": {"$eq": 1}}
