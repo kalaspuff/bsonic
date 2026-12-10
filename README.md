@@ -238,7 +238,7 @@ has every row, the versions and how to measure it again):
 | insert 1,000 in one call | 6.2 ms | 36.3 ms | 26.9 ms | 165 ms |
 | change a field, save | 96 µs | 145 µs | 311 µs | 221 µs |
 
-Measured on 10 December 2026 with bsonic's main before the 0.6.0 release, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15,
+Measured on 10 December 2026 with bsonic's main before the 0.6.0 release (after [#471](https://github.com/kalaspuff/bsonic/pull/471) and [#472](https://github.com/kalaspuff/bsonic/pull/472)), PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15,
 against a standalone MongoDB 9.0.8 on the same machine (a VM on Apple silicon with 4 CPUs), with
 bsonic built as it is published. Your hardware will differ:
 [`scripts/benchmark.py`](https://github.com/kalaspuff/bsonic/blob/main/scripts/benchmark.py)

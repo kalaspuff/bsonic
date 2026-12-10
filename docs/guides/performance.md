@@ -87,7 +87,7 @@ the computed update (see above):
 | insert one | 144 µs | 150 µs |  | 133 µs | 174 µs | 192 µs | 184 µs |
 | insert 1,000 in one call | 7.9 ms | 9.9 ms |  | 3.0 ms | 5.4 ms | 13.3 ms | 8.9 ms |
 
-Measured on 10 December 2026 with bsonic's main before the 0.6.0 release, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15.0, against a
+Measured on 10 December 2026 with bsonic's main before the 0.6.0 release (after [#471](https://github.com/kalaspuff/bsonic/pull/471) and [#472](https://github.com/kalaspuff/bsonic/pull/472)), PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15.0, against a
 standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs (the process pinned
 to two of them with `taskset -c 2,3`, the server to the other two), with bsonic built as it is published (`--profile dist`).
 Each cell is the median of three full runs, which agreed within 3.5%. Numbers on other machines
@@ -163,7 +163,7 @@ deleted document and decodes it, which costs more: timed side by side in one pro
 10 fields, the same server), `delete(id)` took 88 µs of CPU and `delete(id, returning=False)` 84 µs ([#141](https://github.com/kalaspuff/bsonic/issues/141)). The gaps are largest where the other ODMs build or
 check many objects: 100,000 documents take bsonic 234 ms, Beanie 1,674 ms and MongoEngine 3,343 ms.
 
-Measured on 10 December 2026 with bsonic's main before the 0.6.0 release (built with `--profile dist`), PyMongo 4.20.2,
+Measured on 10 December 2026 with bsonic's main before the 0.6.0 release (after [#471](https://github.com/kalaspuff/bsonic/pull/471) and [#472](https://github.com/kalaspuff/bsonic/pull/472), built with `--profile dist`), PyMongo 4.20.2,
 MongoEngine 0.29.3, Beanie 2.2.0, odmantic 1.1.0 (on Motor 3.7.1) and pydantic 2.14.4 on
 Python 3.15.0, against a standalone MongoDB 9.0.8 on the same machine (a VM with 4 CPUs on Apple
 silicon, aarch64; the process pinned to two of them with `taskset -c 2,3`, the server to the other
