@@ -11174,6 +11174,25 @@ event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(
 event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "spans" }, operationDescription: { viewOn: "system.buckets.spans", pipeline: [ { $_internalUnpackBucket: { timeField: "t", metaField: "m", bucketMaxSpanSeconds: 500 } } ] }, nsType: "timeseries" }
 event: { _id: { _data: "…" }, operationType: "modify", clusterTime: Timestamp(3, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "spans" }, operationDescription: { viewOn: "system.buckets.spans", pipeline: [ { $_internalUnpackBucket: { timeField: "t", metaField: "m", bucketMaxSpanSeconds: 700 } } ] } }
 
+### stream/expanded/a time series collection's expiry beyond the time since 1970, and a rounding other than its span, are refused
+watch: database [ { $changeStream: { showExpandedEvents: true } } ]
+step: { create: "ts", timeseries: { timeField: "t" }, expireAfterSeconds: Long(1099511627776) }
+step: { create: "ts", timeseries: { timeField: "t" }, expireAfterSeconds: 2147483647 }
+step: { create: "ts", timeseries: { timeField: "t", bucketMaxSpanSeconds: 500, bucketRoundingSeconds: 60 } }
+step: { create: "ts", timeseries: { timeField: "t", bucketMaxSpanSeconds: 500, bucketRoundingSeconds: 500 }, expireAfterSeconds: 100 }
+step: { collMod: "ts", expireAfterSeconds: 2147483647 }
+step: { collMod: "ts", expireAfterSeconds: "never" }
+step: { collMod: "ts", timeseries: { bucketMaxSpanSeconds: 700, bucketRoundingSeconds: 600 } }
+step: { collMod: "ts", expireAfterSeconds: 200 }
+event: { stepFailed: "{ create: \"ts\", timeseries: { timeField: \"t\" }, expireAfterSeconds: Long(1099511627776) }" }
+event: { stepFailed: "{ create: \"ts\", timeseries: { timeField: \"t\" }, expireAfterSeconds: 2147483647 }" }
+event: { stepFailed: "{ create: \"ts\", time… (102 bytes)" }
+event: { stepFailed: "{ collMod: \"ts\", expireAfterSeconds: 2147483647 }" }
+event: { stepFailed: "{ collMod: \"ts\", expireAfterSeconds: \"never\" }" }
+event: { stepFailed: "{ collMod: \"ts\", timeseries: { bucketMaxSpanSeconds: 700, bucketRoundingSeconds: 600 } }" }
+event: { batch: Long(1) }
+event: { _id: { _data: "…" }, operationType: "create", clusterTime: Timestamp(1, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "ts" }, operationDescription: { viewOn: "system.buckets.ts", pipeline: [ { $_internalUnpackBucket: { timeField: "t", bucketMaxSpanSeconds: 500 } } ] }, nsType: "timeseries" }
+
 ### stream/expanded/a database's drop reports its collections, not its views
 watch: database [ { $changeStream: { showExpandedEvents: true } } ]
 step: { create: "c" }

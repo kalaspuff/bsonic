@@ -7,6 +7,7 @@ with its options, and refuses the writes that MongoDB refuses on one.
 from __future__ import annotations
 
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -860,3 +861,87 @@ async def test_an_aborted_transaction_leaves_system_views_where_a_time_series_co
         await session.abort_transaction()
     assert await database.list_collection_names() == ["system.views"]
     assert database.name in await client.list_database_names()
+
+
+async def test_an_expiry_longer_than_the_time_since_1970_is_refused_as_the_server_refuses_it(
+    database: bsonic.Database, client: bsonic.Client
+) -> None:
+    # MongoDB refuses expireAfterSeconds above the seconds since 1970, once it has checked the
+    # other options of a create and that no other collection has the name, and in a collMod (72).
+    version = await client.server_version()
+
+    def refusal(found: int) -> str:
+        if version < (8, 0):
+            return "TTL index 'expireAfterSeconds' option must be within an acceptable range, try a lower number"
+        # 9.0 leaves out "for time-series collections,"
+        return rf"TTL index 'expireAfterSeconds' option cannot exceed time since last epoch \(\d+s\) .*found {found}$"
+
+    since = int(time.time())
+    for given in (since + 3600, float(since + 3600), 2**31 - 1, 2**40):
+        with pytest.raises(bsonic.CommandError) as refused:
+            await database.command({"create": "late", "timeseries": {"timeField": "t"}, "expireAfterSeconds": given})
+        assert refused.value.code == 72, given
+        assert re.search(refusal(int(given)), refused.value.message or ""), (given, refused.value)
+    for options, code, message in [
+        ({"timeField": "t", "metaField": "t"}, 72, "'metaField' cannot be the same as 'timeField'"),
+        ({"timeField": "t", "bucketMaxSpanSeconds": 5, "bucketRoundingSeconds": 6}, 72, "must be equal to"),
+    ]:
+        for expiry in (since + 3600, -1):  # the options are checked first
+            with pytest.raises(bsonic.CommandError, match=re.escape(message)) as refused:
+                await database.command({"create": "late", "timeseries": options, "expireAfterSeconds": expiry})
+            assert refused.value.code == code
+    await _series(database, "late")
+    with pytest.raises(bsonic.CommandError) as exists:  # the name is checked first
+        await database.command({"create": "late", "timeseries": {"timeField": "t"}, "expireAfterSeconds": 2**40})
+    assert exists.value.code == 48
+    for given in (since + 3600, 2**31 - 1):
+        with pytest.raises(bsonic.CommandError) as refused:
+            await database.command({"collMod": "late", "expireAfterSeconds": given})
+        assert refused.value.code == 72, given
+        assert re.search(refusal(given), refused.value.message or ""), (given, refused.value)
+    with pytest.raises(bsonic.CommandError, match="Accepted value is 'off'") as refused:
+        await database.command({"collMod": "late", "expireAfterSeconds": "never"})
+    assert refused.value.code == 72
+    await database.command({"collMod": "late", "expireAfterSeconds": since - 60})
+    await database.command({"create": "early", "timeseries": {"timeField": "t"}, "expireAfterSeconds": since - 60})
+    listed = await database.command({"listCollections": 1, "filter": {"name": {"$in": ["late", "early"]}}})
+    assert [entry["options"]["expireAfterSeconds"] for entry in listed["cursor"]["firstBatch"]] == [since - 60] * 2
+
+
+async def test_a_bucket_rounding_other_than_the_span_is_refused_on_create_and_on_collmod(
+    database: bsonic.Database,
+) -> None:
+    # No collection lists a bucketRoundingSeconds other than its bucketMaxSpanSeconds, so what
+    # ensure_indexes() compares (bucketMaxSpanSeconds) tells both (#450).
+    for options in (
+        {"bucketMaxSpanSeconds": 3600, "bucketRoundingSeconds": 60},
+        {"bucketMaxSpanSeconds": 60, "bucketRoundingSeconds": 3600},
+        {"bucketMaxSpanSeconds": 3600},
+        {"bucketRoundingSeconds": 3600},
+    ):
+        with pytest.raises(
+            bsonic.CommandError, match=r"Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'"
+        ) as refused:
+            await _series(database, "spans", **options)
+        assert refused.value.code == 72, options
+    await _series(database, "spans", bucketMaxSpanSeconds=3600, bucketRoundingSeconds=3600)
+    for options, message in [
+        (
+            {"bucketMaxSpanSeconds": 7200, "bucketRoundingSeconds": 3600},
+            "Timeseries 'bucketRoundingSeconds' needs to be equal to 'bucketMaxSpanSeconds'",
+        ),
+        (
+            {"bucketMaxSpanSeconds": 7200, "bucketRoundingSeconds": 10800},
+            "Timeseries 'bucketRoundingSeconds' needs to be equal to 'bucketMaxSpanSeconds'",
+        ),
+        (
+            {"bucketMaxSpanSeconds": 7200},
+            "Timeseries 'bucketMaxSpanSeconds' and 'bucketRoundingSeconds' need to be set alongside each other",
+        ),
+    ]:
+        with pytest.raises(bsonic.CommandError, match=re.escape(message)) as refused:
+            await database.command({"collMod": "spans", "timeseries": options})
+        assert refused.value.code == 72, options
+    listed = await database.command({"listCollections": 1, "filter": {"name": "spans"}})
+    series = listed["cursor"]["firstBatch"][0]["options"]["timeseries"]
+    assert (series["bucketMaxSpanSeconds"], series["bucketRoundingSeconds"]) == (3600, 3600)
