@@ -281,10 +281,19 @@ def test_the_declaration_is_checked_when_the_class_is_created() -> None:
             content: Attr[Grid | Stack] = field(chosen_by=("layout", members))
             layout: Attr[Literal["grid", "stack"]]
 
-    with pytest.raises(TypeError, match=r"layout, which is str: the field whose value chooses the member is a Literal"):
+    with pytest.raises(
+        TypeError,
+        match=r"layout, which is float: the field whose value chooses the member is a Literal, an enum, an int",
+    ):
 
         class Plain(bsonic.Model, collection="x"):
-            layout: Attr[str]
+            layout: Attr[float]
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", {1.0: Grid, 2.0: Stack}))
+
+    with pytest.raises(TypeError, match=r"layout, which is str \| None: the field .* \(and not optional\)"):
+
+        class Optional(bsonic.Model, collection="x"):
+            layout: Attr[str | None] = field(default=None)
             content: Attr[Grid | Stack] = field(chosen_by=("layout", members))
 
     with pytest.raises(TypeError, match=r"gives no member for 'list', a value of layout"):
@@ -839,3 +848,225 @@ async def test_an_update_of_a_part_of_another_member_than_the_document_holds_cha
         assert stored["sections"][1]["body"] == {"size": 1, "gap": 0}
         with pytest.raises(bsonic.ValidationError, match=r"sections\[1\]\.body\.columns: the document's sections"):
             await repository.update(tiles, Layout.sections[1].body.columns.set(1))
+
+
+# ---- an int or a str that chooses (#485) -----------------------------------------------------------
+
+
+class Versioned(bsonic.Model, collection="chosen_versioned"):
+    """A schema version stored as an integer chooses the shape of the content."""
+
+    version: Attr[int] = field(default=2, ge=1)
+    content: Attr[Grid | Stack] = field(chosen_by=("version", {1: Grid, 2: Stack}))
+
+
+class ShippingV1(pydantic.BaseModel):
+    street: str
+
+
+class ShippingV2(pydantic.BaseModel):
+    street: str
+    country: str = "SE"
+
+
+class Shipment(bsonic.PydanticModel, collection="chosen_shipments"):
+    schema_version: int = pydantic.Field(default=1, ge=1)
+    address: Annotated[ShippingV1 | ShippingV2, bsonic.ChosenBy("schema_version", {1: ShippingV1, 2: ShippingV2})]
+    kind: str = "parcel"
+    box: Annotated[Columns | Rows, bsonic.ChosenBy("kind", {"parcel": Columns, "pallet": Rows})] = Columns()
+
+
+async def test_an_int_chooses_the_member_by_the_mappings_keys() -> None:
+    async with memory_client() as client:
+        old = await Versioned.create(client, version=1, content=Grid(size=3))
+        new = await Versioned.create(client, content=Stack(size=4))
+        stored = await client.collection("chosen_versioned").find_one({"_id": old.id})
+        assert stored == {"_id": old.id, "version": 1, "content": {"size": 3}}
+        read = {item.id: item for item in await Versioned.find(client).all()}
+        assert (type(read[old.id].content), type(read[new.id].content)) == (Grid, Stack)
+        # A stored int64 reads as the int it holds.
+        await client.collection("chosen_versioned").insert_one(
+            {"_id": (key := bsonic.ObjectId()), "version": bsonic.Int64(1), "content": {"size": 1}}
+        )
+        assert type((await client.model(Versioned).get_or_raise(key)).content) is Grid
+        # Another value chooses no member: the document does not fit, as an unknown tag.
+        await client.collection("chosen_versioned").replace_one({"_id": key}, {"version": 3, "content": {"size": 1}})
+        with pytest.raises(
+            bsonic.DocumentDecodeError, match=r"content: the document's version is 3, which chooses no member of"
+        ):
+            await client.model(Versioned).get(key)
+        await client.collection("chosen_versioned").delete_one({"_id": key})
+        # A write of an instance whose version chooses no member, or another one, is refused.
+        read[old.id].version = 3
+        with pytest.raises(bsonic.ValidationError, match=r"version is 3, which chooses no member of Grid \| Stack"):
+            await read[old.id].save()
+        read[old.id].version = 2
+        with pytest.raises(bsonic.ValidationError, match=r"a Grid, but version is 2, which chooses Stack"):
+            await read[old.id].save()
+
+
+async def test_update_actions_on_an_int_that_chooses() -> None:
+    async with memory_client() as client:
+        versioned = client.model(Versioned)
+        item = await Versioned.create(client, version=1, content=Grid())
+        with pytest.raises(
+            ValueError, match=r"is set to 3, which chooses no member of content \(Grid \| Stack\): set it to 1 or 2"
+        ):
+            await versioned.update(item.id, Versioned.version.set(3))
+        with pytest.raises(ValueError, match=r"set to a Grid, and .* to 2, which chooses Stack: set version to 1"):
+            await versioned.update(item.id, Versioned.version.set(2), Versioned.content.set(Grid()))
+        await versioned.update(item.id, Versioned.version.set(2), Versioned.content.set(Stack(size=5)))
+        assert type((await versioned.get_or_raise(item.id)).content) is Stack
+        # Alone, guarded by the stored version: a document whose version chooses Grid is not changed.
+        await versioned.update(item.id, Versioned.content.set(Stack(size=6)))
+        with pytest.raises(bsonic.ValidationError, match=r"chooses another member than Grid"):
+            await versioned.update(item.id, Versioned.content.set(Grid()))
+
+
+def test_the_keys_of_an_int_or_a_str_that_chooses_are_of_its_type() -> None:
+    with pytest.raises(TypeError, match=r"gives a member for True, which is not a value of version \(int\)"):
+
+        class Flags(bsonic.Model, collection="x"):
+            version: Attr[int]
+            content: Attr[Grid | Stack] = field(chosen_by=("version", {True: Grid, 2: Stack}))
+
+    with pytest.raises(TypeError, match=r"gives a member for 1, which is not a value of layout \(str\)"):
+
+        class Numbers(bsonic.Model, collection="x"):
+            layout: Attr[str]
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", {1: Grid, "stack": Stack}))
+
+    with pytest.raises(TypeError, match=r"no value of version chooses Stack"):
+
+        class Missing(bsonic.Model, collection="x"):
+            version: Attr[int]
+            content: Attr[Grid | Stack] = field(chosen_by=("version", {1: Grid}))
+
+
+async def test_a_pydantic_int_or_str_that_chooses() -> None:
+    async with memory_client() as client:
+        shipment = await Shipment.create(client, address=ShippingV1(street="Old Rd"))
+        upgraded = await Shipment.create(
+            client, schema_version=2, address={"street": "Main St"}, kind="pallet", box={"count": 2}
+        )
+        assert isinstance(upgraded.address, ShippingV2)  # validation builds the member the version chooses
+        assert isinstance(upgraded.box, Rows)
+        read = {item.id: item for item in await Shipment.find(client).all()}
+        assert isinstance(read[shipment.id].address, ShippingV1)
+        assert isinstance(read[upgraded.id].address, ShippingV2)
+        assert (read[upgraded.id].box, read[shipment.id].box) == (Rows(count=2), Columns())
+        read[shipment.id].schema_version = 3
+        with pytest.raises(bsonic.ValidationError, match=r"schema_version is 3, which chooses no member"):
+            await read[shipment.id].save()
+        await client.collection("chosen_shipments").insert_one(
+            {
+                "_id": (key := bsonic.ObjectId()),
+                "schema_version": 1,
+                "address": {"street": "x"},
+                "kind": "crate",
+                "box": {},
+            }
+        )
+        with pytest.raises(bsonic.DocumentDecodeError, match=r"box: the document's kind is 'crate', which chooses no"):
+            await client.model(Shipment).get(key)
+
+
+def test_schema_of_an_int_that_chooses() -> None:
+    field_schema = bsonic.schema_of(Versioned).fields["version"]
+    assert field_schema.type.kind == "int"
+    assert bsonic.schema_of(Versioned).fields["content"].chosen_by == ("version", {1: Grid, 2: Stack})
+    assert bsonic.schema_of(Shipment).fields["address"].chosen_by == (
+        "schema_version",
+        {1: ShippingV1, 2: ShippingV2},
+    )
+    assert bsonic.schema_of(Shipment).fields["box"].chosen_by == ("kind", {"parcel": Columns, "pallet": Rows})
+
+
+async def test_an_upserts_filter_on_an_int_that_chooses_gives_the_insert_its_value() -> None:
+    async with memory_client() as client:
+        versioned = client.model(Versioned)
+        key = bsonic.ObjectId()
+        await versioned.update_many(
+            (Versioned.id == key) & (Versioned.version == 1), Versioned.content.set_on_insert(Grid(size=2)), upsert=True
+        )
+        stored = await client.collection("chosen_versioned").find_one({"_id": key})
+        assert stored == {"_id": key, "version": 1, "content": {"size": 2}}
+        with pytest.raises(
+            ValueError, match=r"gives version 1, which chooses Grid: set content to a Grid, or put version == 2"
+        ):
+            await versioned.update_many(
+                (Versioned.id == bsonic.ObjectId()) & (Versioned.version == 1),
+                Versioned.content.set_on_insert(Stack()),
+                upsert=True,
+            )
+
+
+async def test_a_stored_whole_double_chooses_as_the_int_it_holds() -> None:
+    async with memory_client() as client:
+        await client.collection("chosen_versioned").insert_one(
+            {"_id": (key := bsonic.ObjectId()), "version": 2.0, "content": {"size": 3}}
+        )
+        read = await client.model(Versioned).get_or_raise(key)
+        assert (read.version, type(read.content)) == (2, Stack)
+        await client.collection("chosen_versioned").replace_one({"_id": key}, {"version": 1.5, "content": {"size": 3}})
+        with pytest.raises(bsonic.DocumentDecodeError):
+            await client.model(Versioned).get(key)
+
+
+async def test_a_dict_set_with_an_int_that_chooses_no_member_is_refused() -> None:
+    async with memory_client() as client:
+        shipment = await Shipment.create(client, address=ShippingV1(street="Old Rd"))
+        with pytest.raises(
+            ValueError, match=r"schema_version is set to 3, which chooses no member of .*: set schema_version to 1 or 2"
+        ):
+            await client.model(Shipment).update(
+                shipment, A(Shipment.schema_version).set(3), A(Shipment.address).set(_input(street="x"))
+            )
+
+
+def test_a_default_that_chooses_no_member_is_refused_when_the_class_is_created() -> None:
+    with pytest.raises(TypeError, match=r"gives no member for 3, the default of version: .* among 1, 2"):
+
+        class Unchosen(bsonic.Model, collection="x"):
+            version: Attr[int] = field(default=3)
+            content: Attr[Grid | Stack] = field(chosen_by=("version", {1: Grid, 2: Stack}))
+
+    with pytest.raises(TypeError, match=r"gives no member for 'crate', the default of kind"):
+
+        class Crated(bsonic.PydanticModel, collection="x"):
+            kind: str = "crate"
+            box: Annotated[Columns | Rows, bsonic.ChosenBy("kind", {"parcel": Columns, "pallet": Rows})] = Columns()
+
+
+def test_input_of_a_dict_with_an_int_that_chooses_no_member_is_refused() -> None:
+    with pytest.raises(
+        pydantic.ValidationError,
+        match=r"address\n  Value error, schema_version is 3, which chooses no member: set "
+        r"schema_version to 1 or 2",
+    ):
+        Shipment(schema_version=3, address={"street": "x"})  # type: ignore[arg-type]
+    with pytest.raises(pydantic.ValidationError, match=r"kind is 'crate', which chooses no member"):
+        Shipment.model_validate_json('{"address": {"street": "x"}, "kind": "crate", "box": {"count": 2}}')
+    # An instance is the write's to check, as for a Literal.
+    assert Shipment(schema_version=2, address={"street": "x"}).address == ShippingV2(street="x")  # type: ignore[arg-type]
+
+
+class Packing(enum.Enum):
+    PARCEL = "parcel"
+    PALLET = "pallet"
+
+
+class Crate(bsonic.PydanticModel, collection="chosen_crates"):
+    """An enum stored by its values (use_enum_values=True), the mapping keyed by its members."""
+
+    model_config = pydantic.ConfigDict(use_enum_values=True)
+    packing: Packing = Packing.PARCEL
+    box: Annotated[Columns | Rows, bsonic.ChosenBy("packing", {Packing.PARCEL: Columns, Packing.PALLET: Rows})] = (
+        Columns()
+    )
+
+
+def test_input_of_a_dict_beside_an_enum_taken_by_its_values_builds_its_member() -> None:
+    crate = Crate.model_validate({"packing": "pallet", "box": {"count": 2}})
+    assert (crate.packing, crate.box) == ("pallet", Rows(count=2))
+    assert type(Crate(packing=Packing.PARCEL, box={"count": 3}).box) is Columns  # type: ignore[arg-type]

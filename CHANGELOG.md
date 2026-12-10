@@ -21,6 +21,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ...) name bsonic's before the closest-name guess, and `bsonic.desc()` (and `hashed()`, `text()`,
   `geosphere()`) given a path names the field and, for a sort, `path.desc()`
   ([#483](https://github.com/kalaspuff/bsonic/issues/483)). The checks run on the error paths only.
+- **`chosen_by=` and `bsonic.ChosenBy` take an `int` or a `str` field**, such as a schema version
+  stored as an integer (`schema_version: int = 1` with `{1: ShippingV1, 2: ShippingV2}`): its values
+  that choose are the mapping's keys, and a stored or written value outside them is refused as an
+  unknown tag is, while the field keeps its type for the application, `bsonic.schema_of()` and
+  `bsonic.strawberry` ([#485](https://github.com/kalaspuff/bsonic/issues/485)).
 
 - **The refusal of a subclass that names another collection fits the model it is on**: a
   `bsonic.PydanticModel` is shown `class Shared(bsonic.PydanticModel, abstract=True)`, and the

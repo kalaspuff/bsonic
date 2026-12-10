@@ -914,26 +914,32 @@ class Chosen:
     """How a field of a document chooses the member of a union in another of its fields (``chosen_by=``).
 
     Attributes:
-        sibling: The field that chooses (declared before the union, a ``Literal`` or an enum).
+        sibling: The field that chooses (declared before the union: a ``Literal``, an enum, an
+            ``int`` or a ``str``).
         by_tag: The member of each stored value of the sibling.
+        values: Each stored value of the sibling that chooses a member, as its type holds it.
         union: The field that holds the union (set once it is made).
     """
 
-    __slots__ = ("by_tag", "sibling", "union")
+    __slots__ = ("by_tag", "sibling", "union", "values")
 
-    def __init__(self, sibling: FieldSpec, by_tag: dict[Any, type]) -> None:
+    def __init__(self, sibling: FieldSpec, by_tag: dict[Any, type], values: dict[Any, Any]) -> None:
         self.sibling = sibling
         self.by_tag = by_tag
+        self.values = values
         self.union: FieldSpec | None = None
 
     def member(self, value: Any) -> type | None:
-        """The member that a value of the sibling (an enum member or a literal value) chooses."""
-        return self.by_tag.get(value.value if isinstance(value, enum.Enum) else value)
+        """The member that a value of the sibling (an enum member, a literal value, an int or a str) chooses."""
+        if isinstance(value, enum.Enum):
+            value = value.value
+        elif type(value) is bool and self.sibling.type.form == "int":
+            return None  # (an int field's value is never a bool, which 1 and True would confuse)
+        return self.by_tag.get(value)
 
     def values_of(self, member: type) -> list[Any]:
         """The values of the sibling (as its type holds them) that choose ``member``."""
-        stored = self.sibling.type.kind[3]  # {tag: value}, of an enum's or a literal's kind
-        return [stored[tag] for tag, cls in self.by_tag.items() if cls is member]
+        return [self.values[tag] for tag, cls in self.by_tag.items() if cls is member]
 
 
 def chosen_union(
@@ -941,9 +947,14 @@ def chosen_union(
 ) -> tuple[TypeSpec, Chosen]:
     """The type of a union of documents whose member a field declared before it chooses (``chosen_by=``).
 
+    The field that chooses is a ``Literal`` or an enum, whose values all choose a member, or an
+    ``int`` or a ``str``, whose values are then the mapping's keys: a stored value outside them is
+    a document that does not fit, and a write of one is refused.
+
     Raises:
         TypeError: The field is not such a union, the field that chooses is not declared before it
-            as a ``Literal`` or an enum, or the members its values name do not match the union's.
+            as a ``Literal``, an enum, an ``int`` or a ``str``, or the members its values name do not
+            match the union's.
     """
     assert info.chosen_by is not None
     sibling_name, given = info.chosen_by
@@ -975,20 +986,26 @@ def chosen_union(
             "whose value chooses the member first"
         )
     base = sibling.type
-    if base.form not in ("literal", "enum"):
+    open_type = base.kind in ("int", "str")  # its values: the mapping's keys
+    if base.form not in ("literal", "enum") and not open_type:
         raise TypeError(
             f"{where}: {spelled} names {sibling_name}, which is {base.name}: the field whose value chooses the "
-            "member is a Literal or an enum (and not optional)"
+            "member is a Literal, an enum, an int or a str (and not optional)"
         )
-    stored: dict[Any, Any] = base.kind[3]  # pyrefly: ignore[bad-assignment] - an enum's or a literal's kind
+    stored: dict[Any, Any] = (
+        {value: value for value in given} if open_type else base.kind[3]  # pyrefly: ignore[bad-assignment] - an enum's or a literal's kind
+    )
     by_tag: dict[Any, type] = {}
+    exact = (int if base.kind == "int" else str) if open_type else None  # (not a bool for an int, nor an enum member)
     for value, member in given.items():
         try:
-            checked = base.check(value)
+            checked = base.check(value) if exact is None or type(value) is exact else MISSING
         except (ValueError, Invalid):
+            checked = MISSING
+        if checked is MISSING:
             raise TypeError(
                 f"{where}: {spelled} gives a member for {value!r}, which is not a value of {sibling_name} ({base.name})"
-            ) from None
+            )
         if member not in members:
             raise TypeError(
                 f"{where}: {spelled} gives {member.__name__} for {value!r}, which is not a member of {name}"
@@ -1009,6 +1026,13 @@ def chosen_union(
             f"{where}: no value of {sibling_name} chooses {', '.join(unchosen)}, a member of {name}: give it a value, "
             "or leave it out of the union"
         )
+    if open_type and len(sibling.missing) == 2 and sibling.missing[0] == "value":
+        default = sibling.missing[-1]  # (a factory's values are checked as they are made)
+        if type(default) is not exact or default not in by_tag:
+            raise TypeError(
+                f"{where}: {spelled} gives no member for {default!r}, the default of {sibling_name}: give its member, "
+                f"or a default among {', '.join(repr(value) for value in by_tag)}"
+            )
     accepted = tuple(members)
 
     def check(value: Any) -> Any:
@@ -1024,7 +1048,8 @@ def chosen_union(
         frozenset({"object"}),
         documents=accepted,
     )
-    return (_optional_spec(spec) if nullable else spec), Chosen(sibling, by_tag)
+    values = {tag: stored[tag] for tag in by_tag}
+    return (_optional_spec(spec) if nullable else spec), Chosen(sibling, by_tag, values)
 
 
 def _inferred_discriminator(classes: list[type], where: str) -> str | None:
