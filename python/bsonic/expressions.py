@@ -1486,7 +1486,11 @@ class Path[T](_Operand[T]):
                 self._validated(value, "set")
                 return self.remove()
         action = UpdateAction(
-            "$set", self, self._validated(value, "set"), self._parent_guard(), self._unwritten_in([value], False)
+            "$set",
+            self,
+            self._validated(value, "set"),
+            self._key_room(self._parent_guard(), "set"),
+            self._unwritten_in([value], False),
         )
         field = self._field  # resolved by _validated()
         if field is not None and field.paired:
@@ -1587,7 +1591,7 @@ class Path[T](_Operand[T]):
                 "$addToSet",
                 self,
                 {"$each": items},
-                self._grow_guard(len(items), "add") or self._parent_guard(),
+                self._key_room(self._grow_guard(len(items), "add") or self._parent_guard(), "add"),
                 self._unwritten_in(given, True),
             )
         return self._increment(values, negate=False, what="add")
@@ -1612,7 +1616,7 @@ class Path[T](_Operand[T]):
             "$addToSet",
             path,
             {"$each": items},
-            path._grow_guard(len(items), "add_to_set") or path._parent_guard(),
+            path._key_room(path._grow_guard(len(items), "add_to_set") or path._parent_guard(), "add_to_set"),
             path._unwritten_in(given, True),
         )
 
@@ -1640,7 +1644,7 @@ class Path[T](_Operand[T]):
         field = self._field_spec()
         if field is not None and any(bound is not None for bound in _bounds(field)):
             raise _refuse(self, "mul() of a field with bounds (ge=, gt=, le=, lt=) cannot be checked; set() the value")
-        return UpdateAction("$mul", self, self._encode(factor, base), self._parent_guard())
+        return UpdateAction("$mul", self, self._encode(factor, base), self._key_room(self._parent_guard(), "mul"))
 
     @overload
     def min(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
@@ -1648,7 +1652,7 @@ class Path[T](_Operand[T]):
     def min(self, value: T, /) -> UpdateAction: ...
     def min(self, value: Any, /) -> UpdateAction:
         """``$min``: sets the field to ``value`` if it is smaller than the stored value."""
-        return UpdateAction("$min", self, self._validated(value, "min"), self._parent_guard())
+        return UpdateAction("$min", self, self._validated(value, "min"), self._key_room(self._parent_guard(), "min"))
 
     @overload
     def max(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
@@ -1656,7 +1660,7 @@ class Path[T](_Operand[T]):
     def max(self, value: T, /) -> UpdateAction: ...
     def max(self, value: Any, /) -> UpdateAction:
         """``$max``: sets the field to ``value`` if it is larger than the stored value."""
-        return UpdateAction("$max", self, self._validated(value, "max"), self._parent_guard())
+        return UpdateAction("$max", self, self._validated(value, "max"), self._key_room(self._parent_guard(), "max"))
 
     def append[E](self: _Sequence[E], values: Iterable[E], /) -> UpdateAction:
         """``$push`` with ``$each``: adds ``values`` at the end (creating the array if missing)."""
@@ -1734,7 +1738,7 @@ class Path[T](_Operand[T]):
             info = field.info
             if info.validators or any(bound is not None for bound in (info.ge, info.gt, info.le, info.lt)):
                 raise _refuse(path, "set_now() cannot check the server's time against the field's bounds or validators")
-        return UpdateAction("$currentDate", path, {"$type": "date"}, path._parent_guard())
+        return UpdateAction("$currentDate", path, {"$type": "date"}, path._key_room(path._parent_guard(), "set_now"))
 
     def rename_to(self, key: str, /) -> UpdateAction:
         """``$rename``: moves the value of this field to the stored key ``key``, next to it (a migration step).
@@ -1887,7 +1891,7 @@ class Path[T](_Operand[T]):
             except (ValueError, Invalid) as error:
                 raise _invalid(self, error, amount) from None
         delta = -checked if negate else checked
-        guard = self._bound_guard(delta) or self._parent_guard()
+        guard = self._key_room(self._bound_guard(delta) or self._parent_guard(), what)
         return UpdateAction("$inc", self, self._encode(delta, base), guard)
 
     def _bound_guard(self, delta: Any) -> _Guard | None:
@@ -1947,6 +1951,36 @@ class Path[T](_Operand[T]):
                 FieldError(self._python, "the document that holds the field is missing or null"),
             )
         return None
+
+    def _key_room(self, guard: _Guard | None, what: str) -> _Guard | tuple[_Guard, ...] | None:
+        """``guard``, and the guard that a dict with ``max_length=`` has room for the key the action may add.
+
+        An action on a key of such a dict (``labels["de"].set(1)``) adds the key when the dict
+        lacks it: the filter requires that the dict holds the key already, or fewer keys than
+        ``max_length`` (counted by ``$expr``, ``$objectToArray``).
+        """
+        stored = self._stored
+        if len(stored) < 2 or not isinstance(stored[-1], str) or self._root != _ABSOLUTE:
+            return guard  # (a path relative to an embedded document is refused when the update compiles)
+        holder, holder_type = _walk(self, stored[:-1])
+        holder_type = _unwrap(holder_type)
+        if holder is None or holder_type is None or holder_type.form != "dict" or holder.info.max_length is None:
+            return guard
+        most = holder.info.max_length
+        python = self._python.removesuffix(f"[{stored[-1]!r}]")
+        holder_path = Path._make(self._model, self._root, python, stored[:-1], holder, holder.type, False)
+        if not Size(holder_path)._flat():
+            raise _refuse(
+                self,
+                f"{what}() cannot check max_length={most} of {python}: $expr counts the keys of a dict only where no "
+                "array holds it; set() the dict",
+            )
+        key_path = Path._make(self._model, self._root, self._python, stored, None, None, False)
+        room = _Guard(
+            _Or((key_path.exists(), _KeyCount(holder_path, most))),
+            FieldError(python, f"would have more keys than max_length={most}"),
+        )
+        return room if guard is None else (guard, room)
 
     def _new_elements(self, values: Any, what: str) -> list[EncodedValue]:
         items = [self._encode_element(value, what, stored=True) for value in _values(self, values, what)]
@@ -2013,7 +2047,8 @@ class Path[T](_Operand[T]):
             guard = None if most is None or abs(slice) <= most else self._grow_guard(len(items), what)
         else:
             guard = self._grow_guard(len(items), what)
-        return UpdateAction("$push", self, modifiers, guard or self._parent_guard(), self._unwritten_in(values, True))
+        guarded = self._key_room(guard or self._parent_guard(), what)
+        return UpdateAction("$push", self, modifiers, guarded, self._unwritten_in(values, True))
 
     def _pop(self, side: int, what: str) -> UpdateAction:
         self._writable(what)
@@ -3331,6 +3366,22 @@ class _SizeExpression(Condition):
         return _scoped(document, context.scope(self.path))
 
 
+class _KeyCount(Condition):
+    """Fewer keys than ``length`` in a dict (none when it is missing or null), counted by ``$expr``."""
+
+    __slots__ = ("length", "path")
+
+    def __init__(self, path: Path[Any], length: int) -> None:
+        self.path = path
+        self.length = length
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        field = f"${context.key(self.path)}"
+        keys = {"$objectToArray": {"$ifNull": [field, {"$literal": {}}]}}
+        return {"$expr": {"$lt": [{"$size": keys}, {"$literal": self.length}]}}
+
+
 def raw_filter(document: Mapping[str, Any]) -> Condition:
     """A filter in MongoDB's own language, sent as given; it combines with typed conditions.
 
@@ -3610,7 +3661,7 @@ class UpdateAction:
         operator: str,
         path: Path[Any] | None,
         value: Any,
-        guard: _Guard | None = None,
+        guard: _Guard | tuple[_Guard, ...] | None = None,
         unwritten: list[tuple[str, Any]] | None = None,
     ) -> None:
         self.operator = operator
@@ -3795,7 +3846,7 @@ def compile_update(
             value = {**value, "$sort": value["$sort"].compile(context)}
         update.setdefault(action.operator, {})[key] = value
         if action._guard is not None:
-            guards.append((action._guard.condition, action._guard.error))
+            _add_guards(guards, action._guard)
     if not update:
         raise ValueError("an update needs at least one action")
     if paired and not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
@@ -3809,6 +3860,14 @@ def compile_update(
             update = sort_meta(update, meta)
             array_filters = [sort_values(compiled) for compiled in array_filters]
     return CompiledUpdate(update, array_filters, guards)
+
+
+def _add_guards(guards: list[tuple[Condition, FieldError]], guard: _Guard | tuple[_Guard, ...]) -> None:
+    """Adds the guard of an action, or its guards (a tuple of them), to ``guards``."""
+    if isinstance(guard, _Guard):
+        guards.append((guard.condition, guard.error))
+    else:
+        guards.extend((each.condition, each.error) for each in guard)
 
 
 #: The values of update actions that :func:`compile_update` completes with the other actions.
@@ -4273,7 +4332,7 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
         if type(value) is _Computed and not lenient:  # (first: a missing field explains a failed bound)
             _read_guards(value.value, path, guards, read)
         if action._guard is not None:
-            guards.append((action._guard.condition, action._guard.error))
+            _add_guards(guards, action._guard)
     stages: list[dict[str, Any]] = []
     if sets:
         stages.append({"$set": sets})

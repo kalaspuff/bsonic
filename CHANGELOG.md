@@ -30,6 +30,12 @@ the code said. The changes that may break a caller are listed first.
   or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic model it embeds) is refused
   when the class is created; write `int | None` (or give the field pydantic's `validate_default=True`
   and a validator that turns `None` into a value).
+- **An upsert with an action on a key of a dict with `max_length=` is refused, by id too**
+  ([#456](https://github.com/kalaspuff/bsonic/pull/456)):
+  `update(id, Doc.labels["c"].set(3), upsert=True)` raises `ValueError`, as MongoDB refuses the
+  guard that counts the dict's keys in an upsert's filter: create the document first and update it
+  without `upsert=True`. So is such an action on a dict that an array holds
+  (`Doc.shelves[0].labels["c"]`, `each()`, `where()`), when it is built.
 - **An upsert by filter whose action a guard checks needs a unique index of its equalities**
   ([#419](https://github.com/kalaspuff/bsonic/pull/419),
   [#442](https://github.com/kalaspuff/bsonic/pull/442)):
@@ -63,13 +69,15 @@ the code said. The changes that may break a caller are listed first.
   - A native `bsonic.Document` or `Attr[...]` inside a pydantic model raises `TypeError` instead of
     pydantic's `PydanticSchemaGenerationError` ([#377](https://github.com/kalaspuff/bsonic/pull/377)).
   - An update action on a part of a member of a union told apart by a function
-    (`Discriminator(function)`) raises `TypeError` ([#392](https://github.com/kalaspuff/bsonic/pull/392)):
-    set the member whole, or change the instance and `save()` it. A write of an instance, and an
-    action that stores a member, that the function would read back as another member raises
-    `ValidationError` ([#363](https://github.com/kalaspuff/bsonic/pull/363),
-    [#382](https://github.com/kalaspuff/bsonic/pull/382)).
+    (`Discriminator(function)`), and an action that stores a member that the function would read back
+    as another, raise `TypeError` or `ValidationError` ([#392](https://github.com/kalaspuff/bsonic/pull/392),
+    [#382](https://github.com/kalaspuff/bsonic/pull/382)): set the member whole, or change the
+    instance and `save()` it.
 
   And these change what a call does or says at another moment:
+  - A write of an instance (`create()`, `put()`, `save()`) that a union's discriminator function would
+    read back as another member raises `ValidationError` when it is made
+    ([#363](https://github.com/kalaspuff/bsonic/pull/363)).
   - With `Client(unsaved_refs=...)`, only a `create()`, `put()` or `save()` of a referenced instance
     counts as saving it ([#366](https://github.com/kalaspuff/bsonic/pull/366)): a `delete()` of it no
     longer lets the holder's write through, and the write is refused as it is when nothing saved it.
@@ -345,6 +353,20 @@ the code said. The changes that may break a caller are listed first.
 - **Type checkers take `fetch_refs()` of a frozenset of references, and of an optional set or
   tuple of them**: pyright, mypy and pyrefly refused `bsonic.fetch_refs(items, Shelf.books)` for such
   fields, which run as the others do ([#435](https://github.com/kalaspuff/bsonic/pull/435)).
+- **Actions on the keys of a dict keep its `max_length=`**: `Doc.labels["c"].set(3)` (or
+  `increment()`, `max()`, `append()`, ... of a key) on a document whose `labels` already held
+  `max_length` keys stored one more, past the bound that instances are validated against. Such an action
+  now carries a guard in the update's filter that the dict holds the key already or has room for it
+  (`$expr` with `$size` of `$objectToArray`): an update by id that it refuses raises
+  `ValidationError` (`Doc.labels: would have more keys than max_length=2`), and an update by filter
+  leaves the document alone. An action on a key of a dict with `max_length=` that an array holds
+  (`Doc.shelves[0].labels["c"]`, `each()`, `where()`) is refused when it is built, as `$expr` cannot
+  count that dict, and so is an upsert with such an action (`ValueError`, by id too), as MongoDB
+  refuses `$expr` in an upsert's filter: create the document first. An upsert with an `append()` to
+  a list of embedded documents with `max_length=`, whose room is counted by `$expr` too and which
+  the server failed with that error, is refused the same way. What an upsert inserts from
+  actions on a dict's keys, a dict of those keys only, is checked against `max_length=` too, as
+  against `min_length=` ([#456](https://github.com/kalaspuff/bsonic/pull/456), [#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **An index's partial filter of a set of values is the same in every process**: `partial_filter=
   Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
   next, so the index's name and its filter differed between processes, and `ensure_indexes()` in
