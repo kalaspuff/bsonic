@@ -190,6 +190,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **In-memory change streams read a token of another store, and an invalidation's, as a server
+  does** ([#447](https://github.com/kalaspuff/bsonic/issues/447)). A resume token of another
+  `MemoryStore` resumed at the entry of the same number without a word; tokens now carry their
+  store, and another's is read by its cluster time, as a server reads another deployment's: an
+  event's fails with 280 (`ChangeStreamFatalError`) at the first event after that time, a batch's
+  resumes from that time, and one from before the store's history fails with 286. `startAfter` an
+  invalidation starts only a stream of the kind and target it ended: a collection stream refuses a
+  database stream's with 260 ("the resume token does not include a UUID"), and other streams fail
+  with 280 at their first event. Differential cases record both answers of 7.0 and 8.0 replica sets.
+
 - **The in-memory MongoDB refuses a write concern on a command that does not write**:
   `database.command({"listCollections": 1, "writeConcern": {"w": "majority"}})` (and `count`,
   `distinct`, `listIndexes`, `listDatabases`, `dbStats`, `ping`, `hello`, `buildInfo`) was answered,

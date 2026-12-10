@@ -363,26 +363,39 @@ fn check_target(state: &State, target: &WatchTarget) -> Result<()> {
 }
 
 /// Where a stream that opens now starts.
+///
+/// A token that is not this store's as it gave it (another store's, whose cluster times and
+/// entries may be the same as this one's, or one with another cluster time) is read as a server
+/// reads another deployment's, by its cluster time: an event's or an
+/// invalidation's token is not found (280, at the first event the stream reads after that time,
+/// or none while none comes), and a batch's token resumes from that time on. A time before the log
+/// starts is history the store does not have (286). An invalidation's token starts only a stream
+/// of the kind and target it ended (`startAfter`): a collection stream refuses a database's (260),
+/// and the others fail at their first event (280).
 fn start_position(state: &State, config: &Config, start: Option<&StartPoint>) -> Result<Position> {
     let log = &state.oplog;
     let lost =
         || server(286, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.");
     let at = |seq| Position { seq, done: None, not_before: None, unseen: false };
+    // From a cluster time on (`startAtOperationTime`, or a batch token of another deployment).
+    let from_time = |time: bson::Timestamp, unseen: bool| {
+        if log.lost_before(time) {
+            return Err(lost());
+        }
+        let later = order(time) > order(log.latest());
+        Ok(Position { not_before: later.then_some(time), unseen, ..at(log.position_at(time)) })
+    };
     let (token, after_invalidate) = match start {
         None => return Ok(at(log.next())),
-        Some(StartPoint::OperationTime(time)) => {
-            if log.lost_before(*time) {
-                return Err(lost());
-            }
-            let seq = log.position_at(*time);
-            let later = order(*time) > order(log.latest());
-            return Ok(Position { not_before: later.then_some(*time), ..at(seq) });
-        }
+        Some(StartPoint::OperationTime(time)) => return from_time(*time, false),
         Some(StartPoint::ResumeAfter(token)) => (Token::parse(token)?, false),
         Some(StartPoint::StartAfter(token)) => (Token::parse(token)?, true),
     };
     match token.mark {
         Mark::Before => {
+            if token.store != log.store() || log.time_before(token.seq) != token.time {
+                return from_time(token.time, false); // (one no longer in the log: lost)
+            }
             if token.seq < log.first() {
                 return Err(lost());
             }
@@ -393,18 +406,30 @@ fn start_position(state: &State, config: &Config, start: Option<&StartPoint>) ->
             "Attempting to resume a change stream using 'resumeAfter' is not allowed from an invalidate notification",
         )),
         Mark::Invalidate | Mark::Event => {
-            let Some(entry) = log.get(token.seq) else {
-                return Err(if token.seq < log.first() {
-                    lost()
-                } else {
-                    server(280, "cannot resume stream; the resume token was not found.")
-                });
+            let Some(entry) = log.get(token.seq).filter(|entry| token.store == log.store() && entry.time == token.time)
+            else {
+                // Another deployment's, one of this store with another cluster time, or one no longer
+                // in the log (its time is before the log's: lost).
+                return from_time(token.time, true);
             };
-            if token.mark == Mark::Invalidate {
-                return Ok(at(token.seq + 1));
+            if token.mark == Mark::Event {
+                let unseen = !watches(config, entry);
+                return Ok(Position { done: Some(token.fragment), unseen, ..at(token.seq) });
             }
-            let unseen = !watches(config, entry);
-            Ok(Position { done: Some(token.fragment), unseen, ..at(token.seq) })
+            // The invalidation of a stream of this kind on this target, or of another stream.
+            if matches!(config.target, WatchTarget::Collection(_)) && matches!(entry.change, Change::DropDatabase) {
+                return Err(server(
+                    260,
+                    "Attempted to resume a single-collection stream, but the resume token does not include a UUID",
+                ));
+            }
+            let own = invalidates(&config.target, entry)
+                && match &config.target {
+                    WatchTarget::Collection(namespace) => entry.namespace == *namespace,
+                    WatchTarget::Database(database) => entry.namespace.database == *database,
+                    WatchTarget::Deployment => false,
+                };
+            Ok(Position { unseen: !own, ..at(token.seq + 1) })
         }
     }
 }
@@ -484,7 +509,7 @@ fn scan(
         if !watches(config, entry) {
             continue;
         }
-        let token = Token { time: entry.time, seq: entry.seq, mark: Mark::Event, fragment: 0 };
+        let token = Token { time: entry.time, seq: entry.seq, mark: Mark::Event, fragment: 0, store: log.store() };
         if std::mem::take(&mut position.unseen) {
             return Err(failed(server(
                 280,
@@ -504,7 +529,8 @@ fn scan(
                 .map(|(_, made)| made),
         );
         if invalidates(&config.target, entry) {
-            let token = Token { time: entry.time, seq: entry.seq, mark: Mark::Invalidate, fragment: 0 };
+            let token =
+                Token { time: entry.time, seq: entry.seq, mark: Mark::Invalidate, fragment: 0, store: log.store() };
             let invalidation = invalidation(entry, &token.to_document());
             pending.extend(staged(pipeline, invalidation, token, &context).map_err(failed)?);
             // The stream ends after them, even when the stages dropped them.
@@ -518,10 +544,16 @@ fn scan(
         (Some(last), _) if stopped || ending => last.clone(),
         (_, Some(done)) => {
             let time = log.get(position.seq).map_or(log.latest(), |entry| entry.time);
-            Token { time, seq: position.seq, mark: Mark::Event, fragment: done }.to_document()
+            Token { time, seq: position.seq, mark: Mark::Event, fragment: done, store: log.store() }.to_document()
         }
-        _ => Token { time: log.time_before(position.seq), seq: position.seq, mark: Mark::Before, fragment: 0 }
-            .to_document(),
+        _ => Token {
+            time: log.time_before(position.seq),
+            seq: position.seq,
+            mark: Mark::Before,
+            fragment: 0,
+            store: log.store(),
+        }
+        .to_document(),
     };
     Ok(Scanned { any: batch.count > 0, events: batch.events, pending, position, token, ending })
 }
@@ -1065,5 +1097,94 @@ mod tests {
         ];
         backend.bulk_write(writes, true, None).await.expect("written");
         assert_eq!(times(&events(&mut stream).await.expect("events")), [2, 1, 3]);
+    }
+
+    /// The `_id` of each event of a stream of `target`, until its batches are empty.
+    async fn tokens(
+        backend: &MemoryBackend,
+        target: WatchTarget,
+        start: Option<StartPoint>,
+    ) -> Result<Vec<RawDocumentBuf>> {
+        let mut stream = backend.watch(target, request(start)).await?;
+        let events = events(&mut stream).await?;
+        Ok(events
+            .iter()
+            .map(|event| RawDocumentBuf::try_from(event.get_document("_id").expect("a token")).expect("raw"))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn a_token_of_another_store_is_read_by_its_cluster_time() {
+        let (_one, first) = store(ServerVersion::new(8, 0, 0));
+        let (_two, second) = store(ServerVersion::new(8, 0, 0));
+        let mut streams = (open(&first, None).await.expect("a stream"), open(&second, None).await.expect("a stream"));
+        insert(&first, [1, 2, 3]).await;
+        insert(&second, [1, 2, 3]).await;
+        let read = events(&mut streams.0).await.expect("events");
+        let _ = events(&mut streams.1).await.expect("events");
+        // Its entry numbers and cluster times may be this store's too: the store tells it apart.
+        let token = RawDocumentBuf::try_from(read[0].get_document("_id").expect("a token")).expect("raw");
+        for start in [StartPoint::ResumeAfter(token.clone()), StartPoint::StartAfter(token)] {
+            let error =
+                tokens(&second, WatchTarget::Collection(namespace()), Some(start)).await.expect_err("not found");
+            assert_eq!(error.code, Some(280), "{}", error.message);
+            assert!(
+                error.message.contains("cannot resume stream; the resume token was not found."),
+                "{}",
+                error.message
+            );
+        }
+        // A batch's token resumes from its cluster time, as a server's high-water mark does.
+        let batch = streams.0.next_batch().await.expect("a batch").expect("one").resume_token.expect("a token");
+        let resumed = tokens(&second, WatchTarget::Collection(namespace()), Some(StartPoint::ResumeAfter(batch)));
+        assert!(resumed.await.is_ok());
+        // One from before this store's log: history it does not have.
+        let early =
+            Token { time: bson::Timestamp { time: 1, increment: 1 }, seq: 0, mark: Mark::Event, fragment: 0, store: 7 };
+        let start = Some(StartPoint::ResumeAfter(early.to_document()));
+        let error = tokens(&second, WatchTarget::Collection(namespace()), start).await.expect_err("lost");
+        assert_eq!(error.code, Some(286));
+    }
+
+    #[tokio::test]
+    async fn start_after_takes_the_invalidation_of_a_stream_of_its_kind_only() {
+        let (_store, backend) = store(ServerVersion::new(8, 0, 0));
+        let database = WatchTarget::Database("db".to_owned());
+        let mut stream = backend.watch(database.clone(), request(None)).await.expect("a stream");
+        insert(&backend, [1]).await;
+        backend.command("db", rawdoc! {"dropDatabase": 1}, None).await.expect("dropped");
+        let read = events(&mut stream).await.expect("events");
+        assert_eq!(read.last().expect("an event").get_str("operationType").ok(), Some("invalidate"));
+        let dropped = RawDocumentBuf::try_from(read.last().expect("an event").get_document("_id").expect("a token"))
+            .expect("raw");
+        // A collection stream: the database's invalidation has no collection UUID.
+        let error = open(&backend, Some(StartPoint::StartAfter(dropped.clone()))).await.expect_err("refused");
+        assert_eq!(error.code, Some(260));
+        assert_eq!(
+            error.message,
+            "Attempted to resume a single-collection stream, but the resume token does not include a UUID"
+        );
+        // A database stream of the same database starts after it.
+        insert(&backend, [2]).await;
+        let after = tokens(&backend, database.clone(), Some(StartPoint::StartAfter(dropped))).await.expect("events");
+        assert_eq!(after.len(), 1);
+        // A collection's invalidation starts no database stream: its first event fails it.
+        let mut stream = open(&backend, None).await.expect("a stream");
+        backend.command("db", rawdoc! {"drop": "c"}, None).await.expect("dropped");
+        let read = events(&mut stream).await.expect("events");
+        let dropped = RawDocumentBuf::try_from(read.last().expect("an event").get_document("_id").expect("a token"))
+            .expect("raw");
+        insert(&backend, [3]).await;
+        let error =
+            tokens(&backend, database, Some(StartPoint::StartAfter(dropped.clone()))).await.expect_err("not found");
+        assert_eq!(error.code, Some(280), "{}", error.message);
+        // ... nor a stream of another collection; that of the collection, created again, starts.
+        let other = WatchTarget::Collection(Namespace::new("db", "d"));
+        backend.insert_many(&Namespace::new("db", "d"), vec![rawdoc! {"_id": 1}], true, None).await.expect("inserted");
+        let error =
+            tokens(&backend, other, Some(StartPoint::StartAfter(dropped.clone()))).await.expect_err("not found");
+        assert_eq!(error.code, Some(280), "{}", error.message);
+        let same = tokens(&backend, WatchTarget::Collection(namespace()), Some(StartPoint::StartAfter(dropped)));
+        assert_eq!(same.await.expect("events").len(), 1);
     }
 }
