@@ -291,3 +291,61 @@ async def test_a_delete_many_that_fails_after_its_chunks_deletes_or_reports_the_
             assert (left, stored) == ([3], 3)  # not known which were deleted: reported, never deleted
         else:
             assert (left, stored) == ([], 0)
+
+
+async def test_a_cancellation_of_the_read_after_a_failed_chunk_reports_the_files_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bsonic import _delete_rules
+    from bsonic.repository import Repository
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        scans = client.gridfs("uof_scans")
+        file_ids = [await scans.upload(f"{n}.png", b"png") for n in range(1500)]
+        await client.model(Scanned).batch_create([Scanned(name="z", file_id=file_id) for file_id in file_ids])
+        send = Repository._send_delete_many
+        calls = 0
+
+        async def failing(self: Repository[Any], *args: Any, **kwargs: Any) -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("the network went away")
+            return await send(self, *args, **kwargs)
+
+        async def cancelled(*args: Any) -> list[Any]:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(Repository, "_send_delete_many", failing)
+        monkeypatch.setattr(_delete_rules, "_gone", cancelled)
+        with capture_events(client, "gridfs.*") as events, pytest.raises(asyncio.CancelledError):
+            await client.model(Scanned).delete_many(Scanned.name == "z")
+        assert [event.fields["files"] for event in events if event.kind == "gridfs.files_left"] == [1500]
+
+
+class TwoBuckets(bsonic.Model, collection="uof_two_buckets"):
+    image: Attr[bsonic.ObjectId] = field(owns_files="uof_images")
+    sound: Attr[bsonic.ObjectId] = field(owns_files="uof_sounds")
+
+
+async def test_a_cancellation_while_files_are_deleted_reports_every_bucket_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bsonic.gridfs import GridFSBucket
+    from bsonic.testing import capture_events
+
+    async with memory_client(collection_prefix="app_") as client:
+        images, sounds = client.gridfs("uof_images"), client.gridfs("uof_sounds")
+        two = await client.model(TwoBuckets).create(
+            TwoBuckets(image=await images.upload("a.png", b"png"), sound=await sounds.upload("a.ogg", b"ogg"))
+        )
+
+        async def cancelled(self: GridFSBucket[Any], ids: Any) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(GridFSBucket, "_delete_ids", cancelled)
+        with capture_events(client, "gridfs.*") as events, pytest.raises(asyncio.CancelledError):
+            await client.model(TwoBuckets).delete(two.id)
+        left = sorted((event.fields["bucket"], event.fields["files"]) for event in events)
+        assert left == [("app_uof_images", 1), ("app_uof_sounds", 1)]  # (as the server names them)

@@ -391,6 +391,7 @@ answers with a guess.
   about 100 locales the engine would have to reproduce exactly; [ADR
   0025](../adr/0025-in-memory-collations.md) says why it refuses them instead.
 - The `$bit` update operator, positional (`$`) updates and projections, and sorts by `$meta`.
+- A hint of `{"$natural": -1}` in a read of a view (a server reads the view's source backwards).
 - The query operators `$where`, `$text` (`bsonic.text_search()`: stemming and stop words in 15
   languages), `$jsonSchema`, `$sampleRate` and the bitwise ones; `$near` and `$nearSphere`
   (`near()`, whose order by distance every command would have to follow); `$geoWithin` and
