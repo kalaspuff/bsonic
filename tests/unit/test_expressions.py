@@ -709,6 +709,16 @@ def test_a_path_of_a_sibling_model_names_the_path_of_their_abstract_base() -> No
     assert plain(compile_filter(Shared.title == "x", Archived)) == {"title": {"$eq": "x"}}
     with pytest.raises(TypeError, match=r"^Current\.note is a path of Current, not of Archived$"):  # the base has none
         compile_filter(Current.note == "x", Archived)
+    # A sort names the base's path too, without the advice about references (which another model's path gets).
+    client = bsonic.Client("mongodb://127.0.0.1:1/app")
+    with pytest.raises(TypeError) as caught:
+        Archived.find(client).sort(Current.title)
+    assert str(caught.value) == (
+        "Current.title is a path of Current, not of Archived; the path of their abstract base, Shared.title, is a "
+        "path of both"
+    )
+    with pytest.raises(TypeError, match=r"not of Archived: a query orders \(and pages\) by the fields of Archived"):
+        Archived.find(client).sort(Current.note)
 
 
 def test_free_paths() -> None:
