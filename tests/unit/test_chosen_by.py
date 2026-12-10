@@ -1036,3 +1036,16 @@ def test_a_default_that_chooses_no_member_is_refused_when_the_class_is_created()
         class Crated(bsonic.PydanticModel, collection="x"):
             kind: str = "crate"
             box: Annotated[Columns | Rows, bsonic.ChosenBy("kind", {"parcel": Columns, "pallet": Rows})] = Columns()
+
+
+def test_input_of_a_dict_with_an_int_that_chooses_no_member_is_refused() -> None:
+    with pytest.raises(
+        pydantic.ValidationError,
+        match=r"address\n  Value error, schema_version is 3, which chooses no member: set "
+        r"schema_version to 1 or 2",
+    ):
+        Shipment(schema_version=3, address={"street": "x"})  # type: ignore[arg-type]
+    with pytest.raises(pydantic.ValidationError, match=r"kind is 'crate', which chooses no member"):
+        Shipment.model_validate_json('{"address": {"street": "x"}, "kind": "crate", "box": {"count": 2}}')
+    # An instance is the write's to check, as for a Literal.
+    assert Shipment(schema_version=2, address={"street": "x"}).address == ShippingV2(street="x")  # type: ignore[arg-type]

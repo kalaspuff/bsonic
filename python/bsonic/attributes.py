@@ -978,6 +978,11 @@ class ChosenBy:
         member = self.members.get(chosen)
         if member is None and isinstance(chosen, enum.Enum):
             member = self.members.get(chosen.value)
+        if member is None:
+            # An int or a str outside the mapping (a Literal's or an enum's values all choose): the
+            # union would take whichever member the dict fits.
+            values = " or ".join(repr(key) for key in self.members)
+            raise ValueError(f"{self.field} is {chosen!r}, which chooses no member: set {self.field} to {values}")
         validate = getattr(member, "model_validate", None)
         return value if validate is None else validate(value)
 
