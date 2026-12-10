@@ -39,7 +39,7 @@ _LOST = (
 )
 
 
-type _CursorSort = str | Mapping[str, int] | Sequence[tuple[str, int]]
+type _CursorSort = str | Mapping[str, int] | Sequence[str | tuple[str, int]]
 
 
 def _sort_keys(key_or_list: _CursorSort, direction: int | None) -> dict[str, int]:
@@ -62,9 +62,14 @@ def _sort_keys(key_or_list: _CursorSort, direction: int | None) -> dict[str, int
         )
     else:
         pairs = []
-        for pair in key_or_list:
-            if not isinstance(pair, tuple) or len(pair) != 2:  # pyright: ignore[reportUnnecessaryIsInstance]
-                raise TypeError(f"sort() takes (field, direction) pairs, got {pair!r}")
+        for item in key_or_list:
+            pair: Any = item
+            if isinstance(pair, str):  # a name alone: ascending, as PyMongo takes it
+                pair = (pair, 1)
+            elif isinstance(pair, list) and len(pair) == 2:  # (as PyMongo takes it too)
+                pair = tuple(pair)
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise TypeError(f"sort() takes field names, or (field, direction) pairs, got {item!r}")
             pairs.append(pair)
     keys: dict[str, int] = {}
     for key, way in pairs:
@@ -122,7 +127,8 @@ class _Options:
         """The order of the documents, as ``find(sort=...)`` gives it, replacing any order given: before reading.
 
         As PyMongo's: ``sort("total", -1)``, ``sort("name")`` (ascending), or pairs in order of
-        priority (``sort([("total", -1), ("name", 1)])``). Keys are field names and directions
+        priority (``sort([("total", -1), ("name", 1)])``; a name alone in the list is ascending,
+        ``sort(["name", "total"])``). Keys are field names and directions
         ``1`` or ``-1``; ``find(sort=...)`` takes MongoDB's other sort keys (a text score,
         ``$natural``).
 

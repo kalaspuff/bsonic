@@ -32,6 +32,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   where pyright and pyrefly accepted it. `Ref` is covariant for all three now
   ([#510](https://github.com/kalaspuff/bsonic/issues/510)).
 
+- **A raw cursor's `sort()` takes PyMongo's lists of names**: `cursor.sort(["name", "total"])` (a
+  name alone is ascending) and `[name, direction]` lists, as PyMongo takes them, were refused with
+  a `TypeError`.
+
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:
