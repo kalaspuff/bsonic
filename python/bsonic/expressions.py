@@ -41,9 +41,9 @@ from typing import (
     override,
 )
 
-from bsonic import _core
+from bsonic import _core, _delete_rules
 from bsonic._core import EncodedValue, Ref, ValueKind
-from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of
+from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of, subclasses
 from bsonic.errors import FieldError, validation_error
 from bsonic.geo import EARTH_RADIUS, Geometry, GeometryCodec, MultiPolygon, Point, Polygon
 from bsonic.refs import find_unwritten
@@ -683,6 +683,7 @@ class Path[T](_Operand[T]):
         "_model",
         "_python",
         "_root",
+        "_scope",
         "_spec",
         "_stored",
         "_unique",
@@ -701,6 +702,9 @@ class Path[T](_Operand[T]):
     #: The unions this path goes into a part of that some of their members declare: each union's
     #: path, those members and the field's name, for the guards of update actions (:func:`_member_guard`).
     _members: tuple[tuple[Path[Any], tuple[type, ...], str], ...]
+    #: What limits conditions on the path in queries of a model (:meth:`_Context.scope`): the model,
+    #: the token of the model classes, and the scope. Unset until a query of a base asks.
+    _scope: tuple[type, object, dict[str, Any] | None]
 
     def __init__(self, model: type, name: str, stored: str, *, relative: bool = False) -> None:
         """The path of the field ``name`` of ``model``, stored as ``stored`` (models create these).
@@ -2650,7 +2654,7 @@ class _Context:
         filters: The array filters of an update, by the ``where()`` they come from.
     """
 
-    __slots__ = ("documents", "element", "filters", "lenient", "model", "prefix", "seen", "update")
+    __slots__ = ("documents", "element", "filters", "lenient", "model", "prefix", "scopes", "seen", "update")
 
     def __init__(
         self,
@@ -2671,6 +2675,9 @@ class _Context:
         self.filters = filters
         #: The models whose absolute paths were compiled, when asked for (:func:`models_of`).
         self.seen: set[type] | None = None
+        #: The scopes of the paths that :meth:`operand` compiles, when a condition of several paths
+        #: (an expression's comparison) collects them (:meth:`scope`).
+        self.scopes: list[dict[str, Any]] | None = None
 
     def inside(self, element: TypeSpec | None, prefix: str = "") -> _Context:
         """The context of the conditions on the elements of an array whose elements are of type ``element``."""
@@ -2710,6 +2717,36 @@ class _Context:
             return f"{self.prefix}.{key}" if key else self.prefix
         return key
 
+    def note_scope(self, path: Path[Any]) -> None:
+        """Adds the scope of ``path`` to :attr:`scopes`, where a comparison of expressions collects them."""
+        scopes = self.scopes
+        if scopes is not None:
+            scope = self.scope(path)
+            if scope is not None and scope not in scopes:
+                scopes.append(scope)
+
+    def scope(self, path: Path[Any]) -> dict[str, Any] | None:
+        """What limits a condition on ``path`` to the documents that have its field (``None``: nothing).
+
+        A path of a subclass of the query's model whose field the subclass declares (``Dog.toy``
+        in a query of ``Pet``): the condition on the type attribute that keeps the entities of the
+        class that declares it, and of its subclasses (ADR 0061). A condition on such a field means
+        that class's field: other classes of the hierarchy may store another field of the same name.
+        """
+        owner = path._model
+        model = self.model
+        if owner is model or model is None or self.documents is not None or path._root != _ABSOLUTE:
+            return None  # (the paths of the query's own model: an identity test is all they pay)
+        assert owner is not None
+        generation = _delete_rules._generation  # read first: a class created meanwhile makes the answer stale
+        known: tuple[type, object, dict[str, Any] | None] | None = getattr(path, "_scope", None)
+        if known is not None and known[0] is model and known[1] is generation:
+            return known[2]
+        # A base's path, or one of documents that an aggregation looked up, have none.
+        found = _subclass_scope(model, owner, path._stored[0]) if issubclass(owner, model) else None
+        path._scope = (model, generation, found)  # replaced whole
+        return found
+
     def operand(self, path: Path[Any], what: str) -> str:
         """``"$stored.path"``: the path as a field path of an aggregation expression, checked for this context.
 
@@ -2730,6 +2767,8 @@ class _Context:
         if path._positional():
             raise TypeError(f"{what}: {path!r} names elements for updates (each(), where()), not a value")
         key = self.key(path)
+        if self.scopes is not None:
+            self.note_scope(path)
         if not self.lenient:
             stored = path._stored
             for depth in range(1, len(stored)):
@@ -2798,6 +2837,89 @@ class _Context:
 
 def _compile(condition: Condition, context: _Context) -> dict[str, Any]:
     return condition._compile(context)
+
+
+def declaring_class(model: type, name: str) -> type:
+    """The class that declares the field ``name`` of ``model``: its most basic class that has it as ``model`` does.
+
+    A path reached through a subclass (``Bird.vet`` of a field that ``Animal`` declares) is the
+    field of every class that has it. A subclass that declares the field again with another type
+    (``Ref[Dog]`` where its base has ``Ref[Pet]``) declares a field of its own.
+    """
+    own = schema_of(model).declared.get(name)  # a field, or a stored property
+    if own is None:
+        return model
+    kind = own.type.kind
+    for klass in reversed(model.__mro__):
+        if "__bsonic_infos__" not in type.__getattribute__(klass, "__dict__"):
+            continue
+        field = schema_of(klass).declared.get(name)
+        if field is not None and field.type.kind == kind:
+            return klass
+    return model
+
+
+def _subclass_scope(model: type, owner: type, stored: object) -> dict[str, Any] | None:
+    """:meth:`_Context.scope` of a path of ``owner``, a subclass of ``model``, whose top-level stored key is ``stored``.
+
+    Found once per pair of classes and key, and again once a model class is created (a new
+    subclass is one more entity).
+    """
+    schema = schema_of(owner)
+    generation = _delete_rules._generation  # read first: a class created meanwhile makes the answer stale
+    known = schema.scopes
+    if known[0] is not generation:
+        known = (generation, {})
+        schema.scopes = known  # replaced whole: a thread never pairs one generation with another's scopes
+    key = (model, stored)
+    found = known[1].get(key, _UNRESOLVED)
+    if found is _UNRESOLVED:
+        found = None
+        field = schema.by_stored.get(stored) if isinstance(stored, str) else None
+        if field is not None:
+            declaring = declaring_class(owner, field.name)
+            if declaring is not model and issubclass(declaring, model):
+                attribute = type.__getattribute__(model, "__bsonic_options__").type_attribute or "_type"
+                entities = sorted(
+                    {
+                        entity
+                        for klass in (declaring, *subclasses(declaring))
+                        if (entity := type.__getattribute__(klass, "__bsonic_options__").entity) is not None
+                    }
+                )
+                # No entities: the classes store no type attribute to tell them apart (no scope, as
+                # their repository has none).
+                found = {attribute: {"$in": entities}} if entities else None
+        known[1][key] = found
+    return found
+
+
+def _scoped(document: dict[str, Any], scope: dict[str, Any] | None) -> dict[str, Any]:
+    """A leaf condition's ``document`` limited by ``scope`` (:meth:`_Context.scope`), where the condition stands.
+
+    ``document`` is one the condition just built, which this changes.
+    """
+    if scope is None:
+        return document
+    for attribute in scope:  # one: the type attribute
+        if attribute in document:
+            return {"$and": [document, scope]}
+    document.update(scope)  # (a document the condition just built)
+    return document
+
+
+def _scoped_all(document: dict[str, Any], scopes: list[dict[str, Any]]) -> dict[str, Any]:
+    """``document`` limited by each of ``scopes`` (an expression of the fields of several classes)."""
+    if len(scopes) > 1:  # those of the narrowest classes: Dog.toy > Dog.legs (Mammal's) needs dogs only
+        entities = [set(next(iter(scope.values()))["$in"]) for scope in scopes]  # {attribute: {"$in": [...]}}
+        scopes = [
+            scope for scope, own in zip(scopes, entities, strict=True) if not any(other < own for other in entities)
+        ]
+    if not scopes:
+        return document
+    if len(scopes) == 1:
+        return _scoped(document, scopes[0])
+    return {"$and": [document, *scopes]}  # (of disjoint classes: no document has both fields)
 
 
 def models_of(condition: Condition | bool | None, actions: Iterable[Any] = ()) -> set[type]:
@@ -2913,7 +3035,11 @@ class _Field(Condition):
             document = {name: value if name == "$exists" else _SECRET for name, value in self.operators}
         else:
             document = dict(self.operators)
-        return {key: document} if key else document
+        if not key:
+            return document
+        if self.path._model is context.model:
+            return {key: document}
+        return _scoped({key: document}, context.scope(self.path))
 
 
 class _Equal(_Field):
@@ -3154,7 +3280,7 @@ class _NonEmpty(Condition):
 
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
-        return {f"{context.key(self.path)}.0": {"$exists": True}}
+        return _scoped({f"{context.key(self.path)}.0": {"$exists": True}}, context.scope(self.path))
 
 
 class _ElemMatch(Condition):
@@ -3173,7 +3299,7 @@ class _ElemMatch(Condition):
         inner = context.inside(self.element)
         merged = _merge([_compile(part, inner) for part in self.parts], f"{self.path!r}.elem_match()")
         document = {"$elemMatch": merged}
-        return {key: document} if key else document
+        return _scoped({key: document}, context.scope(self.path)) if key else document
 
 
 class _And(Condition):
@@ -3295,7 +3421,8 @@ class _Shorter(Condition):
             # The element itself, inside elem_match(): its fields' form considers the elements that are
             # arrays (as these are) or documents only, so no $type, which could not stand beside it.
             return {str(self.length): {"$exists": False}}
-        return {key: {"$type": "array"}, f"{key}.{self.length}": {"$exists": False}}
+        document = {key: {"$type": "array"}, f"{key}.{self.length}": {"$exists": False}}
+        return _scoped(document, context.scope(self.path))
 
 
 class _SizeExpression(Condition):
@@ -3318,7 +3445,8 @@ class _SizeExpression(Condition):
             )
         field = f"${key}"
         bound = {"$literal": self.length}  # constants in expressions are literals (api.md 4.2)
-        return {"$expr": {"$and": [{"$isArray": field}, {self.operator: [{"$size": field}, bound]}]}}
+        document = {"$expr": {"$and": [{"$isArray": field}, {self.operator: [{"$size": field}, bound]}]}}
+        return _scoped(document, context.scope(self.path))
 
 
 def raw_filter(document: Mapping[str, Any]) -> Condition:
