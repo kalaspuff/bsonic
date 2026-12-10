@@ -43,6 +43,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   is a `DateTime` now, as are fields declared with pydantic's other datetime types, and an input
   still refuses a naive one ([#508](https://github.com/kalaspuff/bsonic/issues/508)).
 
+- **Refusal hints no longer name a path or method that would misread**: the refusal of a sibling
+  model's path named the path of their abstract base as "a path of both" even when one of them
+  declares the field again under another stored name or type, where the base's path matches
+  nothing in its documents or writes a value they cannot read; it is named only where both store
+  the field as the base does. The hints of other ODMs' spellings name what bsonic spells for the
+  path's type: `contains_any()` for membership in a list (`tags.in_`), and nothing where the
+  method would refuse the field (`starts_with()` of a number, `contains_all()` of a str).
+
 - **The in-memory MongoDB lists a collection that a transaction creates once it commits**:
   `listCollections` and `list_collection_names()` outside an open transaction listed the
   collections it had created (by a write, or an explicit `create`), which a server lists only once
