@@ -299,7 +299,7 @@ async def test_a_find_of_a_view_projects_as_a_project_stage_and_takes_its_source
         with pytest.raises(bsonic.CommandError) as raised:
             await view.find({"_id": 1}, projection=projection).to_list()
         assert raised.value.code == code
-        assert message in raised.value.message
+        assert message in (raised.value.message or "")
     assert await view.find({"_id": 1}, projection={"n": 1}).to_list() == [{"_id": 1, "n": 1}]
     assert [found["tags"] for found in await source.find({}, projection={"tags": {"$slice": 1}}).to_list()] == [["x"]]
     for name in ("viewed", "twice"):
