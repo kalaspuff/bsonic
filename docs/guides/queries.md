@@ -586,7 +586,11 @@ when the action is built, before any I/O:
   or a pop names (the insert would have none).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
-  change several elements at once.
+  change several elements at once. Where those elements' field has a default that a bound would
+  catch (`increment(1)` of a field with `default=5, ge=5`, `append()` of one element under
+  `min_length=2`), nothing guards the elements that lack the field, since no filter names them:
+  each stores the amount, or the elements, as they are. Update one element (`[0]`), whose guard
+  leaves out a document without the field, or `set()` the field.
 
 ### Computed updates
 
