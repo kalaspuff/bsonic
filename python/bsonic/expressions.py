@@ -24,7 +24,7 @@ import itertools
 import math
 import re
 import uuid as _uuid
-from collections.abc import Callable, Iterable, Mapping, MutableSequence, MutableSet, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from decimal import Decimal
 from typing import (
@@ -4084,6 +4084,121 @@ def _read_as(paths: Sequence[Path[Any]], holds: Callable[[Path[Any]], Condition]
     return condition | rest
 
 
+def _paths_read(value: object) -> Iterator[tuple[Path[Any], bool]]:
+    """The paths of the document that an expression (or a path, or a condition of ``cond()``) reads.
+
+    Each with whether an ``if_null()`` gives its value a default (``{"$ifNull": [path, default]}``):
+    the expression then never computes with its null.
+    """
+    expression_class = _expressions().Expression
+    pending: list[tuple[object, bool]] = [(value, False)]
+    while pending:
+        item, defaulted = pending.pop()
+        if isinstance(item, Path):
+            yield item, defaulted
+        elif isinstance(item, (list, tuple)):
+            pending.extend((part, False) for part in item)
+        elif isinstance(item, dict):
+            pending.extend((part, False) for part in item.values())
+        elif isinstance(item, _Field):
+            pending.append((item.path, False))
+        elif isinstance(item, (_And, _Or)):
+            pending.extend((part, False) for part in item.parts)
+        elif isinstance(item, _Not):
+            pending.append((item.inner, False))
+        elif isinstance(item, expression_class):
+            children = item._children()  # (sum_of()'s value reads the elements: its child is the array)
+            fallback = children[1] if item._operator == "$ifNull" and len(children) == 2 else None
+            # (by identity: == of a path or an expression builds a condition)
+            if fallback is not None and not (isinstance(fallback, str) and fallback == "$$REMOVE"):
+                pending.extend(((children[0], True), (children[1], False)))
+            else:
+                pending.extend((child, False) for child in children)
+        elif isinstance(item, _expressions()._Comparison):
+            pending.extend(((item.left, False), (item.right, False)))
+        elif isinstance(item, _expressions()._Test):  # cond()'s condition
+            pending.append((item.condition, False))
+
+
+def _read_guards(
+    operand: object,
+    target: Path[Any],
+    guards: list[tuple[Condition, FieldError]],
+    read: set[tuple[_Segment, ...]],
+) -> None:
+    """Adds the guards that the fields a computed value reads hold what reads take, to ``guards``.
+
+    An expression reads a field's stored key: where a document lacks it, reads give the field's
+    default (or the value of an old key, ``read_names=``), and the expression computes with null,
+    which a field that takes no ``None`` would then store, and every read of it fail. A document
+    without the key is left alone where the default is not ``None``, and one that holds the field
+    under an old name only. A field under an optional document is the expression's to handle
+    (``if_null()``).
+    """
+    for path, defaulted in _paths_read(operand):
+        stored = path._stored
+        if path._root != _ABSOLUTE or path._positional() or stored in read:
+            continue
+        field = path._field_spec()
+        if field is None:
+            continue
+        old = field.info.read_names
+        if defaulted and not old:
+            continue  # (if_null() gives it a value where the document lacks it)
+        base = _unwrap(field.type)
+        if base is not None and (base.form in _ARRAYS or base.form == "dict"):
+            continue  # (sum_of() and size() count nothing of a missing array)
+        if any((spec := _type_at(path, stored[:end])) is None or spec.nullable for end in range(1, len(stored))):
+            continue
+        # The documents the path is under whose defaults reads give where a document lacks them
+        # (home = field(default_factory=Address): home.zip has a value though the document has no home).
+        parents: list[Path[Any]] = []
+        names: list[str] = []
+        for end in range(1, len(stored)):
+            parent = _field_at(path, stored[:end])
+            if parent is None:
+                break
+            names.append(parent.name)
+            if parent.missing[0] != "required" and parent.missing != ("value", None):
+                parents.append(
+                    Path._make(path._model, path._root, ".".join(names), stored[:end], parent, parent.type, path._array)
+                )
+        absent = field.missing == ("value", None) or field.missing[0] == "required"  # what reads give: None
+        if absent and not old and not parents:
+            continue
+        read.add(stored)
+        # (the key of a field with a default implies those of the documents it is under)
+        conditions: list[Condition] = [path.exists()] if not absent else [parent.exists() for parent in parents]
+        if absent and old:  # reads give None, as the expression computes with, unless an old key holds a value
+            conditions.append(_old_names_held(path, field, path.exists()))
+        condition = conditions[0] if len(conditions) == 1 else _And(tuple(conditions))
+        names_held = f" (or holds it under an old name: {', '.join(old)})" if old else ""
+        advice = "" if old else f", or give the expression its default ({path!r}.if_null(...))"
+        guards.append(
+            (
+                condition,
+                FieldError(
+                    path._python,
+                    f"a document without it{names_held} reads its default, and {target!r}.set() would compute with "
+                    f"null: write {path._python} first{advice}",
+                ),
+            )
+        )
+
+
+def _old_names_held(path: Path[Any], field: FieldSpec, condition: Condition) -> Condition:
+    """``condition``, or a document that holds none of the field's old names (``read_names``)."""
+    parent = path._stored[:-1]
+    prefix = path._python.rpartition(".")[0]
+    none: Condition | None = None
+    for old in field.info.read_names:
+        stored = Path._make(
+            path._model, path._root, f"{prefix}.{old}" if prefix else old, (*parent, old), None, None, path._array
+        )
+        none = stored.not_exists() if none is None else none & stored.not_exists()
+    return condition if none is None else condition | none
+
+
 def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenient: bool) -> CompiledUpdate:
     """The pipeline of an update whose actions set expressions: one ``$set`` stage, then one ``$unset``.
 
@@ -4102,6 +4217,7 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
     guards: list[tuple[Condition, FieldError]] = []
     written: list[tuple[tuple[str, ...], Path[Any]]] = []
     computed = next(action for action in actions if type(action._value) is _Computed)
+    read: set[tuple[_Segment, ...]] = set()  # the fields whose guards are in (_read_guards)
     for action in actions:
         if not isinstance(action, UpdateAction):
             raise TypeError(f"expected update actions (User.name.set(...)), got {type(action).__name__}")
@@ -4134,6 +4250,8 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
             sets[key] = context.operand(operand, "set()") if isinstance(operand, Path) else operand._compile(context)
         else:
             sets[key] = {"$literal": _SECRET if lenient and _hides(path) else value}
+        if type(value) is _Computed and not lenient:  # (first: a missing field explains a failed bound)
+            _read_guards(value.value, path, guards, read)
         if action._guard is not None:
             guards.append((action._guard.condition, action._guard.error))
     stages: list[dict[str, Any]] = []
