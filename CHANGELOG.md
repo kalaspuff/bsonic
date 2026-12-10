@@ -118,7 +118,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `start_at_operation_time`, the stages a stream takes and the errors of those it refuses, and
   events over 16 MiB split, and with `show_expanded_events=True` the creations, indexes and
   `collMod`s of collections, views and time series collections, with `collectionUUID`. Resume
-  tokens are its own. Differential cases compare its events with those of 7.0 and 8.0 replica sets
+  tokens are its own, and another store's is read as a server reads another deployment's (280 at
+  the first event after its cluster time; a batch's resumes from that time). Differential cases compare its events with those of 7.0 and 8.0 replica sets
   ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
   (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
@@ -189,16 +190,6 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   as the runtime does ([#368](https://github.com/kalaspuff/bsonic/issues/368)).
 
 ### Bug fixes
-
-- **In-memory change streams read a token of another store, and an invalidation's, as a server
-  does** ([#447](https://github.com/kalaspuff/bsonic/issues/447)). A resume token of another
-  `MemoryStore` resumed at the entry of the same number without a word; tokens now carry their
-  store, and another's is read by its cluster time, as a server reads another deployment's: an
-  event's fails with 280 (`ChangeStreamFatalError`) at the first event after that time, a batch's
-  resumes from that time, and one from before the store's history fails with 286. `startAfter` an
-  invalidation starts only a stream of the kind and target it ended: a collection stream refuses a
-  database stream's with 260 ("the resume token does not include a UUID"), and other streams fail
-  with 280 at their first event. Differential cases record both answers of 7.0 and 8.0 replica sets.
 
 - **The in-memory MongoDB refuses a write concern on a command that does not write**:
   `database.command({"listCollections": 1, "writeConcern": {"w": "majority"}})` (and `count`,
