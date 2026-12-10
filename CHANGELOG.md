@@ -414,6 +414,13 @@ the code said. The changes that may break a caller are listed first.
   array's size, and `~` of an `|` of several conditions or of such a comparison, which no index
   answers, now raise `TypeError` when the query is built; the queries guide says which
   conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362), [#397](https://github.com/kalaspuff/bsonic/pull/397)).
+- **Increments and appends of a field that a document lacks keep its bounds**: a document stored
+  before a field with a default was declared has no key for it, and `$inc` stored the amount alone
+  (`level = field(default=5, ge=5)`: `increment()` stored 1), `$push` and `$addToSet` only the
+  elements added (one element under `min_length=2`). The update's guard now leaves such a document
+  out where the amount alone would break a bound (an update of one raises `ValidationError`), and
+  lets it through where it would not: `increment()` of an `le=` field on such a document was refused
+  before.
 - **A write checks a union told apart by a function against what it stores**: with
   `Discriminator(function)`, bsonic stored a member without asking the function how it would read
   the document back, so an instance whose document the function reads as another member (or as
