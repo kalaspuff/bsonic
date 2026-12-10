@@ -1228,7 +1228,8 @@ it commits; after a `commit_transaction()` that raised such an error, when the n
 starts or the session ends without a commit again). A delete reads the file ids of the documents it deletes with them, not more:
 `delete()` asks `findAndModify` for the document (with `returning=False`, for the fields of the
 files alone), `delete_many()` reads them with the ids it reads anyway, and a cascade reads them with
-the ids of the documents it deletes (a projection, not whole documents). Then it deletes the files
+the ids of the documents it deletes (a projection, not whole documents), under an old key of
+`read_names=` too, as reads take them. Then it deletes the files
 of each bucket a thousand at a time: their files documents, then their chunks. A model whose only
 rules are its files needs no transaction for them (a standalone server takes its deletes).
 
@@ -1252,8 +1253,10 @@ have deleted.
 file ids stored as they are: refused when the class is created are the option on a field of other
 values, on a field with a [codec](#codecs), on an embedded document, on a [view](#views) or a
 [time series](#time-series-collections) model, and a subclass that changes the bucket of a field
-of its base. A delete through a base of entities that store file ids of different buckets under
-one name raises `TypeError`. [ADR 0058](../adr/0058-files-that-documents-own.md) has the reasons.
+of its base. A subclass's field owns the files of that subclass's documents only: a delete through
+the base of a document of another subclass that stores ids under the same name deletes none. A
+delete through a base of entities that store file ids of different buckets under one name raises
+`TypeError`. [ADR 0058](../adr/0058-files-that-documents-own.md) has the reasons.
 
 ## Enums and literals
 
