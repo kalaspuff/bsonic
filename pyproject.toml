@@ -63,7 +63,7 @@ test = [
     "anyio>=4.6",
     # Property tests of the model layer (tests/properties.py); pinned, since a new release
     # generates other values and CI should not find old bugs on an unrelated change.
-    "hypothesis==6.170.27",
+    "hypothesis==6.170.32",
     # Telemetry (bsonic.Telemetry) against the SDK's in-memory exporters and readers.
     "opentelemetry-api>=1.25",
     "opentelemetry-sdk>=1.25",
