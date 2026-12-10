@@ -80,7 +80,7 @@ from bsonic.expressions import (
     raw_filter,
 )
 from bsonic.hooks import HookContext
-from bsonic.indexes import collection_root, index_named, model_indexes, shard_key_fields
+from bsonic.indexes import NON_EMPTY, DeclaredIndex, collection_root, index_named, model_indexes, shard_key_fields
 from bsonic.models import (
     _PARTIAL,
     _READ_ONLY,
@@ -2756,7 +2756,10 @@ class Repository[M: _Persistence]:
             condition = _condition(filter)
             document = compile_filter(condition, model)
             equal = _equal_values(document)
-            index = self._unique_index(frozenset(equal)) if equal else None
+            declared = self._unique_declared(frozenset(equal)) if equal else None
+            index = declared.name if declared is not None else None
+            if equal is not None and equal.keys() == {"_id"}:
+                index = "_id_"
             if equal is None or index is None:
                 raise TypeError(
                     f"get_or_create() of {name} takes equality on the fields of one of its unique indexes "
@@ -2768,13 +2771,12 @@ class Repository[M: _Persistence]:
                         f"get_or_create() of {name}: the filter compares {path} with None; a unique index tells "
                         "documents apart by their values, so give one"
                     )
-                listed = value.decode() if isinstance(value, _core.EncodedValue) else value
-                if isinstance(listed, list) and all(item is None for item in listed):
-                    # The unique index of a list holds the documents with an element (its partial filter):
-                    # it would not refuse the second of two callers that race.
+                if declared is not None and not _held(declared.types.get(path), value):
+                    # The partial filter of the unique index of a list leaves the document out: the index
+                    # would not refuse the second of two callers that race.
                     raise ValueError(
-                        f"get_or_create() of {name}: the filter compares {path} with a list without an element "
-                        f"(or of nulls only), which its unique index leaves out, so callers that race could each "
+                        f"get_or_create() of {name}: the filter compares {path} with an empty list (or one of nulls "
+                        f"only), which its unique index leaves out, so callers that race could each "
                         f"create a document; give {path} an element, or look the document up with find_one() and "
                         "create() it where a race cannot happen"
                     )
@@ -2838,6 +2840,11 @@ class Repository[M: _Persistence]:
         """The name of a unique index of the model's documents on exactly these stored paths."""
         if paths == {"_id"}:
             return "_id_"
+        declared = self._unique_declared(paths)
+        return declared.name if declared is not None else None
+
+    def _unique_declared(self, paths: frozenset[str]) -> DeclaredIndex | None:
+        """A unique index that the model declares, of its documents, on exactly these stored paths."""
         model = self.model_class
         for index in model_indexes(model):
             if (
@@ -2846,7 +2853,7 @@ class Repository[M: _Persistence]:
                 and (index.model is None or issubclass(model, index.model))
                 and (index.source is None or index.source.partial_filter is None)
             ):
-                return index.name
+                return index
         return None
 
     def _refuse_guarded_upsert(
@@ -4749,6 +4756,25 @@ def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str
         elif only:
             return None
     return found
+
+
+def _held(types: Any, value: Any) -> bool:
+    """Whether a unique index holds a document whose key field equals ``value``.
+
+    ``types`` is what the index's partial filter asks of the field (:attr:`DeclaredIndex.types`):
+    nothing (``None``: it holds every document), a first element (``NON_EMPTY``), or a value of
+    these BSON types (``$type``, which an array meets with an element of one of them, or with
+    ``"array"`` itself).
+    """
+    if types is None:
+        return True
+    if isinstance(value, _core.EncodedValue):
+        value = value.decode()
+    if not isinstance(value, list):
+        return value is not None
+    if types == NON_EMPTY:
+        return bool(value)
+    return "array" in ([types] if isinstance(types, str) else types) or any(item is not None for item in value)
 
 
 def _sort(sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None, model: type) -> dict[str, int] | None:

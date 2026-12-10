@@ -530,7 +530,7 @@ async def test_get_or_create_by_an_empty_list_of_a_unique_field_is_refused(model
     # would not stop callers that race from each creating one: they did, eight documents.
     await models.ensure_indexes(Bundle)
     bundles = models.model(Bundle)
-    with pytest.raises(ValueError, match=r"get_or_create\(\) of Bundle: the filter compares skus with a list without"):
+    with pytest.raises(ValueError, match=r"get_or_create\(\) of Bundle: the filter compares skus with an empty list"):
         await bundles.get_or_create(Bundle.skus == [], note="n")
     assert await bundles.find().count() == 0
     made, created = await bundles.get_or_create(Bundle.skus == ["a"], note="n")
