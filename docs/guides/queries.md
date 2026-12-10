@@ -580,7 +580,10 @@ when the action is built, before any I/O:
   fields of a unique index: a document that the filter finds and the guard skips would not match,
   and the upsert would insert another beside it, which only a unique index refuses
   (`UniqueConstraintError`); an equality with `None` (or `[]`) on an optional (or list) field
-  does not count, since its unique index leaves such documents out. What an upsert inserts from an action is checked against the field
+  does not count, since its unique index leaves such documents out. A guard that asks only for
+  the field (`{"$exists": true}`) needs no index where an equality of the filter gives the field a
+  value (`Level.level == 5` with `Level.level.increment()` under `ge=5`): every document the filter
+  finds has the field, so the guard skips none. What an upsert inserts from an action is checked against the field
   too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
   that `append()` adds under `min_length=`, and a required field that only `pull()`, `discard()`
   or a pop names (the insert would have none).

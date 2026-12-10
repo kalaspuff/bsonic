@@ -846,7 +846,12 @@ def test_guards_leave_out_documents_without_the_field_where_the_amount_alone_bre
     assert guards(Level.level.increment(5)) == []  # 5 keeps ge=5
     assert guards(Level.needed.increment(1)) == []  # required: every document has it
     assert guards(Level.wait.increment(timedelta(seconds=1))) == [
-        ({"wait": {"$lte": 59000}}, "wait", "would be above its bound le=datetime.timedelta(seconds=60)")
+        (
+            {"wait": {"$lte": 59000}},
+            "wait",
+            "would be above its bound le=datetime.timedelta(seconds=60), or a document without it (read as its "
+            "default) would store datetime.timedelta(seconds=1), out of its bound ge=datetime.timedelta(seconds=5)",
+        )
     ]
     assert guards(Level.pair.append(["x"])) == [
         (

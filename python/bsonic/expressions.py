@@ -1933,9 +1933,13 @@ class Path[T](_Operand[T]):
             )
         if alone is not None:
             # A comparison leaves out a document without the field, as the amount would break a bound.
+            lacking = f"a document without it (read as its default) would store {delta!r}, {alone}"
             if not parts:
                 parts.append(self.exists())
-                messages.append(f"a document without it (read as its default) would store {delta!r}, {alone}")
+                messages.append(lacking)
+            elif not any(message.endswith(alone.rsplit(" ", 1)[-1]) for message in messages):
+                # Either may be why the guard failed: name both bounds.
+                messages = [f"{' and '.join(messages)}, or {lacking}"]
         elif field.missing[0] != "required":
             # A document without the field stores the amount, within the bounds.
             bounded = parts[0] if len(parts) == 1 else _And(tuple(parts))
