@@ -4428,9 +4428,11 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
 
     In a new document, ``$inc`` stores the amount (``increment(1)`` of a field with ``ge=3``
     would insert 1), ``$push`` and ``$addToSet`` store the elements they add (which
-    ``min_length=`` counts), and ``$pull``, ``$pullAll`` and ``$pop`` store nothing (a required
-    field that only they name would be missing, and every read of the document would fail). A
-    field that the filter's equalities give is left alone: the actions apply to its value.
+    ``min_length=`` counts), actions on keys of a dict store a dict of those keys (which
+    ``min_length=`` and ``max_length=`` count), and ``$pull``, ``$pullAll`` and ``$pop`` store
+    nothing (a required field that only they name would be missing, and every read of the
+    document would fail). A field that the filter's equalities give is left alone: the actions
+    apply to its value.
 
     Raises:
         ValueError: The field refuses what the insert would store, or would have no value.
@@ -4438,6 +4440,7 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
     created = {
         key.partition(".")[0] for operator, fields in update.items() if operator not in _REMOVING for key in fields
     }
+    _check_inserted_keys(cls, schema, update, given)
     for operator, fields in update.items():
         for key, value in fields.items():
             spec = schema.by_stored.get(key)
@@ -4483,6 +4486,43 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
                     f"it, and it is required: create the document first (get_or_create()), or give {spec.name} in "
                     f"the filter ({cls.__name__}.{spec.name} == ...)"
                 )
+
+
+def _check_inserted_keys(cls: type, schema: Schema, update: Mapping[str, Any], given: frozenset[str]) -> None:
+    """Refuses an upsert whose insert would store a dict of fewer or more keys than it takes, from actions on its keys.
+
+    An action on a key (``labels['de'].set(1)``) of a dict that a new document lacks creates the
+    dict with that key: the insert holds the keys that the actions other than ``$unset``,
+    ``$pull``, ``$pullAll`` and ``$pop`` name.
+
+    Raises:
+        ValueError: The dict's ``min_length=`` or ``max_length=`` refuses that many keys.
+    """
+    keys: dict[str, set[str]] = {}
+    for operator, fields in update.items():
+        if operator == "$unset" or operator in _REMOVING:
+            continue
+        for key in fields:
+            top, dot, rest = key.partition(".")
+            if dot and top not in given:
+                keys.setdefault(top, set()).add(rest.partition(".")[0])
+    for top, added in keys.items():
+        spec = schema.by_stored.get(top)
+        base = _unwrap(spec.type) if spec is not None else None
+        if spec is None or base is None or base.form != "dict":
+            continue
+        least, most = spec.info.min_length, spec.info.max_length
+        count = len(added)
+        if least is not None and count < least:
+            bound = f"at least min_length={least}"
+        elif most is not None and count > most:
+            bound = f"at most max_length={most}"
+        else:
+            continue
+        raise ValueError(
+            f"upsert of {cls.__name__}: an insert would store {count} key{'' if count == 1 else 's'} of {spec.name}, "
+            f"which takes {bound}; create the document first (get_or_create()), or set() the whole dict"
+        )
 
 
 def _set_on_insert(update: Mapping[str, Any], key: str) -> Any:

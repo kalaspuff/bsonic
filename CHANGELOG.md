@@ -246,6 +246,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **Type checkers take `fetch_refs()` of a frozenset of references, and of an optional set or
   tuple of them**: pyright, mypy and pyrefly refused `bsonic.fetch_refs(items, Shelf.books)` for such
   fields, which run as the others do.
+- **Actions on the keys of a dict keep its `max_length=`**: `Doc.labels["c"].set(3)` (or
+  `increment()`, `max()`, `append()`, ... of a key) on a document whose `labels` already held
+  `max_length` keys stored one more, past the bound that instances are validated against. Such an action
+  now carries a guard in the update's filter that the dict holds the key already or has room for it
+  (`$expr` with `$size` of `$objectToArray`): an update by id that it refuses raises
+  `ValidationError` (`Doc.labels: would have more keys than max_length=2`), and an update by filter
+  leaves the document alone. An action on a key of a dict with `max_length=` that an array holds
+  (`Doc.shelves[0].labels["c"]`, `each()`, `where()`) is refused when it is built, as `$expr` cannot
+  count that dict. What an upsert inserts from actions on a dict's keys, a dict of those keys only,
+  is checked against `min_length=` and `max_length=` too ([#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **An index's partial filter of a set of values is the same in every process**: `partial_filter=
   Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
   next, so the index's name and its filter differed between processes, and `ensure_indexes()` in

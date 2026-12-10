@@ -831,6 +831,7 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
         guard = _Guard(condition, error)
     else:
         guard = path._parent_guard()
+    guarded = path._key_room(guard, "set")
     target_type = path._type()
     if target_type is not None and target_type.holds_choices():
         # The constants it stores (a branch of cond(), the default of if_null()) were encoded as
@@ -848,7 +849,7 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
             stored = Expression("$ifNull", (operand, "$$REMOVE"), result.spec)
         else:
             stored = Expression("$ifNull", (operand, None), result.spec)
-    return UpdateAction("$set", path, _Computed(stored), guard)
+    return UpdateAction("$set", path, _Computed(stored), guarded)
 
 
 def _stored_constants(operand: object) -> Iterator[_Literal]:

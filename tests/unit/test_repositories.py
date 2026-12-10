@@ -785,6 +785,29 @@ async def test_upserts_refuse_inserts_that_the_model_cannot_read_or_refuses(clie
             await bags.find_one_and_update(Bag.key == "a", action, *required, upsert=True)
 
 
+class Shelf(bsonic.Model, collection="shelves"):
+    key: Attr[str] = field(unique=True)
+    most: Attr[dict[str, int]] = field(default_factory=dict, max_length=1)
+    least: Attr[dict[str, int]] = field(default_factory=lambda: {"a": 1, "b": 2}, min_length=2)
+
+
+async def test_upserts_count_the_keys_that_an_insert_gets_from_key_actions(client: bsonic.Client) -> None:
+    # Actions on keys of a dict that a new document lacks create it with those keys only.
+    shelves = client.model(Shelf)
+    for actions, problem in (
+        ((Shelf.most["x"].set(1), Shelf.most["y"].increment()), "2 keys of most, which takes at most max_length=1"),
+        ((Shelf.most["x"].set(1), Shelf.most["y"].set_on_insert(2)), "2 keys of most, .* max_length=1"),
+        ((Shelf.least["x"].set(1),), "1 key of least, which takes at least min_length=2"),
+    ):
+        refused = rf"upsert of Shelf: an insert would store {problem}; create the document first"
+        with pytest.raises(ValueError, match=refused):
+            await shelves.update(ObjectId(), *actions, upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await shelves.update_many(Shelf.key == "a", *actions, upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await shelves.find_one_and_update(Shelf.key == "a", *actions, upsert=True)
+
+
 class Job(bsonic.Model, collection="jobs"):
     key: Attr[str]
     spent: Attr[timedelta] = field(default=timedelta(0))
