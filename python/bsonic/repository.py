@@ -4428,7 +4428,8 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
 
     In a new document, ``$inc`` stores the amount (``increment(1)`` of a field with ``ge=3``
     would insert 1), ``$push`` and ``$addToSet`` store the elements they add (which
-    ``min_length=`` counts), and ``$pull``, ``$pullAll`` and ``$pop`` store nothing (a required
+    ``min_length=`` counts), an action on a key of a dict field stores a dict of the keys the
+    actions give (``min_length=`` counts them), and ``$pull``, ``$pullAll`` and ``$pop`` store nothing (a required
     field that only they name would be missing, and every read of the document would fail). A
     field that the filter's equalities give is left alone: the actions apply to its value.
 
@@ -4438,6 +4439,28 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
     created = {
         key.partition(".")[0] for operator, fields in update.items() if operator not in _REMOVING for key in fields
     }
+    # The keys of a dict field that the actions create (labels.de): an insert's dict holds those alone.
+    keys: dict[str, set[str]] = {}
+    for operator, fields in update.items():
+        if operator in _REMOVING or operator in ("$unset", "$rename"):
+            continue
+        for key in fields:
+            top, dot, rest = key.partition(".")
+            spec = schema.by_stored.get(top)
+            if dot and top not in given and spec is not None and spec.info.min_length:
+                base = _unwrap(spec.type)
+                if base is not None and base.form == "dict":
+                    keys.setdefault(top, set()).add(rest.partition(".")[0])
+    for top, made in keys.items():
+        spec = schema.by_stored[top]
+        least = spec.info.min_length
+        assert least is not None
+        if len(made) < least:
+            raise ValueError(
+                f"upsert of {cls.__name__}: an insert would store {len(made)} key{'' if len(made) == 1 else 's'} of "
+                f"{spec.name}, which takes at least min_length={least}; create the document first (get_or_create()), "
+                "or set() the whole dict"
+            )
     for operator, fields in update.items():
         for key, value in fields.items():
             spec = schema.by_stored.get(key)
