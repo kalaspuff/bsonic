@@ -282,7 +282,7 @@ class Docs:
         return (self._staged / f"{name}.md").read_text(encoding="utf-8")
 
     def find(self, request: str) -> tuple[str, str]:
-        """The page and the anchor a request names (``patterns``, ``patterns#job-queue``, ``guides/patterns.md``).
+        """The page and the anchor a request names (``patterns``, ``patterns#soft-deletes``, ``guides/patterns.md``).
 
         Raises:
             KeyError: There is no such page; its argument is the message to show.

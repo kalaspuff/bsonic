@@ -115,6 +115,93 @@ def _not_fetched(model: type) -> RefNotFetchedError:
     )
 
 
+#: Where the moving guide shows references that are not the instances they point to.
+_REFERENCES_GUIDE: Final = "bsonic guide moving-from-another-odm#references-that-loaded-themselves"
+
+
+def _of_target(ref: Ref[Any], name: str) -> tuple[str, type] | None:
+    """What ``name`` is on the model a reference points to (``"a field"``, ``"an attribute"``) and of which class.
+
+    The class of what a fetch found first (a subclass of the target declares more fields), then the
+    target's.
+    """
+    classes: list[type] = []
+    if ref.fetched and ref.value is not None:
+        classes.append(type(ref.value))
+    classes.append(ref.model)
+    for cls in classes:
+        infos = getattr(cls, "__bsonic_infos__", None)
+        if isinstance(infos, dict) and name in infos:
+            return "a field", cls
+    for cls in classes:
+        if hasattr(cls, name):
+            return "an attribute", cls
+    return None
+
+
+def _through(ref: Ref[Any], name: str, of: tuple[str, type], doing: str) -> str:
+    """The message of ``doing`` the target's ``name`` (``of``: what it is, of which class) through a reference."""
+    model = ref.model.__name__
+    what, cls = of
+    start = (
+        f"Ref[{model}] has no attribute {name!r}: {name} is {what} of {cls.__name__}, and a reference holds only its id"
+    )
+    if not ref.fetched:
+        return (
+            f"{start} (ref.id): {doing} ref.value.{name} once the reference is fetched (fetch() on the query "
+            f"that reads it, or await ref.fetch()) ({_REFERENCES_GUIDE})"
+        )
+    if ref.value is None:
+        return f"{start} (ref.id), and its fetch found no document of {model} with that id (ref.value is None)"
+    return f"{start} and what its fetch found: {doing} ref.value.{name}"
+
+
+def _attribute(ref: Ref[Any], name: str) -> Any:
+    """``ref.name`` of a name that is not the reference's own: ``Ref.__getattr__``, which Python calls only then.
+
+    Raises:
+        AttributeError: Always; naming ``ref.value.name`` when the target has such a field or attribute.
+    """
+    if name.startswith("_"):  # what hasattr() probes: the plain message, at once
+        raise AttributeError(f"'bsonic.Ref' object has no attribute {name!r}", name=name, obj=ref)
+    if hasattr(Ref, name):  # its own, whose getter raised (ref.id of a target with a field named id)
+        return object.__getattribute__(ref, name)
+    of = _of_target(ref, name)
+    if of is None:
+        raise AttributeError(f"'bsonic.Ref' object has no attribute {name!r}", name=name, obj=ref)
+    raise AttributeError(_through(ref, name, of, "read"), name=name, obj=ref)
+
+
+def _refuse_assignment(ref: Ref[Any], name: str, doing: str) -> AttributeError:
+    """The error of ``ref.name = value`` (``doing``: ``"set"``) or ``del ref.name`` (``"delete"``)."""
+    if hasattr(Ref, name):
+        return AttributeError(f"attribute {name!r} of 'bsonic.Ref' objects is not writable", name=name, obj=ref)
+    of = None if name.startswith("_") else _of_target(ref, name)
+    if of is None:
+        return AttributeError(
+            f"'bsonic.Ref' object has no attribute {name!r}, and a reference is immutable", name=name, obj=ref
+        )
+    return AttributeError(_through(ref, name, of, doing), name=name, obj=ref)
+
+
+def _set_attribute(ref: Ref[Any], name: str, value: object) -> None:
+    """``Ref.__setattr__``: a reference is immutable."""
+    raise _refuse_assignment(ref, name, "set")
+
+
+def _delete_attribute(ref: Ref[Any], name: str) -> None:
+    """``Ref.__delattr__``: a reference is immutable."""
+    raise _refuse_assignment(ref, name, "delete")
+
+
+# Python's own hooks, set on the native class, rather than PyO3's: a `__getattr__` of PyO3 wraps every
+# attribute read in its trampoline (+30 ns for `ref.model`), where Python's only looks the hook up
+# (+5 ns), and calls it only when a read fails. Assignments always fail: a reference is immutable.
+type.__setattr__(Ref, "__getattr__", _attribute)
+type.__setattr__(Ref, "__setattr__", _set_attribute)
+type.__setattr__(Ref, "__delattr__", _delete_attribute)
+
+
 def _repository[M: _Persistence](
     model: type[M], client: Client | Session | None, source: Any, call: str
 ) -> Repository[M]:
