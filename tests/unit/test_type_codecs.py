@@ -988,8 +988,10 @@ _REFUSED = r"got None, which Moment does not allow: declare Moment \| None to st
 
 
 def test_a_pydantic_codec_field_refuses_none_where_the_instance_is_built() -> None:
-    with pytest.raises(pydantic.ValidationError, match=rf"(?s)Line\ndue\n  {_REFUSED}"):
+    with pytest.raises(pydantic.ValidationError, match=rf"(?s)Line\n  due: {_REFUSED}"):
         Line(due=None)  # type: ignore[arg-type]
+    with pytest.raises(pydantic.ValidationError, match=rf"(?s)Line\n  due: {_REFUSED}"):
+        Line.model_validate({"due": None})  # a request body
     line = Line(due=Moment("a"))
     with pytest.raises(pydantic.ValidationError, match=rf"(?s)Line\ndue\n  {_REFUSED}"):
         line.due = None  # type: ignore[assignment]
@@ -1001,9 +1003,9 @@ def test_a_pydantic_codec_field_refuses_none_where_the_instance_is_built() -> No
 
 
 async def test_a_write_refuses_none_in_a_codec_field_whose_type_takes_no_none() -> None:
-    # model_validate() builds the instance without __init__, and an element of a list is the
-    # type's: the write refuses None before the codec's encode() sees it.
-    built = Line.model_validate({"due": None})
+    # An instance built without validation, and an element of a list (the type's): the write
+    # refuses None before the codec's encode() sees it.
+    built = Line.model_construct(due=None)
     with pytest.raises(InvalidDocumentError, match=rf"Line\.due: {_REFUSED}"):
         built.to_document()
     listed = Line(due=Moment("a"), later=[Moment("b"), None])  # type: ignore[list-item]

@@ -1891,6 +1891,16 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                     "`{model}.from_document()`",
                     {"key": key, "model": cls.__name__, "name": name},
                 )
+        refused = _refuses_none(cls)
+        if refused:
+            # None given to a field stored by a codec whose type takes none (its own schema may).
+            keys = _input_keys(cls)
+            for name, shown in refused.items():
+                key = keys.get(name, name)
+                if (key in data and data[key] is None) or (name != key and name in data and data[name] is None):
+                    raise PydanticCustomError(
+                        "none_refused", "{field}: " + none_refused("{type}"), {"field": name, "type": shown}
+                    )
         return data
 
     def __init_subclass__(
