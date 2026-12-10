@@ -132,6 +132,14 @@ pub(super) struct Transaction {
     created: Vec<(Namespace, Uuid)>,
 }
 
+#[cfg(test)]
+impl Transaction {
+    /// How many changes it holds for the oplog to record as it commits.
+    pub(super) fn recorded(&self) -> usize {
+        self.changes.len()
+    }
+}
+
 /// A record: the versions of one document.
 #[derive(Debug, Default)]
 pub(super) struct Record {
@@ -829,6 +837,8 @@ impl State {
         transaction.aborted = Some(why);
         let writes = std::mem::take(&mut transaction.writes);
         let created = std::mem::take(&mut transaction.created);
+        // What the oplog would have recorded as it committed: nothing will (its documents go too).
+        transaction.changes = Vec::new();
         let snapshot = transaction.snapshot;
         self.release(snapshot);
         for (namespace, record_id) in dedup(writes) {

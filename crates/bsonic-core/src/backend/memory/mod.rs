@@ -2892,6 +2892,22 @@ mod tests {
         assert_eq!(changes, ["insert 10", "replace", "insert 11", "replace"], "{changes:?}");
     }
 
+    /// A transaction that the deployment aborts lets go of the changes it kept for the oplog,
+    /// with the documents they hold, rather than keeping them until its session ends.
+    #[test]
+    fn an_aborted_transaction_lets_go_of_its_changes() {
+        let (mut state, namespace) = collection_of(2);
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        for id in 10..20 {
+            let document = Arc::new(bson::rawdoc! {"_id": id});
+            state.write(&namespace, None, Some(document), writer).expect("an insert");
+        }
+        assert_eq!(state.transactions[&transaction].recorded(), 10);
+        state.abort(transaction, state::Aborted::Replaced);
+        assert_eq!(state.transactions[&transaction].recorded(), 0);
+    }
+
     /// A transaction reads the version of its snapshot, which a later write (or another
     /// transaction's commit) may have changed or deleted, and its own writes: the records whose
     /// version it reads are not those the indexes hold, which only records of several versions
