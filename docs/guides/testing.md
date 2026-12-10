@@ -355,6 +355,14 @@ What bsonic sends, the way a server answers it:
   does (but for the first of a transaction, which then never starts); snapshot reads; retryable
   reads and writes, which retry after the faults below as the driver does; causally consistent
   sessions.
+- **Change streams**: `watch()` of a collection, a database or the deployment, as a replica set of
+  its release (7.0 or 8.0) answers it: the events of every write, in transactions too, in the
+  server's order and shapes and with its cluster times, full documents and pre- and post-images,
+  pipelines, expanded events (`show_expanded_events=True`: the creations, indexes and `collMod`s of
+  collections, views and time series collections, with `collectionUUID`), resuming and the server's
+  errors, checked against both releases ([ADR
+  0057](../adr/0057-change-streams-in-the-in-memory-mongodb.md)). A store created with
+  `topology="standalone"` refuses them as a standalone server does.
 - **What a server refuses**: collection names that start with `.` (73), writes to `system.*`
   collections, to names with a `.system.` part and to namespaces longer than 255 bytes (73, 2
   and 73), the creation of a
@@ -384,7 +392,6 @@ What it does not implement, it refuses with `bsonic.UnsupportedFeatureError` (al
 `NotImplementedError`), whose message names the operator, stage, option or command. It never
 answers with a guess.
 
-- Change streams (`watch()`).
 - Collations other than the simple one in queries, updates and pipelines; unique indexes with
   one, TTL indexes with one and a partial filter, and hints of indexes with one. Other indexes may
   have one, since no query uses it. A server compares strings with ICU 57.1, whose ordering of
@@ -444,6 +451,10 @@ answers with a guess.
   documents are not bucketed (their fields keep their order), and the collection's own
   `expire_after=` (`expireAfterSeconds`) never deletes any; a TTL index whose partial filter reads
   the meta field does, when `testing.purge_expired()` is called.
+- **Change streams**: resume tokens are its own (a server's means nothing to it), and it keeps what
+  the writes changed from the first stream opened on the store on, the most recent 64 MiB of it: an
+  older resume point fails with `ChangeStreamHistoryLost` (286), as on a server whose oplog rolled
+  over ([Change streams](change-streams.md#testing)).
 - **Databases**: `list_database_names()` leaves out `admin`, `config` and `local`, which a
   server lists.
 - **Indexes with a collation**: `list_indexes()` shows the collation as it was given (a server
