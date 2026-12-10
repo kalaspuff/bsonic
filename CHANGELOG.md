@@ -47,8 +47,8 @@ the code said. The changes that may break a caller are listed first.
   ([#451](https://github.com/kalaspuff/bsonic/pull/451)): `get_or_create(Bundle.skus == [], ...)`
   raises `ValueError`; give the field an element, or look the document up with `find_one()` and
   `create()` it where callers cannot race.
-- **Code that built where 0.5.0 built now raises when the class, query or update is built**, each
-  with a message that says what to write instead:
+- **Calls that 0.5.0 took raise now when the class, query or update is built**, with a message that
+  says what to write instead:
   - `expr.year()`, `month()`, `day()` and the other date parts and `expr.date_diff()` with
     `timezone=` of a `date` field raise `TypeError`
     ([#359](https://github.com/kalaspuff/bsonic/pull/359)): leave out `timezone=`, or store a
@@ -68,16 +68,21 @@ the code said. The changes that may break a caller are listed first.
     action that stores a member, that the function would read back as another member raises
     `ValidationError` ([#363](https://github.com/kalaspuff/bsonic/pull/363),
     [#382](https://github.com/kalaspuff/bsonic/pull/382)).
+
+  And these change what a call does or says at another moment:
   - With `Client(unsaved_refs=...)`, only a `create()`, `put()` or `save()` of a referenced instance
     counts as saving it ([#366](https://github.com/kalaspuff/bsonic/pull/366)): a `delete()` of it no
-    longer lets the holder's write through.
-  - `Model.x.set(expression)` of a computed value raises `ValidationError` for a document that lacks
-    a field the expression reads, where it stored `null` ([#443](https://github.com/kalaspuff/bsonic/pull/443));
-    `update_many()` leaves such a document as it is.
+    longer lets the holder's write through, and the write is refused as it is when nothing saved it.
+  - `update()` of a computed value (`Model.x.set(expression)`) raises `ValidationError` for a stored
+    document that lacks a field the expression reads, where it stored `null`
+    ([#443](https://github.com/kalaspuff/bsonic/pull/443)); `update_many()` leaves such a document as
+    it is.
   - A `PydanticModel` whose annotations name a class defined later refuses naive datetimes from its
-    first instance ([#400](https://github.com/kalaspuff/bsonic/pull/400)).
-  - The in-memory MongoDB refuses `writeConcern` on commands that do not write, as servers do
-    ([#432](https://github.com/kalaspuff/bsonic/pull/432)).
+    first instance ([#400](https://github.com/kalaspuff/bsonic/pull/400)), where it took them until a
+    repository first used it.
+  - The in-memory MongoDB answers `writeConcern` on commands that do not write with `CommandError`
+    72 when the command is sent, as servers do ([#432](https://github.com/kalaspuff/bsonic/pull/432)):
+    leave `writeConcern` out of reads.
 
 ### Features
 
