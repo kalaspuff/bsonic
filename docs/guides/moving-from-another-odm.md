@@ -414,6 +414,30 @@ field is not set yet (an assignment in the validator runs it again). Reads keep 
 [Validators that read referenced documents](pydantic.md#validators-that-read-referenced-documents)
 has the full example.
 
+**Hooks.** The pre- and post-save callbacks of the old ODM become methods marked
+`@bsonic.before_save` and `@bsonic.after_save` (and `before_update`, `after_update`,
+`before_delete`, `after_delete`; sync or async). They run around the writes of instances: `create()`,
+`put()` and `save()` run the save hooks, `update()` and the `increment()` family the update hooks, and
+writes by filter or id run none, nor do the documents that a [delete rule](modeling.md#delete-rules)
+deletes (an ODM whose cascade ran each document's delete callbacks becomes code that reads what the
+cascade will delete first). A `before_*` hook that raises aborts the write. A callback that
+the old ODM ran on several events keeps one method, with a decorator for each event stacked on it.
+Callbacks registered outside the model classes (signals, event listeners) become hooks of the
+client, `client.hook("after_save", User, handler)` or `client.hook("after_delete", None, handler)`
+for every model, which take the instance and a `bsonic.HookContext` and run after the model's own
+([hooks of the client](repositories.md#hooks-of-the-client)).
+
+**Custom BSON types** become codecs: a `bsonic.Codec` with `validate()`, `encode()` and `decode()`,
+given to a native field as `field(codec=MoneyCodec())` and to a pydantic field as
+`Annotated[Money | None, bsonic.UseCodec(MoneyCodec())]`, as `Customer.credit` shows above. The
+[codecs](modeling.md#codecs) section has the contract; types pydantic can dump to JSON (`HttpUrl`,
+IP addresses, dataclasses) need no codec: they are stored as pydantic dumps them.
+A field of such a type whose default is `None` declares `None` in its type (`due: Moment | None =
+None`): the old ODM may have taken `due: Moment = None` when the type's own schema accepts `None`,
+and bsonic refuses that class when it is created, since it would hand `None` to the codec. The same
+goes for pydantic types without a codec, such as `website: HttpUrl = None` or `password: SecretStr =
+None`, which pydantic accepts as they are: declare `HttpUrl | None`.
+
 ### Validators that fill a field from its default
 
 Some pydantic-based ODMs set `validate_default=True` on every model, and applications come to rely
@@ -466,30 +490,6 @@ validates every document a read returns, which [costs](performance.md#what-a-cal
 about 1.3 µs more per document, and the validators fill the fields of documents stored before they
 existed, which `save()` then writes. A model without such validators pays that and gains nothing:
 derive only the models that need it from the base, or turn it on for the fields that need it.
-
-**Hooks.** The pre- and post-save callbacks of the old ODM become methods marked
-`@bsonic.before_save` and `@bsonic.after_save` (and `before_update`, `after_update`,
-`before_delete`, `after_delete`; sync or async). They run around the writes of instances: `create()`,
-`put()` and `save()` run the save hooks, `update()` and the `increment()` family the update hooks, and
-writes by filter or id run none, nor do the documents that a [delete rule](modeling.md#delete-rules)
-deletes (an ODM whose cascade ran each document's delete callbacks becomes code that reads what the
-cascade will delete first). A `before_*` hook that raises aborts the write. A callback that
-the old ODM ran on several events keeps one method, with a decorator for each event stacked on it.
-Callbacks registered outside the model classes (signals, event listeners) become hooks of the
-client, `client.hook("after_save", User, handler)` or `client.hook("after_delete", None, handler)`
-for every model, which take the instance and a `bsonic.HookContext` and run after the model's own
-([hooks of the client](repositories.md#hooks-of-the-client)).
-
-**Custom BSON types** become codecs: a `bsonic.Codec` with `validate()`, `encode()` and `decode()`,
-given to a native field as `field(codec=MoneyCodec())` and to a pydantic field as
-`Annotated[Money | None, bsonic.UseCodec(MoneyCodec())]`, as `Customer.credit` shows above. The
-[codecs](modeling.md#codecs) section has the contract; types pydantic can dump to JSON (`HttpUrl`,
-IP addresses, dataclasses) need no codec: they are stored as pydantic dumps them.
-A field of such a type whose default is `None` declares `None` in its type (`due: Moment | None =
-None`): the old ODM may have taken `due: Moment = None` when the type's own schema accepts `None`,
-and bsonic refuses that class when it is created, since it would hand `None` to the codec. The same
-goes for pydantic types without a codec, such as `website: HttpUrl = None` or `password: SecretStr =
-None`, which pydantic accepts as they are: declare `HttpUrl | None`.
 
 ### Computed values and what changed
 
