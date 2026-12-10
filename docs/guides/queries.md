@@ -591,7 +591,9 @@ when the action is built, before any I/O:
   union is one of them, by its discriminator (`{"payment.kind": {"$in": ["card"]}}` for
   `User.payment.last4.set("1234")`), or by the field that chooses its member (`chosen_by=`, read as
   reads take it): a document that holds another member is not changed, and an update of one
-  document raises `ValidationError` saying to set the union whole. Through `each()` or `where()`,
+  document raises `ValidationError` saying to set the union whole (that guard comes before the
+  action's others, such as a bound, so its message names the cause; a document without the union
+  passes it, and the guard of the document that holds the field says that it is missing). Through `each()` or `where()`,
   the array filter takes the elements that hold such a member instead, and leaves the others. A
   union told apart by a function refuses actions on its parts when they are built
   ([Unions](modeling.md#unions)).

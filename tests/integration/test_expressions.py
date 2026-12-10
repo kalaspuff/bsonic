@@ -443,6 +443,13 @@ async def test_a_part_of_one_member_of_a_union_changes_in_documents_that_hold_it
     result = await repository.update_many(Wallet.id.is_in([card.id, invoice.id]), Wallet.payment.last4.set("4321"))
     assert result.modified_count == 1
     assert await collection.find_one({"_id": invoice.id}) == before
+    # The member explains the refusal before the action's own guards (a bound), and a document
+    # without the union says that.
+    with pytest.raises(bsonic.ValidationError, match=r"^Wallet\.payment\.number: the document's payment is a Card"):
+        await repository.update(card, Wallet.payment.number.decrement(1))
+    empty = await Wallet.create(models)
+    with pytest.raises(bsonic.ValidationError, match=r"payment\.last4: the document that holds the field is missing"):
+        await repository.update(empty, Wallet.payment.last4.set("1"))
     card = await repository.update(card, Wallet.payments.each().last4.set("2222"), Wallet.payment.last4.set("1"))
     assert card.payment == Card(last4="1")
     assert card.payments == [Card(last4="2222"), Invoice(), Card(last4="2222")]

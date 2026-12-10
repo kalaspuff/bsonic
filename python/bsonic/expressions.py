@@ -2274,8 +2274,10 @@ def _member_guard(path: Path[Any], union: Path[Any], members: tuple[type, ...], 
     else:
         told = f"by its {kind[2]}"
         advice = f"set {union!r} whole, to {_a(owners)}"
+    # A document without the union passes: the action's own guards say it is missing.
+    absent = ~_Field(union, (("$type", "object"),))
     return _Guard(
-        _member_condition(union, members),
+        absent | _member_condition(union, members),
         FieldError(
             path._python,
             f"the document's {union._python} is {_a(others)} ({told}), and {name} is a field of {owners}: {advice}",
@@ -3985,10 +3987,10 @@ def compile_update(
         elif isinstance(value, dict) and isinstance(value.get("$sort"), _PushSort):
             value = {**value, "$sort": value["$sort"].compile(context)}
         update.setdefault(action.operator, {})[key] = value
+        if path._members and not lenient:  # (first: the member explains what fails in the others)
+            _add_member_guards(action, guards, kept)
         if action._guard is not None:
             _add_guards(guards, action._guard)
-        if path._members and not lenient:
-            _add_member_guards(action, guards, kept)
     if not update:
         raise ValueError("an update needs at least one action")
     if paired and not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
@@ -4470,12 +4472,12 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
             sets[key] = context.operand(operand, "set()") if isinstance(operand, Path) else operand._compile(context)
         else:
             sets[key] = {"$literal": _SECRET if lenient and _hides(path) else value}
-        if type(value) is _Computed and not lenient:  # (first: a missing field explains a failed bound)
+        if path._members and not lenient:  # (first: the member explains what fails in the others)
+            _add_member_guards(action, guards, kept)
+        if type(value) is _Computed and not lenient:  # (then: a missing field explains a failed bound)
             _read_guards(value.value, path, guards, read)
         if action._guard is not None:
             _add_guards(guards, action._guard)
-        if path._members and not lenient:
-            _add_member_guards(action, guards, kept)
     stages: list[dict[str, Any]] = []
     if sets:
         stages.append({"$set": sets})

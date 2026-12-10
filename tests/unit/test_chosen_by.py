@@ -753,28 +753,34 @@ def test_an_action_on_a_part_of_one_member_is_guarded_by_the_field_that_chooses(
         "the document's body is a Flow (layout chooses it), and columns is a field of Tiles: set Layout.body whole, "
         "to a Tiles, and layout to 'tiles' with it"
     )
+    # A document without the union passes: the action's own guards say it is missing.
+    tiles = {"$or": [{"body": {"$not": {"$type": "object"}}}, {"layout": {"$in": ["tiles"]}}]}
     for action in (
         Layout.body.columns.set(3),
         Layout.body.columns.increment(),
         Layout.body.columns.remove(),
         Layout.body.columns.set(Layout.body.columns.if_null(1) + 1),  # a pipeline
     ):
-        assert _member_guards(action) == [({"layout": {"$in": ["tiles"]}}, message)]
+        assert _member_guards(action) == [(tiles, message)]
     assert _member_guards(Layout.body.rows.append([1]), Layout.body.columns.set(3)) == [
-        ({"layout": {"$in": ["tiles"]}}, message.replace("columns is", "rows is"))
+        (tiles, message.replace("columns is", "rows is"))
     ]  # one guard for the union
     assert _member_guards(Layout.body["size"].set(2)) == []  # a field of every member
     assert _member_guards(Layout.body.columns.set_on_insert(3)) == []  # changes no document that exists
     # In an embedded document, read as reads take the field that chooses (its default).
     assert _member_guards(Layout.main.body.gap.set(1)) == [
         (
-            {"main.layout": {"$in": ["flow"]}},
+            {"$or": [{"main.body": {"$not": {"$type": "object"}}}, {"main.layout": {"$in": ["flow"]}}]},
             "the document's main.body is a Tiles (layout chooses it), and gap is a field of Flow: set Layout.main.body "
             "whole, to a Flow, and layout to 'flow' with it",
         )
     ]
     assert _member_guards(Layout.sections[1].body.columns.set(3))[0][0] == {
-        "$or": [{"sections.1.layout": {"$in": ["tiles"]}}, {"sections.1.layout": {"$exists": False}}]
+        "$or": [
+            {"sections.1.body": {"$not": {"$type": "object"}}},
+            {"sections.1.layout": {"$in": ["tiles"]}},
+            {"sections.1.layout": {"$exists": False}},
+        ]
     }
 
 
