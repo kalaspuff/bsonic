@@ -393,8 +393,9 @@ def field(
         chosen_by: For a union of embedded documents (``Grid | Stack``, or ``| None``) whose
             member another field of the same document chooses: that field's name and the member
             of each of its values (``field(chosen_by=("layout", {"grid": Grid, "stack":
-            Stack}))``). The field is declared before this one, as a ``Literal`` or an enum, and
-            each of its values names a member. Nothing is stored to tell the members apart: a read
+            Stack}))``). The field is declared before this one, as a ``Literal`` or an enum, each
+            of whose values names a member, or as an ``int`` or a ``str``, whose values that
+            choose are the mapping's keys (a schema version). Nothing is stored to tell the members apart: a read
             decodes the document as the member the field's stored value names, and a write
             refuses a member that the field's value does not name.
         description: Documentation of the field.
@@ -930,8 +931,11 @@ class ChosenBy:
             layout: Literal["grid", "stack"]
             content: Annotated[Grid | Stack, bsonic.ChosenBy("layout", {"grid": Grid, "stack": Stack})]
 
-    The field (``layout``) is declared before the union, as a ``Literal`` or an enum, and each of
-    its values names a member. Nothing is stored to tell the members apart: a read decodes the
+    The field (``layout``) is declared before the union, as a ``Literal`` or an enum, each of
+    whose values names a member, or as an ``int`` or a ``str``, whose values that choose are the
+    mapping's keys (``schema_version: int`` with ``{1: ShippingV1, 2: ShippingV2}``): a value
+    outside them chooses no member, which reads and writes refuse. Nothing is stored to tell the
+    members apart: a read decodes the
     document as the member that the field's stored value names, validation builds that member from
     a dict of input (a request's JSON), and a write refuses a member that the field's value does
     not name.

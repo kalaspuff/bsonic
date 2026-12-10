@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **`chosen_by=` and `bsonic.ChosenBy` take an `int` or a `str` field**, such as a schema version
+  stored as an integer (`schema_version: int = 1` with `{1: ShippingV1, 2: ShippingV2}`): its values
+  that choose are the mapping's keys, and a stored or written value outside them is refused as an
+  unknown tag is, while the field keeps its type for the application, `bsonic.schema_of()` and
+  `bsonic.strawberry` ([#485](https://github.com/kalaspuff/bsonic/issues/485)).
+
 ### Bug fixes
 
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that

@@ -142,6 +142,8 @@ class Account(bsonic.PydanticModel, collection="accounts"):
     nickname: Annotated[str | None, bsonic.StoreNone(False)] = None
     via: Literal["card", "transfer"] = "card"
     method: Annotated[Card | Invoice, bsonic.ChosenBy("via", {"card": Card, "transfer": Invoice})] = Card()
+    schema_version: int = 1  # an int that chooses: the mapping's keys are its values
+    billing: Annotated[Card | Invoice, bsonic.ChosenBy("schema_version", {1: Card, 2: Invoice})] = Card()
 
 
 def pydantic_markers(account: Account) -> None:
@@ -150,6 +152,8 @@ def pydantic_markers(account: Account) -> None:
     bsonic.UseCodec("uuid")  # type: ignore[arg-type]
     bsonic.StoreNone("no")  # type: ignore[arg-type]
     assert_type(account.method, Card | Invoice)
+    assert_type(account.schema_version, int)
+    assert_type(account.billing, Card | Invoice)
     bsonic.ChosenBy("via")  # type: ignore[call-arg]
 
 

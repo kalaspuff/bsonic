@@ -4447,7 +4447,11 @@ def _chosen_guards(
         else:
             value = action._given
             member = chosen.member(value)
-            assert member is not None
+            if member is None:  # an int or a str that chooses (a Literal's or an enum's values all do)
+                raise ValueError(
+                    f"{path!r} is set to {value!r}, which chooses no member of {union.name} ({union.type.name}): set "
+                    f"it to {' or '.join(repr(value) for value in chosen.values.values())}"
+                )
             values = chosen.values_of(member)
             condition = _read_as(
                 sibling_paths,
