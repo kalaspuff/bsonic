@@ -1049,3 +1049,24 @@ def test_input_of_a_dict_with_an_int_that_chooses_no_member_is_refused() -> None
         Shipment.model_validate_json('{"address": {"street": "x"}, "kind": "crate", "box": {"count": 2}}')
     # An instance is the write's to check, as for a Literal.
     assert Shipment(schema_version=2, address={"street": "x"}).address == ShippingV2(street="x")  # type: ignore[arg-type]
+
+
+class Packing(enum.Enum):
+    PARCEL = "parcel"
+    PALLET = "pallet"
+
+
+class Crate(bsonic.PydanticModel, collection="chosen_crates"):
+    """An enum stored by its values (use_enum_values=True), the mapping keyed by its members."""
+
+    model_config = pydantic.ConfigDict(use_enum_values=True)
+    packing: Packing = Packing.PARCEL
+    box: Annotated[Columns | Rows, bsonic.ChosenBy("packing", {Packing.PARCEL: Columns, Packing.PALLET: Rows})] = (
+        Columns()
+    )
+
+
+def test_input_of_a_dict_beside_an_enum_taken_by_its_values_builds_its_member() -> None:
+    crate = Crate.model_validate({"packing": "pallet", "box": {"count": 2}})
+    assert (crate.packing, crate.box) == ("pallet", Rows(count=2))
+    assert type(Crate(packing=Packing.PARCEL, box={"count": 3}).box) is Columns  # type: ignore[arg-type]

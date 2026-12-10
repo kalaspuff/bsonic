@@ -976,8 +976,13 @@ class ChosenBy:
             return value  # the field failed validation: pydantic reports it
         chosen = data[self.field]
         member = self.members.get(chosen)
-        if member is None and isinstance(chosen, enum.Enum):
-            member = self.members.get(chosen.value)
+        if member is None:
+            # An enum member given by the mapping's value, or a value (use_enum_values=True) by its member.
+            plain = chosen.value if isinstance(chosen, enum.Enum) else chosen
+            member = self.members.get(plain)
+            for key, found in self.members.items():
+                if member is None and isinstance(key, enum.Enum) and key.value == plain:
+                    member = found
         if member is None:
             # An int or a str outside the mapping (a Literal's or an enum's values all choose): the
             # union would take whichever member the dict fits.
