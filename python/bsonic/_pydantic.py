@@ -1031,6 +1031,11 @@ class _Fallback:
 
     def _json(self, annotation: Any, base: Any, where: str) -> TypeSpec:
         name = getattr(base, "__name__", None) if typing.get_origin(base) is None else None
+        named = annotation
+        while typing.get_origin(named) is Annotated:
+            named = typing.get_args(named)[0]
+        if name is None and isinstance(named, typing.TypeAliasType):
+            name = named.__name__  # type Tree = int | list[Tree]: Tree, not its expansion
         name = name or repr(base)
         refusal = (
             f"{where}: bsonic stores {name} as pydantic dumps it to JSON, and pydantic has no JSON form of it; store "

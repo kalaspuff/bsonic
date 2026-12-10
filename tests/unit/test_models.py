@@ -1330,3 +1330,25 @@ def test_the_schema_says_a_factory_takes_values() -> None:
     assert fields["end"].factory_takes_values
     assert not fields["notes"].factory_takes_values
     assert fields["end"].default_factory is not None
+
+
+type _Tree = int | list[_Tree] | None
+
+
+def test_a_recursive_type_alias_is_refused_saying_what_to_declare() -> None:
+    # The class raised RecursionError: resolve_type expanded the alias for ever (#431).
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"^Grove\.tree: _Tree is a recursive type alias \(its value names _Tree again\), which a native model "
+            r"cannot check: declare Attr\[bsonic\.JsonValue\] .*bsonic\.Document.*bsonic\.PydanticModel"
+        ),
+    ):
+
+        class Grove(bsonic.Model, collection="recursive_aliases"):
+            tree: Attr[_Tree]
+
+    with pytest.raises(TypeError, match=r"^Grove\.trees: _Tree is a recursive type alias"):
+
+        class Grove(bsonic.Model, collection="recursive_aliases"):  # type: ignore[no-redef]
+            trees: Attr[list[_Tree]]

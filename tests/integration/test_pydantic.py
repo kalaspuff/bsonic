@@ -507,3 +507,26 @@ async def test_a_default_of_none_that_pydantic_validates_is_stored_as_its_valida
     raw = await models.model(Counted).collection.find_one({"_id": created.id})
     assert raw is not None
     assert raw["n"] == 0
+
+
+type _Tree = int | list[_Tree] | None
+
+
+class Grove(bsonic.PydanticModel, collection="pydantic_groves"):
+    """A recursive type alias, stored as pydantic dumps it (#431)."""
+
+    tree: _Tree = None
+    forest: list[_Tree] = Field(default_factory=list)
+
+
+async def test_a_recursive_type_alias_is_written_read_and_queried(models: bsonic.Client) -> None:
+    grove = await Grove.create(models, tree=[1, [2, None]], forest=[3, [4, [5]]])
+    raw = await models.model(Grove).collection.find_one({"_id": grove.id})
+    assert raw is not None
+    assert (raw["tree"], raw["forest"]) == ([1, [2, None]], [3, [4, [5]]])
+    assert await Grove.get(models, grove.id) == grove
+    found = await models.model(Grove).find(bsonic.attr(Grove.tree) == [1, [2, None]]).all()
+    assert found == [grove]
+    grove.tree = [[[0]]]
+    await grove.save()
+    assert (await models.model(Grove).get_or_raise(grove.id)).tree == [[[0]]]
