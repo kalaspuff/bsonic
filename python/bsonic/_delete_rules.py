@@ -1133,8 +1133,9 @@ class Applying:
 
     def left(self, error: BaseException) -> None:
         """Reports the files of the documents noted as deleted left behind, ``error`` having stopped their delete."""
+        client = self.client
         for (database, bucket), (model, ids) in self.files().items():
-            _files_left(self.client, model, database, bucket, len(ids), error)
+            _files_left(client, model, database, client._physical_name(bucket), len(ids), error)
 
     async def delete_files(self) -> None:
         """Deletes the files of the documents deleted, once the delete is applied.
@@ -1285,19 +1286,21 @@ async def delete_files(client: Client, found: dict[tuple[str, str], tuple[str, l
 
     The documents are gone: a failure leaves the files of the bucket it reached behind, as
     garbage for a cleanup to find, and a ``gridfs.files_left`` event (a warning) says how many,
-    never their ids. A cancellation does the same, then is raised.
+    never their ids. A cancellation leaves those of that bucket and of the buckets after it, each
+    reported so, then is raised.
     """
-    for (database, bucket), (model, ids) in found.items():
+    buckets = list(found.items())
+    for index, ((database, bucket), (model, ids)) in enumerate(buckets):
         name = client._physical_name(bucket)
         gridfs = client.database(database).gridfs(name, id_type=object)
         try:
             await gridfs._delete_ids(ids)
-        except BaseException as error:
-            if not isinstance(error, (Exception, asyncio.CancelledError)):
-                raise
+        except Exception as error:  # noqa: BLE001 - reported: the delete was applied
             _files_left(client, model, database, name, len(ids), error)
-            if not isinstance(error, Exception):
-                raise
+        except asyncio.CancelledError as error:
+            for (database, bucket), (model, ids) in buckets[index:]:
+                _files_left(client, model, database, client._physical_name(bucket), len(ids), error)
+            raise
 
 
 def _files_left(client: Client, model: str, database: str, bucket: str, count: int, error: BaseException) -> None:
@@ -1631,9 +1634,11 @@ async def _files_of_failed(
     if not isinstance(error, asyncio.CancelledError):
         try:
             applying.confirm(model, await _gone(repository, sent))
-        except Exception as problem:  # noqa: BLE001 - reported with the files, the delete's error is raised
+        except (Exception, asyncio.CancelledError) as problem:  # reported with the files
             applying.confirm(model, sent)
             applying.left(problem)
+            if isinstance(problem, asyncio.CancelledError):
+                raise
             return
         await applying.delete_files()
         return
