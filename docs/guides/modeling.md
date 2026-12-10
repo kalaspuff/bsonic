@@ -1149,6 +1149,11 @@ assert unindexed == ["Launch"]
   read whole (in the delete's transaction, when there is one); `after_delete` the same instance,
   which no longer counts as stored; `after_update` the document as the rules' writes left it, read
   again once they were all sent (several rules that change one document: once, with every change).
+  A document that does not fit its model refuses the delete with `DocumentDecodeError`, though
+  the model's `on_decode_error=` is `"skip"` (its hooks cannot run, and a rule with hooks writes to
+  the documents it read only): fix it, or delete with `rules=False`. A function there that returns
+  an instance in its place is taken (its hooks run on that instance), and one it leaves out
+  (`None`) refuses the delete.
 - **When they run.** The `before_*` hooks run as the rules are planned, level by level, before any
   write of the documents they reach: in the transaction that bsonic opens for the delete, after the
   document the call deletes was deleted in it (and again in each attempt, when MongoDB has the
@@ -1336,6 +1341,13 @@ Payment.from_document(document)  # a Card or an Invoice, as the document's "kind
 
 A document whose entity no class declares reads as the base, keeping its type attribute with
 the undeclared keys; when the base is `abstract=True`, such a document cannot be read.
+
+`client.model(Payment)` reads every entity, and `client.model(Card)` cards only (`{"kind": {"$in":
+["card"]}}`, with the entities of `Card`'s subclasses). A query of the base takes the subclasses'
+paths, and a condition on a field that a subclass declares finds that subclass's documents only:
+`client.model(Payment).find(Card.last4 == "4242")` adds `"kind": {"$in": ["card"]}` beside the
+condition, since another subclass may store a `last4` of its own
+([conditions on subclasses](queries.md#subclasses-of-a-polymorphic-model)).
 
 ## The same shape in two collections
 
