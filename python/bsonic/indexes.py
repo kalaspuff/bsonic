@@ -740,6 +740,12 @@ def _check_view(root: type, classes: Sequence[type], declared: Sequence[Declared
                 f"keeps read-only, so no delete rule (on_delete=) can change its documents: declare the rule on "
                 f"{source}'s field"
             )
+        for spec in schema_of(klass).owned_files:
+            raise TypeError(
+                f"{klass.__name__}.{spec.name}: {root.__name__} is a view of {source}'s collection, which MongoDB "
+                f"keeps read-only, so no delete of its documents deletes the files they own (owns_files=): declare "
+                f"it on {source}'s field"
+            )
 
 
 def timeseries_fields(root: type) -> tuple[str, str | None]:
@@ -853,6 +859,12 @@ def _check_timeseries(
                     f"{klass.__name__}.{spec.name}: {what} changes on each update of a document, and MongoDB "
                     f"updates no single document of a time series collection: remove it"
                 )
+        for spec in schema.owned_files:
+            raise TypeError(
+                f"{klass.__name__}.{spec.name}: owns_files= reads the file ids of a document as it deletes it "
+                f"(findAndModify), which MongoDB refuses on a time series collection (7.0: 166; 8.0 and later as a "
+                f"retryable write): delete {name}'s files yourself, or leave out owns_files="
+            )
         for spec in schema.delete_rules:
             rule = spec.info.on_delete
             if rule != "deny":

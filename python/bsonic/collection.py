@@ -1230,6 +1230,7 @@ class Collection:
         upsert: bool = False,
         return_after: bool = False,
         array_filters: Sequence[Mapping[str, Any]] | None = None,
+        projection: Mapping[str, Any] | None = None,
         session: Session | None = None,
     ) -> bytes | None:
         """:meth:`_find_and_modify`, returning the document's bytes (for the model layer)."""
@@ -1254,6 +1255,7 @@ class Collection:
                 upsert=upsert,
                 return_after=return_after,
                 array_filters=None if array_filters is None else list(array_filters),
+                projection=projection,
                 raw=True,
                 session=native,
                 stats=stats,
