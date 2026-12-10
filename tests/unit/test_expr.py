@@ -678,6 +678,8 @@ def test_set_of_an_expression_leaves_out_documents_without_a_field_it_reads() ->
     assert guards(Late.total.set(expr.size(Late.tags)), model=Late) == []  # size() counts 0 of a missing array
     # if_null() gives a field its default: nothing to guard, but an old key's value, which it would hide
     assert guards(Late.total.set(Late.qty + Late.bonus.if_null(2)), model=Late) == []
+    assert guards(Late.total.set(Late.qty + Late.bonus.if_null(Late.qty)), model=Late) == []
+    assert guards(Late.total.set(Late.bonus.if_null(Late.renamed + 1)), model=Late) == [{"renamed": {"$exists": True}}]
     assert guards(Late.total.set(Late.renamed.if_null(1)), model=Late) == [{"renamed": {"$exists": True}}]
     # a required field of a document with a default: a document without spot reads spot.code 0
     assert guards(Late.total.set(Late.spot.code), model=Late) == [{"spot": {"$exists": True}}]

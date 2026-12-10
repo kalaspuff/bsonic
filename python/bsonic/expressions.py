@@ -3981,7 +3981,9 @@ def _paths_read(value: object) -> Iterator[tuple[Path[Any], bool]]:
             pending.append((item.inner, False))
         elif isinstance(item, expression_class):
             children = item._children()  # (sum_of()'s value reads the elements: its child is the array)
-            if item._operator == "$ifNull" and len(children) == 2 and children[1] not in (None, "$$REMOVE"):
+            fallback = children[1] if item._operator == "$ifNull" and len(children) == 2 else None
+            # (by identity: == of a path or an expression builds a condition)
+            if fallback is not None and not (isinstance(fallback, str) and fallback == "$$REMOVE"):
                 pending.extend(((children[0], True), (children[1], False)))
             else:
                 pending.extend((child, False) for child in children)
