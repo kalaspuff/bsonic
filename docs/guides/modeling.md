@@ -632,7 +632,9 @@ When another field of the document that holds the union says which member it is 
 beside the `content`), `chosen_by=` names that field and the member of each of its values. The
 field is declared before the union, as a `Literal` or an enum (not optional), and every value of it
 names a member, each member chosen by at least one value; the class is refused when it is created
-otherwise. Nothing more is stored: the members may store the same keys.
+otherwise. Nothing more is stored: the members may store the same keys. The field may also be an
+`int` or a `str` (a schema version stored as an integer, below), whose values are then the
+mapping's keys, which must be of its type.
 
 <!-- check: script -->
 ```python
@@ -714,6 +716,48 @@ asyncio.run(main())
   (`panels: Attr[list[Panel]]`, each `Panel` with its own `layout` and `content`).
 - `bsonic.schema_of(Page).fields["content"].chosen_by` is `("layout", {"grid": Grid, "stack":
   Stack})`. Pydantic models declare it with `bsonic.ChosenBy(...)` ([pydantic](pydantic.md)).
+
+A field of an `int` or a `str` chooses as a `Literal` of the mapping's keys would, while its type
+stays what it stores (a new version adds a key and a member, and `bsonic.strawberry` shows the
+field as an `Int`). Its other values choose no member: a stored document that holds one fails to
+read with `DocumentDecodeError`, as an unknown tag does, and a write of an instance or an update
+that sets one is refused with a `ValidationError` or a `ValueError` that gives the values that
+choose. A default of the field is one of the keys, or the class is refused when it is created; a
+stored whole double (`2.0`, as some writers store integers) chooses as the int it holds.
+
+<!-- check: alone -->
+```python
+from typing import Annotated
+
+import pydantic
+
+import bsonic
+
+
+class ShippingV1(pydantic.BaseModel):
+    street: str
+
+
+class ShippingV2(pydantic.BaseModel):
+    street: str
+    country: str = "SE"
+
+
+class Shipment(bsonic.PydanticModel, collection="shipments"):
+    schema_version: int = pydantic.Field(default=2, ge=1)
+    address: Annotated[ShippingV1 | ShippingV2, bsonic.ChosenBy("schema_version", {1: ShippingV1, 2: ShippingV2})]
+
+
+shipment = await Shipment.create(client, address=ShippingV2(street="Main St"))
+await client.collection("shipments").insert_one({"_id": bsonic.ObjectId(), "schema_version": 1, "address": {"street": "Old Rd"}})
+old = await Shipment.find(client, Shipment.schema_version == 1).one()
+assert isinstance(old.address, ShippingV1)
+old.schema_version = 3  # chooses no member
+try:
+    await old.save()
+except bsonic.ValidationError as error:
+    print(error)  # ... schema_version is 3, which chooses no member of ShippingV1 | ShippingV2
+```
 
 ## References between models
 
@@ -1431,8 +1475,9 @@ assert await Draft.find(client).count() == 1
 That a `Draft` is not an `Article` is the point of the pattern: a reference `Ref[Article]` refuses a
 `Draft` (their ids are different documents of different collections), a function that takes an
 `Article` does not take a `Draft`, and a delete rule on `Ref[Article]` never applies to one.
-Shared behaviour that does not need a collection (a method, a validator, a Protocol) goes on the
-abstract base too. A pydantic model does the same with `bsonic.PydanticModel` and `abstract=True`.
+A query of one refuses the other's paths (`Draft.find(client, Article.title == "x")`); the base's
+path, `ArticleBase.title`, is a path of both, and the refusal says so. Shared behaviour that does
+not need a collection (a method, a validator, a Protocol) goes on the abstract base too. A pydantic model does the same with `bsonic.PydanticModel` and `abstract=True`.
 Polymorphic subclasses of either model (`entity=`) stay in the collection of the model they extend. [ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md) has the reasons for not letting a subclass name another collection.
 
 ## Indexes
@@ -1957,7 +2002,12 @@ or does what its `on_decode_error` says ([Documents that do not fit](repositorie
 `MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
 
 `None` never reaches the codec of an optional field (`Attr[Money | None]`), which stores `None` as
-`null` itself; only a field of `Any` or `object` hands `None` to its codec. A field stored by a codec whose default is `None` while its type does not allow `None`
+`null` itself; only a field of `Any` or `object` hands `None` to its codec. A field of a type
+without `| None` refuses `None` even when the codec's `validate()` or the type's own pydantic schema
+takes it: where the instance is built or the field assigned (`bsonic.ValidationError`, or pydantic's
+`ValidationError` on a `bsonic.PydanticModel`), and in any write, at any depth (`list[Money]`), with
+`InvalidDocumentError` (`Invoice.total: got None, which Money does not allow: declare Money | None
+to store None as null`), rather than hand it to `encode()`. A field stored by a codec whose default is `None` while its type does not allow `None`
 (`total: Attr[Money] = field(default=None)`, or a pydantic `total: Money = None`) is refused when
 the class is created, also when the codec's `validate()` or the type's own pydantic schema takes
 `None`: declare it `Money | None`. So is a pydantic field of a type bsonic stores as pydantic dumps

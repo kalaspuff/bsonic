@@ -46,6 +46,7 @@ async for user in cursor:
 
 adults = await users.find({"age": {"$gte": 18}}).to_list()      # all of them
 first_ten = await users.find({}).to_list(10)                     # at most ten
+oldest = await users.find({}, ["name"]).sort("age", -1).limit(3).to_list()  # as PyMongo's
 
 n = await users.count_documents({"active": True})
 cities = await users.distinct("address.city", {"active": {"$eq": True}})  # an array's elements count one by one
@@ -84,7 +85,16 @@ Queries of models read them with `raw()` ([partial and shaped reads](repositorie
 
 `sort` takes a mapping (`{"age": -1, "name": 1}`) or `(field, direction)` pairs, in order of
 priority; `projection` a mapping (`{"_id": 0, "name": 1}`) or the names of the fields to include
-(`_id` comes too, and alone for an empty list).
+(`_id` comes too, and alone for an empty list). As in PyMongo, the projection is also the second
+positional argument of `find()`, `find_one()` and `find_raw_batches()` (the third of
+`find_one_and_update()` and `find_one_and_replace()`, the second of `find_one_and_delete()`), and
+the cursor of `find()` (and of `find_raw_batches()`) takes `sort()`, `skip()` and `limit()` until it
+is first read, each replacing what `find()` was given: `sort("age", -1)`, `sort("name")`
+(ascending) or `sort([("age", -1), ("name", 1)])`. `cursor.sort()` takes field names and `1` or `-1`
+only, so that a field or a direction a request chose is never read as an operator; `find(sort=...)`
+takes the rest (`{"score": {"$meta": "textScore"}}`, `$natural`). Setting them once the cursor has
+been read raises `RuntimeError`, and an aggregation's cursor refuses them (its pipeline has stages
+for them).
 `hint`, `collation`, `max_time`, `allow_disk_use` and `comment` are MongoDB's options of the same
 names: see the [configuration reference](../reference/configuration.md#collectionfind).
 `await users.explain(filter, ..., verbosity="queryPlanner")` takes the same options and returns the

@@ -394,6 +394,18 @@ def chosen_by_a_field(payout: Payout) -> None:
     field(chosen_by="via")  # type: ignore[arg-type]
 
 
+class VersionedPayout(bsonic.Model, collection="payouts"):
+    version: Attr[int] = field(default=1)  # an int that chooses: the mapping's keys are its values
+    method: Attr[CardMethod | TransferMethod] = field(chosen_by=("version", {1: CardMethod, 2: TransferMethod}))
+
+
+def chosen_by_an_int(payout: VersionedPayout) -> None:
+    assert_type(payout.version, int)
+    assert_type(payout.method, CardMethod | TransferMethod)
+    assert_type(VersionedPayout(version=2, method=TransferMethod(iban="x")), VersionedPayout)
+    assert_type(VersionedPayout.version.set(2), bsonic.UpdateAction)
+
+
 class Essay(bsonic.Model, collection="essays"):
     title: Attr[str]
     tags: Attr[list[str]] = field(default_factory=list)

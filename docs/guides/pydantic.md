@@ -211,7 +211,7 @@ asyncio.run(main())
 - **A member chosen by another field** of the model (a `layout` beside the `content`):
   `Annotated[Grid | Stack, bsonic.ChosenBy("layout", {"grid": Grid, "stack": Stack})]`, the marker
   of `field(chosen_by=...)`, whose rules the [modeling guide](modeling.md#a-member-chosen-by-another-field)
-  gives (the field is declared before the union, as a `Literal` or an enum; nothing more is
+  gives (the field is declared before the union, as a `Literal`, an enum, an `int` or a `str`; nothing more is
   stored; reads, writes and update actions keep the two in agreement). The marker goes at the top
   of the field's annotation (or of a type alias that the field names), around the whole union: an
   optional field's `None` goes inside it, `Annotated[Grid | Stack | None, bsonic.ChosenBy(...)]`,

@@ -87,6 +87,13 @@ async def collection_api(users: Collection) -> None:
     assert_type(users.find({}, sort={"age": -1}, projection=["name"], limit=10), Cursor)
     assert_type(users.find(sort=[("age", -1), ("name", 1)]), Cursor)
     assert_type(await users.find().to_list(), list[dict[str, Any]])
+    assert_type(await users.find_one({"name": "Ada"}, {"name": 1}), dict[str, Any] | None)  # PyMongo's order
+    assert_type(users.find({}, ["name"]).sort("age", -1).skip(10).limit(5), Cursor)
+    assert_type(users.find().sort([("age", -1), ("name", 1)]), Cursor)
+    assert_type(users.find_raw_batches({}, {"name": 1}).sort({"age": 1}).limit(1), bsonic.RawBatchCursor)
+    assert_type(await users.find_one_and_delete({}, {"name": 1}), dict[str, Any] | None)
+    users.find().sort("age", "desc")  # type: ignore[arg-type]
+    users.find().limit(None)  # type: ignore[arg-type]
     assert_type(users.aggregate([{"$match": {}}]), Cursor)
     assert_type(await users.update_one({}, {"$set": {"a": 1}}), bsonic.UpdateResult)
     assert_type(await users.update_many({}, [{"$set": {"a": 1}}]), bsonic.UpdateResult)
@@ -133,8 +140,13 @@ async def sessions(client: Client, users: Collection) -> None:
         assert_type(users.find({}, session=session), Cursor)
         assert_type(await users.count_documents({}, session=session), int)
         assert_type(await client["app"].command({"ping": 1}, session=session), dict[str, Any])
-        await session.start_transaction(read_concern="majority", write_concern=WriteConcern.majority())
+        started = await session.start_transaction(read_concern="majority", write_concern=WriteConcern.majority())
+        assert_type(started, bsonic.SessionTransaction)
         await session.commit_transaction()
+        async with session.start_transaction(max_commit_time=5) as transaction:  # PyMongo's form
+            assert_type(transaction, bsonic.SessionTransaction)
+        async with await session.start_transaction():  # PyMongo's async API
+            pass
     client.start_session(snapshot=True, causal_consistency=False)
     client.start_session(snapshot="yes")  # type: ignore[arg-type]
     await users.find_one({}, session="session")  # type: ignore[arg-type]

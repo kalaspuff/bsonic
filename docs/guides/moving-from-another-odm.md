@@ -436,7 +436,8 @@ given to a native field as `field(codec=MoneyCodec())` and to a pydantic field a
 IP addresses, dataclasses) need no codec: they are stored as pydantic dumps them.
 A field of such a type whose default is `None` declares `None` in its type (`due: Moment | None =
 None`): the old ODM may have taken `due: Moment = None` when the type's own schema accepts `None`,
-and bsonic refuses that class when it is created, since it would hand `None` to the codec. The same
+and bsonic refuses that class when it is created, since it would hand `None` to the codec; a field
+`due: Moment` without a default refuses `None` where the instance is built, assigned or written. The same
 goes for pydantic types without a codec, such as `website: HttpUrl = None` or `password: SecretStr =
 None`, which pydantic accepts as they are: declare `HttpUrl | None`.
 
@@ -1344,11 +1345,12 @@ An application on PyMongo or Motor works with dicts. The same plan applies with 
 | `AsyncIOMotorClient(uri)`, `db = client.app` | `bsonic.Client(uri)`; the database is the connection string's (`/app`) or `default_database=` |
 | `await db.users.find_one({"_id": oid})` | `await User.get(client, oid)`, or `await client.collection("users").find_one({"_id": oid})` for dicts |
 | `async for doc in db.users.find(filter)` | `async for user in User.find(client, ...)`; batches are read ahead |
+| `db.users.find(filter, projection).sort("n", -1).limit(10)` | The same on `client.collection("users")` (dicts): a positional projection, and `sort()`, `skip()`, `limit()` before the first read |
 | `await db.users.insert_one(doc)` | `await User.create(client, **values)` |
 | `update_one(filter, {"$set": ...})` | `await user.save()` (what changed) or `update(...)` with actions |
 | `bulk_write([...])` | `client.batch_writer()` (a `bulkWrite` on MongoDB 8.0 and later), `batch_create()` |
 | `with_options(read_preference=...)` | `client.model(User).with_options(read_preference=...)` |
-| `start_session()`, `start_transaction()` | `client.start_session()`, `client.transaction()`, `client.run_transaction(fn)` |
+| `start_session()`, `start_transaction()` | `client.start_session()`, and `session.start_transaction()` awaited or as `async with` (as PyMongo's); `client.transaction()` and `client.run_transaction(fn)` retry |
 | `DuplicateKeyError` (parse `.details` or the message) | `UniqueConstraintError` with `.field`, `.index`, `.value` |
 | `ObjectId`, `Binary`, `Decimal128` | `bsonic.ObjectId`, `bsonic.Binary`, `Decimal` fields ([BSON types](../reference/bson-types.md)) |
 | `uuidRepresentation` options | `UUID` fields are binary subtype 4; `bsonic.UUIDCodec(legacy="java")` for older data |

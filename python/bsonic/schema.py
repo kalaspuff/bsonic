@@ -587,7 +587,7 @@ def _chosen_by(spec: FieldSpec) -> tuple[str, Mapping[Any, type]] | None:
     chosen = spec.chosen
     if chosen is None:
         return None
-    values = chosen.sibling.type.kind[3]  # {stored tag: value}
+    values = chosen.values  # {stored tag: value}
     return chosen.sibling.name, MappingProxyType({values[tag]: member for tag, member in chosen.by_tag.items()})
 
 

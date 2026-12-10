@@ -3056,7 +3056,8 @@ class _Context:
                 self.seen.add(owner)
             model = self.model
             if model is not None and not (issubclass(owner, model) or issubclass(model, owner)):
-                raise TypeError(f"{path!r} is a path of {owner.__name__}, not of {model.__name__}")
+                hint = _shared(path, model)
+                raise TypeError(f"{path!r} is a path of {owner.__name__}, not of {model.__name__}{hint}")
             return
         if root == _ABSOLUTE:
             names = " | ".join(cls.__name__ for cls in self.documents) or "the element"
@@ -3067,6 +3068,26 @@ class _Context:
         if not any(issubclass(owner, cls) or issubclass(cls, owner) for cls in self.documents):
             names = " | ".join(cls.__name__ for cls in self.documents) or "values"
             raise TypeError(f"{path!r} is not a field of the array's elements ({names})")
+
+
+def _shared(path: Path[Any], model: type) -> str:
+    """The hint of a path of a model given to a query of another: the path of an abstract base of both."""
+    owner = path._model
+    assert owner is not None
+    name = re.match(r"[^.\[]*", path._python)
+    field = name.group() if name is not None else path._python
+    for base in owner.__mro__[1:]:
+        options = type.__getattribute__(base, "__dict__").get("__bsonic_options__")
+        if options is None or not options.abstract or not issubclass(model, base):
+            continue
+        infos = type.__getattribute__(base, "__dict__").get("__bsonic_infos__") or {}
+        if field not in infos:
+            continue
+        written = f"{base.__name__}.{path._python}"
+        if is_pydantic(base):
+            written = f"bsonic.attr({base.__name__}.{field}){path._python[len(field) :]}"
+        return f"; the path of their abstract base, {written}, is a path of both"
+    return ""
 
 
 def _compile(condition: Condition, context: _Context) -> dict[str, Any]:
@@ -3414,7 +3435,7 @@ def pinned_values(condition: Condition) -> dict[str, Any]:
                 continue
         else:
             tag = _plain(equal)
-            stored = cast("dict[Any, Any]", field.type.kind[3])  # {tag: value}, of an enum's or a literal's kind
+            stored = field.chooses[0].values  # {tag: value}: as the field's type holds the value
             equal = stored.get(tag, tag)
         found[field.stored] = equal
     return found
@@ -4405,6 +4426,15 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
                 f"{sibling.name} with it"
             )
         member = chosen.member(given)
+        if member is None:  # an int or a str that chooses (a Literal's or an enum's values all do)
+            if lenient:
+                built[index] = UpdateAction(action.operator, path, value.picked)
+                continue
+            choosing = " or ".join(repr(value) for value in chosen.values.values())
+            raise ValueError(
+                f"{path!r}.set() of a dict, and {sibling.name} is set to {given!r}, which chooses no member of "
+                f"{field.type.name}: set {sibling.name} to {choosing}"
+            )
         validate = getattr(member, "model_validate", None)  # dicts are pydantic's: native members refuse them
         assert validate is not None
         try:
@@ -4560,7 +4590,11 @@ def _chosen_guards(
         else:
             value = action._given
             member = chosen.member(value)
-            assert member is not None
+            if member is None:  # an int or a str that chooses (a Literal's or an enum's values all do)
+                raise ValueError(
+                    f"{path!r} is set to {value!r}, which chooses no member of {union.name} ({union.type.name}): set "
+                    f"it to {' or '.join(repr(value) for value in chosen.values.values())}"
+                )
             values = chosen.values_of(member)
             condition = _read_as(
                 sibling_paths,
