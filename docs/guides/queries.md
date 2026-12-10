@@ -568,6 +568,11 @@ when the action is built, before any I/O:
   update's filter: `User.age.increment(10)` with `le=150` needs `{"age": {"$lte": 140}}`,
   `decrement(n)` with `ge=0` needs `{"$gte": n}`, `append()` to an array with `max_length=` needs
   room for its elements, and `pop_first()` of one with `min_length=` needs one element more.
+  A document without the field (read as its default) gets the amount of an increment (or the
+  elements that `append()` or `add_to_set()` add) as its value: it takes the action where that
+  keeps the bounds (`{"$or": [{"age": {"$lte": 140}}, {"age": {"$exists": false}}]}`), and is
+  left out where it would not (`increment(1)` of a field with `default=5, ge=5`, or `append()` of
+  one element under `min_length=2`, needs `{"$exists": true}`).
   Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
   and setting an element needs the element. An action that may add a key to a dict with
   `max_length=` (`set()`, `increment()`, `max()`, `append()`, ... of `User.labels["de"]`) needs
@@ -581,7 +586,10 @@ when the action is built, before any I/O:
   fields of a unique index: a document that the filter finds and the guard skips would not match,
   and the upsert would insert another beside it, which only a unique index refuses
   (`UniqueConstraintError`); an equality with `None` (or `[]`) on an optional (or list) field
-  does not count, since its unique index leaves such documents out. What an upsert inserts from an action is checked against the field
+  does not count, since its unique index leaves such documents out. A guard that asks only for
+  the field (`{"$exists": true}`) needs no index where an equality of the filter gives the field a
+  value (`Level.level == 5` with `Level.level.increment()` under `ge=5`): every document the filter
+  finds has the field, so the guard skips none. What an upsert inserts from an action is checked against the field
   too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
   that `append()` adds under `min_length=`, the keys that actions on a dict's keys (and the
   filter's equalities of its keys) give a new dict under `min_length=` and `max_length=`, and a required field that only `pull()`, `discard()`
@@ -599,7 +607,11 @@ when the action is built, before any I/O:
   ([Unions](modeling.md#unions)).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
-  change several elements at once.
+  change several elements at once. Where those elements' field has a default that a bound would
+  catch (`increment(1)` of a field with `default=5, ge=5`, `append()` of one element under
+  `min_length=2`), nothing guards the elements that lack the field, since no filter names them:
+  each stores the amount, or the elements, as they are. Update one element (`[0]`), whose guard
+  leaves out a document without the field, or `set()` the field.
 
 ### Computed updates
 

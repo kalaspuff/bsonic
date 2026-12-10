@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, expr, field
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -276,6 +276,39 @@ async def test_conditions_and_updates_of_the_meta_field_compare_documents_as_mon
     assert await repository.find().count() == 0
 
 
+async def test_expressions_compare_the_meta_field_with_documents_as_mongodb_stores_them(
+    models: bsonic.Client,
+) -> None:
+    # An expression ($expr) compares documents in their fields' order too: the constants that it
+    # compares the meta field with, and that an if_null() or cond() gives in its place, are sorted
+    # as the stored documents are (#450).
+    await models.ensure_indexes(Sample)
+    repository = models.model(Sample)
+    roof = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)], labels={"x": Spot(z=3, B=4)})
+    cellar = Probe(site="cellar", name="b")
+    await repository.batch_create([Sample(at=START, probe=roof, value=1.0), Sample(at=START, probe=cellar)])
+    found = [
+        Sample.probe.if_null(cellar) == roof,
+        Sample.probe.if_null(cellar) != cellar,
+        expr.cond(Sample.value > 0.5, then=Sample.probe, otherwise=cellar) == roof,
+        expr.cond(Sample.probe == roof, then=1.0, otherwise=0.0) == 1.0,
+        expr.cond(Sample.probe.is_in([roof]), then=1.0, otherwise=0.0) == 1.0,
+        expr.cond(Sample.probe.labels == {"x": Spot(z=3, B=4)}, then=1.0, otherwise=0.0) == 1.0,
+    ]
+    for condition in found:
+        assert await repository.find(condition).count() == 1, condition
+        assert len(await repository.aggregate().match(condition).all()) == 1, condition
+    either = expr.cond(Sample.value > 0.5, then=cellar, otherwise=Sample.probe) == cellar
+    assert await repository.find(either).count() == 2
+    grouped = (
+        await repository.aggregate()
+        .group(expr.cond(Sample.probe == roof, then="roof", otherwise="other"), count=bsonic.count())
+        .all()
+    )
+    assert sorted((group["_id"], group["count"]) for group in grouped) == [("other", 1), ("roof", 1)]
+    assert await repository.delete_many(Sample.probe.if_null(cellar) == roof) == 1
+
+
 class Probed(
     bsonic.Model, collection="probed_view", view_on=Sample, pipeline=lambda samples: samples.match(Sample.value >= 0)
 ):
@@ -296,6 +329,9 @@ async def test_a_view_of_a_time_series_collection_compares_the_meta_field_as_mon
     assert await view.find(Probed.probe == roof).count() == 1
     assert await view.find(Probed.probe.spots.contains(Spot(z=1, B=2))).count() == 1
     assert len(await view.aggregate().match(Probed.probe == roof).all()) == 1
+    # An expression's constants are sorted as the collection stores the meta field too.
+    grouped = await view.aggregate().group(expr.cond(Probed.probe == roof, then="roof", otherwise="other")).all()
+    assert [group["_id"] for group in grouped] == ["roof"]
 
 
 class Flagged(bsonic.Model, collection="flagged"):
@@ -312,6 +348,10 @@ async def test_an_aggregation_compares_the_meta_field_of_what_it_looked_up_as_mo
     looked_up = models.model(Flagged).aggregate().lookup(Flagged.sample, into="found")
     assert len(await looked_up.match(Sample.probe == roof).all()) == 1
     assert len(await looked_up.match(Sample.probe.spots.contains(Spot(z=1, B=2))).all()) == 1
+    # So do an expression's constants, in group() and project().
+    unwound = looked_up.unwind(bsonic.F("found"))
+    grouped = await unwound.group(expr.cond(Sample.probe == roof, then="roof", otherwise="other")).all()
+    assert [group["_id"] for group in grouped] == ["roof"]
 
 
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(
@@ -352,7 +392,6 @@ async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_
     assert await repository.delete_many(Sample.probe == roof) == 1
 
 
-@pytest.mark.server("the in-memory MongoDB takes any expiry up to 2147483647 seconds")
 async def test_the_server_refuses_an_expiry_longer_than_the_time_since_1970(models: bsonic.Client) -> None:
     # 7.0: "must be within an acceptable range"; 8.0 and later: "cannot exceed time since last epoch".
     database = models.model(Reading).collection.database
@@ -914,3 +953,87 @@ async def test_an_aborted_transaction_leaves_system_views_where_a_time_series_co
         await session.abort_transaction()
     assert await database.list_collection_names() == ["system.views"]
     assert database.name in await client.list_database_names()
+
+
+async def test_an_expiry_longer_than_the_time_since_1970_is_refused_as_the_server_refuses_it(
+    database: bsonic.Database, client: bsonic.Client
+) -> None:
+    # MongoDB refuses expireAfterSeconds above the seconds since 1970, once it has checked the
+    # other options of a create and that no other collection has the name, and in a collMod (72).
+    version = await client.server_version()
+
+    def refusal(found: int) -> str:
+        if version < (8, 0):
+            return "TTL index 'expireAfterSeconds' option must be within an acceptable range, try a lower number"
+        # 9.0 leaves out "for time-series collections,"
+        return rf"TTL index 'expireAfterSeconds' option cannot exceed time since last epoch \(\d+s\) .*found {found}$"
+
+    since = int(time.time())
+    for given in (since + 3600, float(since + 3600), 2**31 - 1, 2**40):
+        with pytest.raises(bsonic.CommandError) as refused:
+            await database.command({"create": "late", "timeseries": {"timeField": "t"}, "expireAfterSeconds": given})
+        assert refused.value.code == 72, given
+        assert re.search(refusal(int(given)), refused.value.message or ""), (given, refused.value)
+    for options, code, message in [
+        ({"timeField": "t", "metaField": "t"}, 72, "'metaField' cannot be the same as 'timeField'"),
+        ({"timeField": "t", "bucketMaxSpanSeconds": 5, "bucketRoundingSeconds": 6}, 72, "must be equal to"),
+    ]:
+        for expiry in (since + 3600, -1):  # the options are checked first
+            with pytest.raises(bsonic.CommandError, match=re.escape(message)) as refused:
+                await database.command({"create": "late", "timeseries": options, "expireAfterSeconds": expiry})
+            assert refused.value.code == code
+    await _series(database, "late")
+    with pytest.raises(bsonic.CommandError) as exists:  # the name is checked first
+        await database.command({"create": "late", "timeseries": {"timeField": "t"}, "expireAfterSeconds": 2**40})
+    assert exists.value.code == 48
+    for given in (since + 3600, 2**31 - 1):
+        with pytest.raises(bsonic.CommandError) as refused:
+            await database.command({"collMod": "late", "expireAfterSeconds": given})
+        assert refused.value.code == 72, given
+        assert re.search(refusal(given), refused.value.message or ""), (given, refused.value)
+    with pytest.raises(bsonic.CommandError, match="Accepted value is 'off'") as refused:
+        await database.command({"collMod": "late", "expireAfterSeconds": "never"})
+    assert refused.value.code == 72
+    await database.command({"collMod": "late", "expireAfterSeconds": since - 60})
+    await database.command({"create": "early", "timeseries": {"timeField": "t"}, "expireAfterSeconds": since - 60})
+    listed = await database.command({"listCollections": 1, "filter": {"name": {"$in": ["late", "early"]}}})
+    assert [entry["options"]["expireAfterSeconds"] for entry in listed["cursor"]["firstBatch"]] == [since - 60] * 2
+
+
+async def test_a_bucket_rounding_other_than_the_span_is_refused_on_create_and_on_collmod(
+    database: bsonic.Database,
+) -> None:
+    # No collection lists a bucketRoundingSeconds other than its bucketMaxSpanSeconds, so what
+    # ensure_indexes() compares (bucketMaxSpanSeconds) tells both (#450).
+    for options in (
+        {"bucketMaxSpanSeconds": 3600, "bucketRoundingSeconds": 60},
+        {"bucketMaxSpanSeconds": 60, "bucketRoundingSeconds": 3600},
+        {"bucketMaxSpanSeconds": 3600},
+        {"bucketRoundingSeconds": 3600},
+    ):
+        with pytest.raises(
+            bsonic.CommandError, match=r"Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'"
+        ) as refused:
+            await _series(database, "spans", **options)
+        assert refused.value.code == 72, options
+    await _series(database, "spans", bucketMaxSpanSeconds=3600, bucketRoundingSeconds=3600)
+    for options, message in [
+        (
+            {"bucketMaxSpanSeconds": 7200, "bucketRoundingSeconds": 3600},
+            "Timeseries 'bucketRoundingSeconds' needs to be equal to 'bucketMaxSpanSeconds'",
+        ),
+        (
+            {"bucketMaxSpanSeconds": 7200, "bucketRoundingSeconds": 10800},
+            "Timeseries 'bucketRoundingSeconds' needs to be equal to 'bucketMaxSpanSeconds'",
+        ),
+        (
+            {"bucketMaxSpanSeconds": 7200},
+            "Timeseries 'bucketMaxSpanSeconds' and 'bucketRoundingSeconds' need to be set alongside each other",
+        ),
+    ]:
+        with pytest.raises(bsonic.CommandError, match=re.escape(message)) as refused:
+            await database.command({"collMod": "spans", "timeseries": options})
+        assert refused.value.code == 72, options
+    listed = await database.command({"listCollections": 1, "filter": {"name": "spans"}})
+    series = listed["cursor"]["firstBatch"][0]["options"]["timeseries"]
+    assert (series["bucketMaxSpanSeconds"], series["bucketRoundingSeconds"]) == (3600, 3600)

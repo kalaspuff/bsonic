@@ -1619,7 +1619,9 @@ class Path[T](_Operand[T]):
                 "$addToSet",
                 self,
                 {"$each": items},
-                self._key_room(self._grow_guard(len(items), "add") or self._parent_guard(), "add"),
+                self._key_room(
+                    self._created_guard(len(items), self._grow_guard(len(items), "add")) or self._parent_guard(), "add"
+                ),
                 self._unwritten_in(given, True),
             )
         return self._increment(values, negate=False, what="add")
@@ -1640,11 +1642,16 @@ class Path[T](_Operand[T]):
             raise TypeError(f"{path!r} is {base.name}: add_to_set() is for lists")
         given = _values(path, values, "add_to_set")
         items = path._new_elements(given, "add_to_set")
+        # $addToSet stores each distinct value once (BSON equality: field order counts).
+        distinct = len({_core.encode({"": item}) for item in items})
         return UpdateAction(
             "$addToSet",
             path,
             {"$each": items},
-            path._key_room(path._grow_guard(len(items), "add_to_set") or path._parent_guard(), "add_to_set"),
+            path._key_room(
+                path._created_guard(distinct, path._grow_guard(len(items), "add_to_set")) or path._parent_guard(),
+                "add_to_set",
+            ),
             path._unwritten_in(given, True),
         )
 
@@ -1923,13 +1930,19 @@ class Path[T](_Operand[T]):
         return UpdateAction("$inc", self, self._encode(delta, base), guard)
 
     def _bound_guard(self, delta: Any) -> _Guard | None:
-        """The guard that keeps ``stored + delta`` within the field's bounds."""
+        """The guard that keeps ``stored + delta`` within the field's bounds.
+
+        ``$inc`` of a field that a document lacks (read as its default) stores ``delta``: the
+        guard takes such a document where ``delta`` keeps the bounds, and leaves it out where it
+        would not.
+        """
         field = self._field_spec()
         if field is None:
             return None
         info = field.info
         parts: list[Condition] = []
         messages: list[str] = []
+        names: list[str] = []  # the bounds the comparisons keep (``le=150``)
         zero = type(delta)()
         positive = delta > zero
         negative = delta < zero
@@ -1938,20 +1951,38 @@ class Path[T](_Operand[T]):
                 if bound is not None:
                     parts.append(_Field(self, ((operator, self._encode(bound - delta)),)))
                     messages.append(f"would be above its bound {name}={bound!r}")
+                    names.append(f"{name}={bound!r}")
         if negative:
             for bound, operator, name in ((info.ge, "$gte", "ge"), (info.gt, "$gt", "gt")):
                 if bound is not None:
                     parts.append(_Field(self, ((operator, self._encode(bound - delta)),)))
                     messages.append(f"would be below its bound {name}={bound!r}")
-        if not parts:
+                    names.append(f"{name}={bound!r}")
+        # What a document without the field would store, where it can have none (a default).
+        alone = _out_of_bounds(info, delta) if field.missing[0] != "required" else None
+        if not parts and alone is None:
             return None
         if self._positional():
-            names = ", ".join(message.rsplit(" ", 1)[-1] for message in messages)
+            if not parts:  # (the elements' field has its value: bsonic cannot check that it has)
+                return None
             raise _refuse(
                 self,
-                f"the bounds ({names}) cannot be checked in several elements at once; update one element ([0]), or "
-                "set() the value",
+                f"the bounds ({', '.join(names)}) cannot be checked in several elements at once; update one element "
+                "([0]), or set() the value",
             )
+        if alone is not None:
+            # A comparison leaves out a document without the field, as the amount would break a bound.
+            lacking = f"a document without it (read as its default) would store {delta!r}, out of its bound {alone}"
+            if not parts:
+                parts.append(self.exists())
+                messages.append(lacking)
+            elif alone not in names:
+                # Either may be why the guard failed: name both bounds.
+                messages = [f"{' and '.join(messages)}, or {lacking}"]
+        elif field.missing[0] != "required":
+            # A document without the field stores the amount, within the bounds.
+            bounded = parts[0] if len(parts) == 1 else _And(tuple(parts))
+            parts = [bounded | self.not_exists()]
         parent = self._parent_guard()
         if parent is not None:
             parts.insert(0, parent.condition)
@@ -2036,6 +2067,31 @@ class Path[T](_Operand[T]):
             condition = _And((parent.condition, condition))
         return _Guard(condition, FieldError(self._python, f"would have more elements than max_length={most}", count))
 
+    def _created_guard(self, count: int, guard: _Guard | None) -> _Guard | None:
+        """``guard``, with the field required where ``count`` elements alone are fewer than its ``min_length=``.
+
+        ``$push`` and ``$addToSet`` of a field that a document lacks (read as its default) store
+        the elements they add alone.
+        """
+        field = self._field_spec()
+        least = field.info.min_length if field is not None else None
+        if field is None or not least or count >= least or field.missing[0] == "required" or self._positional():
+            return guard
+        condition: Condition = self.exists()
+        message = (
+            f"a document without it (read as its default) would store {count} element{'' if count == 1 else 's'}, "
+            f"fewer than min_length={least}"
+        )
+        if guard is None:
+            parent = self._parent_guard()
+            if parent is not None:
+                condition = _And((parent.condition, condition))
+            return _Guard(condition, FieldError(self._python, message, count))
+        return _Guard(
+            _And((guard.condition, condition)),
+            FieldError(self._python, f"{guard.error.message}, or {message}", guard.error.value),
+        )
+
     def _shrinkable(self, what: str) -> None:
         field = self._field_spec()
         if field is not None and field.info.min_length:
@@ -2073,8 +2129,11 @@ class Path[T](_Operand[T]):
                 raise _refuse(self, f"push(slice={slice}) keeps fewer elements than min_length={least}")
             most = field.info.max_length if field is not None else None
             guard = None if most is None or abs(slice) <= most else self._grow_guard(len(items), what)
+            created = min(len(items), abs(slice))
         else:
             guard = self._grow_guard(len(items), what)
+            created = len(items)
+        guard = self._created_guard(created, guard)
         guarded = self._key_room(guard or self._parent_guard(), what)
         return UpdateAction("$push", self, modifiers, guarded, self._unwritten_in(values, True))
 
@@ -2110,6 +2169,19 @@ class Path[T](_Operand[T]):
     @override
     def __str__(self) -> str:
         return ".".join(segment if isinstance(segment, str) else repr(segment) for segment in self._stored)
+
+
+def _out_of_bounds(info: Any, value: Any) -> str | None:
+    """Which bound of a field (``ge=``, ``gt=``, ``le=``, ``lt=``) ``value`` breaks (``ge=5``); ``None``: none."""
+    for bound, broken, name in (
+        (info.ge, lambda bound: value < bound, "ge"),
+        (info.gt, lambda bound: value <= bound, "gt"),
+        (info.le, lambda bound: value > bound, "le"),
+        (info.lt, lambda bound: value >= bound, "lt"),
+    ):
+        if bound is not None and broken(bound):
+            return f"{name}={bound!r}"
+    return None
 
 
 def _distance(path: Path[Any], method: str, name: str, value: object) -> float | None:
@@ -3056,13 +3128,83 @@ def sort_meta(compiled: dict[str, Any], meta: str) -> dict[str, Any]:
     for key, value in compiled.items():
         if key == meta or key.startswith(prefix):
             value = _sorted_values(value)
-        elif key.startswith("$") and key not in ("$expr", "$text", "$where"):  # $and, $or, $nor; update operators
+        elif key == "$expr":
+            value = sort_meta_expression(value, meta)
+        elif key.startswith("$") and key not in ("$text", "$where"):  # $and, $or, $nor; update operators
             if isinstance(value, dict):
                 value = sort_meta(value, meta)
             elif isinstance(value, list):
                 value = [sort_meta(part, meta) if isinstance(part, dict) else part for part in value]
         sorted_document[key] = value
     return sorted_document
+
+
+#: The operators of the expressions that bsonic builds which compare their two arguments.
+_EXPRESSION_COMPARISONS: Final = frozenset({"$eq", "$ne", "$lt", "$lte", "$gt", "$gte", "$cmp"})
+
+
+def sort_meta_expression(expression: Any, meta: str) -> Any:
+    """``expression`` (compiled) with the documents that it compares with the meta field ``meta`` sorted.
+
+    The encoded constants (``$literal``) that a comparison or an ``$in`` puts beside a value that
+    may be the meta field's (a path of it, or an ``$ifNull`` or ``$cond`` that may give one), and
+    those that such an ``$ifNull`` or ``$cond`` may give in its place, get the fields of their
+    documents sorted, as :func:`sort_meta` sorts those of a filter: ``Reading.sensor.if_null(...)
+    == sensor`` and ``expr.cond(Reading.sensor == sensor, ...)`` then compare as the stored
+    documents do (#450).
+    """
+    if isinstance(expression, list):
+        return [sort_meta_expression(part, meta) for part in expression]
+    if not isinstance(expression, dict) or "$literal" in expression:
+        return expression
+    if len(expression) == 1:
+        ((operator, arguments),) = expression.items()
+        if operator in _EXPRESSION_COMPARISONS and isinstance(arguments, list) and len(arguments) == 2:
+            if any(_holds_meta(argument, meta) for argument in arguments):
+                arguments = [_sorted_branches(argument) for argument in arguments]
+        elif operator == "$in" and isinstance(arguments, list) and len(arguments) == 2:
+            if _holds_meta(arguments[0], meta):
+                arguments = [arguments[0], _sorted_branches(arguments[1])]
+        elif _holds_meta(expression, meta):  # an $ifNull or a $cond that may give the meta field's value
+            expression = _sorted_branches(expression)
+            arguments = expression[operator]
+        return {operator: sort_meta_expression(arguments, meta)}
+    return {key: sort_meta_expression(part, meta) for key, part in expression.items()}
+
+
+def _holds_meta(expression: Any, meta: str) -> bool:
+    """Whether a compiled expression may give a value of the meta field ``meta``: a path of it, an $ifNull or a $cond.
+
+    Other operators compute values of their own (numbers, strings, ...), never a document of it.
+    """
+    if isinstance(expression, str):
+        return expression == f"${meta}" or expression.startswith(f"${meta}.")
+    if not isinstance(expression, dict) or len(expression) != 1:
+        return False
+    ((operator, arguments),) = expression.items()
+    if operator == "$ifNull" and isinstance(arguments, list):
+        return any(_holds_meta(argument, meta) for argument in arguments)
+    if operator == "$cond" and isinstance(arguments, dict):
+        return _holds_meta(arguments.get("then"), meta) or _holds_meta(arguments.get("else"), meta)
+    return False
+
+
+def _sorted_branches(expression: Any) -> Any:
+    """``expression`` with the documents of the constants it may give sorted (``$literal``, $ifNull, $cond)."""
+    if not isinstance(expression, dict) or len(expression) != 1:
+        return expression
+    ((operator, arguments),) = expression.items()
+    if operator == "$literal":
+        return {"$literal": _sorted_values(arguments)}
+    if operator == "$ifNull" and isinstance(arguments, list):
+        return {"$ifNull": [_sorted_branches(argument) for argument in arguments]}
+    if operator == "$cond" and isinstance(arguments, dict):
+        return {
+            "$cond": {
+                key: _sorted_branches(part) if key in ("then", "else") else part for key, part in arguments.items()
+            }
+        }
+    return expression
 
 
 def sort_values(compiled: dict[str, Any]) -> dict[str, Any]:

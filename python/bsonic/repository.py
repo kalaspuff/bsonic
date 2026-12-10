@@ -2885,7 +2885,9 @@ class Repository[M: _Persistence]:
         filter's equalities refuses that insert (``UniqueConstraintError``), as the ``_id`` index
         refuses that of an update by id. The unique index of an optional field, or of a list,
         holds the documents with a value (an element) only: an equality with ``None`` (an empty
-        list) gives an insert that it leaves out, and so does not refuse.
+        list) gives an insert that it leaves out, and so does not refuse. A guard that the field
+        exists (``$inc`` of a field that a document lacks would store what its bounds refuse) is
+        met by the filter's equality on it with a value.
 
         Raises:
             ValueError: The update has such a check, and no unique index of the model holds the
@@ -2894,7 +2896,10 @@ class Repository[M: _Persistence]:
         if not guards or "_id" in given:
             return
         model = self.model_class
-        values: dict[str, Any] | None = None
+        values = _equal_values(document, only=False) or {}
+        guards = [guard for guard in guards if not _met(compile_filter(guard[0], model), values)]
+        if not guards:
+            return
         left_out: list[str] = []  # the keys whose equality the unique index leaves out (None, [])
         for index in model_indexes(model):
             if (
@@ -2904,8 +2909,6 @@ class Repository[M: _Persistence]:
                 and (index.source is None or index.source.partial_filter is None)
             ):
                 if index.types:
-                    if values is None:
-                        values = _equal_values(document, only=False) or {}
                     missing = [key for key, types in index.types.items() if not _held(types, values.get(key))]
                     if missing:
                         left_out.extend(key for key in missing if key not in left_out)
@@ -4909,6 +4912,14 @@ def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str
         elif only:
             return None
     return found
+
+
+def _met(guard: Mapping[str, Any], values: Mapping[str, Any]) -> bool:
+    """Whether a guard is only that a field exists, which a filter's equality on it with a value (``values``) holds."""
+    if len(guard) != 1:
+        return False
+    ((key, condition),) = guard.items()
+    return condition == {"$exists": True} and values.get(key) is not None
 
 
 def _held(types: Any, value: Any) -> bool:
