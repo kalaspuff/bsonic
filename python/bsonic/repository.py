@@ -4915,10 +4915,17 @@ def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str
 
 
 def _met(guard: Mapping[str, Any], values: Mapping[str, Any]) -> bool:
-    """Whether a guard is only that a field exists, which a filter's equality on it with a value (``values``) holds."""
+    """Whether a filter's equality on a field with a value (``values``) holds a guard.
+
+    Such a guard is that the field exists (``{key: {"$exists": true}}``), or that it exists or
+    something else holds (``{"$or": [{key: {"$exists": true}}, ...]}``: that it is not held
+    under an old name).
+    """
     if len(guard) != 1:
         return False
     ((key, condition),) = guard.items()
+    if key == "$or" and isinstance(condition, list) and condition and isinstance(condition[0], Mapping):
+        return _met(condition[0], values)
     return condition == {"$exists": True} and values.get(key) is not None
 
 
