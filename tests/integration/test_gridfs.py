@@ -187,9 +187,18 @@ async def test_downloads_give_their_file_first(bucket: bsonic.GridFSBucket[bsoni
 
 
 async def test_files_of_the_same_name_are_its_revisions(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
+    # Revisions are in the order of their upload date, which has millisecond precision: the order of
+    # two uploads of the same millisecond is undefined, here as in the GridFS specification and
+    # MongoDB's drivers, so each upload waits until the clock has passed the last one's date (#529).
+    dates = []
     for revision in range(3):
-        await bucket.upload("notes.txt", f"revision {revision}".encode())
-        await asyncio.sleep(0.002)  # distinct upload dates
+        uploaded = await bucket.get(await bucket.upload("notes.txt", f"revision {revision}".encode()))
+        dates.append(uploaded.upload_date)
+        deadline = asyncio.get_running_loop().time() + 5
+        while datetime.now(UTC) - uploaded.upload_date < timedelta(milliseconds=1):
+            assert asyncio.get_running_loop().time() < deadline, "the clock did not pass the upload's date"
+            await asyncio.sleep(0.001)
+    assert dates == sorted(set(dates))
     await bucket.upload("other.txt", b"other")
     expected = {0: 0, 1: 1, 2: 2, -1: 2, -2: 1, -3: 0}
     for revision, which in expected.items():
