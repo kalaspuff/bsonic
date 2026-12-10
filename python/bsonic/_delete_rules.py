@@ -1027,7 +1027,7 @@ class Applying:
             def policy(error: DocumentDecodeError) -> Any:
                 repaired = repair(error)
                 if repaired is None:
-                    raise error
+                    raise repository._located(error, policy=False)  # (with the document's id, as reads say)
                 return repaired
 
         query = stored(repository, condition).on_decode_error(policy if callable(policy) else "raise")

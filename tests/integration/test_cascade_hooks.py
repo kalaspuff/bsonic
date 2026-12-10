@@ -484,6 +484,7 @@ async def test_a_cascade_with_hooks_takes_the_documents_a_function_policy_repair
     with pytest.raises(bsonic.DocumentDecodeError) as raised:
         await board.delete(atomic=atomic)
     assert "so nothing was deleted" in "\n".join(raised.value.__notes__)
+    assert f"document {raised.value.id!r} of {notes.collection.full_name}" in raised.value.message
     assert await ready.model(Board).get(board.id) is not None
     assert await notes.collection.count_documents({}) == 1
 
