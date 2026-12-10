@@ -300,7 +300,10 @@ asyncio.run(main())
   pydantic's JSON form: a field's own `UseCodec` still wins. A parameterized generic class
   (`Box[int]`) takes the codec of its class (`Box`). Pydantic validates the values as
   their type says, so a class pydantic does not know needs `arbitrary_types_allowed=True` in the
-  model's configuration (or a `__get_pydantic_core_schema__` of its own).
+  model's configuration, which is enough to store it, not to serialize it to JSON
+  (`model_dump_json()` and FastAPI's responses raise `PydanticSerializationError`), or a
+  `__get_pydantic_core_schema__` of its own, which gives it a JSON form too: [a type of your own,
+  stored by its codec and sent as JSON](#a-type-of-your-own-stored-by-its-codec-and-sent-as-json).
 - **A trap: a class of your own with a JSON form of its own and no codec** (a timestamp class
   whose `__get_pydantic_core_schema__` serializes it as RFC 3339 text, a money type that
   serializes as `"12.50 EUR"`) is stored as that text, with no error: pydantic's JSON form is a
@@ -337,6 +340,99 @@ created (`Order.n: the default is None, but the field does not allow None: decla
 `int | None`, `Optional[int]`, a union with `None`, a type alias of one and `Any` take it. A field
 whose default pydantic validates (`Field(None, validate_default=True)`, or `validate_default=True`
 in the model's configuration) is left to its validators, which may turn `None` into a value.
+
+### A type of your own, stored by its codec and sent as JSON
+
+A value class of the application's own (an ISBN, a money amount, an id wrapper) that a
+`PydanticModel` holds and an API returns has two forms: the one MongoDB stores, which its codec
+decides, and the one JSON carries, which its pydantic schema decides. They may differ: this ISBN is
+stored as a number, and sent as its 13 digits.
+
+<!-- check: script, strict -->
+```python
+import asyncio
+from typing import Any, ClassVar
+
+from pydantic import GetCoreSchemaHandler
+from pydantic_core import core_schema
+
+import bsonic
+
+
+class Isbn:
+    """An ISBN-13: stored as an int64 by its codec, sent in JSON as its 13 digits."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec["Isbn"]]
+
+    def __init__(self, digits: str) -> None:
+        if len(digits) != 13 or not digits.isdigit():
+            raise ValueError(f"an ISBN-13 has 13 digits, got {digits!r}")
+        self.digits = digits
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Isbn) and other.digits == self.digits
+
+    def __hash__(self) -> int:
+        return hash(self.digits)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+        # Validated from an Isbn or its digits (JSON, a request's body); serialized as the digits.
+        def to_isbn(value: Isbn | str) -> Isbn:
+            return value if isinstance(value, Isbn) else Isbn(value)
+
+        def to_digits(value: Isbn) -> str:
+            return value.digits
+
+        return core_schema.no_info_after_validator_function(
+            to_isbn,
+            core_schema.union_schema([core_schema.is_instance_schema(cls), core_schema.str_schema(pattern=r"^\d{13}$")]),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                to_digits, return_schema=core_schema.str_schema()
+            ),
+        )
+
+
+class IsbnCodec(bsonic.Codec[Isbn]):
+    def validate(self, value: object) -> Isbn:
+        if not isinstance(value, Isbn):
+            raise ValueError(f"expected Isbn, got {type(value).__name__}")
+        return value
+
+    def encode(self, value: Isbn) -> bsonic.Int64:
+        return bsonic.Int64(int(value.digits))
+
+    def decode(self, value: object) -> Isbn:
+        if not isinstance(value, int):
+            raise ValueError("expected an integer")
+        return Isbn(f"{value:013d}")
+
+
+Isbn.__bsonic_codec__ = IsbnCodec()  # before the models that hold it are created
+
+
+class Edition(bsonic.PydanticModel, collection="editions"):
+    title: str
+    isbn: Isbn
+
+
+async def main() -> None:
+    async with bsonic.Client("mongodb://localhost:27017/shop") as client:
+        edition = await Edition.create(client, title="Sense and Sensibility", isbn=Isbn("9783161484100"))
+        stored = await client.model(Edition).collection.find_one({"_id": edition.id})
+        assert stored is not None and stored["isbn"] == 9783161484100  # the codec's form
+        assert '"isbn":"9783161484100"' in edition.model_dump_json()  # the schema's: what FastAPI returns
+        body = Edition.model_validate_json('{"title": "Emma", "isbn": "9780141439587"}')  # a request's body
+        assert body.isbn == Isbn("9780141439587")
+        assert Edition.model_json_schema()["properties"]["isbn"]["type"] == "string"  # OpenAPI's
+        assert await Edition.find(client, bsonic.attr(Edition.isbn) == Isbn("9783161484100")).count() == 1
+
+
+asyncio.run(main())
+```
+
+The codec is what queries compare with: `bsonic.attr(Edition.isbn) == Isbn(...)` matches the
+stored number. A native `Model` that holds `Attr[Isbn]` needs the codec alone.
 
 ## Field names, aliases and stored names
 
