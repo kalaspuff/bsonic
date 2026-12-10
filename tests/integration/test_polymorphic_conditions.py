@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 import bsonic
 from bsonic import Attr, Ref, attr, field
 
@@ -111,6 +113,28 @@ async def test_writes_through_the_base_leave_other_subclasses_alone(models: bson
     updated = await pets.find_one_and_update(Dog.level == 1, Pet.name.set("max2"))
     assert updated is not None
     assert await _names(pets.find()) == ["max2", "nemo"]
+
+
+async def test_updates_through_the_base_of_a_subclass_field_are_refused(models: bsonic.Client) -> None:
+    # Dog.toy.set(ball) through Pet would set the cat Tom's toy too, a Ref[Mouse] (#454): refused
+    # before anything is sent; the subclass's repository writes dogs only.
+    await _pets(models)
+    pets, dogs = models.model(Pet), models.model(Dog)
+    refused = r"Dog\.toy is a field that Dog declares, .* client\.model\(Dog\)"
+    with pytest.raises(ValueError, match=refused):
+        await pets.find(Pet.name.is_in(["rex", "tom"])).update(Dog.toy.set(Ref(Ball, 2)))
+    with pytest.raises(ValueError, match=refused):
+        await pets.update_many(Pet.name == "tom", Dog.toy.set(None))
+    with pytest.raises(ValueError, match=refused):
+        await pets.find_one_and_update(Pet.name == "tom", Dog.toy.set(Ref(Ball, 2)))
+    tom = await pets.find_one(Pet.name == "tom")
+    assert isinstance(tom, Cat)
+    assert tom.toy == Ref(Mouse, 1)
+    changed = await dogs.find(Pet.name.is_in(["rex", "tom"])).update(Dog.toy.set(Ref(Ball, 2)))
+    assert changed.matched_count == 1
+    rex = await dogs.find_one(Dog.name == "rex")
+    assert rex is not None
+    assert rex.toy == Ref(Ball, 2)
 
 
 async def test_join_and_fetch_of_a_subclass_reference_through_the_base(models: bsonic.Client) -> None:
