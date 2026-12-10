@@ -1813,7 +1813,9 @@ await readings.delete(latest, returning=False)  # deleteOne
   `Reading.sensor.location == Location(...)` of a document inside it; in queries, `update_many()`,
   `delete_many()`, `distinct()`, aggregations' `match()` and joins), and those that its updates
   set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
-  agree. An update that another tool sent (`$set` of the meta field) stores the order it was given,
+  agree. A meta field that holds a reference to one of several models (`Ref[A] | Ref[B]`,
+  stored, read and joined as `{"model": name, "id": id}` in that order) is refused when the class
+  is created, since its documents would not read back: hold such a reference in another field. An update that another tool sent (`$set` of the meta field) stores the order it was given,
   which a condition on the whole document then does not find: compare its fields one by one
   (`Reading.sensor.name == "t1"`), which match whatever the order, or set the field again with
   bsonic. Raw filters and updates (`bsonic.raw_filter()`, `raw_update()`) are sent as they are.

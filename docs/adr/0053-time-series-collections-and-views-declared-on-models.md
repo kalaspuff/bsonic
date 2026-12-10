@@ -102,7 +102,8 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   but those of the time field filtered on the meta field alone (`expire_after=` of the collection
   expires documents), `version()` and `updated_at()` (they need
   updates of one document), a time field that is not a required `datetime` field, a meta field
-  that is the id or the time field, a shard key (sharding time series collections is left out
+  that is the id or the time field, or that holds a reference to one of several models (stored
+  `{"model", "id"}` in that order, which the sorted meta field would turn round), a shard key (sharding time series collections is left out
   for now), and delete rules other than `"deny"` on a time series model's fields: a cascade or a
   nullify writes many of its documents in the delete's transaction, which MongoDB refuses (263).
   When a write is made: every write through a view's model (`TypeError`, naming the source to

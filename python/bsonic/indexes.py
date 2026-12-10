@@ -795,6 +795,17 @@ def _check_timeseries(
             f"(MongoDB refuses a document without one), and {time.name} is {time.type.name}: declare it "
             f"{time.name}: Attr[datetime]"
         )
+    if timeseries.meta_field is not None:
+        for klass in classes:
+            spec = schema_of(klass).declared.get(timeseries.meta_field)
+            if spec is not None and _holds_ref_union(spec.type, frozenset()):
+                raise TypeError(
+                    f"{klass.__name__}.{spec.name}: MongoDB stores the meta field of a time series collection with "
+                    "the fields of its documents sorted by name, and a reference to one of several models "
+                    '(Ref[A] | Ref[B]) is stored, read and joined as {"model": name, "id": id}, in that order: its '
+                    f"documents would not read back. Hold the reference in a field other than the meta field "
+                    f"({timeseries.meta_field}), or refer to one model"
+                )
     stored_time, meta = timeseries_fields(root)
     for index in declared:
         refused = f"{index.declared_by}: {name}'s collection is a time series collection, and MongoDB refuses"
@@ -874,6 +885,23 @@ def _check_timeseries(
                     f'in one (263): declare on_delete="deny", or delete them yourself '
                     f"({name}.delete_many(client, ...)) before what they refer to"
                 )
+
+
+def _holds_ref_union(spec: Any, seen: frozenset[type]) -> bool:
+    """Whether values of the type ``spec`` can hold a reference to one of several models, at any depth."""
+    from bsonic.models import schema_of
+
+    def in_kind(kind: Any) -> bool:
+        return isinstance(kind, tuple) and (kind[:1] == ("refs",) or any(in_kind(part) for part in kind))
+
+    if in_kind(spec.kind):
+        return True
+    for document in spec.documents:
+        if document not in seen and any(
+            _holds_ref_union(field.type, seen | {document}) for field in schema_of(document).fields.values()
+        ):
+            return True
+    return False
 
 
 def _on_meta(index: DeclaredIndex, meta: str | None) -> bool:

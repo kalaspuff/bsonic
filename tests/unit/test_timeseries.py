@@ -323,6 +323,45 @@ def test_delete_rules_other_than_deny_are_refused_on_a_time_series_model() -> No
     assert bsonic.schema_of(Denied).fields["station"].on_delete == "deny"
 
 
+class Post(bsonic.Model, collection="posts"):
+    title: Attr[str] = field(default="")
+
+
+class Photo(bsonic.Model, collection="photos"):
+    url: Attr[str] = field(default="")
+
+
+class Source(bsonic.Document):
+    name: Attr[str]
+    of: Attr[list[bsonic.Ref[Post] | bsonic.Ref[Photo]]] = field(default_factory=list)
+
+
+def test_a_meta_field_that_holds_a_union_of_references_is_refused() -> None:
+    # MongoDB stores the meta field's documents with their fields sorted ({"id", "model"}), and a
+    # union of references is read and joined as {"model", "id"}, in that order: its documents
+    # could never be read back (#412).
+    message = r"meta field .* sorted by name.* \{\"model\": name, \"id\": id\}, in that order"
+    with pytest.raises(TypeError, match=rf"Viewed\.on: .*{message}"):
+
+        class Viewed(bsonic.Model, collection="viewed", timeseries=bsonic.TimeSeries("at", meta_field="on")):
+            at: Attr[datetime]
+            on: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo] | None] = None
+
+    with pytest.raises(TypeError, match=rf"Tagged\.source: .*{message}"):
+
+        class Tagged(bsonic.Model, collection="tagged", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+            at: Attr[datetime]
+            source: Attr[Source]
+
+    # A reference to one model is stored as its id, and a union beside the meta field is stored as given.
+    class Seen(bsonic.Model, collection="seen", timeseries=bsonic.TimeSeries("at", meta_field="post")):
+        at: Attr[datetime]
+        post: Attr[bsonic.Ref[Post]]
+        on: Attr[bsonic.Ref[Post] | bsonic.Ref[Photo] | None] = None
+
+    assert bsonic.schema_of(Seen).fields["on"].type is not None
+
+
 def test_pydantic_models_declare_time_series_collections_too() -> None:
     pydantic = pytest.importorskip("pydantic")
     assert pydantic
