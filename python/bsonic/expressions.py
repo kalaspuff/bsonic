@@ -1094,9 +1094,9 @@ class Path[T](_Operand[T]):
         if other is None:
             return _Field(self, (("$ne", None),))
         base = _unwrap(self._type())
-        if base is not None and base.form in _SETS:
-            return _Not(self == other)
         try:
+            if base is not None and base.form in _SETS:
+                return _Not(self._equal(other))
             return _Field(self, (("$ne", self._encode(other)),))
         except ValidationError as error:
             raise self._holds(error, (other,), "contains", "~") from None
@@ -2809,14 +2809,17 @@ def _condition(value: object) -> Condition:
     raise _not_a_condition(value)
 
 
+#: Where the moving guide shows dict filters as typed conditions.
+_RAW_FILTERS_GUIDE: Final = "bsonic guide moving-from-another-odm#raw-dict-filters-become-typed-conditions"
+
+
 def _not_a_condition(value: object) -> TypeError:
     """The error of something given where a condition goes (a filter of ``find()``, ``&``, ``and_()``)."""
     if isinstance(value, Mapping):
         return TypeError(
             "expected a bsonic condition, got a dict filter: write it as typed conditions (Customer.name == "
             '"Ada"; bsonic.attr(Customer.name) == "Ada" on pydantic models), or wrap a filter of constants in '
-            "bsonic.raw_filter({...}); a value from a request never goes in a raw filter (bsonic guide "
-            "moving-from-another-odm#raw-dict-filters-become-typed-conditions)"
+            f"bsonic.raw_filter({{...}}); a value from a request never goes in a raw filter ({_RAW_FILTERS_GUIDE})"
         )
     if isinstance(value, Path):
         return TypeError(f"expected a bsonic condition, got the path {value!r}: compare it ({value!r} == value)")

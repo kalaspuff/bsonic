@@ -731,7 +731,10 @@ def test_a_list_compared_with_its_elements_points_at_contains() -> None:
         assert [error.path for error in caught.value.errors] == ["tags"]
     with pytest.raises(ValidationError) as caught:
         _ = User.roles == "admin"  # a set: its elements too
-    assert str(caught.value).endswith("use User.roles.contains(value)")
+    assert str(caught.value).endswith("whose User.roles holds it, use User.roles.contains(value)")
+    with pytest.raises(ValidationError) as caught:
+        _ = User.roles != "admin"
+    assert str(caught.value).endswith("whose User.roles does not hold it, use ~User.roles.contains(value)")
     with pytest.raises(ValidationError) as caught:
         _ = bsonic.attr(Article.labels) == "featured"
     assert str(caught.value) == (
