@@ -1130,7 +1130,16 @@ class Grove(bsonic.PydanticModel, collection="type_codec_loose"):
     exact: Tree[int] = 0
 
 
+type Boxed[U] = U | int
+type Nested[T] = Boxed[T | str]
+
+
 def test_a_generic_alias_takes_none_through_its_argument() -> None:
+    from bsonic._schema import takes_none
+
+    assert takes_none(Nested[None])  # bound through the argument of an alias inside it
+    assert not takes_none(Nested[bytes])
+    assert not takes_none(Tree[Annotated[int, {}]])  # (unhashable metadata in an argument)
     assert Grove(some=None).some is None
     assert Grove.model_validate({"some": [1, None]}).to_document()["some"] == [1, None]
     with pytest.raises(pydantic.ValidationError, match=r"exact: got None, which \S*Tree\[int\] does not allow"):

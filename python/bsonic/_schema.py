@@ -1802,6 +1802,11 @@ def _bare(annotation: Any) -> Any:
             return annotation
 
 
+#: What the type parameters of generic aliases stand for (``takes_none``): each its argument, with
+#: the bindings that the argument was written in.
+type _Bound = dict[typing.TypeVar, tuple[Any, _Bound]]
+
+
 def takes_none(annotation: Any) -> bool:
     """Whether a type takes ``None`` as one of its own values, at any depth of aliases and unions.
 
@@ -1810,14 +1815,19 @@ def takes_none(annotation: Any) -> bool:
     ``Literal[None]``, an enum with a member whose value is ``None``, and ``Any`` or ``object``: the
     types whose fields store ``None`` as null.
     """
-    seen: set[tuple[int, ...]] = set()
-    # Each with what the type parameters of the aliases around it stand for.
-    pending: list[tuple[Any, dict[Any, Any]]] = [(annotation, {})]
-    while pending:
+
+    def signature(bound: _Bound) -> tuple[Any, ...]:
+        return tuple((id(parameter), id(value), signature(inner)) for parameter, (value, inner) in bound.items())
+
+    seen: set[tuple[Any, ...]] = set()
+    pending: list[tuple[Any, _Bound]] = [(annotation, {})]
+    steps = 0
+    while pending and steps < 10_000:  # (an alias that grows its arguments at each level never repeats)
+        steps += 1
         current, bound = pending.pop()
-        if isinstance(current, typing.TypeVar) and current in bound:
-            current, bound = bound[current], {}
-        key = (id(current), *map(id, bound.values()))
+        while isinstance(current, typing.TypeVar) and current in bound:
+            current, bound = bound[current]
+        key = (id(current), signature(bound))
         if key in seen:
             continue
         seen.add(key)
@@ -1841,8 +1851,12 @@ def takes_none(annotation: Any) -> bool:
                 if None in arguments:
                     return True
             elif isinstance(origin, typing.TypeAliasType):  # a generic alias, parameterized: Tree[int | None]
-                given = [bound.get(argument, argument) for argument in arguments]
-                pending.append((origin.__value__, dict(zip(origin.__type_params__, given, strict=False))))
+                given: _Bound = {
+                    parameter: (argument, bound)
+                    for parameter, argument in zip(origin.__type_params__, arguments, strict=False)
+                    if isinstance(parameter, typing.TypeVar)
+                }
+                pending.append((origin.__value__, given))
     return False
 
 
