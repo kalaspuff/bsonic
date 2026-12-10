@@ -832,6 +832,8 @@ class Level(bsonic.Model, collection="levels"):
     ranged: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2, max_length=5)
     roles: Attr[set[str]] = field(default_factory=lambda: {"a", "b"}, min_length=2)
     needed: Attr[int] = field(ge=5)
+    count: Attr[int] = field(default=0)
+    notes: Attr[list[str]] = field(default_factory=list)
 
 
 class Span(bsonic.Document):
@@ -857,6 +859,9 @@ def test_guards_leave_out_documents_without_the_field_where_the_amount_alone_bre
     ]
     assert guards(Level.level.increment(5)) == []  # 5 keeps ge=5
     assert guards(Level.needed.increment(1)) == []  # required: every document has it
+    # A field that declares no bounds, or no length, takes no guard: any amount, any elements.
+    assert guards(Level.count.increment(-1)) == guards(Level.count.decrement(10**12)) == []
+    assert guards(Level.notes.add_to_set(["x", "x"])) == guards(Level.notes.append(["x"])) == []
     assert guards(Level.wait.increment(timedelta(seconds=1))) == [
         (
             {"wait": {"$lte": 59000}},

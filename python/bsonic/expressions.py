@@ -682,6 +682,7 @@ class Path[T](_Operand[T]):
         "_members",
         "_model",
         "_python",
+        "_reads",
         "_root",
         "_scope",
         "_spec",
@@ -705,6 +706,9 @@ class Path[T](_Operand[T]):
     #: What limits conditions on the path in queries of a model (:meth:`_Context.scope`): the model,
     #: the token of the model classes, and the scope. Unset until a query of a base asks.
     _scope: tuple[type, object, dict[str, Any] | None]
+    #: The guard that a computed value reading the path takes (:func:`_read_guard`): ``None`` for
+    #: none. Unset until a computed update reads the path.
+    _reads: _ReadGuard | None
 
     def __init__(self, model: type, name: str, stored: str, *, relative: bool = False) -> None:
         """The path of the field ``name`` of ``model``, stored as ``stored`` (models create these).
@@ -1638,8 +1642,12 @@ class Path[T](_Operand[T]):
             raise TypeError(f"{path!r} is {base.name}: add_to_set() is for lists")
         given = _values(path, values, "add_to_set")
         items = path._new_elements(given, "add_to_set")
-        # $addToSet stores each distinct value once (BSON equality: field order counts).
-        distinct = len({_core.encode({"": item}) for item in items})
+        field = path._field_spec()
+        if field is not None and field.info.min_length:
+            # $addToSet stores each distinct value once (BSON equality: field order counts).
+            distinct = len({_core.encode({"": item}) for item in items})
+        else:
+            distinct = len(items)  # (only min_length= asks how many it stores)
         return UpdateAction(
             "$addToSet",
             path,
@@ -1936,6 +1944,8 @@ class Path[T](_Operand[T]):
         if field is None:
             return None
         info = field.info
+        if info.ge is None and info.gt is None and info.le is None and info.lt is None:
+            return None  # (a field without bounds pays these four reads, and nothing else)
         parts: list[Condition] = []
         messages: list[str] = []
         names: list[str] = []  # the bounds the comparisons keep (``le=150``)
@@ -2017,6 +2027,8 @@ class Path[T](_Operand[T]):
         stored = self._stored
         if len(stored) < 2 or not isinstance(stored[-1], str) or self._root != _ABSOLUTE:
             return guard  # (a path relative to an embedded document is refused when the update compiles)
+        if self._field is not None:
+            return guard  # a declared field, of a document: a dict's keys have no field
         holder, holder_type = _walk(self, stored[:-1])
         holder_type = _unwrap(holder_type)
         if holder is None or holder_type is None or holder_type.form != "dict" or holder.info.max_length is None:
@@ -2169,14 +2181,14 @@ class Path[T](_Operand[T]):
 
 def _out_of_bounds(info: Any, value: Any) -> str | None:
     """Which bound of a field (``ge=``, ``gt=``, ``le=``, ``lt=``) ``value`` breaks (``ge=5``); ``None``: none."""
-    for bound, broken, name in (
-        (info.ge, lambda bound: value < bound, "ge"),
-        (info.gt, lambda bound: value <= bound, "gt"),
-        (info.le, lambda bound: value > bound, "le"),
-        (info.lt, lambda bound: value >= bound, "lt"),
-    ):
-        if bound is not None and broken(bound):
-            return f"{name}={bound!r}"
+    if (bound := info.ge) is not None and value < bound:
+        return f"ge={bound!r}"
+    if (bound := info.gt) is not None and value <= bound:
+        return f"gt={bound!r}"
+    if (bound := info.le) is not None and value > bound:
+        return f"le={bound!r}"
+    if (bound := info.lt) is not None and value >= bound:
+        return f"lt={bound!r}"
     return None
 
 
@@ -4065,11 +4077,21 @@ def compile_update(
     if not isinstance(actions, (tuple, list)):
         actions = tuple(actions)
     if any(isinstance(action, UpdateAction) and type(action._value) in _LATER for action in actions):
-        if any(isinstance(action, UpdateAction) and type(action._value) is _Unchosen for action in actions):
+        unchosen = computed = paired = False
+        for action in actions:
+            if not isinstance(action, UpdateAction) or isinstance(action, _RawUpdate):
+                continue
+            kind = type(action._value)
+            unchosen = unchosen or kind is _Unchosen
+            computed = computed or kind is _Computed
+            field = action.path._field if action.path is not None else None
+            if field is not None and (field is _UNRESOLVED or field.paired):
+                paired = True  # (only then are the pairs looked for, as below)
+        if unchosen:
             actions = _chosen_members(actions, lenient)
-        if any(isinstance(action, UpdateAction) and type(action._value) is _Computed for action in actions):
+        if computed:
             # Refuses a computed value of a union whose member a field chooses, or of the field; guards one set alone.
-            chosen = _chosen_guards(actions, pinned) if not lenient else []
+            chosen = _chosen_guards(actions, pinned) if paired and not lenient else []
             compiled = _compile_pipeline(actions, model, lenient)
             compiled.guards.extend(chosen)
             return compiled
@@ -4492,12 +4514,24 @@ def _paths_read(value: object) -> Iterator[tuple[Path[Any], bool]]:
     Each with whether an ``if_null()`` gives its value a default (``{"$ifNull": [path, default]}``):
     the expression then never computes with its null.
     """
-    expression_class = _expressions().Expression
+    expr = _expressions()
+    expression_class, literal_class = expr.Expression, expr._Literal
+    comparison_class, test_class = expr._Comparison, expr._Test
     pending: list[tuple[object, bool]] = [(value, False)]
     while pending:
         item, defaulted = pending.pop()
         if isinstance(item, Path):
             yield item, defaulted
+        elif isinstance(item, literal_class):
+            continue
+        elif isinstance(item, expression_class):
+            children = item._children()  # (sum_of()'s value reads the elements: its child is the array)
+            fallback = children[1] if item._operator == "$ifNull" and len(children) == 2 else None
+            # (by identity: == of a path or an expression builds a condition)
+            if fallback is not None and not (isinstance(fallback, str) and fallback == "$$REMOVE"):
+                pending.extend(((children[0], True), (children[1], False)))
+            else:
+                pending.extend((child, False) for child in children)
         elif isinstance(item, (list, tuple)):
             pending.extend((part, False) for part in item)
         elif isinstance(item, dict):
@@ -4508,18 +4542,36 @@ def _paths_read(value: object) -> Iterator[tuple[Path[Any], bool]]:
             pending.extend((part, False) for part in item.parts)
         elif isinstance(item, _Not):
             pending.append((item.inner, False))
-        elif isinstance(item, expression_class):
-            children = item._children()  # (sum_of()'s value reads the elements: its child is the array)
-            fallback = children[1] if item._operator == "$ifNull" and len(children) == 2 else None
-            # (by identity: == of a path or an expression builds a condition)
-            if fallback is not None and not (isinstance(fallback, str) and fallback == "$$REMOVE"):
-                pending.extend(((children[0], True), (children[1], False)))
-            else:
-                pending.extend((child, False) for child in children)
-        elif isinstance(item, _expressions()._Comparison):
+        elif isinstance(item, comparison_class):
             pending.extend(((item.left, False), (item.right, False)))
-        elif isinstance(item, _expressions()._Test):  # cond()'s condition
+        elif isinstance(item, test_class):  # cond()'s condition
             pending.append((item.condition, False))
+
+
+class _ReadGuard:
+    """The guard that a computed value reading a path takes (:func:`_read_guard`)."""
+
+    __slots__ = ("condition", "head", "last", "old", "tail")
+
+    def __init__(self, condition: Condition, old: bool, head: str, tail: str) -> None:
+        #: That the document holds what reads take.
+        self.condition = condition
+        #: Whether the field has old names (``read_names=``): an ``if_null()`` default leaves those to guard.
+        self.old = old
+        #: The message of the error, around the path of the field the update sets.
+        self.head = head
+        self.tail = tail
+        #: The field the update set the last time, and the error made for it (replaced whole).
+        self.last: tuple[Path[Any], FieldError] | None = None
+
+    def error(self, path: Path[Any], target: Path[Any]) -> FieldError:
+        """The error of a document that lacks what reads take, where an update sets ``target``."""
+        last = self.last
+        if last is not None and last[0] is target:
+            return last[1]
+        error = FieldError(path._python, f"{self.head}{target!r}{self.tail}")
+        self.last = (target, error)
+        return error
 
 
 def _read_guards(
@@ -4538,54 +4590,63 @@ def _read_guards(
     (``if_null()``).
     """
     for path, defaulted in _paths_read(operand):
-        stored = path._stored
-        if path._root != _ABSOLUTE or path._positional() or stored in read:
-            continue
-        field = path._field_spec()
-        if field is None:
-            continue
-        old = field.info.read_names
-        if defaulted and not old:
+        # (each path's guard is worked out once, from its model's fields, and kept on the path)
+        try:
+            found = path._reads
+        except AttributeError:
+            found = path._reads = _read_guard(path)
+        if found is None or (defaulted and not found.old):
             continue  # (if_null() gives it a value where the document lacks it)
-        base = _unwrap(field.type)
-        if base is not None and (base.form in _ARRAYS or base.form == "dict"):
-            continue  # (sum_of() and size() count nothing of a missing array)
-        if any((spec := _type_at(path, stored[:end])) is None or spec.nullable for end in range(1, len(stored))):
-            continue
-        # The documents the path is under whose defaults reads give where a document lacks them
-        # (home = field(default_factory=Address): home.zip has a value though the document has no home).
-        parents: list[Path[Any]] = []
-        names: list[str] = []
-        for end in range(1, len(stored)):
-            parent = _field_at(path, stored[:end])
-            if parent is None:
-                break
-            names.append(parent.name)
-            if parent.missing[0] != "required" and parent.missing != ("value", None):
-                parents.append(
-                    Path._make(path._model, path._root, ".".join(names), stored[:end], parent, parent.type, path._array)
-                )
-        absent = field.missing == ("value", None) or field.missing[0] == "required"  # what reads give: None
-        if absent and not old and not parents:
+        stored = path._stored
+        if stored in read:
             continue
         read.add(stored)
-        # (the key of a field with a default implies those of the documents it is under)
-        conditions: list[Condition] = [path.exists()] if not absent else [parent.exists() for parent in parents]
-        if absent and old:  # reads give None, as the expression computes with, unless an old key holds a value
-            conditions.append(_old_names_held(path, field, path.exists()))
-        condition = conditions[0] if len(conditions) == 1 else _And(tuple(conditions))
-        names_held = f" (or holds it under an old name: {', '.join(old)})" if old else ""
-        advice = "" if old else f", or give the expression its default ({path!r}.if_null(...))"
-        guards.append(
-            (
-                condition,
-                FieldError(
-                    path._python,
-                    f"a document without it{names_held} reads its default, and {target!r}.set() would compute with "
-                    f"null: write {path._python} first{advice}",
-                ),
+        guards.append((found.condition, found.error(path, target)))
+
+
+def _read_guard(path: Path[Any]) -> _ReadGuard | None:
+    """The guard that a computed value reading ``path`` takes (``None``: none), for :func:`_read_guards`."""
+    stored = path._stored
+    if path._root != _ABSOLUTE or path._positional():
+        return None
+    field = path._field_spec()
+    if field is None:
+        return None
+    old = field.info.read_names
+    base = _unwrap(field.type)
+    if base is not None and (base.form in _ARRAYS or base.form == "dict"):
+        return None  # (sum_of() and size() count nothing of a missing array)
+    if any((spec := _type_at(path, stored[:end])) is None or spec.nullable for end in range(1, len(stored))):
+        return None
+    # The documents the path is under whose defaults reads give where a document lacks them
+    # (home = field(default_factory=Address): home.zip has a value though the document has no home).
+    parents: list[Path[Any]] = []
+    names: list[str] = []
+    for end in range(1, len(stored)):
+        parent = _field_at(path, stored[:end])
+        if parent is None:
+            break
+        names.append(parent.name)
+        if parent.missing[0] != "required" and parent.missing != ("value", None):
+            parents.append(
+                Path._make(path._model, path._root, ".".join(names), stored[:end], parent, parent.type, path._array)
             )
-        )
+    absent = field.missing == ("value", None) or field.missing[0] == "required"  # what reads give: None
+    if absent and not old and not parents:
+        return None
+    # (the key of a field with a default implies those of the documents it is under)
+    conditions: list[Condition] = [path.exists()] if not absent else [parent.exists() for parent in parents]
+    if absent and old:  # reads give None, as the expression computes with, unless an old key holds a value
+        conditions.append(_old_names_held(path, field, path.exists()))
+    condition = conditions[0] if len(conditions) == 1 else _And(tuple(conditions))
+    names_held = f" (or holds it under an old name: {', '.join(old)})" if old else ""
+    advice = "" if old else f", or give the expression its default ({path!r}.if_null(...))"
+    return _ReadGuard(
+        condition,
+        bool(old),
+        f"a document without it{names_held} reads its default, and ",
+        f".set() would compute with null: write {path._python} first{advice}",
+    )
 
 
 def _old_names_held(path: Path[Any], field: FieldSpec, condition: Condition) -> Condition:
