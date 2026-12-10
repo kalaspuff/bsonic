@@ -286,39 +286,18 @@ pub(super) async fn run(
             };
             backend
                 .run(call(Retry::Never), session, |state, _| {
+                    let entries = listed(state.databases.get(database), name_only);
                     let mut batch = RawArrayBuf::new();
-                    if let Some(collections) = state.databases.get(database) {
-                        for (name, collection) in &collections.collections {
-                            let entry = if let Some(view) = &collection.view {
-                                super::views::entry(name, view, name_only)
-                            } else if let Some(series) = &collection.timeseries {
-                                timeseries::entry(name, series, name_only)
-                            } else if name_only {
-                                rawdoc! { "name": name.as_str(), "type": "collection" }
-                            } else {
-                                let options = if collection.images {
-                                    rawdoc! { "changeStreamPreAndPostImages": { "enabled": true } }
-                                } else {
-                                    rawdoc! {}
-                                };
-                                rawdoc! {
-                                    "name": name.as_str(),
-                                    "type": "collection",
-                                    "options": options,
-                                    "info": { "readOnly": false },
-                                    "idIndex": { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
-                                }
-                            };
-                            let keep = match &filter {
-                                Some(filter) => match filter.matches(Doc::Raw(&entry)) {
-                                    Ok(keep) => keep,
-                                    Err(error) => return Step::Done(Err(engine_error(error))),
-                                },
-                                None => true,
-                            };
-                            if keep {
-                                batch.push(entry);
-                            }
+                    for (_, entry) in entries {
+                        let keep = match &filter {
+                            Some(filter) => match filter.matches(Doc::Raw(&entry)) {
+                                Ok(keep) => keep,
+                                Err(error) => return Step::Done(Err(engine_error(error))),
+                            },
+                            None => true,
+                        };
+                        if keep {
+                            batch.push(entry);
                         }
                     }
                     Step::Done(Ok(cursor_reply(&format!("{database}.$cmd.listCollections"), batch)))
@@ -334,7 +313,7 @@ pub(super) async fn run(
                 .run(call(Retry::Never), session, |state, _| {
                     let mut databases = RawArrayBuf::new();
                     for (name, database) in &state.databases {
-                        if database.collections.is_empty() {
+                        if database.is_empty() {
                             continue;
                         }
                         if name_only {
@@ -417,6 +396,60 @@ pub(super) async fn run(
         ))),
         _ => Err(Error::server(59, Some("CommandNotFound".to_owned()), format!("no such command: '{name}'"))),
     }
+}
+
+/// What `listCollections` lists of a database, by name: its collections, views and time series
+/// collections, and what MongoDB 7.0 and 8.0 list beside them: the collection of each time
+/// series collection's buckets, and `system.views` once a view or a time series collection was
+/// created (it stays when they are dropped).
+pub(super) fn listed(database: Option<&super::state::Database>, name_only: bool) -> Vec<(String, RawDocumentBuf)> {
+    let mut entries: Vec<(String, RawDocumentBuf)> = Vec::new();
+    if let Some(collections) = database {
+        for (name, collection) in &collections.collections {
+            let entry = if let Some(view) = &collection.view {
+                super::views::entry(name, view, name_only)
+            } else if let Some(series) = &collection.timeseries {
+                // MongoDB 7.0 and 8.0 list the buckets' collection too.
+                entries.push((format!("system.buckets.{name}"), timeseries::buckets_entry(name, series, name_only)));
+                timeseries::entry(name, series, name_only)
+            } else if name_only {
+                rawdoc! { "name": name.as_str(), "type": "collection" }
+            } else {
+                let options = if collection.images {
+                    rawdoc! { "changeStreamPreAndPostImages": { "enabled": true } }
+                } else {
+                    rawdoc! {}
+                };
+                rawdoc! {
+                    "name": name.as_str(),
+                    "type": "collection",
+                    "options": options,
+                    "info": { "readOnly": false },
+                    "idIndex": { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
+                }
+            };
+            entries.push((name.clone(), entry));
+        }
+        // The collection a view or a time series collection creates (and keeps).
+        if (collections.views_made || collections.timeseries_made)
+            && !collections.collections.contains_key("system.views")
+        {
+            let views = if name_only {
+                rawdoc! { "name": "system.views", "type": "collection" }
+            } else {
+                rawdoc! {
+                    "name": "system.views",
+                    "type": "collection",
+                    "options": {},
+                    "info": { "readOnly": false },
+                    "idIndex": { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
+                }
+            };
+            entries.push(("system.views".to_owned(), views));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
 }
 
 /// A command's `{ok: 1}`.
@@ -933,7 +966,7 @@ pub(super) fn drop_collection(state: &mut State, namespace: &Namespace) -> Optio
     state.abort_writers(&namespace.database, Some(&namespace.collection));
     let database = state.databases.get_mut(&namespace.database)?;
     let collection = database.collections.remove(&namespace.collection)?;
-    if database.collections.is_empty() {
+    if database.is_empty() {
         state.databases.remove(&namespace.database);
     }
     state.log_drop(namespace, &collection);

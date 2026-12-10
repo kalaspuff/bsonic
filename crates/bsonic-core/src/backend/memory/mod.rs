@@ -1427,12 +1427,13 @@ impl MemoryBackend {
         upsert: bool,
     ) -> Option<Error> {
         let series = timeseries::of(state, namespace)?;
-        if let Some(error) = timeseries::check_update(series, filter, update, many, upsert) {
+        let in_transaction = session.is_some_and(MemorySession::in_transaction_now);
+        let retryable = self.retry_writes && self.store.options.topology != Topology::Standalone && !in_transaction;
+        let version = self.engine().version;
+        if let Some(error) = timeseries::check_update(series, filter, update, many, upsert, retryable, version) {
             return Some(as_write_error(error, None));
         }
-        session
-            .is_some_and(MemorySession::in_transaction_now)
-            .then(|| timeseries::in_transaction(namespace, "update", self.engine().version))
+        in_transaction.then(|| timeseries::in_transaction(namespace, "update", version))
     }
 
     /// The refusal of a delete of many documents of the time series collection `namespace` in a
@@ -1723,7 +1724,7 @@ impl Backend for MemoryBackend {
             Step::Done(Ok(state
                 .databases
                 .iter()
-                .filter(|(_, database)| !database.collections.is_empty())
+                .filter(|(_, database)| !database.is_empty())
                 .map(|(name, _)| name.clone())
                 .collect()))
         })
@@ -1744,11 +1745,10 @@ impl Backend for MemoryBackend {
     async fn list_collection_names(&self, database: &str) -> Result<Vec<String>> {
         let command = Command::read("listCollections", None, Retry::Read);
         self.run(command, None, |state, _| {
-            Step::Done(Ok(state
-                .databases
-                .get(database)
-                .map(|database| database.collections.keys().cloned().collect())
-                .unwrap_or_default()))
+            Step::Done(Ok(commands::listed(state.databases.get(database), true)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()))
         })
         .await
     }
@@ -1962,17 +1962,15 @@ impl Backend for MemoryBackend {
         let command = self.write_command("update", Some(namespace), retry);
         let mut progress = Progress::default();
         self.run(command, session, |state, session| {
-            let (find, update) = match &parsed {
-                Ok(parsed) => parsed,
-                Err(error) => return Step::Done(Err(error.clone())),
-            };
             let (filter, many, upsert) = (&request.filter, request.many, request.upsert);
             let changes = Some(&request.update);
-            if let Some(error) =
-                self.timeseries_update(state, session.as_deref(), namespace, filter, changes, many, upsert)
-            {
-                return Step::Done(Err(error));
-            }
+            // A time series collection's refusals come before the errors of parsing the statement.
+            let refused = self.timeseries_update(state, session.as_deref(), namespace, filter, changes, many, upsert);
+            let (find, update) = match (&parsed, refused) {
+                (_, Some(error)) => return Step::Done(Err(error)),
+                (Ok(parsed), None) => parsed,
+                (Err(error), None) => return Step::Done(Err(error.clone())),
+            };
             self.update_documents(
                 state,
                 session,
@@ -2009,16 +2007,14 @@ impl Backend for MemoryBackend {
         let command = self.write_command("update", Some(namespace), Retry::Write);
         let mut progress = Progress::default();
         self.run(command, session, |state, session| {
-            let (find, update) = match &parsed {
-                Ok(parsed) => parsed,
-                Err(error) => return Step::Done(Err(error.clone())),
-            };
             let filter = &request.filter;
-            if let Some(error) =
-                self.timeseries_update(state, session.as_deref(), namespace, filter, None, false, request.upsert)
-            {
-                return Step::Done(Err(error));
-            }
+            let refused =
+                self.timeseries_update(state, session.as_deref(), namespace, filter, None, false, request.upsert);
+            let (find, update) = match (&parsed, refused) {
+                (_, Some(error)) => return Step::Done(Err(error)),
+                (Ok(parsed), None) => parsed,
+                (Err(error), None) => return Step::Done(Err(error.clone())),
+            };
             self.update_documents(
                 state,
                 session,
@@ -2114,6 +2110,29 @@ impl Backend for MemoryBackend {
                         Err(error) => return Step::Done(Err(error)),
                     };
                     let outcome = match (&planned[next], model) {
+                        // A time series collection's refusals come before the errors of parsing.
+                        (Err(error), WriteModel::Update(request)) => Err(self
+                            .timeseries_update(
+                                state,
+                                session.as_deref(),
+                                namespace,
+                                &request.filter,
+                                Some(&request.update),
+                                request.many,
+                                request.upsert,
+                            )
+                            .unwrap_or_else(|| error.clone())),
+                        (Err(error), WriteModel::Replace(request)) => Err(self
+                            .timeseries_update(
+                                state,
+                                session.as_deref(),
+                                namespace,
+                                &request.filter,
+                                None,
+                                false,
+                                request.upsert,
+                            )
+                            .unwrap_or_else(|| error.clone())),
                         (Err(error), _) => Err(error.clone()),
                         // The driver sends a document to insert in a bulkWrite whatever its size
                         // (it checks those of insert commands), and the server refuses it.
@@ -2608,10 +2627,18 @@ impl Backend for MemoryBackend {
             {
                 return Step::Done(Err(error));
             }
-            if let Some(series) = timeseries::of(state, namespace)
-                && let Some(error) = indexes.iter().find_map(|spec| timeseries::check_index(series, spec))
-            {
-                return Step::Done(Err(error));
+            let mut built = built;
+            if let Some(series) = timeseries::of(state, namespace) {
+                if let Some(error) = indexes.iter().find_map(|spec| timeseries::check_index(series, spec)) {
+                    return Step::Done(Err(error));
+                }
+                if self.engine().version < mql::Version::V8_0 {
+                    for (index, spec) in built.iter_mut().zip(&indexes) {
+                        if timeseries::sphere_of_measurements(series, spec) {
+                            index.forget_sphere_version();
+                        }
+                    }
+                }
             }
             Step::Done(commands::add_indexes(state, namespace, built))
         })

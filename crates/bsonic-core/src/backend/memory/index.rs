@@ -457,6 +457,13 @@ impl Index {
         self.spec.get_bool("hidden").unwrap_or(false)
     }
 
+    /// Leaves `2dsphereIndexVersion` out of what the index lists, as MongoDB 7.0 lists the
+    /// `2dsphere` index of a time series collection's measurement field.
+    pub(super) fn forget_sphere_version(&mut self) {
+        self.spec = rebuilt(&self.spec, "2dsphereIndexVersion", None);
+        self.logged = rebuilt(&self.logged, "2dsphereIndexVersion", None);
+    }
+
     /// Sets whether the index is hidden.
     pub(super) fn set_hidden(&mut self, hidden: bool) {
         self.spec = rebuilt(&self.spec, "hidden", hidden.then_some(Bson::Boolean(true)));
