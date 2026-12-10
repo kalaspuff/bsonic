@@ -651,3 +651,30 @@ async def test_a_validated_read_of_a_value_stored_in_its_json_form_is_no_change(
         await site.save()
     assert [str(warning.message) for warning in caught] == []
     assert await stored(models, Site, id) == {"_id": id, "url": "https://bsonic.dev/", "title": "B"}
+
+
+class Link(bsonic.PydanticModel, collection="pydantic_links"):
+    """A validator that makes a legacy stored value readable (a URL stored without its scheme)."""
+
+    url: HttpUrl
+    clicks: int = 0
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def scheme(cls, value: object) -> object:
+        return f"https://{value}" if isinstance(value, str) and "://" not in value else value
+
+
+async def test_a_document_that_only_its_validators_make_readable_compares_with_the_instance_as_read(
+    models: bsonic.Client,
+) -> None:
+    links = models.model(Link)
+    await links.collection.insert_one({"_id": (id := ObjectId()), "url": "example.com", "clicks": 1})
+    link = await links.get_or_raise(id)
+    assert str(link.url) == "https://example.com/"
+    assert bsonic.changed(link) == frozenset()  # as before: the stored value does not decode without them
+    link.clicks = 2
+    assert bsonic.changed(link) == {"clicks"}
+    await link.save()
+    await link.update(bsonic.attr(Link.clicks).set(3))
+    assert await stored(models, Link, id) == {"_id": id, "url": "example.com", "clicks": 3}

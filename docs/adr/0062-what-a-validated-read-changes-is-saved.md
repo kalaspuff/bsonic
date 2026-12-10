@@ -27,7 +27,13 @@ instance read, and assigning the value again changed nothing either; only `put()
 * **Which models.** Those whose reads pydantic validates anywhere in the document: an inexact
   `PydanticModel`, or any model that embeds an inexact pydantic model (`_Kind.validated`, found once
   per class). Exact models keep the baseline they had, and so pay nothing more on saves; reads pay
-  nothing on any model: the comparison happens when a save or `changed()` asks.
+  nothing on any model: the comparison happens when a save or `changed()` asks, which then decodes
+  the document twice (validated, as before, for the instance as read, and as stored), where it
+  decoded it once. `update()` and `put()`, which need the instance as read alone, decode it once.
+* **A document that only the validators make readable** (a `mode="before"` validator that rescues
+  a legacy value, such as a URL stored without its scheme) does not decode as stored: its baseline
+  is the instance as read, as before, so `changed()` and `save()` see the application's changes but
+  not what such a validator changed.
 * **What stays compared with the instance as read.** `update()`'s refusal of an instance with unsaved
   changes and the refresh after it (its result is validated again, so what the validators changed
   is not lost), and the check of `immutable=True` (pydantic: `frozen=True`) fields, as for a
@@ -40,7 +46,7 @@ instance read, and assigning the value again changed nothing either; only `put()
   in a slot (the issue's suggestion): every validated read pays a comparison per field, a validator
   that changes a decoded list or document in place compares equal to itself, and embedded models'
   changes need the same at each level. Decoding again when a save asks costs what the baseline
-  already cost (less: nothing is validated) and sees every difference the encoding shows.
+  already cost (the second decode validates nothing) and sees every difference the encoding shows.
 * **Keep the validated values as the baseline and document it**: the stored document stays stale,
   which is the outcome to avoid; `put()` is no answer for a partial update under concurrency.
 

@@ -1785,7 +1785,7 @@ class Repository[M: _Persistence]:
                 "read_only()"
             )
         if kind.immutable and raw is not MISSING and raw is not None:
-            _, as_read, _, _ = self._baseline(instance, kind, raw)
+            _, as_read, _, _ = self._baseline(instance, kind, raw, compared=False)
             _refuse_immutable(cls, kind, *_core.diff_documents(_encode(kind.schema, instance, stored=raw), as_read))
         now = _now() if kind.timed else None
         created = MISSING
@@ -1925,7 +1925,9 @@ class Repository[M: _Persistence]:
             shard=shard,
         )
 
-    def _baseline(self, instance: Any, kind: _Kind, raw: bytes) -> tuple[Any, bytes, bytes, list[str]]:
+    def _baseline(
+        self, instance: Any, kind: _Kind, raw: bytes, *, compared: bool = True
+    ) -> tuple[Any, bytes, bytes, list[str]]:
         """The instance as read, its encoding, the encoding that writes compare with, and old keys.
 
         The document is decoded again and encoded, so that what decoding normalizes (a default for
@@ -1938,7 +1940,8 @@ class Repository[M: _Persistence]:
         that pydantic validates on reads, with the document decoded without validation (as
         ``model_construct()`` builds it), so that saving it writes what the validators changed. The
         bytes of a partial instance (``only()``, ``exclude()``) are decoded as partial too: the
-        fields they lack stay out of both encodings, so that writes leave them alone.
+        fields they lack stay out of both encodings, so that writes leave them alone. ``compared=False``:
+        the caller needs the instance as read alone (the third item is then its encoding too).
         """
         plan = kind.schema.plan
         # A partial instance leaves out the stored properties that read a field it lacks.
@@ -1955,13 +1958,19 @@ class Repository[M: _Persistence]:
                 return None, raw, raw, []
             return upgraded, bytes(_encode(kind.schema, upgraded, lenient=lenient, strict=False)), raw, []
         as_read = bytes(_encode(kind.schema, loaded, lenient=lenient, strict=False))
-        compared, computed, stored = loaded, None, as_read
-        if kind.validated:
+        source, computed, stored = loaded, None, as_read
+        if kind.validated and compared:
             # What the validators changed on the read (a value they derive or normalize, a default
             # they fill) is a change: compare with the document as stored, decoded as it is.
-            compared = _core.decode_model(plan, raw, keep_raw=False, partial=lenient, construct=True)
-            computed = self._computed_as_stored(kind.schema, compared, loaded, lenient)
-            stored = bytes(_encode_values(kind.schema, compared, computed, None, False))
+            try:
+                source = _core.decode_model(plan, raw, keep_raw=False, partial=lenient, construct=True)
+            except DocumentDecodeError:
+                # A value that only a validator makes readable (a `mode="before"` one that rescues
+                # a legacy form): the instance as read is all there is to compare with.
+                source = loaded
+            else:
+                computed = self._computed_as_stored(kind.schema, source, loaded, lenient)
+                stored = bytes(_encode_values(kind.schema, source, computed, None, False))
         if not kind.renamed:
             return loaded, as_read, stored, []
         old_keys: list[str] = []
@@ -1974,12 +1983,12 @@ class Repository[M: _Persistence]:
             old_keys.extend(present)
             if stored_name not in keys:  # read from an old key: written under the stored name
                 if moved is None:
-                    moved = _copy.copy(compared)
+                    moved = _copy.copy(source)
                 object.__delattr__(moved, name)
         if moved is None:
             return loaded, as_read, stored, old_keys
         if computed is None:  # the stored properties as read: the copy lacks the field read under an old key
-            computed = stored_values(kind.schema, compared, lenient=lenient)
+            computed = stored_values(kind.schema, source, lenient=lenient)
         return loaded, as_read, bytes(_encode_values(kind.schema, moved, computed, None, False)), old_keys
 
     @staticmethod
@@ -2176,7 +2185,7 @@ class Repository[M: _Persistence]:
             return {}  # not read: it takes the stored document, as an update's result
         plan = info.schema.plan
         fields = info.schema.fields
-        _, as_read, _, _ = self._baseline(instance, info, raw)
+        _, as_read, _, _ = self._baseline(instance, info, raw, compared=False)
         current = _encode(info.schema, instance, lenient=True, stored=raw)
         edited = [name for name in _changed_fields(current, as_read, info) if name in fields]
         if not edited:
@@ -4881,7 +4890,8 @@ def _partial_refused(instance: Any, method: str) -> ValueError:
 
 def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
     """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
-    _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
+    # A key read under an old name is no change.
+    _, as_read, _, _ = repository._baseline(instance, kind, raw, compared=False)
     names = _changed_fields(_encode(kind.schema, instance, lenient=True, stored=raw), as_read, kind)
     if not names:
         return
