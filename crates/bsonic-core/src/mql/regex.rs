@@ -1345,6 +1345,15 @@ mod tests {
     }
 
     #[test]
+    fn lookbehinds_of_variable_length_are_refused_as_pcre2_does() {
+        // fancy-regex takes them with its `variable-lookbehinds` feature, which the build leaves out.
+        for pattern in ["(?<=a+)b", "(?<=ab?)b", "(?<=a{1,2})b", r"(?<!\w*)b"] {
+            assert!(Regex::new(pattern, "").is_err(), "{pattern}");
+        }
+        assert!(matches("(?<=a|bc)b", "", "abb"));
+    }
+
+    #[test]
     fn a_match_that_takes_too_many_steps_is_refused() {
         // `\b` runs in the backtracking engine, whose steps add up over the start positions.
         let long = format!("{} foo", "x".repeat(600_000));

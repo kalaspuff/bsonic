@@ -154,7 +154,7 @@ dependencies = [
  "criterion",
  "fancy-regex",
  "futures-util",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "mongodb",
  "parking_lot 0.13.0",
  "proptest",
@@ -554,9 +554,9 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
-version = "0.16.2"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "998b056554fbe42e03ae0e152895cd1a7e1002aec800fdc6635d20270260c46f"
+checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
 dependencies = [
  "bit-set",
  "regex-automata",
