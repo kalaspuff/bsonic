@@ -670,9 +670,45 @@ def test_paths_are_not_values() -> None:
 def test_relative_paths_belong_inside_elem_match() -> None:
     with pytest.raises(TypeError, match="relative to Line documents: use it inside elem_match"):
         (Line.sku == "x").to_filter()
-    with pytest.raises(TypeError, match="is a path of Post, not of User"):
+    with pytest.raises(TypeError, match=r"is a path of Post, not of User$"):
         compile_filter(Post.title == "x", User)
     assert plain(compile_filter(User.email == "x", User)) == {"email": {"$eq": "x"}}
+
+
+def test_a_path_of_a_sibling_model_names_the_path_of_their_abstract_base() -> None:
+    class Shared(bsonic.Model, abstract=True):
+        title: Attr[str]
+
+    class Current(Shared, collection="current"):
+        note: Attr[str] = field(default="")
+
+    class Archived(Shared, collection="archived"):
+        pass
+
+    class PShared(bsonic.PydanticModel, abstract=True):
+        title: str
+
+    class PCurrent(PShared, collection="p_current"):
+        pass
+
+    class PArchived(PShared, collection="p_archived"):
+        pass
+
+    with pytest.raises(TypeError) as caught:
+        compile_filter(Current.title == "x", Archived)
+    assert str(caught.value) == (
+        "Current.title is a path of Current, not of Archived; the path of their abstract base, Shared.title, is a "
+        "path of both"
+    )
+    with pytest.raises(TypeError) as caught:
+        compile_filter(bsonic.attr(PCurrent.title) == "x", PArchived)
+    assert str(caught.value) == (
+        "PCurrent.title is a path of PCurrent, not of PArchived; the path of their abstract base, "
+        "bsonic.attr(PShared.title), is a path of both"
+    )
+    assert plain(compile_filter(Shared.title == "x", Archived)) == {"title": {"$eq": "x"}}
+    with pytest.raises(TypeError, match=r"^Current\.note is a path of Current, not of Archived$"):  # the base has none
+        compile_filter(Current.note == "x", Archived)
 
 
 def test_free_paths() -> None:

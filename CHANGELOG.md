@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **The refusal of a subclass that names another collection fits the model it is on**: a
+  `bsonic.PydanticModel` is shown `class Shared(bsonic.PydanticModel, abstract=True)`, and the
+  message cites `bsonic guide modeling#the-same-shape-in-two-collections`, which an installed bsonic
+  prints, rather than paths of the repository. After the split, a query of one model given the
+  other's path names the path of their abstract base, which is a path of both
+  ([#484](https://github.com/kalaspuff/bsonic/issues/484)).
+
 ### Bug fixes
 
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that
