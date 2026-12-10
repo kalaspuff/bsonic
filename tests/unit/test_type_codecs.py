@@ -1030,3 +1030,79 @@ def test_a_native_codec_field_refuses_none_where_the_instance_is_built() -> None
         due.own = None  # type: ignore[assignment]
     due.anything = None
     assert due.to_document()["anything"] == "none"
+
+
+def test_a_native_update_action_refuses_none_in_a_codec_field_whose_type_takes_no_none() -> None:
+    class Due(bsonic.Model, collection="type_codec_lines"):
+        own: Attr[Moment] = field(codec=MomentCodec(), default_factory=lambda: Moment("x"))
+        due: Attr[Moment | None] = field(default=None)
+
+    with pytest.raises(ValidationError, match=rf"Due\.own: {_REFUSED}"):
+        Due.own.set(None)  # type: ignore[arg-type]
+    assert "due" in str(compile_update([Due.due.set(None)]).update)  # (an optional field takes it)
+
+
+class Stamped(bsonic.PydanticModel, collection="type_codec_stamped"):
+    """Types stored as pydantic dumps them: their own schemas refuse None, and so do their writes."""
+
+    url: pydantic.HttpUrl
+    pair: tuple[int, str] = (1, "a")
+
+
+def test_types_stored_as_pydantic_dumps_them_refuse_none_where_they_are_written() -> None:
+    with pytest.raises(pydantic.ValidationError, match=r"url: got None, which HttpUrl does not allow"):
+        Stamped(url=None)  # type: ignore[arg-type]
+    with pytest.raises(InvalidDocumentError, match=r"Stamped\.url: got None, which HttpUrl does not allow"):
+        Stamped.model_construct(url=None).to_document()  # type: ignore[arg-type]
+    with pytest.raises(
+        InvalidDocumentError,
+        match=r"Stamped\.pair: got None, which tuple\[int, str\] does not allow: declare tuple\[int, str\] \| None",
+    ):
+        Stamped.model_construct(url=pydantic.HttpUrl("https://a.example"), pair=None).to_document()  # type: ignore[arg-type]
+
+
+class Defaulted(bsonic.PydanticModel, collection="type_codec_lines"):
+    """A validator of the field's own that runs before its type's turns None into a value."""
+
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True, validate_assignment=True)
+    due: Moment
+
+    @pydantic.field_validator("due", mode="before")
+    @classmethod
+    def _now(cls, value: object) -> object:
+        return Moment("now") if value is None else value
+
+
+class Kept(bsonic.PydanticModel, collection="type_codec_lines"):
+    """A validator in the field's metadata that keeps None: the write refuses it."""
+
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    due: Annotated[Moment, pydantic.BeforeValidator(lambda value: value)]
+
+
+def test_a_field_validator_that_runs_before_the_type_may_turn_none_into_a_value() -> None:
+    assert Defaulted(due=None).due == Moment("now")  # type: ignore[arg-type]
+    assert Defaulted.model_validate_json('{"due": null}').due == Moment("now")
+    defaulted = Defaulted(due=Moment("a"))
+    defaulted.due = None  # type: ignore[assignment]  # (the model validates assignments)
+    assert defaulted.due == Moment("now")
+    kept = Kept(due=None)  # type: ignore[arg-type]
+    with pytest.raises(InvalidDocumentError, match=rf"Kept\.due: {_REFUSED}"):
+        kept.to_document()
+
+
+class Located(bsonic.PydanticModel, collection="type_codec_lines"):
+    """A field read from a path of the input beside a field stored as pydantic dumps it."""
+
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    city: str = pydantic.Field(default="", validation_alias=pydantic.AliasPath("address", "city"))
+    url: pydantic.HttpUrl
+    due: Moment = pydantic.Field(default_factory=lambda: Moment("a"), validation_alias="dueAt")
+
+
+def test_the_check_of_none_takes_aliases_and_paths_of_the_input() -> None:
+    located = Located.model_validate({"address": {"city": "Lund"}, "url": "https://a.example"})
+    assert located.city == "Lund"
+    assert Located(url=pydantic.HttpUrl("https://a.example")).city == ""  # type: ignore[call-arg]
+    with pytest.raises(pydantic.ValidationError, match=r"due: got None, which Moment does not allow"):
+        Located.model_validate({"url": "https://a.example", "dueAt": None})
