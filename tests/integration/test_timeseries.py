@@ -806,3 +806,24 @@ async def test_a_bucket_span_of_a_collmod_is_checked_for_the_version(
     )
     listed = await database.command({"listCollections": 1, "filter": {"name": "readings"}})
     assert listed["cursor"]["firstBatch"][0]["options"]["timeseries"]["bucketMaxSpanSeconds"] == 150
+
+
+async def test_an_aborted_transaction_leaves_system_views_where_a_time_series_collection_was_dropped(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # MongoDB 7.0 and 8.0 keep system.views (and so the database) once a time series collection
+    # existed in it, whatever is dropped or aborted after.
+    if topology != "replset":
+        pytest.skip(
+            "a transaction that creates a collection needs a replica set (a sharded 7.0 wants it created first)"
+        )
+    if await client.server_version() >= (9, 0):
+        pytest.skip("9.0 keeps no system.views for a time series collection")
+    await _series(database, "readings")
+    await database.command({"drop": "readings"})
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await database["created"].insert_one({"_id": 1}, session=session)
+        await session.abort_transaction()
+    assert await database.list_collection_names() == ["system.views"]
+    assert database.name in await client.list_database_names()

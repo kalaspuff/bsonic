@@ -1425,10 +1425,16 @@ impl MemoryBackend {
         update: Option<&Update>,
         many: bool,
         upsert: bool,
+        sent_for_retry: bool,
     ) -> Option<Error> {
         let series = timeseries::of(state, namespace)?;
         let in_transaction = session.is_some_and(MemorySession::in_transaction_now);
-        let retryable = self.retry_writes && self.store.options.topology != Topology::Standalone && !in_transaction;
+        // `sent_for_retry`: not in a bulk write that holds a write of many documents, which the
+        // client does not retry.
+        let retryable = sent_for_retry
+            && self.retry_writes
+            && self.store.options.topology != Topology::Standalone
+            && !in_transaction;
         let version = self.engine().version;
         if let Some(error) = timeseries::check_update(series, filter, update, many, upsert, retryable, version) {
             return Some(as_write_error(error, None));
@@ -1965,7 +1971,8 @@ impl Backend for MemoryBackend {
             let (filter, many, upsert) = (&request.filter, request.many, request.upsert);
             let changes = Some(&request.update);
             // A time series collection's refusals come before the errors of parsing the statement.
-            let refused = self.timeseries_update(state, session.as_deref(), namespace, filter, changes, many, upsert);
+            let refused =
+                self.timeseries_update(state, session.as_deref(), namespace, filter, changes, many, upsert, true);
             let (find, update) = match (&parsed, refused) {
                 (_, Some(error)) => return Step::Done(Err(error)),
                 (Ok(parsed), None) => parsed,
@@ -2009,7 +2016,7 @@ impl Backend for MemoryBackend {
         self.run(command, session, |state, session| {
             let filter = &request.filter;
             let refused =
-                self.timeseries_update(state, session.as_deref(), namespace, filter, None, false, request.upsert);
+                self.timeseries_update(state, session.as_deref(), namespace, filter, None, false, request.upsert, true);
             let (find, update) = match (&parsed, refused) {
                 (_, Some(error)) => return Step::Done(Err(error)),
                 (Ok(parsed), None) => parsed,
@@ -2120,6 +2127,7 @@ impl Backend for MemoryBackend {
                                 Some(&request.update),
                                 request.many,
                                 request.upsert,
+                                !multi,
                             )
                             .unwrap_or_else(|| error.clone())),
                         (Err(error), WriteModel::Replace(request)) => Err(self
@@ -2131,6 +2139,7 @@ impl Backend for MemoryBackend {
                                 None,
                                 false,
                                 request.upsert,
+                                !multi,
                             )
                             .unwrap_or_else(|| error.clone())),
                         (Err(error), _) => Err(error.clone()),
@@ -2193,6 +2202,7 @@ impl Backend for MemoryBackend {
                                 changes,
                                 many,
                                 upsert,
+                                !multi,
                             );
                             if let Some(error) = refused {
                                 Err(error)
@@ -2226,6 +2236,7 @@ impl Backend for MemoryBackend {
                                 None,
                                 false,
                                 request.upsert,
+                                !multi,
                             );
                             if let Some(error) = refused {
                                 Err(error)
@@ -2918,5 +2929,43 @@ mod tests {
         state.commit(transaction).expect("committed");
         let collection = state.collection(&namespace).expect("collection");
         assert_eq!(collection.read(&[], Reader::At(state.clock)).len(), 0);
+    }
+
+    /// A retryable non-multi update of a time series collection fails inside an internal
+    /// transaction on 8.0 (a replica set), but not in a bulk write that holds a write of many
+    /// documents, which the client does not retry.
+    #[tokio::test]
+    async fn a_bulk_write_with_a_multi_write_is_not_retryable() {
+        let options = MemoryOptions { topology: Topology::ReplicaSet, ..MemoryOptions::default() };
+        let store = MemoryStore::new(options).expect("a store");
+        let backend = store.backend(&crate::config::ClientConfig::default());
+        let create = bson::rawdoc! {"create": "readings", "timeseries": {"timeField": "t", "metaField": "m"}};
+        backend.command("db", create, None).await.expect("created");
+        let write = |many| crate::backend::Write {
+            namespace: Namespace::new("db", "readings"),
+            model: WriteModel::Update(UpdateRequest {
+                filter: bson::rawdoc! {"m": 1},
+                update: Update::Document(bson::rawdoc! {"$set": {"m.z": 1}}),
+                many,
+                upsert: false,
+                array_filters: None,
+                options: Default::default(),
+            }),
+        };
+        let refusals = |outcomes: Vec<WriteOutcome>| {
+            outcomes
+                .into_iter()
+                .map(|outcome| match outcome {
+                    WriteOutcome::Failed(error) => error.message.clone(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = "Cannot perform a non-multi update on a time-series collection";
+        let wrapped = format!("Command error committing internal transaction :: caused by :: {plain}");
+        let alone = backend.bulk_write(vec![write(false)], false, None).await.expect("sent");
+        assert_eq!(refusals(alone.outcomes), [wrapped]);
+        let mixed = backend.bulk_write(vec![write(true), write(false)], false, None).await.expect("sent");
+        assert_eq!(refusals(mixed.outcomes), ["", plain]);
     }
 }

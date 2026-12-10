@@ -872,7 +872,7 @@ impl State {
                 collection.uuid == uuid && collection.records.is_empty() && collection.indexes.len() <= 1
             }) {
                 database.collections.remove(&namespace.collection);
-                if database.collections.is_empty() {
+                if database.is_empty() {
                     self.databases.remove(&namespace.database);
                 }
             }
