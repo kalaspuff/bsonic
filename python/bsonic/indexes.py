@@ -1907,7 +1907,7 @@ def _declared_view(client: Client, collection: Collection, group: Sequence[type]
             keep.
         ConfigurationError: The client maps the view and its source to different databases.
     """
-    from bsonic.aggregation import Aggregation
+    from bsonic.aggregation import BUILDING_VIEW, Aggregation
     from bsonic.errors import ConfigurationError
     from bsonic.expressions import RawPipeline
 
@@ -1932,10 +1932,17 @@ def _declared_view(client: Client, collection: Collection, group: Sequence[type]
         )
     aggregation = source.aggregate()
     declared = options.pipeline
+    # The subclasses of polymorphic models whose entities the pipeline names: the source's, and
+    # those that its lookup() stages read (recorded while the function builds them).
+    scoped: list[type] = [options.view_on] if source._scope is not None else []
     if isinstance(declared, RawPipeline):
         aggregation = aggregation.stage(declared)
     elif declared is not None:
-        built = declared(aggregation)
+        building = BUILDING_VIEW.set(scoped)
+        try:
+            built = declared(aggregation)
+        finally:
+            BUILDING_VIEW.reset(building)
         if not isinstance(built, Aggregation) or built._repository.model_class is not options.view_on:
             raise TypeError(
                 f"{root.__name__}'s pipeline= returned {type(built).__name__}: it takes the aggregation of "
@@ -1953,9 +1960,48 @@ def _declared_view(client: Client, collection: Collection, group: Sequence[type]
                 "its stages only): give the values in the stages"
             )
         aggregation = built
+    for model in dict.fromkeys(scoped):
+        _refuse_entities_elsewhere(root, model)
     pipeline = aggregation._pipeline()
     refuse_writing_stages(root.__name__, options.view_on.__name__, pipeline)
     return {"viewOn": source.collection.name, "pipeline": pipeline}
+
+
+def _refuse_entities_elsewhere(view: type, model: type) -> None:
+    """Refuses a view whose pipeline names the entities of ``model`` if a process may know others.
+
+    A read of a subclass of a polymorphic model matches the entities of the subclass and of its
+    own subclasses that the process has imported (``{"_type": {"$in": [...]}}``); a view stores
+    that list on the server, where every process compares it with its own (issue #388). It is the
+    same everywhere only when every subclass that declares an entity is in the module of
+    ``model``, which any process that builds the pipeline imports.
+
+    Raises:
+        TypeError: A subclass of ``model`` with an entity is declared in another module.
+    """
+    from bsonic._schema import subclasses
+
+    module = model.__module__
+    elsewhere = next(
+        (
+            klass
+            for klass in subclasses(model)
+            if klass.__module__ != module and type.__getattribute__(klass, "__bsonic_options__").entity is not None
+        ),
+        None,
+    )
+    if elsewhere is None:
+        return
+    root = collection_root(model)
+    attribute = type.__getattribute__(root, "__bsonic_options__").type_attribute or "_type"
+    raise TypeError(
+        f"{view.__name__}'s pipeline reads {model.__name__} documents, which it matches by the entities of "
+        f"{model.__name__} and of its subclasses ({attribute!r} $in [...]), and {elsewhere.__name__} is declared in "
+        f"another module ({elsewhere.__module__}) than {model.__name__} ({module}): a process that does not import "
+        "it would build another pipeline than the one the view stores, and the view would show other documents. "
+        f"Declare {model.__name__}'s subclasses in its module, or read {root.__name__} and match the entities in "
+        f"the pipeline (bsonic.raw_pipeline([{{'$match': {{{attribute!r}: {{'$in': [...]}}}}}}]))"
+    )
 
 
 def _declared_timeseries(collection: Collection, group: Sequence[type]) -> dict[str, Any] | None:

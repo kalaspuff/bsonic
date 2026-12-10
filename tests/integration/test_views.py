@@ -438,3 +438,35 @@ async def test_the_command_line_creates_and_verifies_views(
     out = io.StringIO()
     assert await cli.ensure_indexes(models, ["app"], modify=True, out=out, err=err) == cli.IN_SYNC
     assert out.getvalue().splitlines() == [f"modified  {view}  (view: pipeline)"]
+
+
+async def test_a_view_of_a_subclass_shows_the_same_documents_in_every_process(models: bsonic.Client) -> None:
+    # Issue #388: the view stores the entities of the subclass and of those of its subclasses that
+    # the process imported. Subclasses declared in the subclass's module are imported with it, so
+    # every process stores and compares the same pipeline; one declared elsewhere is refused before
+    # anything is created, rather than having the view show what the creating process imported.
+    class Gadget(Product, entity="gadget"):
+        pass
+
+    class Phone(Gadget, entity="phone"):
+        pass
+
+    class GadgetView(bsonic.Model, collection="gadget_view", view_on=Gadget):
+        name: Attr[str]
+
+    await models.ensure_indexes(Product, GadgetView)
+    await Gadget.create(models, name="radio")
+    await Phone.create(models, name="handset")
+    await Product.create(models, name="pen")
+    assert sorted(item.name for item in await GadgetView.find(models).all()) == ["handset", "radio"]
+    namespace: dict[str, Any] = {"__annotations__": {}, "__module__": "plugins.gadgets"}
+    type(Gadget)("Tablet", (Gadget,), namespace, entity="tablet")
+    with pytest.raises(TypeError, match=r"GadgetView's pipeline reads Gadget documents, .* Tablet is declared in"):
+        await models.verify_indexes(GadgetView)
+    with pytest.raises(TypeError, match=r"Tablet is declared in another module \(plugins\.gadgets\)"):
+        await models.ensure_indexes(GadgetView, modify=True)
+    reply = await models.model(Product).collection.database.command(
+        {"listCollections": 1, "filter": {"name": "gadget_view"}}
+    )
+    (entry,) = reply["cursor"]["firstBatch"]
+    assert entry["options"]["pipeline"] == [{"$match": {"_type": {"$in": ["gadget", "phone"]}}}]

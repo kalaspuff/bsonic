@@ -1519,6 +1519,18 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
   `bsonic.Aggregation[dict[str, Any]]`; mypy and pyrefly check no class keywords of a model, so for
   them give a function of your own with that annotation (`def active(products:
   bsonic.Aggregation[dict[str, Any]]) -> bsonic.Aggregation[Any]`).
+- **A view of a [polymorphic model](#polymorphic-models)'s subclass** (`view_on=Food`) reads its
+  documents as a read of the subclass does: its pipeline starts with a `$match` of the entities of
+  the subclass and of its own subclasses (`{"_type": {"$in": ["drink", "food"]}}`), and so does a
+  `lookup()` of a subclass in a pipeline. The server stores that list, so it must be the same in
+  every process: the subclasses that declare an entity must be declared in the subclass's module,
+  which any process that builds the pipeline imports. `plan_indexes()`, `ensure_indexes()` and
+  `verify_indexes()` raise `TypeError` for a view whose source, or a model it looks up, has one
+  declared in another module, since a process that does not import that module would store or
+  expect another pipeline, and the view would show other documents. To view a subtree whose
+  subclasses live in several modules, declare the view on the collection's model and name the
+  entities in its pipeline (`view_on=Product, pipeline=bsonic.raw_pipeline([{"$match": {"_type":
+  {"$in": ["food", "drink"]}}}])`).
 - The in-memory MongoDB of `bsonic.testing` answers views as a server does.
 
 ## Time series collections

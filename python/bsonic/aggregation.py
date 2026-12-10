@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, LiteralString, Self, cast, overload, override
@@ -122,6 +123,10 @@ _ARRAY_FORMS: Final = frozenset({"list", "tuple", "set", "frozenset"})
 _DOCUMENT_FORMS: Final = frozenset({"document", "dict"})
 _NUMBER_FORMS: Final = frozenset({"int", "float", "decimal"})
 #: Stages that MongoDB takes only as the first of a pipeline (of a collection's aggregate).
+#: While ``ensure_indexes()`` builds a view's pipeline: the subclasses of polymorphic models that
+#: its ``lookup()`` stages scope to their entities (``None`` otherwise), which it checks (issue #388).
+BUILDING_VIEW: Final[ContextVar[list[type] | None]] = ContextVar("bsonic_building_view", default=None)
+
 _FIRST_STAGES: Final = frozenset(
     {
         "$collStats",
@@ -1306,6 +1311,9 @@ class Aggregation[R]:
         aggregation = self._then({"$lookup": stage})
         scope = other._scope
         if scope is not None:  # a subclass of a polymorphic model: its own entities
+            building = BUILDING_VIEW.get()
+            if building is not None:  # a view's pipeline, which stores the entities (issue #388)
+                building.append(model)
             ((attribute, condition),) = scope.items()
             entities = condition["$in"]
             matching = {"$in": [f"$$found.{attribute}", {"$literal": list(entities)}]}
