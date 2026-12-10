@@ -831,6 +831,53 @@ def test_guards_keep_embedded_documents_whole() -> None:
     assert guards(User.lines.each().qty.set(1)) == []
 
 
+class Wallet(bsonic.Model, collection="wallets"):
+    payments: Attr[list[Card | Invoice]] = field(default_factory=list)  # the discriminator kind, inferred
+    by_name: Attr[dict[str, Card | Invoice]] = field(default_factory=dict)
+
+
+def test_guards_keep_a_part_of_one_member_of_a_union_in_documents_that_hold_it() -> None:
+    card = (
+        "the document's payment is an Invoice (by its kind), and last4 is a field of Card: set User.payment whole, to "
+        "a Card"
+    )
+    # The member's guard comes first, and passes a document without the union (the next guard says so).
+    absent = {"payment": {"$not": {"$type": "object"}}}
+    assert guards(User.payment.last4.set("1234")) == [
+        ({"$or": [absent, {"payment.kind": {"$in": ["card"]}}]}, "payment.last4", card),
+        ({"payment": {"$type": "object"}}, "payment.last4", "the document that holds the field is missing or null"),
+    ]
+    assert guards(User.payment.number.increment())[:1] == [
+        (
+            {"$or": [absent, {"payment.kind": {"$in": ["invoice"]}}]},
+            "payment.number",
+            "the document's payment is a Card (by its kind), and number is a field of Invoice: set User.payment "
+            "whole, to an Invoice",
+        )
+    ]
+    # In a computed update too: before the guards of the fields its expression reads, and its own.
+    assert [(condition, field) for condition, field, _ in guards(User.payment.last4.set(User.name))] == [
+        ({"$or": [absent, {"payment.kind": {"$in": ["card"]}}]}, "payment.last4"),
+        ({"n": {"$exists": True}}, "name"),
+        ({"payment": {"$type": "object"}}, "payment.last4"),
+    ]
+    assert [condition for condition, _, _ in guards(Wallet.payments[2].last4.set("1"))][:1] == [
+        {"$or": [{"payments.2": {"$not": {"$type": "object"}}}, {"payments.2.kind": {"$in": ["card"]}}]}
+    ]
+    assert [condition for condition, _, _ in guards(Wallet.by_name["a"].number.set(1))][:1] == [
+        {"$or": [{"by_name.a": {"$not": {"$type": "object"}}}, {"by_name.a.kind": {"$in": ["invoice"]}}]}
+    ]
+    # each() and where() change the elements that hold the member.
+    compiled = compile_update([Wallet.payments.each().last4.set("0")])
+    assert plain(compiled.update) == {"$set": {"payments.$[l0].last4": "0"}}
+    assert plain(compiled.array_filters) == [{"l0.kind": {"$in": ["card"]}}]
+    assert compiled.guards == []
+    compiled = compile_update([Wallet.payments.where(Invoice.number > 1).number.set(0)])
+    assert plain(compiled.array_filters) == [{"l0.number": {"$gt": 1}, "l0.kind": {"$in": ["invoice"]}}]
+    # Conditions as before.
+    assert where(User.payment.last4 == "1234") == {"payment.last4": {"$eq": "1234"}}
+
+
 class Shelf(bsonic.Document):
     counts: Attr[dict[str, int]] = field(default_factory=dict, max_length=2)
 

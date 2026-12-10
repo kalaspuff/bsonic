@@ -586,6 +586,17 @@ when the action is built, before any I/O:
   that `append()` adds under `min_length=`, the keys that actions on a dict's keys (and the
   filter's equalities of its keys) give a new dict under `min_length=` and `max_length=`, and a required field that only `pull()`, `discard()`
   or a pop names (the insert would have none).
+* **A part of one member of a union changes where the document holds that member.** An action on
+  a field that only some members of a union of documents declare comes with a guard that the stored
+  union is one of them, by its discriminator (`{"payment.kind": {"$in": ["card"]}}` for
+  `User.payment.last4.set("1234")`), or by the field that chooses its member (`chosen_by=`, read as
+  reads take it): a document that holds another member is not changed, and an update of one
+  document raises `ValidationError` saying to set the union whole (that guard comes before the
+  action's others, such as a bound, so its message names the cause; a document without the union
+  passes it, and the guard of the document that holds the field says that it is missing). Through `each()` or `where()`,
+  the array filter takes the elements that hold such a member instead, and leaves the others. A
+  union told apart by a function refuses actions on its parts when they are built
+  ([Unions](modeling.md#unions)).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
   change several elements at once.
