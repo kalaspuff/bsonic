@@ -120,7 +120,9 @@ not moved yet, so both can run in one process while you migrate.
    decode (`DocumentDecodeError` names the field, never the value). A stored shape that the model
    cannot read is fixed with `read_names=`, `@bsonic.upgrade` or `on_decode_error=` ([Changing
    shapes](modeling.md#changing-shapes)).
-5. **Port the reads**, call by call: the calls of the [table](#what-changes-in-one-table), the raw
+5. **Port the reads**, call by call: the calls of the [table](#what-changes-in-one-table) (where
+   the old ODM loaded every reference with each read, `fetch()` of `bsonic.ref_paths(Model)` keeps
+   that while each read moves to its own `fetch()`: [below](#references-that-loaded-themselves)), the raw
    dict filters into typed conditions, the string-built sort fields into `bsonic.path(...)` with an
    allowlist ([Web applications](web-applications.md#a-list-endpoint-with-a-filter-grammar)).
 6. **Port the writes**: `create()`, `save()`, `update()` with actions. Replace read-modify-write
@@ -650,6 +652,8 @@ adas = await Invoice.find(client).join(customer_of, bsonic.attr(Customer.name) =
 assert len(adas) == 2  # a $lookup compares stored values: invoice 3 still stores a DBRef (see below)
 customer = await invoices[0].customer.fetch()  # one instance read before: Customer | None (None: deleted)
 await bsonic.fetch_refs(invoices, customer_of)  # the customers of a list read before: one query
+refs = bsonic.ref_paths(Invoice)  # a port's first step: every reference, at every level
+everything = await Invoice.find(client).fetch(*refs.paths, through=refs.through).all()
 ```
 
 What the old ODM did implicitly becomes one explicit call:
@@ -667,6 +671,14 @@ What the old ODM did implicitly becomes one explicit call:
   before, `await ref.fetch()` reads one, and `bsonic.fetch_refs()` a list. Resolvers that read
   references one at a time become a DataLoader over `fetch_refs()`
   ([Web applications](web-applications.md#with-references)).
+- **A first step that keeps loading everything.** A port with hundreds of reads whose callers read
+  through references without saying which cannot move each read to its own `fetch()` before it
+  runs. `bsonic.ref_paths(Invoice)` lists every path of references of the model and, level by
+  level, of the models they refer to, as `fetch()` takes them: `.fetch(*refs.paths,
+  through=refs.through)` loads all of them with each read, as the old ODM did, cycles cut where
+  `fetch()` would refuse them (a `Region.parent` of the regions it loads is not read). It reads more
+  than the code uses, with one query per target model and level: move each read to a `fetch()` of
+  the paths it reads through as you go, which is the end state.
 - **A filter on the referenced document** (`Invoice.customer.name == "Ada"`, which raises
   `AttributeError` here, saying this) becomes `.join(Invoice.customer, Customer.name == "Ada")`:
   one `aggregate` that returns typed invoices with their customers loaded
