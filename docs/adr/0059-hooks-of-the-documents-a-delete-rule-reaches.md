@@ -104,6 +104,12 @@ attempt (issue 440). Replica sets and the in-memory MongoDB take such a collecti
   collection created between the question and the first command could hold documents the rule
   would miss. MongoDB aborts the transaction where it must, and `run_transaction()` runs its
   function again.
+* **The collections that `client.transaction()` writes to** before it plans the rules of its
+  deletes are never skipped (`Applying.written`): one that a write of the transaction created
+  (`tx.create()` of the first document of a model, an upsert) is not listed outside the transaction
+  before it commits, so asking would skip a rule that reaches documents the transaction itself
+  wrote. Those collections are in the transaction already, so a sharded cluster does not abort it
+  for them.
 
 ## Consequences
 

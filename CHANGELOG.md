@@ -10,6 +10,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`client.transaction()` applies the delete rules of a collection that its own writes create**:
+  since 0.7.0 a delete skips the rules of collections that do not exist, and asks
+  `listCollections` outside the transaction, which does not list a collection that an earlier write
+  of the same transaction created (`tx.create()` of the first document of a model, then
+  `tx.delete()` of what it refers to). The cascade, nullify and pull of such a rule were left out,
+  leaving references to deleted documents, and its `"deny"` rule let the delete through. The
+  collections that the transaction writes to are no longer asked about (ADR 0059).
+
 - **`async with session.start_transaction():` is entered once, and closes cleanly**: entering the
   same handle again inside its block was let through, and the inner block's exit committed, so the
   rest of the outer block ran outside any transaction (and its error aborted nothing); a handle
