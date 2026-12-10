@@ -66,6 +66,7 @@ from bsonic.expressions import (
     searches,
     sort_meta,
     sorted_meta,
+    sorts_meta,
 )
 from bsonic.indexes import (
     SIMPLE_COLLATION,
@@ -975,10 +976,17 @@ class Aggregation[R]:
                 raise TypeError(refused)
         context = self._context()
         compiled = _compile(condition, context)
-        if self._repository._timeseries is not None and self._shape is self._repository.model_class:
+        repository = self._repository
+        if (
+            repository._timeseries is not None or repository._read_only is not None
+        ) and self._shape is repository.model_class:
             meta = sorted_meta(self._shape)  # documents as the collection stores its meta field (#412)
             if meta is not None:
                 compiled = sort_meta(compiled, meta)
+        for model, into in self._joined:
+            # The documents lookup() put in ``into`` are as their collection stores them too.
+            if into is not None and sorts_meta(model) and (meta := sorted_meta(model)) is not None:
+                compiled = sort_meta(compiled, f"{into}.{meta}")
         if self._preserved:
             _refuse_failing(condition, context, "match()")
         return cast("Self", self._then({"$match": compiled}, _searched=self._searched or text))
