@@ -1958,7 +1958,12 @@ or does what its `on_decode_error` says ([Documents that do not fit](repositorie
 `MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
 
 `None` never reaches the codec of an optional field (`Attr[Money | None]`), which stores `None` as
-`null` itself; only a field of `Any` or `object` hands `None` to its codec. A field stored by a codec whose default is `None` while its type does not allow `None`
+`null` itself; only a field of `Any` or `object` hands `None` to its codec. A field of a type
+without `| None` refuses `None` even when the codec's `validate()` or the type's own pydantic schema
+takes it: where the instance is built or the field assigned (`bsonic.ValidationError`, or pydantic's
+`ValidationError` on a `bsonic.PydanticModel`), and in any write, at any depth (`list[Money]`), with
+`InvalidDocumentError` (`Invoice.total: got None, which Money does not allow: declare Money | None
+to store None as null`), rather than hand it to `encode()`. A field stored by a codec whose default is `None` while its type does not allow `None`
 (`total: Attr[Money] = field(default=None)`, or a pydantic `total: Money = None`) is refused when
 the class is created, also when the codec's `validate()` or the type's own pydantic schema takes
 `None`: declare it `Money | None`. So is a pydantic field of a type bsonic stores as pydantic dumps

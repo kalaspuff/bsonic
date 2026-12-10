@@ -534,6 +534,13 @@ impl<'py> Encoder<'py> {
                 Ok(reader::DOCUMENT)
             }
             Kind::Codec(codec) => {
+                if let Some(shown) = &codec.refuses_none
+                    && value.is_none()
+                {
+                    return Err(refuse(format!(
+                        "got None, which {shown} does not allow: declare {shown} | None to store None as null"
+                    )));
+                }
                 let stored = codec.codec.bind(py).call_method1(intern!(py, "encode"), (value,)).map_err(python)?;
                 self.typed(&codec.inner, &stored, depth)
             }

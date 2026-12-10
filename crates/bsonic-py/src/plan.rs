@@ -159,6 +159,9 @@ pub struct Codec {
     pub codec: Py<PyAny>,
     /// How messages name the type.
     pub name: String,
+    /// The annotation of a type that does not allow `None` (all but `Any` and `object`), which the
+    /// encoder refuses `None` for, rather than hand it to the codec's `encode()`.
+    pub refuses_none: Option<String>,
 }
 
 /// A reference to a document of another model (`bsonic.Ref[Customer]`), stored as its id.
@@ -339,7 +342,13 @@ impl Kind {
             }
             "codec" => {
                 let name: String = item(1)?.extract()?;
-                Self::Codec(Box::new(Codec { inner: Kind::parse(&item(2)?)?, codec: item(3)?.unbind(), name }))
+                let refuses_none = if tuple.len() > 5 { item(5)?.extract::<Option<String>>()? } else { None };
+                Self::Codec(Box::new(Codec {
+                    inner: Kind::parse(&item(2)?)?,
+                    codec: item(3)?.unbind(),
+                    name,
+                    refuses_none,
+                }))
             }
             "ref" => {
                 let name: String = item(1)?.extract()?;
