@@ -1253,3 +1253,92 @@ def test_text_score_sorts_best_first() -> None:
     }
     with pytest.raises(ValueError, match="text_score\\(\\) is given twice"):
         compile_sort([bsonic.text_score(), bsonic.text_score()], Venue)
+
+
+# ---- conditions on a subclass's own field, through a query of its base (issue #436, ADR 0061) --------
+
+
+class ScopedPet(bsonic.Model, collection="unit_scoped_pets", type_attribute="kind"):
+    name: Attr[str]
+
+
+class ScopedMammal(ScopedPet, entity="mammal"):
+    legs: Attr[int] = field(default=4)
+
+
+class ScopedDog(ScopedMammal, entity="dog"):
+    toy: Attr[int] = field(default=0)
+    tags: Attr[list[str]] = field(default_factory=list)
+
+
+class ScopedCat(ScopedMammal, entity="cat"):
+    toy: Attr[str] = field(default="")
+
+
+class ScopedFish(ScopedPet, entity="fish"):
+    name: Attr[Literal["nemo", "dory"]]  # type: ignore[bad-override]  # another type: the field of fish
+
+
+DOGS = {"kind": {"$in": ["dog"]}}
+CATS = {"kind": {"$in": ["cat"]}}
+
+
+def test_a_condition_on_a_subclass_field_is_scoped_to_its_entities_where_it_stands() -> None:
+    def scoped(condition: bsonic.Condition, model: type = ScopedPet) -> Any:
+        return plain(compile_filter(condition, model))
+
+    assert scoped(ScopedDog.toy == 1) == {"toy": {"$eq": 1}, **DOGS}
+    assert scoped(ScopedDog.toy != 1) == {"toy": {"$ne": 1}, **DOGS}
+    assert scoped(~(ScopedDog.toy == 1)) == {"$nor": [{"toy": {"$eq": 1}, **DOGS}]}
+    assert scoped((ScopedDog.toy == 1) | (ScopedCat.toy == "x")) == {
+        "$or": [{"toy": {"$eq": 1}, **DOGS}, {"toy": {"$eq": "x"}, **CATS}]
+    }
+    assert scoped((ScopedDog.toy == 1) & (ScopedPet.name == "a")) == {
+        "$and": [{"toy": {"$eq": 1}, **DOGS}, {"name": {"$eq": "a"}}]
+    }
+    assert scoped(ScopedDog.tags.contains("a")) == {"tags": {"$eq": "a"}, **DOGS}
+    assert scoped(ScopedDog.tags.elem_match(lambda tag: tag == "a")) == {"tags": {"$elemMatch": {"$eq": "a"}}, **DOGS}
+    assert scoped(ScopedDog.tags.size() >= 2) == {"tags.1": {"$exists": True}, **DOGS}
+    assert scoped(ScopedDog.tags.size() <= 2) == {"tags": {"$type": "array"}, "tags.2": {"$exists": False}, **DOGS}
+    assert scoped(ScopedDog.toy > ScopedDog.legs) == {"$expr": {"$gt": ["$toy", "$legs"]}, **DOGS}
+    # The field of an intermediate class: its entities and its subclasses'.
+    assert scoped(ScopedDog.legs == 4) == {"legs": {"$eq": 4}, "kind": {"$in": ["cat", "dog", "mammal"]}}
+    assert scoped(ScopedDog.legs == 4, ScopedMammal) == {"legs": {"$eq": 4}}
+    assert scoped(ScopedDog.toy == 1, ScopedMammal) == {"toy": {"$eq": 1}, **DOGS}
+    # A field of the base, inherited: every entity's. Declared again with another type: the subclass's.
+    assert scoped(ScopedDog.name == "a") == {"name": {"$eq": "a"}}
+    assert scoped(ScopedFish.name == "nemo") == {"name": {"$eq": "nemo"}, "kind": {"$in": ["fish"]}}
+    # The subclass's own query, a filter of no model, and models without subclasses: as before.
+    assert scoped(ScopedDog.toy == 1, ScopedDog) == {"toy": {"$eq": 1}}
+    assert (ScopedDog.toy == 1).to_filter() == {"toy": {"$eq": 1}}
+    assert scoped(ScopedPet.name == "a") == {"name": {"$eq": "a"}}
+    # A condition on the type attribute itself keeps both.
+    assert scoped(F("kind") == "dog") == {"kind": {"$eq": "dog"}}
+
+
+def test_the_scope_of_a_subclass_field_takes_subclasses_created_later() -> None:
+    assert plain(compile_filter(ScopedCat.toy == "x", ScopedPet)) == {"toy": {"$eq": "x"}, **CATS}
+
+    class ScopedKitten(ScopedCat, entity="kitten"):
+        pass
+
+    assert plain(compile_filter(ScopedCat.toy == "x", ScopedPet)) == {
+        "toy": {"$eq": "x"},
+        "kind": {"$in": ["cat", "kitten"]},
+    }
+    assert plain(compile_filter(ScopedKitten.toy == "x", ScopedPet)) == {
+        "toy": {"$eq": "x"},
+        "kind": {"$in": ["cat", "kitten"]},
+    }
+
+
+class UnscopedUser(bsonic.Model, collection="unit_unscoped_users"):
+    name: Attr[str]
+
+
+class UnscopedAdmin(UnscopedUser):  # no entity=: its documents carry no type attribute
+    perms: Attr[int] = field(default=0)
+
+
+def test_a_subclass_without_entities_is_not_scoped() -> None:
+    assert plain(compile_filter(UnscopedAdmin.perms == 1, UnscopedUser)) == {"perms": {"$eq": 1}}

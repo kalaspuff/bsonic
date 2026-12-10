@@ -2188,6 +2188,7 @@ class Schema:
         "owned_files",
         "plan",
         "pydantic",
+        "scopes",
         "upgrades",
         "validators",
     )
@@ -2225,6 +2226,10 @@ class Schema:
         self.delete_rules: tuple[FieldSpec, ...] = ()
         #: The fields whose documents own GridFS files (``field(owns_files=...)``), checked: ADR 0058.
         self.owned_files: tuple[FieldSpec, ...] = ()
+        #: What limits conditions on the fields of this subclass to the entities that have them, by
+        #: query model and stored key, and the token of the model classes they were found with
+        #: (``bsonic.expressions._subclass_scope``, ADR 0061).
+        self.scopes: tuple[object, dict[tuple[type, object], dict[str, Any] | None]] = (None, {})
 
     @property
     def forms(self) -> tuple[tuple[str, Any], ...]:

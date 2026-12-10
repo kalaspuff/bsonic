@@ -1321,6 +1321,13 @@ Payment.from_document(document)  # a Card or an Invoice, as the document's "kind
 A document whose entity no class declares reads as the base, keeping its type attribute with
 the undeclared keys; when the base is `abstract=True`, such a document cannot be read.
 
+`client.model(Payment)` reads every entity, and `client.model(Card)` cards only (`{"kind": {"$in":
+["card"]}}`, with the entities of `Card`'s subclasses). A query of the base takes the subclasses'
+paths, and a condition on a field that a subclass declares finds that subclass's documents only:
+`client.model(Payment).find(Card.last4 == "4242")` adds `"kind": {"$in": ["card"]}` beside the
+condition, since another subclass may store a `last4` of its own
+([conditions on subclasses](queries.md#subclasses-of-a-polymorphic-model)).
+
 ## The same shape in two collections
 
 A subclass of a stored model is one of its polymorphic members: it keeps the base's collection
