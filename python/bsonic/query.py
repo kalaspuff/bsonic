@@ -236,7 +236,7 @@ class Query[M: _Persistence]:
             context = _Context(model, lenient=True)
             shown = repr(_plain(self._filter([_compile(condition, context) for condition in self._given])))
             for join in self._joins:
-                target = _Context(join.reference.target, lenient=True)
+                target = _Context(join.target, lenient=True)
                 conditions = [_plain(_compile(condition, target)) for condition in join.conditions]
                 shown += f" join({join.reference.path!r}{''.join(f', {item!r}' for item in conditions)})"
             if self._fetch:
@@ -701,7 +701,21 @@ class Query[M: _Persistence]:
         query._check_fields(query._fields)
         return query
 
-    def join(self, path: _RefPath, /, *conditions: Condition | bool) -> Self:
+    @overload
+    def join[A, B](
+        self,
+        path: _RefPath | Path[Ref[A] | Ref[B] | None] | Path[list[Ref[A] | Ref[B]] | None],
+        /,
+        *conditions: Condition | bool,
+    ) -> Self: ...
+    @overload
+    def join[A, B, C](
+        self,
+        path: _RefPath | Path[Ref[A] | Ref[B] | Ref[C] | None] | Path[list[Ref[A] | Ref[B] | Ref[C]] | None],
+        /,
+        *conditions: Condition | bool,
+    ) -> Self: ...
+    def join(self, path: _RefPath | Path[Any], /, *conditions: Condition | bool) -> Self:
         """The query of the documents whose references at ``path`` point to a document meeting ``conditions``.
 
         Example::
@@ -725,10 +739,18 @@ class Query[M: _Persistence]:
         ``update()`` and ``delete()`` refuse a join's conditions. Join several paths with one
         call each; their conditions must all hold.
 
+        A path of references to one of several models (``Attr[Ref[Post] | Ref[Photo]]``, alone,
+        optional or in lists) is one ``$lookup`` per model, each keeping the documents whose model
+        and id a reference names (ids of two models may be equal), so ``comment.target.value`` is
+        the ``Post`` or the ``Photo``. Its conditions are on one of the models, which they name by
+        its fields (``join(Comment.target, Post.title == "x")``): they keep the documents whose
+        references point to a document of that model meeting them.
+
         Raises:
             TypeError: ``path`` is not a field of references of the model (as :meth:`fetch`), its
-                target is in another database (``$lookup`` reads the query's database), a
-                condition is not on the target model, or the path is joined already.
+                target (or a member of its union) is in another database (``$lookup`` reads the
+                query's database), a condition is not on the target model (of a union, the
+                conditions name the fields of no member, or of several), or the path is joined already.
             ValueError: The query reads another class (:meth:`project`, :meth:`raw`), or has a
                 :meth:`collation` other than ``{"locale": "simple"}`` and the conditions are on a
                 model whose ids may be text, which ``$lookup`` would compare with it.
@@ -742,23 +764,19 @@ class Query[M: _Persistence]:
                 f"join({found.path!r}) is given twice: give the conditions in one call "
                 f"(join({found.path!r}, first, second)), which one document must meet together"
             )
-        if len(found.targets) > 1:
-            shown = " or ".join(target.__name__ for target in found.targets)
-            raise TypeError(
-                f"join({found.path!r}): its references point to one of several models ({shown}), and a join reads "
-                f"one collection: filter by model and ids ({found.path!r}.is_in(...), refers_to()) and load them "
-                "with fetch()"
-            )
-        if not _joins.joinable(self, (found,)):
+        elsewhere = _joins.outside(self, (found,))
+        if elsewhere is not None:
             database = self._repository.collection.database.name
             raise TypeError(
-                f"join({found.path!r}): {found.target.__name__} is stored in another database than "
+                f"join({found.path!r}): {elsewhere.__name__} is stored in another database than "
                 f"{database!r}, and $lookup reads collections of {database!r} only: fetch() its references instead"
             )
-        checked = _joins.check_conditions(found.target, conditions, repr(found.path))
+        # A union of references (ADR 0056): the conditions are on the member they name.
+        target = found.target if len(found.targets) == 1 else _joins.member_of(found, conditions, repr(found.path))
+        checked = _joins.check_conditions(target, conditions, repr(found.path)) if target is not None else ()
         if self._into is not None and not checked:
             raise ValueError("join() loads the references of the model's instances: call it before project() or raw()")
-        query = self._replace(_joins=(*self._joins, _joins.Join(found, checked)), _lookup=True)
+        query = self._replace(_joins=(*self._joins, _joins.Join(found, checked, target)), _lookup=True)
         query._check_fields(query._fields)
         _joins.check_collation(query)
         return query

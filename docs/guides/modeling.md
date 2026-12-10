@@ -874,6 +874,11 @@ on_photos = await Comment.find(client, Comment.target.refers_to(Photo)).count() 
 comments = await Comment.find(client).fetch(Comment.target).all()  # one read per model
 targets = [comment.target.value for comment in comments]  # Post | Photo | None
 assert (len(on_post), on_photos, targets) == (1, 1, [post, photo])
+
+https = await Comment.find(client).join(Comment.target, Photo.url.starts_with("https://")).all()
+assert [comment.target.value for comment in https] == [photo]  # conditions on Photo; loaded by the read
+joined = await Comment.find(client).sort(Comment.text).join(Comment.target).all()
+assert [comment.target.value for comment in joined] == [post, photo]
 ```
 
 A field takes a reference or an instance of one of the models, or the stored form as a mapping
@@ -884,17 +889,58 @@ and the id at once, and `refers_to(Photo)` keeps the documents whose references 
 `fetch()`, `bsonic.fetch_refs()` and `Query.fetch()` read the references of each model with one
 query, and delete rules apply to the deletes of every model of the union.
 
-A `$lookup` reads one collection, so `join()` and an aggregation's `lookup()` of such a path are
-refused: filter by model and ids, and load the targets with `fetch()`. `bsonic.strawberry` refuses
-the field as `strawberry.auto` (declare it with a resolver of its own). Refused when the class is
-created: a union that mixes references with other types, two models stored under one name, and a
-member that is a subclass of another. Reads refuse a stored value that is not exactly
-`{"model": name, "id": id}` in that order, since conditions would never find another form; a field
-of one model's references that becomes a union needs an upgrade of its stored ids. Pydantic models
-dump `{"model": ..., "id": ...}` (in JSON the id as its model's id has it), and their JSON schema
-says so; a plain pydantic model that a model embeds refuses the union, since pydantic would
-validate it member by member. [ADR 0056](../adr/0056-a-reference-to-one-of-several-models.md) has
-the reasons.
+`join()` of such a path looks up each member's collection, one `$lookup` per model, and keeps what
+each reference names by its model and its id together (two models' documents may share an id).
+Its conditions are on one member, the one whose fields they name: the documents whose references to
+that model point to a document that meets them. The loaded value is the instance of whichever
+model the reference names (`Post | Photo` to type checkers), as the end of the example above shows.
+
+An aggregation's `lookup(Comment.target, into="target")` adds the documents of every member that
+the references name, and [`bsonic.strawberry`](web-applications.md#with-references) makes the
+field a GraphQL union of the members' types. Refused when the class is created: a union that mixes
+references with other types, two models stored under one name, and a member that is a subclass of
+another; and when `join()` is called, conditions that name the fields of no member, or of several
+(give each member a `join()` of its own path, or filter by `refers_to()`). Reads refuse a stored
+value that is not exactly `{"model": name, "id": id}` in that order, since conditions would never
+find another form; a field of one model's references that becomes a union needs an upgrade of its
+stored ids. Pydantic models dump `{"model": ..., "id": ...}` (in JSON the id as its model's id has
+it), and their JSON schema says so. A plain pydantic model that a model embeds is not bsonic's to
+change, and pydantic would validate the union member by member (an id alone as the first model's):
+mark the union there with `bsonic.RefUnion()`, which validates and dumps it as one value wherever
+the class is used; unmarked, it is refused when the model that embeds it is created.
+
+<!-- check: alone -->
+```python
+from typing import Annotated
+
+import pydantic
+
+import bsonic
+
+
+class Post(bsonic.PydanticModel, collection="posts"):
+    title: str
+
+
+class Photo(bsonic.PydanticModel, collection="photos"):
+    url: str
+
+
+class Pin(pydantic.BaseModel):  # a plain pydantic model
+    target: Annotated[bsonic.Ref[Post] | bsonic.Ref[Photo], bsonic.RefUnion()]
+
+
+class Board(bsonic.PydanticModel, collection="boards"):
+    pins: list[Pin] = []
+
+
+photo = await Photo.create(client, url="https://example.com/a.png")
+board = await Board.create(client, pins=[Pin(target=bsonic.Ref(photo))])
+assert board.model_dump()["pins"][0]["target"] == {"model": "Photo", "id": photo.id}
+```
+
+[ADR 0056](../adr/0056-a-reference-to-one-of-several-models.md) and
+[ADR 0060](../adr/0060-joins-of-a-union-of-references.md) have the reasons.
 
 ### Delete rules
 

@@ -231,3 +231,23 @@ def stored_validation(info: ValidationInfo) -> None:
 
 async def find_one_of_pydantic_models(client: bsonic.Client) -> None:
     assert_type(await Customer.find_one(client, bsonic.attr(Customer.name) == "Ada"), Customer | None)
+
+
+# ---- a union of references in a plain pydantic model, marked bsonic.RefUnion() (#387) --------------
+
+
+class Pin(BaseModel):
+    on: Annotated[bsonic.Ref[Customer] | bsonic.Ref[Country], bsonic.RefUnion()]
+    also: list[Annotated[bsonic.Ref[Customer] | bsonic.Ref[Country], bsonic.RefUnion()]] = []
+
+
+class Pinboard(bsonic.PydanticModel, collection="pinboards"):
+    pin: Pin
+
+
+def ref_union_marks(client: bsonic.Client, customer: Customer, country: Country) -> None:
+    pin = Pin(on=bsonic.Ref(customer), also=[bsonic.Ref(country)])
+    assert_type(pin.on, bsonic.Ref[Customer] | bsonic.Ref[Country])
+    assert_type(pin.also, list[bsonic.Ref[Customer] | bsonic.Ref[Country]])
+    on = bsonic.attr(Pinboard.pin).on
+    assert_type(Pinboard.find(client, on == pin.on).join(on), Query[Pinboard])

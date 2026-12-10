@@ -167,6 +167,13 @@ soft-deleted owner still matches: say `Owner.archived == False` in the condition
 references without conditions on them, [`fetch()`](repositories.md#references-loaded-with-the-read)
 is the usual way.
 
+The path may be a [union of references](modeling.md#a-reference-to-one-of-several-models)
+(`Ref[Post] | Ref[Photo]`): one `$lookup` per model reads each member's collection and keeps the
+documents that a reference names by its model and its id together. The conditions are on the one
+member whose fields they name (`join(Comment.target, Photo.url == url)` keeps the comments on that
+photo, not those on a post whose id is the same), and conditions that name no member's fields, or
+several members', raise `TypeError`; every member's references are loaded.
+
 ## Embedded documents and arrays
 
 * **Nested paths** (`User.address.city`) are checked against the embedded document's class when

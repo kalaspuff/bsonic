@@ -44,6 +44,17 @@ class OrderType:
     venue: strawberry.auto  # a native model's: a type written by hand, and the function that builds it
 
 
+# A union of references takes one of those for each model, in its order: a GraphQL union of them.
+class Board(bsonic.PydanticModel, collection="boards"):
+    pinned: bsonic.Ref[Customer] | bsonic.Ref[Venue]
+
+
+@bsonic_strawberry.type(model=Board, refs={"pinned": (CustomerType, (VenueType, venue_type))})
+class BoardType:
+    pinned: strawberry.auto
+
+
+bsonic_strawberry.type(model=Board, refs={"pinned": (CustomerType, "VenueType")})  # type: ignore[dict-item]
 bsonic_strawberry.type(model=Order, refs=["customer"])  # type: ignore[arg-type]
 bsonic_strawberry.type(model=Order, refs={"customer": "CustomerType"})  # type: ignore[dict-item]
 bsonic_strawberry.type(model=Order, refs={"venue": (VenueType, "venue_type")})  # type: ignore[dict-item]
