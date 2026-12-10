@@ -794,7 +794,7 @@ class Applying:
         *,
         ahead: bool = False,
         skip: HookSkips = None,
-        before: bool = True,
+        earlier: Applying | None = None,
     ) -> None:
         self.client = client
         self.session = session
@@ -827,14 +827,17 @@ class Applying:
         #: The rules of fields that own files, by the model whose documents are read.
         self._owners: dict[type, tuple[Rule, ...]] = {}
         #: The hooks of the documents that rules with ``hooks=True`` reach (ADR 0059): which the
-        #: delete skips (``skip_hooks()``), whether their ``before_*`` hooks run (not when a plan
-        #: again of what a delete without a transaction deleted follows one that ran them), and the
-        #: ``after_*`` hooks to run once the delete applied: the repository, the instance, the
-        #: hooks' kind, what they skip, and for a delete, its collection's class and the id's key.
+        #: delete skips (``skip_hooks()``), the plan whose ``before_*`` hooks ran already (a plan
+        #: again of what a delete without a transaction deleted follows the one before it: the
+        #: hooks it ran do not run again, see :meth:`_ran`), and the ``after_*`` hooks to run once
+        #: the delete applied: the repository, the instance, the hooks' kind, what they skip, and
+        #: for a delete, its collection's class and the id's key.
         self.skip: HookSkips = skip
-        self._before = before
+        self._earlier = earlier
         self._after: list[tuple[Repository[Any], Any, str, HookSkips, type, bytes | None]] = []
         self._hooked: set[tuple[str, type, bytes]] = set()
+        #: The documents that the call names (``("delete", root, key)``): their hooks are the call's.
+        self._named: set[tuple[str, type, bytes]] = set()
         #: The documents that rules with hooks changed, read again once every write was sent: by
         #: repository and skips, the repository, its collection's class, the skips, and the ids by key.
         self._updated: dict[tuple[int, HookSkips], tuple[Repository[Any], type, HookSkips, dict[bytes, Any]]] = {}
@@ -864,6 +867,7 @@ class Applying:
                 new.append(value)
             if named:
                 self._hooked.add(("delete", root, key))
+                self._named.add(("delete", root, key))
         return new
 
     async def plan(
@@ -1061,7 +1065,7 @@ class Applying:
             if hooked in self._hooked:
                 continue
             self._hooked.add(hooked)
-            if self._before:
+            if not self._ran(hooked):
                 await self._hook(repository, instance, "before_delete", self.skip)
             raw = _get(instance, "_bsonic_raw")
             if raw is not None and raw is not MISSING:
@@ -1117,11 +1121,11 @@ class Applying:
             refers[key(_get(instance, id_name))] = {
                 target(ref.id) for ref in held if isinstance(ref, Ref) and (targets is None or ref.model in targets)
             }
-        if self._before:
-            for instance in instances:
-                marked = ("before_update", root, key(_get(instance, id_name)))
-                if marked not in self._hooked:  # (once, though several of its references are deleted)
-                    self._hooked.add(marked)
+        for instance in instances:
+            marked = ("before_update", root, key(_get(instance, id_name)))
+            if marked not in self._hooked:  # (once, though several of its references are deleted)
+                self._hooked.add(marked)
+                if not self._ran(marked):
                     await self._hook(repository, instance, "before_update", self.skip)
         id_path = repository._id_path
         # What the update changed is read again once every write of the rules was sent (an
@@ -1164,6 +1168,16 @@ class Applying:
                     if marked not in self._hooked:
                         self._hooked.add(marked)
                         self._after.append((repository, instance, "after_update", skip, root, None))
+
+    def _ran(self, marked: tuple[str, type, bytes]) -> bool:
+        """Whether the plan before this one (:attr:`_earlier`) ran the ``before_*`` hook of ``marked``.
+
+        It ran those of the documents its rules reached, not those of the documents the call
+        named: one of those kept by the delete (changed since it was read) that a cascade of this
+        plan deletes after all runs its ``before_delete`` hook here, before that cascade is sent.
+        """
+        earlier = self._earlier
+        return earlier is not None and marked in earlier._hooked and marked not in earlier._named
 
     async def _hook(self, repository: Repository[Any], instance: Any, kind: str, skip: HookSkips) -> None:
         """Runs the hooks of ``kind`` of a document that a rule deletes or changes: the model's, then the client's."""
@@ -1909,8 +1923,8 @@ async def delete_many(
         try:
             gone = await _gone(repository, ids)
             first.confirm(model, gone)
-            # (Their before_* hooks ran as the first plan read them.)
-            applying = Applying(client, session, method, model, skip=skip, before=False)
+            # (The before_* hooks of what the first plan read ran then, and do not run again.)
+            applying = Applying(client, session, method, model, skip=skip, earlier=first)
             # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
             await applying.plan(model, gone)
         except (Exception, asyncio.CancelledError) as error:

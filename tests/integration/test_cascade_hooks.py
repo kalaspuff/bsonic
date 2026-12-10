@@ -472,3 +472,41 @@ async def test_atomic_false_runs_after_update_only_on_the_documents_a_rule_chang
         "after_update pass gone stops=0",
         "after_update ticket gone stop=False",
     ]
+
+
+class Chore(bsonic.Model, collection="ch_chores"):
+    """A cascade with hooks to documents of the same model."""
+
+    parent: Attr[Ref[Chore] | None] = field(default=None, on_delete="cascade", hooks=True, index=True)
+    name: Attr[str] = field(default="")
+    status: Attr[str] = field(default="done")
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append(f"before_delete chore {self.name}")
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        LOG.append(f"after_delete chore {self.name}")
+
+
+async def test_atomic_false_runs_both_delete_hooks_of_a_named_document_kept_then_deleted_by_a_cascade(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch, log: list[str]
+) -> None:
+    chores = ready.model(Chore)
+    parent = await chores.create(Chore(name="parent"))
+    child = await chores.create(Chore(name="child", parent=Ref(parent)))
+    check_denies = Applying.check_denies
+
+    async def reopening_the_child(self: Applying) -> None:  # another writer, between the plan and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await chores.update(child.id, Chore.status.set("open"))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", reopening_the_child)
+    log.clear()
+    # The filter names both: the child, reopened, no longer meets it and is kept by the delete,
+    # then the parent's cascade deletes it.
+    assert await chores.delete_many(Chore.status == "done", atomic=False) == 1
+    assert await chores.find().count() == 0
+    assert log == ["before_delete chore child", "after_delete chore child"]
