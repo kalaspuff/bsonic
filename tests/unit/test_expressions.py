@@ -897,6 +897,37 @@ def test_guards_leave_out_documents_without_the_field_where_the_amount_alone_bre
     assert guards(Level.roles.add(["x"]))[0][0] == {"roles": {"$exists": True}}
 
 
+class Moved(bsonic.Document):
+    count: Attr[int] = field(default=0, read_names=("n",))
+
+
+class Tally(bsonic.Model, collection="tallies"):
+    points: Attr[int] = field(default=0, stored_name="p", read_names=("pts", "score"))
+    moved: Attr[Moved] = field(default_factory=Moved)
+    lines: Attr[list[Moved]] = field(default_factory=list)
+
+
+def test_actions_that_read_a_field_with_old_names_need_its_key_or_none_of_them() -> None:
+    # Reads take an old key where the document lacks the field's: an operator would change the
+    # field's key alone, as if the document had no value.
+    message = "the document holds it under an old name (pts, score), which the update would not read"
+    old = {"$or": [{"p": {"$exists": True}}, {"$and": [{"pts": {"$exists": False}}, {"score": {"$exists": False}}]}]}
+    for action in (Tally.points.increment(), Tally.points.max(3), Tally.points.min(3)):
+        assert [(condition, path, text.partition(":")[0]) for condition, path, text in guards(action)] == [
+            (old, "points", message)
+        ]
+    assert guards(Tally.points.set(3)) == []  # reads take the key it writes
+    ((condition, path, _),) = guards(Tally.moved.count.increment())[1:]
+    assert (condition, path) == (
+        {"$or": [{"moved.count": {"$exists": True}}, {"moved.n": {"$exists": False}}]},
+        "moved.count",
+    )
+    assert guards(Tally.lines.each().count.increment()) == []  # (no filter names those elements)
+    # remove() takes the old keys too: reads would give their value rather than the default.
+    assert compile_update([Tally.points.remove()], Tally).update == {"$unset": {"p": "", "pts": "", "score": ""}}
+    assert compile_update([Tally.moved.count.remove()], Tally).update == {"$unset": {"moved.count": "", "moved.n": ""}}
+
+
 def test_guards_keep_embedded_documents_whole() -> None:
     assert guards(User.address.city.set("Bergen")) == [
         ({"address": {"$type": "object"}}, "address.city", "the document that holds the field is missing or null")

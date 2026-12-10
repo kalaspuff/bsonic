@@ -4133,6 +4133,16 @@ def compile_update(
             _add_member_guards(action, guards, kept)
         if action._guard is not None:
             _add_guards(guards, action._guard)
+        if field is _UNRESOLVED:
+            field = path._field_spec()
+        if field is not None and field.info.read_names and not lenient:
+            if action.operator == "$unset":
+                # Reads would take the value of an old key: it goes too.
+                parent = key.rpartition(".")[0]
+                for old in field.info.read_names:
+                    update["$unset"].setdefault(f"{parent}.{old}" if parent else old, "")
+            elif action.operator in _READING and not path._positional():
+                guards.append(_old_names_guard(path, field))
     if not update:
         raise ValueError("an update needs at least one action")
     if paired and not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
@@ -4154,6 +4164,36 @@ def _add_guards(guards: list[tuple[Condition, FieldError]], guard: _Guard | tupl
         guards.append((guard.condition, guard.error))
     else:
         guards.extend((each.condition, each.error) for each in guard)
+
+
+#: The update operators whose result depends on the field's stored value.
+_READING: Final = frozenset({"$inc", "$mul", "$min", "$max", "$push", "$addToSet", "$pull", "$pullAll", "$pop"})
+
+
+def _old_names_guard(path: Path[Any], field: FieldSpec) -> tuple[Condition, FieldError]:
+    """The guard that a document holds the field under its key, or under none of its old names (``read_names``).
+
+    Reads take the value of an old key where the document lacks the field's key, and an update
+    operator would change the field's key alone, as if the document had no value: an increment
+    would store the amount and lose the value read.
+    """
+    parent = path._stored[:-1]
+    prefix = path._python.rpartition(".")[0]
+    current = Path._make(path._model, path._root, path._python, path._stored, field, field.type, path._array)
+    condition: Condition = current.exists()
+    absent: Condition | None = None
+    for old in field.info.read_names:
+        stored = Path._make(
+            path._model, path._root, f"{prefix}.{old}" if prefix else old, (*parent, old), None, None, path._array
+        )
+        absent = stored.not_exists() if absent is None else absent & stored.not_exists()
+    assert absent is not None
+    names = ", ".join(field.info.read_names)
+    return condition | absent, FieldError(
+        path._python,
+        f"the document holds it under an old name ({names}), which the update would not read: set() the field, or "
+        "save() the document read (which moves it to its key) first",
+    )
 
 
 #: The values of update actions that :func:`compile_update` completes with the other actions.

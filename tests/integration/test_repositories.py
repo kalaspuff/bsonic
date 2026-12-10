@@ -246,6 +246,34 @@ async def test_save_writes_renamed_fields_under_their_stored_name(models: bsonic
     assert await stored(models, Renamed, both_id) == {"_id": both_id, "email": "new@example.com", "name": "B"}
 
 
+class Tally(bsonic.Model, collection="tallies"):
+    points: Attr[int] = field(default=0, read_names=("pts",))
+    tags: Attr[list[str]] = field(default_factory=list, stored_name="t", read_names=("labels", "lbl"))
+
+
+async def test_updates_of_a_field_read_under_an_old_name(models: bsonic.Client) -> None:
+    # An update operator changes the field's key alone: of a document that holds the value under an
+    # old name, an increment would store the amount and lose the value read. Its guard leaves it alone.
+    tallies = models.model(Tally)
+    oid = ObjectId()
+    await tallies.collection.insert_one({"_id": oid, "pts": 7, "labels": ["a"]})
+    assert await tallies.get_or_raise(oid) == Tally(id=oid, points=7, tags=["a"])
+    with pytest.raises(bsonic.ValidationError, match=r"points: the document holds it under an old name \(pts\)"):
+        await tallies.update(oid, Tally.points.increment())
+    with pytest.raises(bsonic.ValidationError, match=r"tags: the document holds it under an old name \(labels, lbl\)"):
+        await tallies.update(oid, Tally.tags.append(["b"]))
+    assert (await tallies.update_many(Tally.id == oid, Tally.points.increment())).modified_count == 0
+    assert await stored(models, Tally, oid) == {"_id": oid, "pts": 7, "labels": ["a"]}
+    # set() writes the key, which reads take from then on; remove() takes the old keys too, so
+    # that reads give the default rather than an old value.
+    tally = await tallies.update(oid, Tally.points.set(8))
+    assert tally is not None
+    tally = await tallies.update(tally, Tally.points.increment(), Tally.tags.remove())
+    assert tally is not None
+    assert (tally.points, tally.tags) == (9, [])
+    assert await stored(models, Tally, oid) == {"_id": oid, "pts": 7, "points": 9}
+
+
 class Versioned(bsonic.Model, collection="versioned"):
     age: Attr[int]
 
