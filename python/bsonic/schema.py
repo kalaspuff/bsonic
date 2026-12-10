@@ -491,17 +491,17 @@ def _references_of(model: type) -> list[Any]:
             for name, inner in _schema_of(document).fields.items():
                 walk(path._attribute(name), inner.type, seen | {document})  # (set, size: fields, not methods)
         elif spec.form in ("document", "tagged", "union"):  # a union of documents: each name once
-            members = spec.documents
-            if any(document in seen for document in members):
-                return  # (a tree, as above)
+            # (A member that holds this union is a tree, as above: its levels are the data's.)
+            members = [document for document in spec.documents if document not in seen]
             for name in dict.fromkeys(name for document in members for name in _schema_of(document).fields):
                 try:
                     child = path._attribute(name)  # (a field that some members declare: theirs)
                 except (AttributeError, TypeError):
                     continue  # declared differently by members: no path names it, nor does fetch() take it
                 inner = child._type()
-                if inner is not None:
-                    walk(child, inner, seen | set(members))
+                if inner is not None:  # within the members that declare it (a sibling may be its type)
+                    declaring = {document for document in members if name in _schema_of(document).fields}
+                    walk(child, inner, seen | declaring)
 
     for name, spec in _schema_of(model).fields.items():
         if spec.role == "id":

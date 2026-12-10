@@ -146,6 +146,7 @@ class Video(bsonic.Document):
     kind: Attr[Literal["video"]] = field(default="video")
     owner: Attr[Ref[Plain] | None] = field(default=None)
     source: Attr[Ref[Country] | None] = field(default=None)  # one member declares it
+    poster: Attr[Image | None] = field(default=None)  # another member of the union, embedded: no tree
 
 
 class Grid(bsonic.Document):
@@ -154,6 +155,20 @@ class Grid(bsonic.Document):
 
 class Stack(bsonic.Document):
     size: Attr[int] = field(default=1)
+
+
+class Leaf(bsonic.Document):
+    kind: Attr[Literal["leaf"]] = field(default="leaf")
+    owner: Attr[Ref[Plain] | None] = field(default=None)
+
+
+class Branch(bsonic.Document):
+    kind: Attr[Literal["branch"]] = field(default="branch")
+    children: Attr[list[Branch | Leaf]] = field(default_factory=list)  # a tree: its levels are the data's
+
+
+class Garden(bsonic.Model, collection="ref_paths_gardens"):
+    root: Attr[Branch]
 
 
 class Post(bsonic.Model, collection="ref_paths_posts"):
@@ -181,11 +196,17 @@ def test_ref_paths_of_unions_of_embedded_documents() -> None:
     assert names(bsonic.ref_paths(Post).paths) == [
         "Post.attachment.owner",
         "Post.attachment.source",
+        "Post.attachment.poster.owner",
         "Post.gallery.owner",
         "Post.gallery.source",
+        "Post.gallery.poster.owner",
         "Post.content.cover",
     ]
     assert names(bsonic.ref_paths(Album).paths) == ["Album.items.owner"]
+    # A union in a tree: the member that holds it is not walked again, the others are.
+    (path,) = bsonic.ref_paths(Garden).paths
+    assert repr(path) == "Garden.root.children.owner"
+    Garden.find(bsonic.Client("mongodb://127.0.0.1:1/app")).fetch(path)  # (fetch() takes it)
 
 
 async def test_fetch_of_the_paths_of_unions_of_embedded_documents() -> None:
@@ -194,7 +215,7 @@ async def test_fetch_of_the_paths_of_unions_of_embedded_documents() -> None:
         sweden = await Country.create(client, name="Sweden")
         await Post.create(
             client,
-            attachment=Video(owner=Ref(ada), source=Ref(sweden)),
+            attachment=Video(owner=Ref(ada), source=Ref(sweden), poster=Image(owner=Ref(ada))),
             gallery=[Image(owner=Ref(ada))],
             layout="grid",
             content=Grid(cover=Ref(ada)),
@@ -206,6 +227,9 @@ async def test_fetch_of_the_paths_of_unions_of_embedded_documents() -> None:
         assert post.attachment.owner.value == ada
         assert post.attachment.source is not None
         assert post.attachment.source.value == sweden
+        assert post.attachment.poster is not None
+        assert post.attachment.poster.owner is not None
+        assert post.attachment.poster.owner.value == ada
         assert post.gallery[0].owner is not None
         assert post.gallery[0].owner.value == ada
         assert isinstance(post.content, Grid)
