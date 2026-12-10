@@ -110,6 +110,12 @@ chooses the member of a union (`chosen_by=`).
   takes field names and `1` or `-1` only, so that names and directions from a request are never read
   as operators ([#487](https://github.com/kalaspuff/bsonic/issues/487)).
 
+- **`bsonic.ref_paths(Model)` lists every path of references of a model, level by level**, as
+  `fetch()` takes them: `Order.find(client).fetch(*refs.paths, through=refs.through)` loads every
+  reference the documents lead to, with the paths that would lead back to a model before them left
+  out, as `fetch()` refuses them; `depth=` limits the levels. It is a step of a port from an ODM that
+  loaded every reference with each read ([#488](https://github.com/kalaspuff/bsonic/issues/488)).
+
 ### Bug fixes
 
 - **`save()` writes what a validated read's validators changed**: a `bsonic.PydanticModel` that

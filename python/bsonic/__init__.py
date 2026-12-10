@@ -242,7 +242,16 @@ from bsonic.results import (
     ServerVersion,
     UpdateResult,
 )
-from bsonic.schema import FieldSchema, IndexSchema, ModelSchema, ShardKeySchema, TypeSchema, schema_of
+from bsonic.schema import (
+    FieldSchema,
+    IndexSchema,
+    ModelSchema,
+    RefPaths,
+    ShardKeySchema,
+    TypeSchema,
+    ref_paths,
+    schema_of,
+)
 from bsonic.session import Session, SessionTransaction, TransactionReadConcern
 from bsonic.telemetry import Collector, Telemetry, collect
 from bsonic.transactions import Transaction
@@ -373,6 +382,7 @@ __all__ = [
     "ReadPreferenceMode",
     "Ref",
     "RefNotFetchedError",
+    "RefPaths",
     "RefUnion",
     "ReferencedError",
     "Regex",
@@ -455,6 +465,7 @@ __all__ = [
     "raw_filter",
     "raw_pipeline",
     "raw_update",
+    "ref_paths",
     "register_codec",
     "schema_of",
     "set_default_client",
