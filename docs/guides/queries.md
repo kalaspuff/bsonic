@@ -547,7 +547,9 @@ when the action is built, before any I/O:
   and setting an element needs the element. An action that may add a key to a dict with
   `max_length=` (`set()`, `increment()`, `max()`, `append()`, ... of `User.labels["de"]`) needs
   the dict to hold the key already or to have room for it (counted by `$expr` with
-  `$objectToArray`), and is refused when an array holds the dict, where `$expr` cannot count it. An update whose guard fails changes nothing, and
+  `$objectToArray`), and is refused when an array holds the dict, where `$expr` cannot count it,
+  and in an upsert (`ValueError`), whose filter MongoDB refuses with `$expr` in it: create the
+  document first (`get_or_create()`, `create()`) and update it without `upsert=True`. An update whose guard fails changes nothing, and
   raises `ValidationError` for the field. An upsert by filter (`update_many()`,
   `find_one_and_update()`) with such a guard (also that of a dict's key: a document stored before
   the field was declared has no dict) is refused unless the filter's equalities hold the
@@ -556,7 +558,7 @@ when the action is built, before any I/O:
   (`UniqueConstraintError`). What an upsert inserts from an action is checked against the field
   too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
   that `append()` adds under `min_length=`, the keys that actions on a dict's keys give a new
-  dict under `min_length=` and `max_length=`, and a required field that only `pull()`,
+  dict under `min_length=` (and `max_length=`, which only `set_on_insert()` can reach there), and a required field that only `pull()`,
   `discard()` or a pop names (the insert would have none).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which

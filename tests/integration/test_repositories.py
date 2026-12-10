@@ -438,6 +438,30 @@ async def test_key_actions_keep_the_max_length_of_a_dict(models: bsonic.Client) 
     assert result.modified_count == 2
 
 
+async def test_upserts_of_a_key_of_a_dict_with_max_length_are_refused(models: bsonic.Client) -> None:
+    # The room for the key is counted by $expr, which MongoDB refuses in the filter of an upsert:
+    # such upserts are refused before anything is sent.
+    racks = models.model(Rack)
+    refused = r"counts: would have more keys than max_length=2, which the update checks in its filter with \$expr"
+    with pytest.raises(ValueError, match=rf"update\(upsert=True\) of Rack: {refused}"):
+        await racks.update(ObjectId(), Rack.name.set_on_insert("new"), Rack.counts["a"].set(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"update_many\(upsert=True\) of Rack: {refused}"):
+        await racks.update_many(Rack.name == "new", Rack.counts["a"].set(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"find_one_and_update\(upsert=True\) of Rack: {refused}"):
+        await racks.find_one_and_update(Rack.name == "new", Rack.counts["a"].increment(), upsert=True)
+    with pytest.raises(ValueError, match=rf"update\(upsert=True\) of Rack: {refused}"):
+        async with models.batch_writer() as batch:
+            batch.update(Rack(name="new"), Rack.counts["a"].set(1), upsert=True)
+    assert await racks.find(Rack.name == "new").count() == 0
+    # Whether the document exists or not (MongoDB refuses the filter either way); without upsert it works.
+    created = await racks.create(Rack(name="new"))
+    with pytest.raises(ValueError, match=r"bin\.counts: would have more keys"):
+        await racks.update(created.id, Rack.bin.counts["b"].set(1), upsert=True)
+    updated = await racks.update(created.id, Rack.counts["a"].set(1))
+    assert updated is not None
+    assert updated.counts == {"a": 1}
+
+
 async def test_update_explains_what_did_not_hold(models: bsonic.Client) -> None:
     users = models.model(User)
     ada = await users.create(User(email="ada@example.com", name="Ada", visits=9))

@@ -254,8 +254,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `ValidationError` (`Doc.labels: would have more keys than max_length=2`), and an update by filter
   leaves the document alone. An action on a key of a dict with `max_length=` that an array holds
   (`Doc.shelves[0].labels["c"]`, `each()`, `where()`) is refused when it is built, as `$expr` cannot
-  count that dict. What an upsert inserts from actions on a dict's keys, a dict of those keys only,
-  is checked against `min_length=` and `max_length=` too ([#446](https://github.com/kalaspuff/bsonic/issues/446)).
+  count that dict, and so is an upsert with such an action (`ValueError`, by id too), as MongoDB
+  refuses `$expr` in an upsert's filter: create the document first. What an upsert inserts from
+  actions on a dict's keys, a dict of those keys only, is checked against `min_length=` and
+  `max_length=` too ([#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **An index's partial filter of a set of values is the same in every process**: `partial_filter=
   Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
   next, so the index's name and its filter differed between processes, and `ensure_indexes()` in

@@ -2418,6 +2418,7 @@ class Repository[M: _Persistence]:
         filter = self._write_filter(write.id_value, kind, write.expected, conditions, write.shard)
         write.filter = self._scoped(filter) if instance is None else filter
         if write.upsert:
+            _refuse_counted_upsert(write.cls, "update", write.guards, guard_filters)
             given: set[str] = {"_id"}
             partial: dict[str, str] = {}
             nulls: set[str] = set()
@@ -3238,6 +3239,7 @@ class Repository[M: _Persistence]:
             guard_filters = [compile_filter(guard, model) for guard, _ in guards]
             query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
             if upsert:
+                _refuse_counted_upsert(model, "find_one_and_update", guards, guard_filters)
                 given, partial, nulls = _equalities(document, kind)
                 self._complete(update, model, kind, None, given, partial, nulls, pinned)
                 self._refuse_guarded_upsert("find_one_and_update", guards, given)
@@ -3376,6 +3378,7 @@ class Repository[M: _Persistence]:
         if self._timeseries is not None:
             self._check_timeseries_update(method, query, update, upsert)
         if upsert:
+            _refuse_counted_upsert(model, method, guards, guard_filters)
             given, partial, nulls = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial, nulls, pinned)
             self._refuse_guarded_upsert(method, guards, given)
@@ -4486,6 +4489,36 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
                     f"it, and it is required: create the document first (get_or_create()), or give {spec.name} in "
                     f"the filter ({cls.__name__}.{spec.name} == ...)"
                 )
+
+
+def _refuse_counted_upsert(
+    cls: type, method: str, guards: Sequence[tuple[Condition, FieldError]], filters: Sequence[Mapping[str, Any]]
+) -> None:
+    """Refuses an upsert whose actions are checked in its filter by ``$expr``, which MongoDB refuses there.
+
+    The room of a dict with ``max_length=`` for a key (``labels['de'].set(1)``) is counted by
+    ``$expr``, and MongoDB answers an upsert whose filter holds one with an error ("$expr is not
+    allowed in the query predicate for an upsert"), whether it inserts or not.
+
+    Raises:
+        ValueError: A guard of the update holds ``$expr``.
+    """
+    for (_, error), compiled in zip(guards, filters, strict=True):
+        if _holds_expr(compiled):
+            raise ValueError(
+                f"{method}(upsert=True) of {cls.__name__}: {mask_keys(error.path)}: {error.message}, which the update "
+                "checks in its filter with $expr, and MongoDB takes no $expr in the filter of an upsert: create the "
+                "document first (get_or_create() or create()) and update it without upsert=True"
+            )
+
+
+def _holds_expr(value: Any) -> bool:
+    """Whether a compiled filter holds ``$expr`` at any level."""
+    if isinstance(value, Mapping):
+        return any(key == "$expr" or _holds_expr(inner) for key, inner in value.items())
+    if isinstance(value, list):
+        return any(_holds_expr(item) for item in value)
+    return False
 
 
 def _check_inserted_keys(cls: type, schema: Schema, update: Mapping[str, Any], given: frozenset[str]) -> None:

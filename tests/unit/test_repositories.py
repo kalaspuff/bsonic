@@ -795,8 +795,8 @@ async def test_upserts_count_the_keys_that_an_insert_gets_from_key_actions(clien
     # Actions on keys of a dict that a new document lacks create it with those keys only.
     shelves = client.model(Shelf)
     for actions, problem in (
-        ((Shelf.most["x"].set(1), Shelf.most["y"].increment()), "2 keys of most, which takes at most max_length=1"),
-        ((Shelf.most["x"].set(1), Shelf.most["y"].set_on_insert(2)), "2 keys of most, .* max_length=1"),
+        # (set_on_insert() takes no guard: other actions on a key of most are refused for theirs, below)
+        ((Shelf.most["x"].set_on_insert(1), Shelf.most["y"].set_on_insert(2)), "2 keys of most, .* max_length=1"),
         ((Shelf.least["x"].set(1),), "1 key of least, which takes at least min_length=2"),
     ):
         refused = rf"upsert of Shelf: an insert would store {problem}; create the document first"
@@ -806,6 +806,15 @@ async def test_upserts_count_the_keys_that_an_insert_gets_from_key_actions(clien
             await shelves.update_many(Shelf.key == "a", *actions, upsert=True)
         with pytest.raises(ValueError, match=refused):
             await shelves.find_one_and_update(Shelf.key == "a", *actions, upsert=True)
+    # The room of a dict with max_length= for a key is counted by $expr, which MongoDB refuses in an
+    # upsert's filter.
+    refused = r"most: would have more keys than max_length=1, which the update checks in its filter with \$expr"
+    with pytest.raises(ValueError, match=rf"^update\(upsert=True\) of Shelf: {refused}"):
+        await shelves.update(ObjectId(), Shelf.key.set_on_insert("a"), Shelf.most["x"].set(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"^update_many\(upsert=True\) of Shelf: {refused}"):
+        await shelves.update_many(Shelf.key == "a", Shelf.most["x"].max(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"^find_one_and_update\(upsert=True\) of Shelf: {refused}"):
+        await shelves.find_one_and_update(Shelf.key == "a", Shelf.most["x"].increment(), upsert=True)
 
 
 class Job(bsonic.Model, collection="jobs"):
