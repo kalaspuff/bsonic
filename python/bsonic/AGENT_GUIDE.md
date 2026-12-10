@@ -266,6 +266,8 @@ class Booking(bsonic.Model, collection="bookings"):
   `X.create()` and instances build that `Repository` subclass (inherited by subclasses of the model;
   type checkers still infer `Repository[X]`: `cast("XRepository", client.model(X))`). The repository
   is written before the model, so it names it as a string: `class XRepository(bsonic.Repository["X"])`.
+  Such a class cannot tell its model from the string: build it with `XRepository(client, X)`, or take
+  it from `client.model(X)` with the `cast` above (`XRepository(client)` alone raises `TypeError`).
   Override `find()` and `get(self, id, /, **shard_key)` for a soft delete (section 18).
 - `on_decode_error="skip"` (class keyword, or `query.on_decode_error(...)`) leaves out documents
   that do not fit, with a `document.skipped` event; `"raise"` (default) raises
@@ -798,7 +800,10 @@ async with client.batch_writer() as batch:  # any models, sent when the block en
 
 One call: a `bulkWrite` command on MongoDB 8.0 and later; before 8.0, an `insert_many` per
 collection and a request per other write. Each write behaves as the repository's method of the
-same name. Unordered by default (`ordered=True` stops at the first failure). **Not atomic**:
+same name, but for one difference: `batch.update()` leaves the instance as it was (a `bulkWrite`
+returns no documents, as with `update(returning=False)`), where `update()` and `tx.update()`
+refresh it, so `refresh()` it before writing it again (or its next `save()` raises
+`VersionConflictError`). Unordered by default (`ordered=True` stops at the first failure). **Not atomic**:
 `BatchWriteError` has `.failed` (each with its own error), `.unsent` and `.result`. A write of a
 batch whose outcome is unknown fails with `WriteOutcomeUnknownError` in `.failed` and is not sent
 again. A batch cancelled while it is sent finishes the requests it sent (an `operation.cancelled`
@@ -1060,7 +1065,7 @@ server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never q
 | `GridFSCorruptFileError` | A GridFS file's chunk is missing or of the wrong size (`.id`, `.n`) | Upload it again, or read from the primary |
 | `InvalidCursorError` | `after()` of something that is not the cursor of a page of the query's order (also a `ValueError`) | Answer 400; pass `page.cursor` back as returned |
 | `DocumentAlreadyExistsError` | `create()`, or a GridFS upload, of a taken id | Another id, or `put()` |
-| `UniqueConstraintError` | A unique index refused a value (`.field`, `.fields`, `.index`, `.value`) | Ask for another value |
+| `UniqueConstraintError` | A unique index refused a value (`.field`, `.fields`, `.index`, `.value`) | Ask for another value. A test that expects it and gets `DID NOT RAISE` has no index: `bsonic_index_modules` does not name the model's module (the plugin's hint says what it ensured) |
 | `VersionConflictError` | Another writer changed the document since it was read | `refresh()`, re-apply, retry |
 | `ConditionalCheckFailedError` | `condition=` did not hold (`.document`) | Decide again from the stored document |
 | `TransactionCanceledError` | A write of `client.transaction()` failed (`.errors`, `.cancellation_reasons`) | Inspect, decide again |

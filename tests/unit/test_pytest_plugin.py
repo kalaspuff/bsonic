@@ -207,6 +207,43 @@ def test_no_indexes_are_ensured_unless_asked_for(pytester: pytest.Pytester) -> N
     pytester.runpytest().assert_outcomes(passed=1)
 
 
+UNIQUE_TEST = """
+async def test_email_is_unique(bsonic_client):
+    users = bsonic_client.model(User)
+    await users.create(User(email="ada@example.com"))
+    with pytest.raises(bsonic.UniqueConstraintError):
+        await users.create(User(email="ada@example.com"))
+
+async def test_other_failures_get_no_hint(bsonic_client):
+    with pytest.raises(KeyError):
+        pass
+"""
+
+
+def test_a_unique_constraint_that_did_not_raise_says_the_indexes_were_not_ensured(pytester: pytest.Pytester) -> None:
+    # #514: without bsonic_index_modules, a test of a unique field failed with "DID NOT RAISE" and no hint.
+    project(pytester, UNIQUE_TEST, models=USER, modules=False)
+    result = pytester.runpytest()
+    result.assert_outcomes(failed=2)
+    result.stdout.fnmatch_lines(
+        [
+            "*DID NOT RAISE*UniqueConstraintError*",
+            "*bsonic_index_modules is not set, so this test's client has no indexes*ensure_indexes(Model)*",
+        ]
+    )
+    assert result.stdout.str().count("bsonic_index_modules is not set") == 1  # not on the KeyError
+
+
+def test_the_hint_names_the_modules_whose_indexes_were_ensured(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        other_models="import bsonic\n\nclass Other(bsonic.Model, collection='others'):\n    name: bsonic.Attr[str]\n"
+    )
+    project(pytester, UNIQUE_TEST, models=USER, modules=False, ini="bsonic_index_modules =\n    other_models\n")
+    result = pytester.runpytest()
+    result.assert_outcomes(failed=2)
+    result.stdout.fnmatch_lines(["*ensured the indexes of the models of other_models only*"])
+
+
 def test_a_star_ensures_every_declared_model(pytester: pytest.Pytester) -> None:
     project(
         pytester,

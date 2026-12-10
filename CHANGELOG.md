@@ -8,6 +8,35 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **`@property` over `@bsonic.stored` is refused when the class is created**: the class was created
+  and the document written without the stored field, and reading the attribute raised `TypeError:
+  'Stored' object is not callable`. The refusal says to leave `@property` out (on a `PydanticModel`,
+  `@computed_field` goes directly over `@bsonic.stored`)
+  ([#516](https://github.com/kalaspuff/bsonic/issues/516)).
+
+### Changes in behaviour
+
+- **The pytest plugin says why a unique constraint did not raise**: a test of the plugin's client
+  that fails with `DID NOT RAISE UniqueConstraintError` (or `DuplicateKeyError`) gets a `bsonic`
+  section that says which indexes `bsonic_index_modules` ensured (none, when it is not set) and
+  what to change ([#514](https://github.com/kalaspuff/bsonic/issues/514)).
+- **Refusals name the program's own writes**: `VersionConflictError` of a write after
+  `update(returning=False)` or `batch.update()`, which leave the instance as it was, names them
+  beside "another writer" ([#513](https://github.com/kalaspuff/bsonic/issues/513)); and
+  `tx.check()` and a `tx.save()`, `tx.update()` or `tx.delete()` of the same instance are refused
+  with the way to guard the write, `condition=` ([#516](https://github.com/kalaspuff/bsonic/issues/516)).
+
+### Documentation
+
+- The batches sections of `bsonic guide repositories` and `bsonic guide usage` say that
+  `batch.update()` leaves the instance as it was, unlike `update()` and `tx.update()`, and to
+  `refresh()` it before writing it again ([#513](https://github.com/kalaspuff/bsonic/issues/513)).
+  `bsonic guide web-applications` shows how to run the service without a server, on the in-memory
+  MongoDB, and the usage guide how to build a repository whose model is a string
+  (`XRepository(client, X)`) ([#516](https://github.com/kalaspuff/bsonic/issues/516)).
+
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:

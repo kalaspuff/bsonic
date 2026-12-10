@@ -19,6 +19,7 @@ Type checkers then know the constructor (``User(email=..., name=...)``), the val
 from __future__ import annotations
 
 import enum
+import functools
 import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -637,6 +638,26 @@ else:
                 f"{type(instance).__name__}.{self.name} is computed by its property, and stored when the document is "
                 "written: set the fields it reads"
             )
+
+
+def refuse_wrapped_stored(where: str, value: object) -> None:
+    """Refuses ``@property`` (or ``functools.cached_property``) over ``@bsonic.stored``.
+
+    ``bsonic.stored`` makes the method a property itself: wrapped in another, the class has no
+    stored field, and reading the attribute calls the ``Stored`` object (``TypeError: 'Stored'
+    object is not callable``).
+
+    Raises:
+        TypeError: ``value`` is a property whose getter is a stored property.
+    """
+    if isinstance(value, Stored) or not isinstance(value, (property, functools.cached_property)):
+        return
+    inner = value.fget if isinstance(value, property) else value.func
+    if isinstance(inner, Stored):
+        raise TypeError(
+            f"{where}: @{type(value).__name__} over @bsonic.stored: bsonic.stored makes the method a property itself, "
+            "so leave @property out (on a PydanticModel, put @computed_field directly over @bsonic.stored)"
+        )
 
 
 class _StoredDecorator(Protocol):

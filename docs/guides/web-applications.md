@@ -131,6 +131,35 @@ async def current_client(request: Request, call_next):
 Handlers that run a transaction, a batch or a query of a collection of dicts need the client
 itself: `bsonic.current_client()` returns the one of the innermost block, else the default.
 
+### Trying it without a server
+
+To run the service on a machine without MongoDB (a first try, a demo, a laptop on a train), make
+the lifespan's client one of the in-memory MongoDB when no connection string is set.
+`bsonic.testing.memory_client()` is part of the package, not only of its tests, and returns a
+`bsonic.Client` like any other:
+
+```python
+import bsonic.testing
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    uri = os.environ.get("MONGODB_URI")
+    client = bsonic.Client(uri) if uri else bsonic.testing.memory_client(default_database="blog")
+    async with client:
+        await client.ensure_indexes(Author, Post)
+        app.state.client = client
+        yield
+```
+
+The in-memory MongoDB answers as a MongoDB 8.0 replica set (7.0 with `server_version="7.0"`), so
+transactions and change streams work. Its limits are those of a process: nothing is kept when it
+stops, and each process (each worker of `uvicorn --workers 4`) has a deployment of its own. What it
+does not implement (`$text` search, `near()`, collations; [the list](testing.md#what-it-refuses))
+it refuses with `bsonic.UnsupportedFeatureError`. The next step is a server on the same machine:
+a single-node replica set (`mongod --replSet rs0 --dbpath data`, then `rs.initiate()` in
+`mongosh`) has transactions and change streams too, which a standalone `mongod` has not.
+
 ## Models in responses
 
 A [`bsonic.PydanticModel`](pydantic.md) is a pydantic model, so FastAPI validates and serializes it
