@@ -2334,7 +2334,11 @@ class _Persistence:
 
             A model's own ``delete()`` that overrides this one keeps the client first, and adds
             what it takes after the ``*``: ``async def delete(self, client=None, /, *, soft=False,
-            **options)``.
+            **options: Any) -> Any``. It passes ``returning=`` to ``super().delete()`` explicitly,
+            one call for each value (``if options.pop("returning", True): return await
+            super().delete(client, returning=True, **options)``), so that pyright picks an
+            overload: its strict mode refuses the unknown result of ``super().delete(client,
+            **options)`` (``bsonic guide usage#5-reading``).
 
             Raises:
                 RuntimeError: No repository read or wrote the instance, and no client is set.
