@@ -40,11 +40,17 @@ resolver that reads it in one query for all the references a request asks for
 AuthorType})`` writes that resolver: ``author: strawberry.auto`` is then the ``AuthorType``, read
 through a loader kept in the request's context. A native model's target takes a Strawberry type
 written by hand and the function that builds it: ``refs={"venue": (VenueType, venue_type)}``.
+
+A reference to one of several models (``bsonic.Ref[Post] | bsonic.Ref[Photo]``) takes a type for
+each member, in the union's order: ``refs={"target": (PostType, PhotoType)}`` (a native member's as
+a ``(type, function)`` pair) makes ``target: strawberry.auto`` a GraphQL union of them, each
+reference read through the loader of the model it names.
 """
 
 from __future__ import annotations
 
 import ast
+import asyncio
 import builtins
 import collections.abc
 import contextlib
@@ -271,8 +277,8 @@ def _decorate(
                     )
                 continue
             if name in objects:
-                target, convert, many, optional = objects[name]
-                resolver = _ref_resolver(name, target, convert, many=many, optional=optional)
+                entries, many, optional = objects[name]
+                resolver = _ref_resolver(name, entries, many=many, optional=optional)
                 annotations[name] = resolver.__annotations__["return"]  # declared: all_fields=True leaves it be
                 # The name and description Strawberry gives a field of the model: a field with a
                 # resolver is taken as it is, so it gets them here.
@@ -280,10 +286,23 @@ def _decorate(
                 setattr(cls, name, strawberry.field(resolver=resolver, name=shown, description=info.description))
                 continue
             if _holds_ref_union(info.annotation):
+                members = _union_shape(info.annotation)
+                example = (
+                    ", ".join(f"{member.__name__}Type" for member in members[0])
+                    if members is not None and not options.get("is_input", False) and wrap is not _strawberry_input
+                    else ""
+                )
+                given = (
+                    "give refs= a Strawberry type of each model, in the union's order "
+                    f"(refs={{{name!r}: ({example})}}: a native model's as a (type, function) pair), which makes it a "
+                    "GraphQL union of them; or "
+                    if example
+                    else ""
+                )
                 raise TypeError(
                     f"bsonic.strawberry: {model.__qualname__}.{name} holds references to one of several models, which "
-                    "strawberry.auto gives no GraphQL type: declare it in the Strawberry type with a resolver of its "
-                    "own (ref.model and ref.key name the document)"
+                    f"strawberry.auto alone gives no GraphQL type: {given}declare it in the Strawberry type with a "
+                    "resolver of its own (ref.model and ref.key name the document)"
                     + (
                         ", or declare the type's fields one by one (all_fields=True takes every field) and leave it out"
                         if all_fields
@@ -308,18 +327,28 @@ def _decorate(
 
 
 #: What ``refs=`` maps a field to: a Strawberry type of a ``PydanticModel`` target (made by
-#: :func:`type`), or a Strawberry type and the function that builds it from a target's document.
-type _Target = builtins.type[Any] | tuple[builtins.type[Any], Callable[[Any], Any]]
+#: :func:`type`), or a Strawberry type and the function that builds it from a target's document;
+#: for a union of references, a tuple of those, one per member.
+type _Target = _Member | tuple[_Member, ...]
+
+#: One target of ``refs=``: a Strawberry type of :func:`type`, or a type and the function that builds it.
+type _Member = builtins.type[Any] | tuple[builtins.type[Any], Callable[[Any], Any]]
+
+#: How a field of ``refs=`` resolves a reference to one model: ``(Strawberry type, convert, the
+#: model)``, the model ``None`` for references to one model (every reference takes the entry).
+type _Entry = tuple[builtins.type[Any], Callable[[Any], Any], builtins.type[Any] | None]
 
 
 def _check_refs(
     model: builtins.type[Any], fields: Mapping[str, Any], refs: Mapping[str, _Target], is_input: bool
-) -> dict[str, tuple[builtins.type[Any], Callable[[Any], Any], bool, bool]]:
-    """The fields ``refs=`` makes object types: ``{name: (Strawberry type, convert, a list of them, may be None)}``.
+) -> dict[str, tuple[tuple[_Entry, ...], bool, bool]]:
+    """The fields ``refs=`` makes object types: ``{name: (entries, a list of them, may be None)}``.
 
-    ``convert`` builds the type from a target's document: the type's ``from_pydantic`` for a type
-    of :func:`type`, or the function given beside a type (``(VenueType, venue_type)``), which a
-    native target needs.
+    Each entry is ``(Strawberry type, convert, model)``: ``convert`` builds the type from a
+    target's document, the type's ``from_pydantic`` for a type of :func:`type`, or the function
+    given beside a type (``(VenueType, venue_type)``), which a native target needs. A field of
+    references to one model has one entry; a union (``Ref[Post] | Ref[Photo]``) one per member,
+    given in its order (``refs={"target": (PostType, PhotoType)}``).
 
     Raises:
         TypeError: A name is not a field of references of the model, a type is not a Strawberry type
@@ -332,50 +361,89 @@ def _check_refs(
         raise TypeError(
             "bsonic.strawberry: refs= makes reference fields object types, and an input type takes ids: leave refs= out"
         )
-    found: dict[str, tuple[builtins.type[Any], Callable[[Any], Any], bool, bool]] = {}
+    found: dict[str, tuple[tuple[_Entry, ...], bool, bool]] = {}
     for name, given in refs.items():
         shown = f"bsonic.strawberry: refs={{{name!r}: ...}}"
         info = fields.get(name)
         if info is None:
             raise TypeError(f"{shown}: {model.__name__} has no field {name}")
+        union = _union_shape(info.annotation)
+        if union is not None:
+            members, many, optional = union
+            found[name] = (_union_entries(model, name, members, given, shown), many, optional)
+            continue
         shape = _ref_shape(info.annotation)
-        if shape is None and _holds_ref_union(info.annotation):
-            raise TypeError(
-                f"{shown}: {model.__name__}.{name} holds references to one of several models, for which refs= gives "
-                "no GraphQL type: declare it in the Strawberry type with a resolver of its own (ref.model and ref.key "
-                "name the document)"
-            )
         if shape is None:
             raise TypeError(
                 f"{shown}: {model.__name__}.{name} is {getattr(info.annotation, '__name__', info.annotation)}, not a "
                 "reference (bsonic.Ref[Model], optional, or a list of them)"
             )
         target, many, optional = shape
-        if isinstance(given, tuple):
-            found[name] = (*_converted_target(given, shown), many, optional)
-            continue
-        target_type = given
-        behind = getattr(target_type, "_pydantic_type", None)
-        if _is_native(target):
-            raise TypeError(
-                f"{shown}: {target.__name__} is a native model (bsonic.Model), which has no type of "
-                f"bsonic.strawberry.type(): give refs= a Strawberry type of it written by hand and the function that "
-                f"builds one from a {target.__name__}, refs={{{name!r}: ({target.__name__}Type, convert)}}, or "
-                f"declare {target.__name__} a bsonic.PydanticModel (bsonic guide web-applications#with-references)"
-            )
-        if not isinstance(target_type, builtins.type) or not isinstance(behind, builtins.type):
-            raise TypeError(
-                f"{shown}: {target_type!r} is not a Strawberry type of {target.__name__} "
-                f"(@bsonic.strawberry.type(model={target.__name__}), or a type and the function that builds it: "
-                f"({getattr(target_type, '__name__', 'TargetType')}, convert))"
-            )
-        if not issubclass(target, behind):
-            raise TypeError(
-                f"{shown}: {getattr(target_type, '__strawberry_definition__', target_type).name} is not a Strawberry "
-                f"type of {target.__name__}, which {model.__name__}.{name} refers to, but of {behind.__name__}"
-            )
-        found[name] = (target_type, target_type.from_pydantic, many, optional)
+        found[name] = ((_entry(model, name, target, given, shown),), many, optional)
     return found
+
+
+def _union_entries(
+    model: builtins.type[Any], name: str, members: tuple[builtins.type[Any], ...], given: object, shown: str
+) -> tuple[_Entry, ...]:
+    """The entries of ``refs=`` for a union of references: one per member, given in the union's order.
+
+    Raises:
+        TypeError: ``given`` is not a tuple of one type (or ``(type, function)`` pair) per member, or
+            an entry is not a Strawberry type of its member.
+    """
+    names = ", ".join(member.__name__ for member in members)
+    example = ", ".join(f"{member.__name__}Type" for member in members)
+    if not isinstance(given, (tuple, list)) or len(given) != len(members):
+        got = f"{len(given)} items" if isinstance(given, (tuple, list)) else getattr(given, "__name__", repr(given))
+        raise TypeError(
+            f"{shown}: {model.__name__}.{name} holds references to one of several models ({names}): give a Strawberry "
+            f"type of each, in that order (refs={{{name!r}: ({example})}}; "
+            f"a native model's as a (type, function) pair), got {got}"
+        )
+    entries = tuple(
+        (*_entry(model, name, member, item, shown)[:2], member)
+        for member, item in zip(members, typing.cast("Sequence[Any]", given), strict=True)
+    )
+    types_ = [entry[0] for entry in entries]
+    if len(set(types_)) != len(types_):
+        raise TypeError(
+            f"{shown}: {model.__name__}.{name}: give each model of the union ({names}) a Strawberry type of its own, "
+            "which GraphQL tells the documents apart by"
+        )
+    return entries
+
+
+def _entry(model: builtins.type[Any], name: str, target: Any, given: object, shown: str) -> _Entry:
+    """The entry of ``refs=`` for references to ``target``: a type of :func:`type`, or a type and its function.
+
+    Raises:
+        TypeError: As :func:`_check_refs`.
+    """
+    if isinstance(given, tuple):
+        return (*_converted_target(given, shown), None)
+    target_type: Any = given
+    behind = getattr(target_type, "_pydantic_type", None)
+    if _is_native(target):
+        raise TypeError(
+            f"{shown}: {target.__name__} is a native model (bsonic.Model), which has no type of "
+            f"bsonic.strawberry.type(): give refs= a Strawberry type of it written by hand and the function that "
+            f"builds one from a {target.__name__}, refs={{{name!r}: ({target.__name__}Type, convert)}}, or "
+            f"declare {target.__name__} a bsonic.PydanticModel (bsonic guide web-applications#with-references)"
+        )
+    if not isinstance(target_type, builtins.type) or not isinstance(behind, builtins.type):
+        raise TypeError(
+            f"{shown}: {target_type!r} is not a Strawberry type of {target.__name__} "
+            f"(@bsonic.strawberry.type(model={target.__name__}), or a type and the function that builds it: "
+            f"({getattr(target_type, '__name__', 'TargetType')}, convert))"
+        )
+    if not issubclass(target, behind):
+        definition: Any = getattr(target_type, "__strawberry_definition__", target_type)
+        raise TypeError(
+            f"{shown}: {definition.name} is not a Strawberry "
+            f"type of {target.__name__}, which {model.__name__}.{name} refers to, but of {behind.__name__}"
+        )
+    return (target_type, typing.cast("Any", target_type).from_pydantic, None)
 
 
 def _converted_target(given: tuple[Any, ...], shown: str) -> tuple[builtins.type[Any], Callable[[Any], Any]]:
@@ -403,6 +471,26 @@ def _converted_target(given: tuple[Any, ...], shown: str) -> tuple[builtins.type
 def _is_native(model: object) -> bool:
     """Whether ``model`` is a native model class (``bsonic.Model``), which ``bsonic.strawberry`` takes no type of."""
     return isinstance(model, builtins.type) and issubclass(model, Model)
+
+
+def _union_shape(annotation: Any) -> tuple[tuple[builtins.type[Any], ...], bool, bool] | None:
+    """``(the members' models, a list of references, may be None)`` of a union of references, else ``None``."""
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is typing.Annotated:
+        return _union_shape(arguments[0])
+    if origin is Union or origin is types.UnionType:
+        kept = [argument for argument in arguments if argument is not types.NoneType]
+        if len(kept) > 1 and all(typing.get_origin(argument) is Ref for argument in kept):
+            return tuple(typing.get_args(argument)[0] for argument in kept), False, len(kept) < len(arguments)
+        if len(kept) == 1 and len(kept) < len(arguments):
+            inner = _union_shape(kept[0])
+            return None if inner is None else (inner[0], inner[1], True)
+        return None
+    if origin in _SEQUENCES or (origin is tuple and len(arguments) == 2 and arguments[1] is Ellipsis):
+        inner = _union_shape(arguments[0])
+        return (inner[0], True, False) if inner is not None and not inner[1] and not inner[2] else None
+    return None
 
 
 def _ref_shape(annotation: Any) -> tuple[Any, bool, bool] | None:
@@ -469,10 +557,31 @@ def _loader(context: Any, target_type: builtins.type[Any], convert: Callable[[An
     return loader
 
 
-def _ref_resolver(
-    name: str, target_type: builtins.type[Any], convert: Callable[[Any], Any], *, many: bool, optional: bool
-) -> Callable[..., Any]:
-    """The resolver of a field of ``refs=``: the documents its references point to, as ``target_type``."""
+def _ref_resolver(name: str, entries: tuple[_Entry, ...], *, many: bool, optional: bool) -> Callable[..., Any]:
+    """The resolver of a field of ``refs=``: the documents its references point to, as the entries' types.
+
+    Of a union of references, each reference is read through the loader of the model it names,
+    and the field's type is the GraphQL union of the entries' types.
+    """
+
+    def chosen(ref: Ref[Any]) -> tuple[builtins.type[Any], Callable[[Any], Any]]:
+        for target_type, convert, model in entries:
+            if model is None or issubclass(ref.model, model):
+                return target_type, convert
+        raise TypeError(f"bsonic.strawberry: {name}: a reference to {ref.model.__name__}, which refs= gives no type")
+
+    only = (entries[0][0], entries[0][1]) if len(entries) == 1 else None  # one model: nothing to choose
+
+    def entry(ref: Ref[Any]) -> tuple[builtins.type[Any], Callable[[Any], Any]]:
+        return only if only is not None else chosen(ref)
+
+    def converted(ref: Ref[Any]) -> Any:
+        if ref.value is None:
+            return None
+        return only[1](ref.value) if only is not None else chosen(ref)[1](ref.value)
+
+    async def loaded(context: Any, ref: Ref[Any]) -> Any:
+        return await _loader(context, *entry(ref)).load(ref)
 
     async def resolve(self: Any, info: strawberry.Info) -> Any:
         held = getattr(self, "_bsonic_refs", {}).get(name, _MISSING)
@@ -487,14 +596,22 @@ def _ref_resolver(
         if many:
             refs = list(held)
             if all(ref.fetched for ref in refs):  # loaded with the read (fetch()): no further query
-                return [convert(ref.value) for ref in refs if ref.value is not None]
-            found = await _loader(info.context, target_type, convert).load_many(refs)
+                if only is not None:
+                    convert = only[1]
+                    return [convert(ref.value) for ref in refs if ref.value is not None]
+                return [item for item in map(converted, refs) if item is not None]
+            if len(entries) == 1:
+                found = await _loader(info.context, entries[0][0], entries[0][1]).load_many(refs)
+            else:  # each model's loader: they read in the same pass of the event loop
+                found = await asyncio.gather(*(loaded(info.context, ref) for ref in refs))
             return [item for item in found if item is not None]
         if held.fetched:
-            return None if held.value is None else convert(held.value)
-        return await _loader(info.context, target_type, convert).load(held)
+            return converted(held)
+        return await loaded(info.context, held)
 
-    shown = list[target_type] if many else target_type | None  # type: ignore[valid-type]
+    types_ = [target_type for target_type, _, _ in entries]
+    one: Any = functools.reduce(operator.or_, types_)  # a GraphQL union of several
+    shown = list[one] if many else one | None
     resolve.__annotations__ = {"self": Any, "info": strawberry.Info, "return": shown | None if optional else shown}
     resolve.__name__ = name
     return resolve
@@ -702,7 +819,7 @@ def type[M: PydanticModel](
     all_fields: bool = False,
     include_computed: bool = False,
     use_pydantic_alias: bool = True,
-    refs: Mapping[str, builtins.type[Any] | tuple[builtins.type[Any], Callable[[Any], Any]]] | None = None,
+    refs: Mapping[str, _Target] | None = None,
 ) -> Callable[..., builtins.type[StrawberryTypeFromPydantic[M]]]:
     """``strawberry.experimental.pydantic.type`` of a :class:`bsonic.PydanticModel`, with ``ID`` for ids and references.
 
@@ -725,6 +842,12 @@ def type[M: PydanticModel](
     a Strawberry type written by hand and the function that builds it from a document:
     ``refs={"venue": (VenueType, venue_type)}`` (the function may be given for any target).
 
+    A reference to one of several models (``bsonic.Ref[Post] | bsonic.Ref[Photo]``, alone, optional
+    or in a list) takes one of those for each model, in the union's order:
+    ``refs={"target": (PostType, PhotoType)}`` makes the field the GraphQL union of the types
+    (``PostTypePhotoType``, which a query reads with fragments: ``... on PostType { title }``), and
+    each reference is read through the loader of the model it names.
+
     Example::
 
         @bsonic.strawberry.type(model=Order, refs={"customer": CustomerType})
@@ -736,7 +859,8 @@ def type[M: PydanticModel](
         TypeError: ``model`` is not a :class:`bsonic.PydanticModel`; or a name of ``refs`` is not
             a field of references of the model that the class declares ``strawberry.auto``, its type
             is not a Strawberry type of the references' target (a native target's is a pair of a
-            Strawberry type and a function), or the type is an input.
+            Strawberry type and a function), or the type is an input; of a union of references,
+            ``refs`` does not give one type of each model, in its order, each its own.
     """
     return _decorate(
         _strawberry_type,

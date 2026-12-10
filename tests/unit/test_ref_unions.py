@@ -212,19 +212,109 @@ async def test_fetch_and_fetch_refs_read_one_query_per_model(client: bsonic.Clie
     assert await Comment.find(client, Comment.seen.contains(Ref(twin))).count() == 1
 
 
-async def test_lookups_of_a_union_are_refused(client: bsonic.Client) -> None:
-    with pytest.raises(TypeError, match=r"its references point to one of several models \(Post or Photo\)"):
-        Comment.find(client).join(Comment.target, Post.title == "x")
-    with pytest.raises(TypeError, match=r"lookup\(\) reads one collection: filter by model and ids .* fetch\(\)"):
-        client.model(Comment).aggregate().lookup(Comment.target, into="target")
-    # Filtered by model first, the path still holds {model, id} documents: refused all the same.
-    with pytest.raises(TypeError, match=r"lookup\(\) reads one collection"):
-        client.model(Comment).aggregate().match(Comment.target.refers_to(Post)).lookup(Comment.target, into="t")
-    # Named as the paths to compare, it would compare those documents with ids: nothing would match.
+def test_a_join_of_a_union_looks_up_each_member_by_the_model_and_the_id(client: bsonic.Client) -> None:
+    from bsonic import _joins
+    from bsonic.expressions import _plain
+
+    query = Comment.find(client).join(Comment.target, Post.title == "x").join(Comment.seen)
+    stages = _joins.pipeline(query, limit=None)
+    lookups = [stage["$lookup"] for stage in stages if "$lookup" in stage]
+    assert [(lookup["from"], lookup["localField"], lookup["as"]) for lookup in lookups] == [
+        ("union_posts", "d.target.id", "j0"),  # the member the conditions are on, then the others
+        ("union_photos", "d.target.id", "j1"),
+        ("union_posts", "d.seen.id", "j2"),
+        ("union_photos", "d.seen.id", "j3"),
+    ]
+    kept = [stage["$set"] for stage in stages if "$set" in stage]
+    assert kept[0] == {
+        "j0": {
+            "$filter": {
+                "input": "$j0",
+                "as": "found",
+                "cond": {
+                    "$let": {
+                        "vars": {"refs": {"$cond": [{"$isArray": "$d.target"}, "$d.target", ["$d.target"]]}},
+                        "in": {"$in": [{"model": {"$literal": "Post"}, "id": "$$found._id"}, "$$refs"]},
+                    }
+                },
+            }
+        }
+    }
+    assert kept[3]["j3"]["$filter"]["cond"]["$let"]["in"]["$in"][0] == {
+        "model": {"$literal": "Photo"},
+        "id": "$$found._id",
+    }
+    matched = [stage["$match"] for stage in stages if "$match" in stage]
+    assert _plain(matched[1]) == {"j0": {"$elemMatch": {"title": {"$eq": "x"}}}}
+    assert "join(Comment.target, {'title': {'$eq': 'x'}}) join(Comment.seen)" in repr(query)
+
+
+def test_a_union_inside_lists_is_looked_into_level_by_level() -> None:
+    from bsonic import _joins
+
+    contains = _joins.references_contain("$d.marks.also", "x", 2)
+    assert contains == {
+        "$let": {
+            "vars": {"refs": {"$cond": [{"$isArray": "$d.marks.also"}, "$d.marks.also", ["$d.marks.also"]]}},
+            "in": {
+                "$gt": [
+                    {
+                        "$size": {
+                            "$filter": {
+                                "input": "$$refs",
+                                "as": "level2",
+                                "cond": {"$in": ["x", {"$cond": [{"$isArray": "$$level2"}, "$$level2", ["$$level2"]]}]},
+                            }
+                        }
+                    },
+                    0,
+                ]
+            },
+        }
+    }
+
+
+def test_a_union_of_polymorphic_subclasses_keeps_each_members_entities(client: bsonic.Client) -> None:
+    from bsonic import _joins
+
+    stages = _joins.pipeline(Sighting.find(client).join(Sighting.of), limit=None)
+    (dog, post) = [stage["$set"] for stage in stages if "$set" in stage]
+    conditions = dog["j0"]["$filter"]["cond"]["$and"]
+    assert conditions[1] == {"$in": ["$$found._type", {"$literal": ["dog"]}]}
+    assert "$and" not in post["j1"]["$filter"]["cond"]
+
+
+def test_the_conditions_of_a_join_of_a_union_name_one_member(client: bsonic.Client) -> None:
+    for conditions, why in (
+        ((Post.title == "x", Photo.url == "u"), "they name the fields of Post and Photo, while a document is of one"),
+        ((bsonic.raw_filter({"title": "x"}),), "they name the fields of none of them"),
+    ):
+        with pytest.raises(
+            TypeError,
+            match=rf"join\(Comment\.target, \.\.\.\): its references point to one of several models \(Post or Photo\), "
+            rf"and the conditions are on the documents of one of them, .*{why}",
+        ):
+            Comment.find(client).join(Comment.target, *conditions)
+
+
+def test_an_aggregation_looks_up_a_union_one_member_after_the_other(client: bsonic.Client) -> None:
+    pipeline = client.model(Comment).aggregate().lookup(Comment.seen, into="seen_found").to_pipeline()
+    assert [next(iter(stage)) for stage in pipeline] == ["$lookup", "$set", "$lookup", "$set", "$set", "$unset"]
+    assert pipeline[0]["$lookup"] == {
+        "from": "union_posts",
+        "localField": "seen.id",
+        "foreignField": "_id",
+        "as": "__bsonic_lookup.m0",
+    }
+    assert pipeline[2]["$lookup"]["as"] == "__bsonic_lookup.m1"
+    # into is set once every member is read: it may be the references' own field.
+    assert pipeline[4] == {"$set": {"seen_found": {"$concatArrays": ["$__bsonic_lookup.m0", "$__bsonic_lookup.m1"]}}}
+    assert pipeline[5] == {"$unset": "__bsonic_lookup"}
+    # Named as the paths to compare, it would compare the {model, id} documents with ids: refused.
     for local in (Comment.target, Comment.seen, Comment.pinned):
         with pytest.raises(TypeError, match=r"local=Comment\.\w+ holds references to one of several models"):
             client.model(Comment).aggregate().lookup(Post, local=local, foreign=Post.id, into="t")
-    with pytest.raises(TypeError, match=r"foreign=Comment\.target holds references to one of several models"):
+    with pytest.raises(TypeError, match=r"foreign=Comment\.target holds .* look up what they point to with lookup"):
         client.model(Post).aggregate().lookup(Comment, local=Post.id, foreign=Comment.target, into="comments")
 
 
@@ -471,3 +561,92 @@ def test_a_member_with_metadata_in_a_plain_pydantic_model_names_its_field() -> N
 
         class Holder(bsonic.PydanticModel, collection="union_odd_holders"):
             inner: EmbeddedOdd
+
+
+type Shown = Ref[Article] | Ref[Video]
+
+
+class Pinned(pydantic.BaseModel):
+    on: Annotated[Ref[Article] | Ref[Video], bsonic.RefUnion()]
+    also: list[Annotated[Shown, bsonic.RefUnion()]] = pydantic.Field(default_factory=list)
+    maybe: Annotated[Ref[Article] | Ref[Video] | None, bsonic.RefUnion()] = None
+
+
+class Pinboard(bsonic.PydanticModel, collection="union_pinboards"):
+    pin: Pinned
+    pins: list[Pinned] = pydantic.Field(default_factory=list)
+
+
+def test_a_plain_pydantic_model_takes_a_union_marked_ref_union() -> None:
+    article = Article(title="a")
+    pinned = Pinned(on=Ref(Video, 4), also=[article], maybe={"model": "Article", "id": str(article.id)})  # type: ignore[arg-type]
+    assert (pinned.on, pinned.also, pinned.maybe) == (Ref(Video, 4), [Ref(article)], Ref(article))
+    assert Pinned(on=Ref(Video, 4)).maybe is None
+    data = json.loads(pinned.model_dump_json())
+    assert data["on"] == {"model": "Video", "id": 4}
+    assert data["maybe"] == {"model": "Article", "id": str(article.id)}
+    assert Pinned.model_validate_json(pinned.model_dump_json()) == pinned
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Pinned(on=4)  # type: ignore[arg-type]
+    board = Pinboard(pin=pinned, pins=[Pinned(on=Ref(article))])
+    stored = board.to_document()
+    assert stored["pin"]["on"] == {"model": "Video", "id": 4}
+    assert stored["pin"]["also"] == [{"model": "Article", "id": article.id}]
+    assert stored["pins"][0]["on"] == {"model": "Article", "id": article.id}
+    assert Pinboard.from_document(stored) == board
+    filter_ = compile_filter(bsonic.attr(Pinboard.pin).on == Ref(Video, 4), Pinboard)
+    assert _plain(filter_) == {"pin.on": {"$eq": {"model": "Video", "id": 4}}}
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Pinboard.model_validate({"pin": {"on": 4}})
+
+
+def test_a_union_named_by_a_type_statement_validates_as_one() -> None:
+    class Aliased(bsonic.PydanticModel, collection="union_aliased"):
+        on: Shown
+
+    assert Aliased(on=Ref(Video, 4)).model_dump()["on"] == {"model": "Video", "id": 4}
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Aliased(on=4)  # type: ignore[arg-type]
+
+
+class EmbeddedAliased(pydantic.BaseModel):
+    on: Shown
+
+
+def test_a_plain_pydantic_model_refuses_an_unmarked_union_named_by_a_type_statement() -> None:
+    with pytest.raises(TypeError, match=r"EmbeddedAliased.on: a union of references .* bsonic.RefUnion\(\)"):
+
+        class Holder(bsonic.PydanticModel, collection="union_aliased_holders"):
+            inner: EmbeddedAliased
+
+
+def test_a_pydantic_model_may_mark_its_own_unions() -> None:
+    class Marked(bsonic.PydanticModel, collection="union_marked"):
+        on: Annotated[Ref[Article] | Ref[Video], bsonic.RefUnion()]
+
+    assert Marked(on=Ref(Video, 4)).model_dump()["on"] == {"model": "Video", "id": 4}
+    with pytest.raises(pydantic.ValidationError, match=r"an id alone does not say which model"):
+        Marked(on=4)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("annotation", [int, Ref[Article], Ref[Article] | int, Ref[Article] | None])
+def test_ref_union_marks_only_a_union_of_references(annotation: object) -> None:
+    with pytest.raises(TypeError, match=r"RefUnion\(\) marks a union of references \(Ref\[A\] \| Ref\[B\]\), not "):
+
+        class Wrong(pydantic.BaseModel):
+            on: Annotated[annotation, bsonic.RefUnion()]  # type: ignore[valid-type]
+
+
+class EmbeddedJson(pydantic.BaseModel):
+    value: bsonic.JsonValue = None
+
+
+def test_an_alias_that_names_itself_is_left_as_it_is() -> None:
+    # bsonic.JsonValue is a type statement that names itself: looking for unions of references
+    # in it must not expand it for ever.
+    class Holder(bsonic.PydanticModel, collection="union_json_holders"):
+        value: bsonic.JsonValue = None
+        inner: EmbeddedJson = pydantic.Field(default_factory=EmbeddedJson)
+
+    held = Holder(value={"a": [1, None]}, inner=EmbeddedJson(value=["x", {"b": 2}]))
+    assert Holder.from_document(held.to_document()) == held

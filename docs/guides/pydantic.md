@@ -280,13 +280,20 @@ asyncio.run(main())
   In `Sequence[...]`, `Mapping[...]`, `OrderedDict[...]` or another container of `collections`, types
   bsonic does not know, it is stored as pydantic dumps
   it to JSON (the id as text), as a single reference there is: declare a `list` or a `dict` to
-  store the ids as they are. A plain pydantic model that a model embeds refuses such a union.
+  store the ids as they are. A plain pydantic model that a model embeds marks such a union itself,
+  `Annotated[Ref[Post] | Ref[Photo], bsonic.RefUnion()]` (bsonic does not change classes it does not
+  own), and is refused without the mark.
 - **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
   `dict[int, str]`, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON
   (`TypeAdapter(T).dump_python(value, mode="json")`), and validated back when read. Conditions on
   them take values of the field and store them the same way
   (`Customer.website == "https://example.com"` matches `"https://example.com/"`). A type without
   a JSON form (an `arbitrary_types_allowed` class) is refused: store it with a codec.
+- **A recursive type alias** (`type Tree = int | list[Tree] | None`) is stored as pydantic dumps it
+  to JSON, the whole value: a datetime in it is stored as its text, so declare a field of its own
+  for a date you query. `bsonic.JsonValue` is stored as it is given. A native model refuses a
+  recursive alias, saying what to declare instead (`Attr[bsonic.JsonValue]`, or a `bsonic.Document`
+  with a field that holds a list of its own class).
 - **Types with a codec of their own** (`__bsonic_codec__` on the class, or
   `bsonic.register_codec(cls, codec)`: [codecs of types](modeling.md#codecs-of-types)) are stored
   by it in every field that holds them, at any depth, without `bsonic.UseCodec(...)`, and before
