@@ -95,6 +95,8 @@ def test_time_series_options_are_kept_in_whole_seconds() -> None:
         ({"expire_after": -1}, ValueError, "expire_after must be a non-negative number"),
         ({"expire_after": "1d"}, TypeError, "expire_after must be a number of seconds or a timedelta"),
         ({"expire_after": 2**31}, ValueError, "expire_after is at most 2147483647 seconds"),
+        # MongoDB refuses an expiry of a time series collection longer than the time since 1970 (72).
+        ({"expire_after": 2**31 - 1}, ValueError, r"expire_after is at most the time since 1970 \(\d+ seconds now"),
     ],
 )
 def test_time_series_options_that_mongodb_refuses_are_refused(
@@ -519,6 +521,22 @@ async def test_plan_indexes_reports_the_time_series_collection_to_create() -> No
     async with bsonic.testing.memory_client(default_database="lab") as client:
         report = await client.plan_indexes(Reading)
         assert report.created_collections == (bsonic.CollectionEntry("lab.readings", "timeseries"),)
+
+
+class Pinged(bsonic.Model, collection="pinged", timeseries=bsonic.TimeSeries("at", meta_field="station")):
+    at: Attr[datetime]
+    station: Attr[bsonic.Ref[Station]] = field(on_delete="deny")
+    origin: Attr[bsonic.Ref[Station] | None] = field(default=None, on_delete="deny")
+
+
+async def test_a_delete_rule_on_the_meta_field_is_served_by_the_index_mongodb_creates() -> None:
+    # MongoDB creates an index of the meta and time fields with the collection, which a rule's
+    # reads of the meta field use: no lint asks for another (field(index=True) would duplicate it).
+    async with bsonic.testing.memory_client(default_database="lab") as client:
+        with pytest.warns(bsonic.IndexWarning) as warned:
+            report = await client.plan_indexes(Pinged)
+    assert [(lint.index, lint.code) for lint in report.warnings] == [("origin_1", "delete_rule")]
+    assert len(warned) == 1
 
 
 async def test_models_of_one_collection_must_declare_the_same_time_series_options() -> None:

@@ -27,6 +27,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `get_or_create()` and update it without `upsert=True`. Any upsert that `pull()`s, `discard()`s or
   pops a required field that nothing else sets, or `append()`s fewer elements than its
   `min_length=`, is refused too: the document it inserted could not be read, or broke the bound.
+- **`get_or_create()` by an empty list of a unique list field is refused**:
+  `get_or_create(Bundle.skus == [], ...)` raises `ValueError`; give the field an element, or look
+  the document up with `find_one()` and `create()` it where callers cannot race.
 
 ### Features
 
@@ -159,6 +162,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   models without subclasses compile as before; aggregation `lookup()`s of such a field keep what
   they find for that subclass's documents only
   ([ADR 0061](docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
+
+- **`get_or_create()` refuses an equality of a unique list field with an empty list** (#446). The
+  unique index of a list field holds only the documents with an element, so it never refused the
+  second of two callers that raced with `get_or_create(Bundle.skus == [])`, and each created a
+  document. It now raises `ValueError` before anything is sent, as a comparison with `None` does.
 
 - **An upsert no longer inserts a second document beside one that a guard skips, nor one that
   the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter

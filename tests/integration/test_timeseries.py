@@ -139,6 +139,39 @@ async def test_ensure_indexes_creates_the_time_series_collection_before_its_inde
     assert [entry.name for entry in again.undeclared] == ["sensor_1_taken_at_1"]
 
 
+class Sourced(bsonic.Model, collection="sourced", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+    """An index of the meta and time fields under a name of its own: MongoDB creates one with the collection."""
+
+    at: Attr[datetime]
+    source: Attr[str]
+
+    by_source = bsonic.Index("source", "at", name="by_source")
+
+
+class SourcedAsMongoDBNamesIt(
+    bsonic.Model, collection="sourced_too", timeseries=bsonic.TimeSeries("at", meta_field="source")
+):
+    at: Attr[datetime]
+    source: Attr[str]
+
+    by_source = bsonic.Index("source", "at")
+
+
+async def test_the_index_mongodb_creates_with_the_collection_is_planned_as_it_will_exist(
+    models: bsonic.Client,
+) -> None:
+    # MongoDB creates {source: 1, at: 1} (source_1_at_1) with the collection: a declared index of
+    # those keys under another name is that index (createIndexes would refuse it, 85), and one of
+    # that name is there already.
+    planned = await models.plan_indexes(Sourced)
+    assert ([entry.name for entry in planned.adopted], planned.created) == (["source_1_at_1"], ())
+    report = await models.ensure_indexes(Sourced)
+    assert ([entry.name for entry in report.adopted], report.created) == (["source_1_at_1"], ())
+    await models.verify_indexes(Sourced)
+    report = await models.ensure_indexes(SourcedAsMongoDBNamesIt)
+    assert ([entry.name for entry in report.unchanged], report.created) == (["source_1_at_1"], ())
+
+
 async def test_a_time_series_model_writes_reads_and_deletes_as_mongodb_takes_them(models: bsonic.Client) -> None:
     await models.ensure_indexes(Reading)
     repository = models.model(Reading)
@@ -357,6 +390,21 @@ async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_
     ):
         assert (await collection.update_many(query, {"$set": {"probe.site": "roof"}})).matched_count == 1
     assert await repository.delete_many(Sample.probe == roof) == 1
+
+
+@pytest.mark.server("the in-memory MongoDB takes any expiry up to 2147483647 seconds")
+async def test_the_server_refuses_an_expiry_longer_than_the_time_since_1970(models: bsonic.Client) -> None:
+    # 7.0: "must be within an acceptable range"; 8.0 and later: "cannot exceed time since last epoch".
+    database = models.model(Reading).collection.database
+    since = int(time.time())
+    with pytest.raises(bsonic.CommandError, match="TTL index 'expireAfterSeconds' option"):
+        await database.command(
+            {"create": "late", "timeseries": {"timeField": "at"}, "expireAfterSeconds": since + 3600}
+        )
+    await database.command({"create": "late", "timeseries": {"timeField": "at"}, "expireAfterSeconds": since - 3600})
+    with pytest.raises(ValueError, match="expire_after is at most the time since 1970"):
+        bsonic.TimeSeries("at", expire_after=since + 3600)
+    assert bsonic.TimeSeries("at", expire_after=since - 3600).expire_after == since - 3600
 
 
 async def test_a_coarser_granularity_and_another_expiry_are_changed_only_with_modify(models: bsonic.Client) -> None:

@@ -769,7 +769,10 @@ member, created = await members.get_or_create(Member.email == email, org_id=org,
 Callers that race create one document only when a unique index covers exactly the filter's fields:
 the index refuses the second insert, and the losing call reads the winner's document instead.
 So the filter must be equality on the fields of a unique index of the model (or on its id), or
-`get_or_create()` raises `TypeError` before any request. Like other upserts, it runs no hooks and
+`get_or_create()` raises `TypeError` before any request. The index holds only the documents with a
+value, so a filter that compares a field with `None`, or a unique list field with `[]`, raises
+`ValueError`: look such a document up with `find_one()` and `create()` it where a race cannot
+happen. Like other upserts, it runs no hooks and
 no model validators, and the values are checked as `set_on_insert()` checks them (except that a `None` for a field that leaves
 `None` out of documents, `store_none=False`, leaves the key out of the new document).
 
