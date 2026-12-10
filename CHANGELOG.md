@@ -32,6 +32,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   where pyright and pyrefly accepted it. `Ref` is covariant for all three now
   ([#510](https://github.com/kalaspuff/bsonic/issues/510)).
 
+- **A raw cursor's `sort()` takes PyMongo's lists of names**: `cursor.sort(["name", "total"])` (a
+  name alone is ascending) and `[name, direction]` lists, as PyMongo takes them, were refused with
+  a `TypeError`.
+
+- **A `datetime` field of a `PydanticModel` is a GraphQL `DateTime` in `bsonic.strawberry`**: a
+  plain `datetime` field (alone, optional or in a list) as `strawberry.auto` of
+  `bsonic.strawberry.type()` or `input()` failed when the schema was built (`Unexpected type
+  '<class 'pydantic.types.AwareDatetime'>'`), since bsonic declares such fields `AwareDatetime`. It
+  is a `DateTime` now, as are fields declared with pydantic's other datetime types, and an input
+  still refuses a naive one ([#508](https://github.com/kalaspuff/bsonic/issues/508)).
+
 - **The in-memory MongoDB lists a collection that a transaction creates once it commits**:
   `listCollections` and `list_collection_names()` outside an open transaction listed the
   collections it had created (by a write, or an explicit `create`), which a server lists only once

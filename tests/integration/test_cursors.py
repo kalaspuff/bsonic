@@ -65,6 +65,11 @@ async def test_cursors_of_find_take_sort_skip_and_limit_until_they_are_read(hund
     found = await hundred.find({"n": {"$lt": 50}}).sort("n", -1).skip(5).limit(3).to_list()
     assert [document["n"] for document in found] == [44, 43, 42]
     ordered = hundred.find({"n": {"$lt": 4}}, ["n"]).sort([("n", -1)]).sort({"n": 1})  # the last order replaces
+    # PyMongo's lists: names alone (ascending), and [name, direction] lists.
+    names = await hundred.find({"n": {"$lt": 3}}, ["n"]).sort(["n"]).to_list()
+    assert [document["n"] for document in names] == [0, 1, 2]
+    listed = hundred.find({"n": {"$lt": 3}}, ["n"]).sort([["n", -1]])  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
+    assert [document["n"] for document in await listed.to_list()] == [2, 1, 0]
     assert await ordered.to_list() == [{"_id": 0, "n": 0}, {"_id": 1, "n": 1}, {"_id": 2, "n": 2}, {"_id": 3, "n": 3}]
     assert [document["n"] for document in await hundred.find({}, sort={"n": 1}).limit(2).to_list()] == [0, 1]
     batches = [batch async for batch in hundred.find_raw_batches({}).sort("n", -1).limit(2)]
@@ -88,7 +93,7 @@ async def test_cursor_sort_takes_field_names_and_directions_only(hundred: bsonic
         cursor.sort("n", True)
     with pytest.raises(ValueError, match=r"sort\(\) takes field names, got '\$natural'"):
         cursor.sort("$natural", 1)
-    with pytest.raises(TypeError, match=r"sort\(\) takes \(field, direction\) pairs"):
+    with pytest.raises(TypeError, match=r"sort\(\) takes field names, or \(field, direction\) pairs, got 1"):
         cursor.sort(["n", 1])  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
     with pytest.raises(TypeError, match=r"a list or mapping has its own"):
         cursor.sort([("n", 1)], -1)
