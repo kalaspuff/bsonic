@@ -876,6 +876,10 @@ def test_the_path_of_an_abstract_base_is_named_only_where_both_store_the_field_a
         assert str(caught.value) == f"{path!r} is a path of Live, not of Old"
     with pytest.raises(TypeError, match=r"Base\.body, is a path of both$"):  # declared alike: named
         compile_filter(Live.body == "x", Old)
+    # A sort gets what a path of a field the base lacks gets: what the query orders by.
+    client = bsonic.Client("mongodb://127.0.0.1:1/app")
+    with pytest.raises(TypeError, match=r"^Live\.title is a path of Live, not of Old: a query orders \(and pages\)"):
+        Old.find(client).sort(Live.title)
 
 
 def test_free_paths() -> None:
