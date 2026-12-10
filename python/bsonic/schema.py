@@ -26,7 +26,7 @@ from bsonic._schema import COPY, DEFAULT, FACTORY, FACTORY_VALUES, REQUIRED, Fie
 from bsonic._schema import schema_of as _schema_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from bsonic.attributes import OnDeleteRule, Role
     from bsonic.codecs import Codec
@@ -397,9 +397,11 @@ def ref_paths(model: type, /, *, depth: int | None = None) -> RefPaths:
     back to a model whose paths a level before it reads (``Region.parent``; ``Order.customer`` once
     ``Customer.last_order`` loads orders) is left out, where ``fetch()`` would refuse the levels as
     going on without end: the documents it refers to are not loaded at that level
-    (:func:`bsonic.fetch_refs` loads them from the instances). ``depth`` limits the levels: 1 for the
-    model's own paths alone, 2 with the paths of the models they refer to, ``None`` (the default)
-    for all.
+    (:func:`bsonic.fetch_refs` loads them from the instances). ``depth`` limits the levels that
+    ``fetch()`` loads: 1 for the model's own paths alone, 2 with the paths of the models they refer
+    to, ``None`` (the default) for all. ``fetch()`` reads a path of ``through`` in the documents of
+    its model at every level that loads them, so a path whose model a deeper level loads too is
+    left out where it would read past ``depth`` there.
     A model without references gives no paths, which ``fetch()`` does not take: test
     ``refs.paths`` first.
 
@@ -436,12 +438,33 @@ def ref_paths(model: type, /, *, depth: int | None = None) -> RefPaths:
                     _joins._check_cycles([*found, candidate])
                 except TypeError:
                     continue  # it leads back to a model of a level before it
+                if depth is not None and not _within(first, [*found, candidate], depth):
+                    continue  # fetch() would read through it at a deeper level too (its model loads at several)
                 found.append(candidate)
                 next_level.extend(candidate.targets)
         level = next_level
         if remaining is not None:
             remaining -= 1
     return RefPaths(tuple(reference.path for reference in first), tuple(reference.path for reference in found))
+
+
+def _within(first: Sequence[Any], through: Sequence[Any], depth: int) -> bool:
+    """Whether ``fetch()`` of ``first`` with ``through`` loads ``depth`` levels at most.
+
+    ``fetch()`` reads each path of ``through`` in every document of its model that a level loads,
+    so a model loaded at two levels reads its paths at both: the deepest chain counts.
+    """
+    from bsonic import _joins
+
+    pending = [(target, 1) for reference in first for target in reference.targets]
+    while pending:
+        model, level = pending.pop()
+        for reference in through:
+            if _joins._related(model, reference.model):
+                if level >= depth:
+                    return False
+                pending.extend((target, level + 1) for target in reference.targets)
+    return True
 
 
 def _references_of(model: type) -> list[Any]:
@@ -464,7 +487,7 @@ def _references_of(model: type) -> list[Any]:
             if document in seen:
                 return  # a document that holds its own class (a tree): its levels are the data's
             for name, inner in _schema_of(document).fields.items():
-                walk(getattr(path, name), inner.type, seen | {document})
+                walk(path._attribute(name), inner.type, seen | {document})  # (set, size: fields, not methods)
 
     for name, spec in _schema_of(model).fields.items():
         if spec.role == "id":

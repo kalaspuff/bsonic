@@ -65,14 +65,37 @@ def test_the_paths_of_a_model_and_the_levels_of_the_models_they_refer_to() -> No
         "Order.regions",
     ]
     assert names(bsonic.ref_paths(Order, depth=1).through) == []
-    assert names(bsonic.ref_paths(Order, depth=2).through) == [
+    # Region.country is left out of two levels: fetch() would read it in the regions that
+    # Customer.region loads too, a third level.
+    assert names(bsonic.ref_paths(Order, depth=2).through) == ["Customer.region", "Customer.last_order"]
+    # Three: the orders that Customer.last_order loads read their lines' products, and not their
+    # regions, whose countries would be a fourth level.
+    assert names(bsonic.ref_paths(Order, depth=3).through) == [
         "Customer.region",
         "Customer.last_order",
         "Region.country",
+        "Order.lines.product",
     ]
     assert bsonic.ref_paths(Region) == (bsonic.ref_paths(Region).paths, (Region.country,))
     assert bsonic.ref_paths(Country) == ((), ())
     assert names(bsonic.ref_paths(Holder).paths) == ["Holder.plain", "Holder.either"]
+
+
+class Shelf(bsonic.Document):
+    set: Attr[Ref[Plain] | None] = field(default=None)  # named like Path.set()
+
+
+class Box(bsonic.Document):
+    size: Attr[Shelf] = field(default_factory=Shelf)  # named like Path.size()
+
+
+class Store(bsonic.Model, collection="ref_paths_stores"):
+    box: Attr[Box] = field(default_factory=Box)
+
+
+def test_ref_paths_of_fields_named_like_methods_of_paths() -> None:
+    (path,) = bsonic.ref_paths(Store).paths
+    assert repr(path) == "Store.box.size.set"
 
 
 def test_ref_paths_refuses_what_is_not_a_model_and_a_depth_below_one() -> None:
