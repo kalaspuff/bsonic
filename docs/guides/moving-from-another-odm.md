@@ -1337,7 +1337,7 @@ An application on PyMongo or Motor works with dicts. The same plan applies with 
 | `update_one(filter, {"$set": ...})` | `await user.save()` (what changed) or `update(...)` with actions |
 | `bulk_write([...])` | `client.batch_writer()` (a `bulkWrite` on MongoDB 8.0 and later), `batch_create()` |
 | `with_options(read_preference=...)` | `client.model(User).with_options(read_preference=...)` |
-| `start_session()`, `start_transaction()` | `client.start_session()`, `client.transaction()`, `client.run_transaction(fn)` |
+| `start_session()`, `start_transaction()` | `client.start_session()`, and `session.start_transaction()` awaited or as `async with` (as PyMongo's); `client.transaction()` and `client.run_transaction(fn)` retry |
 | `DuplicateKeyError` (parse `.details` or the message) | `UniqueConstraintError` with `.field`, `.index`, `.value` |
 | `ObjectId`, `Binary`, `Decimal128` | `bsonic.ObjectId`, `bsonic.Binary`, `Decimal` fields ([BSON types](../reference/bson-types.md)) |
 | `uuidRepresentation` options | `UUID` fields are binary subtype 4; `bsonic.UUIDCodec(legacy="java")` for older data |

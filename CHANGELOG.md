@@ -34,6 +34,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   other's path names the path of their abstract base, which is a path of both
   ([#484](https://github.com/kalaspuff/bsonic/issues/484)).
 
+- **`Session.start_transaction()` works as `async with session.start_transaction():`**, as
+  PyMongo's does: it returns a `bsonic.SessionTransaction`, which starts the transaction when it is
+  awaited (as before) or entered, commits it when the block ends and aborts it when the block raises
+  (`async with await session.start_transaction():`, PyMongo's async form, works too). A failed commit
+  is not retried. Its options are checked when it is called, and one that is neither awaited nor
+  entered warns when it is garbage collected, as a coroutine never awaited did
+  ([#486](https://github.com/kalaspuff/bsonic/issues/486)).
+
 ### Bug fixes
 
 - **`save()` writes what a validated read's validators changed**: a `bsonic.PydanticModel` that

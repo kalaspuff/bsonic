@@ -328,8 +328,10 @@ transaction or not, as it would have.
 
 ### Step by step
 
-`run_transaction` covers most needs. To control each step, start a session and call its
-methods:
+`run_transaction` covers most needs. To control each step, start a session and start its
+transaction with `async with`: the transaction commits when the block ends, and is aborted when the
+block raises, as with PyMongo's `start_transaction()` (`async with await session.start_transaction():`,
+PyMongo's async form, works too):
 
 <!-- check-setup
 users = client["app"]["users"]
@@ -345,6 +347,19 @@ batch: list[dict[str, object]] = [{"_id": bsonic.ObjectId(), "email": "b@example
 <!-- check -->
 ```python
 async with client.start_session() as session:
+    async with session.start_transaction():
+        await orders.insert_one(order, session=session)
+        await stock.update_one({"_id": {"$eq": item}}, {"$inc": {"count": -1}}, session=session)
+```
+
+The same, with the session's methods, which is what the block does:
+
+<!-- check-setup
+order = {"_id": bsonic.ObjectId(), "sku": "lamp"}
+-->
+<!-- check -->
+```python
+async with client.start_session() as session:
     await session.start_transaction()
     try:
         await orders.insert_one(order, session=session)
@@ -355,8 +370,9 @@ async with client.start_session() as session:
     await session.commit_transaction()
 ```
 
-You then retry yourself: check `error.labels` for `"TransientTransactionError"` (run the
-transaction again) and `"UnknownTransactionCommitResult"` (commit again). Leaving the
+Either way you retry yourself: check `error.labels` for `"TransientTransactionError"` (run the
+transaction again) and `"UnknownTransactionCommitResult"` (commit again). A block that commits or
+aborts the transaction itself is left as it is when it ends. Leaving the session's
 `async with` block ends the session, which aborts a transaction still in progress. A session
 runs one transaction at a time.
 
