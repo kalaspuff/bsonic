@@ -36,6 +36,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   name alone is ascending) and `[name, direction]` lists, as PyMongo takes them, were refused with
   a `TypeError`.
 
+- **A `datetime` field of a `PydanticModel` is a GraphQL `DateTime` in `bsonic.strawberry`**: a
+  plain `datetime` field (alone, optional or in a list) as `strawberry.auto` of
+  `bsonic.strawberry.type()` or `input()` failed when the schema was built (`Unexpected type
+  '<class 'pydantic.types.AwareDatetime'>'`), since bsonic declares such fields `AwareDatetime`. It
+  is a `DateTime` now, as are fields declared with pydantic's other datetime types, and an input
+  still refuses a naive one ([#508](https://github.com/kalaspuff/bsonic/issues/508)).
+
 - **Refusal hints no longer name a path or method that would misread**: the refusal of a sibling
   model's path named the path of their abstract base as "a path of both" even when one of them
   declares the field again under another stored name or type, where the base's path matches
