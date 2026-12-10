@@ -234,3 +234,56 @@ async def test_a_delete_by_id_not_returning_checks_the_shard_key_as_its_find_and
         # shard key MongoDB 7.0 needs: checked as a delete that returns the document is.
         assert await client.model(Scanned).delete(scan.id, returning=False) is True
     assert checked == ["Scanned"]
+
+
+@pytest.mark.parametrize("failing", ["the read of what was deleted", "the plan of what was deleted"])
+async def test_a_delete_many_that_fails_after_its_chunks_deletes_or_reports_the_files_of_what_it_deleted(
+    monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    from bsonic import _delete_rules
+    from bsonic.repository import Repository
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        scans = client.gridfs("uof_scans")
+        file_ids = [await scans.upload(f"{n}.png", b"png") for n in range(3)]
+        await client.model(Scanned).batch_create([Scanned(name="y", file_id=file_id) for file_id in file_ids])
+        send = Repository._send_delete_many
+
+        async def fewer(self: Repository[Any], *args: Any, **kwargs: Any) -> int:
+            return await send(self, *args, **kwargs) - 1  # as if one had changed and been kept
+
+        monkeypatch.setattr(Repository, "_send_delete_many", fewer)
+        if failing == "the read of what was deleted":
+
+            async def unread(*args: Any) -> list[Any]:
+                raise RuntimeError("the network went away")
+
+            monkeypatch.setattr(_delete_rules, "_gone", unread)
+        else:
+            plan = Applying.plan
+            calls = 0
+
+            async def unplanned(self: Applying, *args: Any, **kwargs: Any) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 2:  # the plan of the documents found deleted
+                    raise RuntimeError("the network went away")
+                await plan(self, *args, **kwargs)
+
+            monkeypatch.setattr(Applying, "plan", unplanned)
+        with (
+            capture_events(client, "gridfs.*") as events,
+            pytest.raises(RuntimeError, match="network") as raised,
+        ):
+            await client.model(Scanned).delete_many(Scanned.name == "y")
+        assert await client.model(Scanned).find().count() == 0
+        notes = "\n".join(getattr(raised.value, "__notes__", []))
+        assert "references" not in notes
+        assert "their files were deleted, or a gridfs.files_left event says how many were left" in notes
+        left = [event.fields["files"] for event in events if event.kind == "gridfs.files_left"]
+        stored = len([file async for file in scans.find()])
+        if failing == "the read of what was deleted":
+            assert (left, stored) == ([3], 3)  # not known which were deleted: reported, never deleted
+        else:
+            assert (left, stored) == ([], 0)
