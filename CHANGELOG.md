@@ -13,9 +13,8 @@ bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what tha
 `encode()` where its type does not allow it. Code written for PyMongo's async API keeps its spellings
 (`async with session.start_transaction():`, a raw collection's positional projection and cursor
 `sort()`, `skip()` and `limit()`), and refusals name bsonic's spelling of what other ODMs write
-(`ref.value.name`, `contains()`, `bsonic.raw_filter()`). New are `bsonic.ref_paths()`, which lists
-the references of a model for `fetch()`, and an `int` or `str` field that chooses the member of a
-union (`chosen_by=`).
+(`ref.value.name`, `contains()`, `bsonic.raw_filter()`). New is an `int` or `str` field that
+chooses the member of a union (`chosen_by=`).
 
 **Upgrading from 0.6.** Check these (details below, under "Bug fixes" and "Features"):
 
