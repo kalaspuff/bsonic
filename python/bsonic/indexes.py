@@ -12,6 +12,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import sys
+import time
 import warnings
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -276,8 +277,8 @@ class TimeSeries:
             ``bucket_max_span`` is given).
         bucket_max_span: The longest time a bucket holds, in whole seconds (at most a year),
             in place of a granularity.
-        expire_after: Delete documents this long (whole seconds) after their time; ``None``
-            keeps them.
+        expire_after: Delete documents this long (whole seconds) after their time, at most the
+            time since 1970 (MongoDB's bound); ``None`` keeps them.
     """
 
     time_field: str
@@ -319,6 +320,12 @@ class TimeSeries:
         expire = _whole_seconds(expire_after, "expire_after", allow_zero=True)
         if expire is not None and expire > MAX_EXPIRE_AFTER:
             raise ValueError(f"TimeSeries: expire_after is at most {MAX_EXPIRE_AFTER} seconds, got {expire}")
+        if expire is not None and expire > (since := int(time.time())):
+            # MongoDB 7.0-9.0 refuse it on create and collMod (unlike a TTL index's, which goes to MAX_EXPIRE_AFTER).
+            raise ValueError(
+                f"TimeSeries: expire_after is at most the time since 1970 ({since} seconds now), as MongoDB takes it "
+                f"for a time series collection, got {expire}: leave it out (None) to keep the documents"
+            )
         object.__setattr__(self, "time_field", time_field)
         object.__setattr__(self, "meta_field", meta_field)
         object.__setattr__(self, "granularity", granularity)

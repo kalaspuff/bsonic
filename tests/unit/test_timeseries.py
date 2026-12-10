@@ -95,6 +95,8 @@ def test_time_series_options_are_kept_in_whole_seconds() -> None:
         ({"expire_after": -1}, ValueError, "expire_after must be a non-negative number"),
         ({"expire_after": "1d"}, TypeError, "expire_after must be a number of seconds or a timedelta"),
         ({"expire_after": 2**31}, ValueError, "expire_after is at most 2147483647 seconds"),
+        # MongoDB refuses an expiry of a time series collection longer than the time since 1970 (72).
+        ({"expire_after": 2**31 - 1}, ValueError, r"expire_after is at most the time since 1970 \(\d+ seconds now"),
     ],
 )
 def test_time_series_options_that_mongodb_refuses_are_refused(
