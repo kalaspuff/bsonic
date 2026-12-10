@@ -26,7 +26,7 @@ the code said. The changes that may break a caller are listed first.
   aggregation matches through `Pet`. To match the stored field whatever the entity, use
   `bsonic.F("toy")`.
 - **An update through a polymorphic base whose action writes a field that a subclass declares is
-  refused** ([#PRNUM](https://github.com/kalaspuff/bsonic/pull/PRNUM)):
+  refused** ([#469](https://github.com/kalaspuff/bsonic/pull/469)):
   `Pet.find(...).update(Dog.toy.set(x))` (and `update_many()`, `find_one_and_update()`, `update()` of a
   base instance or by id, batches, a transaction's `update_many(..., model=Pet)`) raises
   `ValueError` before anything is sent; update through `client.model(Dog)`.
@@ -245,7 +245,7 @@ the code said. The changes that may break a caller are listed first.
   ([ADR 0061](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
 
 - **An update action on a subclass's own field, through its polymorphic base, is refused**
-  ([#PRNUM](https://github.com/kalaspuff/bsonic/pull/PRNUM), [#454](https://github.com/kalaspuff/bsonic/issues/454)).
+  ([#469](https://github.com/kalaspuff/bsonic/pull/469), [#454](https://github.com/kalaspuff/bsonic/issues/454)).
   `Pet.find(Pet.name == "tom").update(Dog.toy.set(Ref(Ball, 1)))` set `toy` on every pet the filter
   found, the cat Tom too, whose `toy` is a `Ref[Mouse]`: it then read back as a reference to mouse
   1, or failed to decode where the types differ. An update through a repository of the base
