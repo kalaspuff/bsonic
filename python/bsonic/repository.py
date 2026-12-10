@@ -76,6 +76,7 @@ from bsonic.expressions import (
     compile_filter,
     compile_sort,
     compile_update,
+    declaring_class,
     pinned_values,
     raw_filter,
 )
@@ -2570,6 +2571,8 @@ class Repository[M: _Persistence]:
                 names the call in the message).
         """
         _refuse_non_actions(actions, cls, method)
+        if type.__subclasses__(cls):  # (a class without subclasses has no action of one)
+            _refuse_subclass_fields(actions, cls, method)
         held = unwritten if unwritten is not None else []
         for action in actions:
             if not isinstance(action, RawPipeline) and action._unwritten:
@@ -4158,6 +4161,38 @@ def _refuse_non_actions(actions: Sequence[object], cls: type, method: str) -> No
             f"{method}() takes update actions ({name}.field.set(value)) or one bsonic.raw_pipeline(), got "
             f"{type(action).__name__}{hint}"
         )
+
+
+def _refuse_subclass_fields(actions: Sequence[UpdateAction | RawPipeline], cls: type, method: str) -> None:
+    """Refuses, before any I/O, an action on a field that a subclass of ``cls`` declares (issue #454).
+
+    The update goes to documents of ``cls`` and of every subclass, and another subclass may store a
+    field of the same name, of another type: ``Pet.find(...).update(Dog.toy.set(ball))`` would set
+    a cat's toy to a ball. The repository of the class that declares the field writes its documents
+    only. Fields that ``cls`` declares, reached through a subclass (``Dog.name``), are every
+    document's.
+
+    Raises:
+        ValueError: An action writes a field that a subclass of ``cls`` declares.
+    """
+    for action in actions:
+        if isinstance(action, RawPipeline) or (path := action.path) is None:
+            continue
+        owner = path._model
+        if owner is cls or owner is None or not path._stored or not issubclass(owner, cls):
+            continue
+        top = path._stored[0]
+        field = schema_of(owner).by_stored.get(top) if isinstance(top, str) else None
+        if field is None:
+            continue
+        declaring = declaring_class(owner, field.name)
+        if declaring is not cls and issubclass(declaring, cls):
+            name = declaring.__name__
+            raise ValueError(
+                f"{method}() of {cls.__name__}: {path!r} is a field that {name} declares, and the update would write "
+                f"it on every {cls.__name__} it finds, whose other classes may store a field of that name of their "
+                f"own: update through client.model({name}), whose updates write {name}'s documents only"
+            )
 
 
 def _refuse_stored(kind: _Kind, cls: type, what: str) -> None:
