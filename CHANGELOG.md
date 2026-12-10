@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A `datetime` field of a `PydanticModel` is a GraphQL `DateTime` in `bsonic.strawberry`**: a
+  plain `datetime` field (alone, optional or in a list) as `strawberry.auto` of
+  `bsonic.strawberry.type()` or `input()` failed when the schema was built (`Unexpected type
+  '<class 'pydantic.types.AwareDatetime'>'`), since bsonic declares such fields `AwareDatetime`. It
+  is a `DateTime` now, as are fields declared with pydantic's other datetime types, and an input
+  still refuses a naive one ([#508](https://github.com/kalaspuff/bsonic/issues/508)).
+
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:
