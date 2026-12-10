@@ -1,8 +1,9 @@
 # 0056: A reference to one of several models: `Ref[A] | Ref[B]`
 
-Status: Accepted (amends [0034](0034-references-between-models.md), which refused a union of
-references, [0038](0038-delete-rules-of-references.md) and
-[0042](0042-references-loaded-with-the-read.md))
+Status: Accepted, amended by [0060](0060-joins-of-a-union-of-references.md) (which looks up a union
+in `join()` and `lookup()`, makes it a GraphQL union, and lets a plain pydantic model mark it) (amends
+[0034](0034-references-between-models.md), which refused a union of references,
+[0038](0038-delete-rules-of-references.md) and [0042](0042-references-loaded-with-the-read.md))
 
 ## Context
 
@@ -57,7 +58,7 @@ reads of many at once, delete rules, or conditions that check what they compare.
   references of each model with one `$in` of their ids, as they do for references of one model
   spread over several fields; `first()` and `one()` read the targets of a union after the document
   rather than with a `$lookup`, which reads one collection.
-* **No `$lookup` of a union.** A `$lookup` reads one collection: `join(Comment.target, ...)` and an
+* **No `$lookup` of a union** (since built: [ADR 0060](0060-joins-of-a-union-of-references.md)). A `$lookup` reads one collection: `join(Comment.target, ...)` and an
   aggregation's `lookup(Comment.target, ...)` are refused, saying to filter by model and ids
   (`refers_to()`, `is_in()`) and to load the targets with `fetch()`. A join whose conditions name one
   member would also have to compare each reference's name with that member's, pairing the name and
@@ -65,7 +66,7 @@ reads of many at once, delete rules, or conditions that check what they compare.
   another model with an equal id); it waits for an application that needs it.
 * **Delete rules.** `on_delete=` (`bsonic.OnDelete`) takes a union field: a delete of a document of
   any member model applies the rule to the documents whose reference points to it, by model and id.
-* **`bsonic.strawberry`** refuses the field as `strawberry.auto`, which made it an `ID` of a value
+* **`bsonic.strawberry`** (since a GraphQL union: [ADR 0060](0060-joins-of-a-union-of-references.md)) refuses the field as `strawberry.auto`, which made it an `ID` of a value
   that is not one: a Strawberry type declares it with a resolver of its own (`ref.model` and
   `ref.key` name the document), or leaves it out. A GraphQL union of the members' types waits, as the
   join does.

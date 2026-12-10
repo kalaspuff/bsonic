@@ -411,7 +411,10 @@ per_author = await (
 The path may be an optional reference, or a list of them (`lookup(Book.tags, into="tags")` adds
 each tag that exists, once). A reference to a subclass of a polymorphic model finds that
 subclass's entities only, and a target in another database is refused, as `$lookup` reads the
-collections of one database.
+collections of one database. Of a [union of references](modeling.md#a-reference-to-one-of-several-models)
+(`Ref[Post] | Ref[Photo]`), `lookup()` reads each member's collection in turn and adds, in one
+list, the documents that the references name by their model and their id together: a post and a
+photo of the same id are told apart.
 
 For the documents of a model with their references loaded, or filtered by a field of what the
 references point to, a query is simpler: `Book.find(client).fetch(Book.author)` reads typed

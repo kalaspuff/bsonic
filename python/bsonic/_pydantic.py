@@ -156,7 +156,7 @@ from bsonic.models import (
     refuse_ref_id,
     resolve_options,
 )
-from bsonic.refs import ref_union
+from bsonic.refs import RefUnion, ref_union
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
@@ -1031,6 +1031,11 @@ class _Fallback:
 
     def _json(self, annotation: Any, base: Any, where: str) -> TypeSpec:
         name = getattr(base, "__name__", None) if typing.get_origin(base) is None else None
+        named = annotation
+        while typing.get_origin(named) is Annotated:
+            named = typing.get_args(named)[0]
+        if name is None and isinstance(named, typing.TypeAliasType):
+            name = named.__name__  # type Tree = int | list[Tree]: Tree, not its expansion
         name = name or repr(base)
         refusal = (
             f"{where}: bsonic stores {name} as pydantic dumps it to JSON, and pydantic has no JSON form of it; store "
@@ -1388,7 +1393,9 @@ def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> N
     for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
         # A union of references validates and dumps as one (ADR 0056), whatever else the field says.
         try:
-            annotation = ref_union(field.annotation)
+            # (a mark of the field's own is in its metadata: Annotated[Ref[A] | Ref[B], bsonic.RefUnion()])
+            marked = any(isinstance(item, RefUnion) for item in field.metadata)
+            annotation = field.annotation if marked else ref_union(field.annotation)
         except TypeError as error:
             raise TypeError(f"{cls.__name__}.{name}: {error}") from None
         original = field.annotation
@@ -1419,6 +1426,20 @@ def _marks(where: str, annotation: Any) -> bool:
         return ref_union(annotation) is not annotation
     except TypeError as error:
         raise TypeError(f"{where}: {error}") from None
+
+
+def _holds_mark(annotation: Any, expanding: frozenset[Any] = frozenset()) -> bool:
+    """Whether ``annotation`` has a :class:`~bsonic.RefUnion` mark, at any level."""
+    while isinstance(annotation, typing.TypeAliasType):
+        if annotation in expanding:  # an alias that names itself (bsonic.JsonValue): looked into already
+            return False
+        expanding = expanding | {annotation}
+        annotation = annotation.__value__
+    if typing.get_origin(annotation) is Annotated and any(
+        isinstance(item, RefUnion) for item in annotation.__metadata__
+    ):
+        return True
+    return any(_holds_mark(argument, expanding) for argument in typing.get_args(annotation))
 
 
 def _kind_holds(kind: Any, form: str) -> bool:
@@ -1510,12 +1531,13 @@ def build_schema(cls: type) -> Schema:
         _check_role(cls, where, role, spec, info, field)
         if not issubclass(cls, PydanticModel) and (
             # (Sequence[...] and Mapping[...] are pydantic's to store: the annotation shows the union there)
-            _kind_holds(spec.kind, "refs") or _marks(where, field.annotation)
+            _marks(where, annotation) or (_kind_holds(spec.kind, "refs") and not _holds_mark(annotation))
         ):
             raise TypeError(
                 f"{where}: a union of references ({spec.name}) in a plain pydantic model, which pydantic validates "
-                "member by member (an id would be taken as the first model's) and dumps as ids: declare the field on "
-                "the bsonic.PydanticModel that holds the document, or embed a reference to one model"
+                "member by member (an id would be taken as the first model's) and dumps as ids: mark the union "
+                "bsonic.RefUnion() in the annotation (Annotated[Ref[A] | Ref[B], bsonic.RefUnion()]), which "
+                "validates it as one value, or declare the field on the bsonic.PydanticModel that holds the document"
             )
         # pydantic checks a default only with validate_default, whose validators may turn None into a value.
         # The id and the automatic fields have checks of their own (_check_role), as in native models.

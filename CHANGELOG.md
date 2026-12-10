@@ -32,8 +32,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   updates compare the model and the id at once, `Comment.target.refers_to(Photo)` filters by model,
   `fetch()`, `fetch_refs()` and `Query.fetch()` read one query per model, delete rules apply to
   every model of the union, and `schema_of()` shows the kind `"refs"` with its `models`. An id alone
-  is refused (it does not say which model), and so are `join()` and `lookup()` of such a path, which
-  read one collection ([ADR 0056](docs/adr/0056-a-reference-to-one-of-several-models.md)).
+  is refused, since it does not say which model
+  ([ADR 0056](docs/adr/0056-a-reference-to-one-of-several-models.md)).
+- **Joins, lookups and GraphQL unions of a reference to one of several models** (#387):
+  `Comment.find(client).join(Comment.target, Photo.url == url)` and an aggregation's
+  `lookup(Comment.target, into="target")` look up each model of the union with a `$lookup` of its
+  own and keep what a reference names by its model and its id together; a join's conditions are on
+  the model whose fields they name, and the loaded value is typed as the union of the models.
+  `bsonic.strawberry`'s `refs={"target": (PostType, PhotoType)}` makes such a field a GraphQL union
+  of the types, read through the request's loaders. A plain pydantic model that a model embeds
+  holds such a union when its annotation carries the new `bsonic.RefUnion()` mark
+  (`Annotated[Ref[Post] | Ref[Photo], bsonic.RefUnion()]`), which validates and dumps it as one
+  value ([ADR 0060](docs/adr/0060-joins-of-a-union-of-references.md)).
 - **A union of documents whose member another field chooses**: `content: Attr[Grid | Stack] =
   field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))` (pydantic: `Annotated[Grid | Stack,
   bsonic.ChosenBy("layout", {...})]`) reads a stored document as the member that the `layout`
@@ -194,6 +204,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
   projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
   project the score into a field before it and group by or accumulate that field ([#365](https://github.com/kalaspuff/bsonic/pull/365)).
+- **A recursive type alias on a model field no longer raises `RecursionError`** (#431): a
+  `PydanticModel` field of `type Tree = int | list[Tree] | None` is stored as pydantic dumps it to
+  JSON, and a native model's `Attr[Tree]` is refused with a `TypeError` that names the field and says
+  what to declare instead (`Attr[bsonic.JsonValue]`, or a `bsonic.Document` that holds a list of
+  itself).
 - **A `PydanticModel` whose annotations name a class defined later refuses naive datetimes from its
   first instance**: in such a class (`stop: tuple[datetime, Stop] | None` with `Stop` declared
   below it, often under `from __future__ import annotations`), the fields that named the later
