@@ -240,3 +240,48 @@ async def test_a_delete_applies_its_rules_when_the_collections_cannot_be_listed(
     card = await ready.model(Card).create(Card(board=Ref(board)))
     await board.delete()
     assert await ready.model(Card).get(card.id) is None
+
+
+@pytest.mark.parametrize("holder", [Sticker, Badge, Hooked, Nulled, Shelf])
+async def test_a_transaction_applies_the_rules_of_a_collection_its_own_writes_create(
+    ready: bsonic.Client, log: list[str], holder: type
+) -> None:
+    # A collection that an earlier write of the transaction creates is not listed outside it until
+    # the commit: its rules apply all the same.
+    board = await ready.model(Board).create(Board(name="b"))
+    made = {
+        Sticker: lambda: Sticker(board=Ref(board)),
+        Badge: lambda: Badge(board=Ref(board)),
+        Hooked: lambda: Hooked(board=Ref(board)),
+        Nulled: lambda: Nulled(board=Ref(board)),
+        Shelf: lambda: Shelf(boards=[Ref(board)]),
+    }[holder]()
+    async with ready.transaction() as tx:
+        tx.create(made)
+        tx.delete(board)
+    document = await ready.model(holder).get(made.id)
+    if holder in (Sticker, Hooked):
+        assert document is None  # cascaded
+    elif holder is Shelf:
+        assert document is not None
+        assert document.boards == []  # pulled
+    else:
+        assert document is not None
+        assert document.board is None  # nullified
+    assert log == {Hooked: ["before_delete hooked"], Nulled: ["before_update nulled"]}.get(holder, [])
+
+
+async def test_a_transaction_refuses_a_delete_that_a_deny_rule_of_a_collection_it_creates_refuses(
+    ready: bsonic.Client,
+) -> None:
+    board = await ready.model(Board).create(Board(name="b"))
+
+    async def delete() -> None:
+        async with ready.transaction() as tx:
+            tx.create(Denied(board=Ref(board)))
+            tx.delete_many(Board.name == "b")
+
+    with pytest.raises(bsonic.TransactionCanceledError):
+        await delete()
+    assert await ready.model(Board).find().count() == 1
+    assert not await exists(ready, Denied)
