@@ -231,6 +231,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
   docstring, the configuration reference and the guide say the same
   ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
+- **Type checkers take `fetch_refs()` of a frozenset of references, and of an optional set or
+  tuple of them**: pyright, mypy and pyrefly refused `bsonic.fetch_refs(items, Shelf.books)` for such
+  fields, which run as the others do.
 - **An index's partial filter of a set of values is the same in every process**: `partial_filter=
   Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
   next, so the index's name and its filter differed between processes, and `ensure_indexes()` in
