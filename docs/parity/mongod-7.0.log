@@ -1957,6 +1957,40 @@ documents: as above
 find: { filter: { s: /^(?<n>a)+$/ } }
 answer: [ { _id: 7, s: "a" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
 
+### filter/regex-syntax/lookbehind-of-alternatives-of-different-lengths
+documents: as above
+find: { filter: { s: /(?<=a|bc)b/ } }
+answer: [ { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 10, s: "ab" } ]
+
+### filter/regex-syntax/lookbehind-of-a-reference
+documents: as above
+find: { filter: { s: /(a)(?<=\1)b/ } }
+answer: [ { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 10, s: "ab" } ]
+
+### filter/regex-syntax/lookbehind-of-a-repeat-is-not-fixed-length
+documents: [ { _id: 1, s: "ab" } ]
+find: { filter: { s: /(?<=a+)b/ } }
+answer: error 51091: Regular expression is invalid: lookbehind assertion is not fixed length
+the engine refuses this on purpose
+
+### filter/regex-syntax/lookbehind-of-a-optional-is-not-fixed-length
+documents: as above
+find: { filter: { s: /(?<=ab?)b/ } }
+answer: error 51091: Regular expression is invalid: lookbehind assertion is not fixed length
+the engine refuses this on purpose
+
+### filter/regex-syntax/lookbehind-of-a-bounded-repeat-is-not-fixed-length
+documents: as above
+find: { filter: { s: /(?<=a{1,2})b/ } }
+answer: error 51091: Regular expression is invalid: lookbehind assertion is not fixed length
+the engine refuses this on purpose
+
+### filter/regex-syntax/lookbehind-of-a-negative-class-repeat-is-not-fixed-length
+documents: as above
+find: { filter: { s: /(?<!\w*)b/ } }
+answer: error 51091: Regular expression is invalid: lookbehind assertion is not fixed length
+the engine refuses this on purpose
+
 ### filter/regex-syntax/groups-nest-250-deep
 documents: [ { _id: 1, s: "a" } ]
 find: { filter: { s: /((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))/ } }
@@ -2589,7 +2623,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 6, a: "1" }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 33, a: Decimal128('0.1') }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 12, a: [] }, { _id: 16, a: MaxKey }, { _id: 19, a: Timestamp(1, 1) }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 30, a: Code("x") }, { _id: 33, a: Decimal128('0.1') }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 39, a: [ MinKey, 5 ] } ]
 the engine refuses this on purpose
 
 ## find
