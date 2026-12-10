@@ -1165,6 +1165,11 @@ def test_a_generic_alias_never_refuses_a_none_that_pydantic_takes(annotation: An
         pytest.fail("pydantic built a model of a type it could not validate")
     if allowed:
         assert model(value=None).value is None  # pyright: ignore[reportCallIssue]
+    else:  # refused where it is built, and where it is written
+        with pytest.raises(pydantic.ValidationError):
+            model(value=None)  # pyright: ignore[reportCallIssue]
+        with pytest.raises(InvalidDocumentError, match=r"got None, which .+ does not allow"):
+            model.model_construct(value=None).to_document()
 
 
 class Grove(bsonic.PydanticModel, collection="type_codec_loose"):
