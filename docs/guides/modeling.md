@@ -1800,9 +1800,10 @@ await readings.delete(latest, returning=False)  # deleteOne
   finer granularity, a shorter span or a plain collection or a view under the name raise
   `CollectionMismatchError` even with `modify=True` (copy the documents into a new collection). So
   does a model without `timeseries=` whose name holds a time series collection, before any index
-  is created on it. MongoDB creates an index of the meta and time fields itself, which reports
-  list as undeclared, and which serves the reads of a delete rule on the meta field (no lint asks
-  for another).
+  is created on it. MongoDB creates an index of the meta and time fields itself
+  (`sensor_1_taken_at_1`), which reports list as undeclared, or as adopted by a declared index of
+  those keys under another name, and which serves the reads of a delete rule on the meta field (no
+  lint asks for another).
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.

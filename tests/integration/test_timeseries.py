@@ -138,6 +138,39 @@ async def test_ensure_indexes_creates_the_time_series_collection_before_its_inde
     assert [entry.name for entry in again.undeclared] == ["sensor_1_taken_at_1"]
 
 
+class Sourced(bsonic.Model, collection="sourced", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+    """An index of the meta and time fields under a name of its own: MongoDB creates one with the collection."""
+
+    at: Attr[datetime]
+    source: Attr[str]
+
+    by_source = bsonic.Index("source", "at", name="by_source")
+
+
+class SourcedAsMongoDBNamesIt(
+    bsonic.Model, collection="sourced_too", timeseries=bsonic.TimeSeries("at", meta_field="source")
+):
+    at: Attr[datetime]
+    source: Attr[str]
+
+    by_source = bsonic.Index("source", "at")
+
+
+async def test_the_index_mongodb_creates_with_the_collection_is_planned_as_it_will_exist(
+    models: bsonic.Client,
+) -> None:
+    # MongoDB creates {source: 1, at: 1} (source_1_at_1) with the collection: a declared index of
+    # those keys under another name is that index (createIndexes would refuse it, 85), and one of
+    # that name is there already.
+    planned = await models.plan_indexes(Sourced)
+    assert ([entry.name for entry in planned.adopted], planned.created) == (["source_1_at_1"], ())
+    report = await models.ensure_indexes(Sourced)
+    assert ([entry.name for entry in report.adopted], report.created) == (["source_1_at_1"], ())
+    await models.verify_indexes(Sourced)
+    report = await models.ensure_indexes(SourcedAsMongoDBNamesIt)
+    assert ([entry.name for entry in report.unchanged], report.created) == (["source_1_at_1"], ())
+
+
 async def test_a_time_series_model_writes_reads_and_deletes_as_mongodb_takes_them(models: bsonic.Client) -> None:
     await models.ensure_indexes(Reading)
     repository = models.model(Reading)

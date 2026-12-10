@@ -1813,6 +1813,8 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
             raise _not_plain(collection, group, info)
         plan.exists = info is not None
         existing = {index["name"]: index for index in await collection.list_indexes()} if plan.exists else {}
+        if plan.create_collection and plan.timeseries is not None:
+            existing.update(_created_with(plan.timeseries))  # the index the collection comes with
         shard_keys = next((keys for model in group if (keys := _shard_keys(model))), ())
         plan.lint = lint_indexes(collection.full_name, declared, shard_keys)
         for model in group:
@@ -2160,6 +2162,22 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
         )
     plan.modify_collection = tuple(changed)
     plan.change = change or None
+
+
+def _created_with(create: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The index that MongoDB creates with a time series collection of ``create``'s options, by name, as listed.
+
+    A collection with a meta field gets ``{meta: 1, time: 1}`` (``<meta>_1_<time>_1``): a declared
+    index of those keys under another name is that one (``createIndexes`` would refuse it beside
+    it, 85), and one of that name exists already.
+    """
+    options = create["timeseries"]
+    meta = options.get("metaField")
+    if meta is None:
+        return {}
+    time = options["timeField"]
+    name = f"{meta}_1_{time}_1"
+    return {name: {"v": 2, "key": {meta: 1, time: 1}, "name": name}}
 
 
 #: The granularities of time series collections, finest first (MongoDB makes them coarser only).
