@@ -32,6 +32,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   where pyright and pyrefly accepted it. `Ref` is covariant for all three now
   ([#510](https://github.com/kalaspuff/bsonic/issues/510)).
 
+- **A raw cursor's `sort()` takes PyMongo's lists of names**: `cursor.sort(["name", "total"])` (a
+  name alone is ascending) and `[name, direction]` lists, as PyMongo takes them, were refused with
+  a `TypeError`.
+
 - **Refusal hints no longer name a path or method that would misread**: the refusal of a sibling
   model's path named the path of their abstract base as "a path of both" even when one of them
   declares the field again under another stored name or type, where the base's path matches

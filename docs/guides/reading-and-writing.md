@@ -90,7 +90,8 @@ positional argument of `find()`, `find_one()` and `find_raw_batches()` (the thir
 `find_one_and_update()` and `find_one_and_replace()`, the second of `find_one_and_delete()`), and
 the cursor of `find()` (and of `find_raw_batches()`) takes `sort()`, `skip()` and `limit()` until it
 is first read, each replacing what `find()` was given: `sort("age", -1)`, `sort("name")`
-(ascending) or `sort([("age", -1), ("name", 1)])`. `cursor.sort()` takes field names and `1` or `-1`
+(ascending), `sort([("age", -1), ("name", 1)])` or `sort(["name", "age"])` (names alone are
+ascending). `cursor.sort()` takes field names and `1` or `-1`
 only, so that a field or a direction a request chose is never read as an operator; `find(sort=...)`
 takes the rest (`{"score": {"$meta": "textScore"}}`, `$natural`). Setting them once the cursor has
 been read raises `RuntimeError`, and an aggregation's cursor refuses them (its pipeline has stages
