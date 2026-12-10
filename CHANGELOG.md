@@ -10,6 +10,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`client.transaction()` applies the delete rules of a collection that its own writes create**:
+  since 0.7.0 a delete skips the rules of collections that do not exist, and asks
+  `listCollections` outside the transaction, which does not list a collection that an earlier write
+  of the same transaction created (`tx.create()` of the first document of a model, then
+  `tx.delete()` of what it refers to). The cascade, nullify and pull of such a rule were left out,
+  leaving references to deleted documents, and its `"deny"` rule let the delete through. The
+  collections that the transaction writes to are no longer asked about (ADR 0059).
+
 - **Refusal hints no longer name a path or method that would misread**: the refusal of a sibling
   model's path named the path of their abstract base as "a path of both" even when one of them
   declares the field again under another stored name or type, where the base's path matches
