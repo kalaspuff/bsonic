@@ -304,11 +304,12 @@ def test_an_aggregation_looks_up_a_union_one_member_after_the_other(client: bson
         "from": "union_posts",
         "localField": "seen.id",
         "foreignField": "_id",
-        "as": "seen_found",
+        "as": "__bsonic_lookup.m0",
     }
-    assert pipeline[2]["$lookup"]["as"] == "seen_found_1"
-    assert pipeline[4] == {"$set": {"seen_found": {"$concatArrays": ["$seen_found", "$seen_found_1"]}}}
-    assert pipeline[5] == {"$unset": ["seen_found_1"]}
+    assert pipeline[2]["$lookup"]["as"] == "__bsonic_lookup.m1"
+    # into is set once every member is read: it may be the references' own field.
+    assert pipeline[4] == {"$set": {"seen_found": {"$concatArrays": ["$__bsonic_lookup.m0", "$__bsonic_lookup.m1"]}}}
+    assert pipeline[5] == {"$unset": "__bsonic_lookup"}
     # Named as the paths to compare, it would compare the {model, id} documents with ids: refused.
     for local in (Comment.target, Comment.seen, Comment.pinned):
         with pytest.raises(TypeError, match=r"local=Comment\.\w+ holds references to one of several models"):

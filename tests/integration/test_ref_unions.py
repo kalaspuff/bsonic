@@ -272,6 +272,23 @@ async def test_an_aggregation_looks_up_a_union_by_the_model_and_the_id(models: b
     )
 
 
+async def test_an_aggregation_looks_up_a_union_into_the_field_of_the_references(models: bsonic.Client) -> None:
+    photo, _, clip, long, _ = await boards(models)
+    rows = await (
+        Board.aggregate(models)
+        .sort(Board.name)
+        .lookup(Board.first, into="first")
+        .lookup(Board.items, into="items")
+        .lookup(Board.marks.on, into="marks")
+        .all()
+    )
+    assert [row["first"] for row in rows] == [[{"_id": 1, "url": "sun"}], [{"_id": 1, "length": 30}], [], []]
+    assert sorted(rows[0]["items"], key=repr) == sorted([{"_id": 2, "length": 90}, {"_id": 1, "url": "sun"}], key=repr)
+    assert rows[2]["marks"] == [{"_id": 1, "length": 30}]  # Photo 2 does not exist
+    assert all("__bsonic_lookup" not in row for row in rows)
+    assert (photo.id, clip.id, long.id) == (1, 1, 2)
+
+
 async def test_a_union_of_polymorphic_subclasses_is_joined_by_entity(models: bsonic.Client) -> None:
     dog = await Dog.create(models, name="Rex")
     cat = await Cat.create(models, name="Tom")

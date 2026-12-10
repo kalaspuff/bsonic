@@ -593,6 +593,11 @@ def _overwritten(unwound: frozenset[str] | set[str], field: str) -> set[str]:
     return {key for key in unwound if key != field and not key.startswith(f"{field}.")}
 
 
+#: The field that holds each member's documents while ``lookup()`` of a union of references runs,
+#: unset at its end.
+_LOOKED_UP: Final = "__bsonic_lookup"
+
+
 def _name(value: object, what: str) -> str:
     """A name of a field the builder adds (``as``, an accumulator, ``includeArrayIndex``), checked."""
     problem = check_key(value)
@@ -1350,7 +1355,8 @@ class Aggregation[R]:
 
         Each looks up the documents of its model by the references' ids and keeps those whose
         model and id a reference names (``{"model": name, "id": _id}``: the ids of two models may
-        be equal), into a field of its own; ``into`` gets them all, model after model.
+        be equal), into a scratch field of its own; ``into`` gets them all, model after model,
+        once every member is read.
         """
         from bsonic._joins import array_levels, stored_names_of
 
@@ -1360,6 +1366,10 @@ class Aggregation[R]:
         stored = stored_names_of(path)
         levels = array_levels(path)
         aggregation: Aggregation[Any] = self
+        # Each member's documents go in a field of their own until the references are all read: into
+        # may be the references' own field (lookup(Comment.target, into="target")), which the
+        # first $lookup would overwrite. One field of bsonic's own holds them, unset at the end.
+        scratch = _LOOKED_UP if name != _LOOKED_UP else f"{_LOOKED_UP}_"
         parts: list[str] = []
         for position, target in enumerate(targets):
             other = repository.client.model(cast("Any", target))
@@ -1368,7 +1378,7 @@ class Aggregation[R]:
                     f"lookup(): {target.__name__} is stored in the database {other.collection.database.name!r}, and "
                     f"$lookup reads collections of {repository.collection.database.name!r} only"
                 )
-            part = f"{name}_{position}" if position else name
+            part = f"{scratch}.m{position}"
             parts.append(part)
             stage = {"from": other.collection.name, "localField": f"{key}.id", "foreignField": "_id", "as": part}
             aggregation = aggregation._then({"$lookup": stage})
@@ -1381,7 +1391,7 @@ class Aggregation[R]:
             assert kept is not None
             aggregation = aggregation._then({"$set": {part: kept}})
         aggregation = aggregation._then({"$set": {name: {"$concatArrays": [f"${part}" for part in parts]}}})
-        aggregation = aggregation._then({"$unset": parts[1:]}) if len(parts) > 1 else aggregation
+        aggregation = aggregation._then({"$unset": scratch})
         return self._looked_up(aggregation, targets, name)
 
     def _looked_up(
