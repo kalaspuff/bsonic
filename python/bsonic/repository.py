@@ -2836,13 +2836,6 @@ class Repository[M: _Persistence]:
                 holder[last] = value
             return self._load(_core.encode(inserted)), True
 
-    def _unique_index(self, paths: frozenset[str]) -> str | None:
-        """The name of a unique index of the model's documents on exactly these stored paths."""
-        if paths == {"_id"}:
-            return "_id_"
-        declared = self._unique_declared(paths)
-        return declared.name if declared is not None else None
-
     def _unique_declared(self, paths: frozenset[str]) -> DeclaredIndex | None:
         """A unique index that the model declares, of its documents, on exactly these stored paths."""
         model = self.model_class
