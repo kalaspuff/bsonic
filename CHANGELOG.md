@@ -26,6 +26,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   collected) raised `RuntimeError: coroutine ignored GeneratorExit` from the abort it awaited: it
   aborts in the background, as a cancelled block and `run_transaction()` do.
 
+- **A reference to an instance of a subclass fits a union of references under mypy**: mypy read
+  `bsonic.Ref` as invariant, so `bsonic.Ref(book)` (a `Ref[Book]`, where `Book` subclasses `Item`)
+  did not fit a field, argument or variable of `Ref[Item] | Ref[Member]`, nor a `Sequence[Ref[Item]]`,
+  where pyright and pyrefly accepted it. `Ref` is covariant for all three now
+  ([#510](https://github.com/kalaspuff/bsonic/issues/510)).
+
 - **The in-memory MongoDB lists a collection that a transaction creates once it commits**:
   `listCollections` and `list_collection_names()` outside an open transaction listed the
   collections it had created (by a write, or an explicit `create`), which a server lists only once
