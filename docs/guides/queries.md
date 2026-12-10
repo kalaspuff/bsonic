@@ -107,8 +107,15 @@ It holds wherever the condition goes: reads, counts, `update()` and `delete()` t
 `update_many()` and `delete_many()`, `join(Dog.toy, ...)` (dogs only) and an aggregation's
 `match()`; an aggregation's `lookup(Dog.toy, ...)` adds balls to the dogs' documents only. A field
 of an intermediate class (`Mammal.legs`, reached as `Dog.legs`) is every mammal's, and a query of
-the subclass itself (`client.model(Dog)`) finds its own documents only already. Update actions are
-not scoped: `Pet.find(...).update(Dog.toy.set(ball))` sets the field on every pet the filter finds.
+the subclass itself (`client.model(Dog)`) finds its own documents only already.
+
+An update *action* on such a field through the base is refused before anything is sent
+(`ValueError`): `Pet.find(...).update(Dog.toy.set(ball))` would set the field on every pet the
+filter finds, a cat's `toy` too. Update through the subclass's repository,
+`client.model(Dog).find(...).update(Dog.toy.set(ball))`, whose updates write dogs only. The same holds
+for `update_many()`, `find_one_and_update()`, `update()` of a base instance or by id, batches and a
+transaction's `update_many(..., model=Pet)`; actions on fields the base declares (`Dog.name`) are
+taken.
 
 ## References
 
