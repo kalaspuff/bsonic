@@ -88,6 +88,39 @@ const GENERIC_FIELDS: &[&str] = &[
     "apiDeprecationErrors",
 ];
 
+/// The commands that read, answer or manage the session: a server refuses a write concern on them
+/// (72), and on every other command that does not write. `create`, `collMod`, `drop` and
+/// `dropDatabase` take one. (Those that check their arguments before it, `listCollections`,
+/// `listDatabases` and `configureFailPoint`, refuse it where they have.)
+const NO_WRITE_CONCERN: &[&str] = &[
+    "ping",
+    "buildInfo",
+    "buildinfo",
+    "hello",
+    "isMaster",
+    "ismaster",
+    "count",
+    "distinct",
+    "listIndexes",
+    "dbStats",
+    "endSessions",
+    "killSessions",
+    "killAllSessions",
+    "killCursors",
+    "getMore",
+];
+
+/// The refusal of a write concern on a command that does not write, as a server refuses it
+/// (72, whatever the write concern says).
+fn refuse_write_concern(command: &RawDocument) -> Result<()> {
+    match command.get("writeConcern") {
+        Ok(Some(_)) => {
+            Err(Error::server(72, Some("InvalidOptions".to_owned()), "Command does not support writeConcern"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Runs a database command.
 pub(super) async fn run(
     backend: &MemoryBackend,
@@ -99,6 +132,9 @@ pub(super) async fn run(
         return Err(Error::invalid_argument("a command is a document whose first field names it"));
     };
     let name = name.as_str();
+    if NO_WRITE_CONCERN.contains(&name) {
+        refuse_write_concern(command)?;
+    }
     let argument = RawBson::from(argument);
     let namespace = argument.as_str().map(|collection| Namespace::new(database, collection));
     let store = &backend.store;
@@ -284,41 +320,21 @@ pub(super) async fn run(
                 Ok(None) => None,
                 _ => return Err(type_mismatch("listCollections' filter must be a document")),
             };
+            refuse_write_concern(command)?;
             backend
                 .run(call(Retry::Never), session, |state, _| {
+                    let entries = listed(state.databases.get(database), name_only);
                     let mut batch = RawArrayBuf::new();
-                    if let Some(collections) = state.databases.get(database) {
-                        for (name, collection) in &collections.collections {
-                            let entry = if let Some(view) = &collection.view {
-                                super::views::entry(name, view, name_only)
-                            } else if let Some(series) = &collection.timeseries {
-                                timeseries::entry(name, series, name_only)
-                            } else if name_only {
-                                rawdoc! { "name": name.as_str(), "type": "collection" }
-                            } else {
-                                let options = if collection.images {
-                                    rawdoc! { "changeStreamPreAndPostImages": { "enabled": true } }
-                                } else {
-                                    rawdoc! {}
-                                };
-                                rawdoc! {
-                                    "name": name.as_str(),
-                                    "type": "collection",
-                                    "options": options,
-                                    "info": { "readOnly": false },
-                                    "idIndex": { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
-                                }
-                            };
-                            let keep = match &filter {
-                                Some(filter) => match filter.matches(Doc::Raw(&entry)) {
-                                    Ok(keep) => keep,
-                                    Err(error) => return Step::Done(Err(engine_error(error))),
-                                },
-                                None => true,
-                            };
-                            if keep {
-                                batch.push(entry);
-                            }
+                    for (_, entry) in entries {
+                        let keep = match &filter {
+                            Some(filter) => match filter.matches(Doc::Raw(&entry)) {
+                                Ok(keep) => keep,
+                                Err(error) => return Step::Done(Err(engine_error(error))),
+                            },
+                            None => true,
+                        };
+                        if keep {
+                            batch.push(entry);
                         }
                     }
                     Step::Done(Ok(cursor_reply(&format!("{database}.$cmd.listCollections"), batch)))
@@ -329,12 +345,13 @@ pub(super) async fn run(
             if database != "admin" {
                 return Err(unauthorized("listDatabases may only be run against the admin database."));
             }
+            refuse_write_concern(command)?;
             let name_only = command.get_bool("nameOnly").unwrap_or(false);
             backend
                 .run(call(Retry::Never), session, |state, _| {
                     let mut databases = RawArrayBuf::new();
                     for (name, database) in &state.databases {
-                        if database.collections.is_empty() {
+                        if database.is_empty() {
                             continue;
                         }
                         if name_only {
@@ -379,6 +396,7 @@ pub(super) async fn run(
             if database != "admin" {
                 return Err(unauthorized("configureFailPoint may only be run against the admin database."));
             }
+            refuse_write_concern(command)?;
             let fault = Fault::from_fail_point(command)?;
             backend
                 .run(call(Retry::Never), session, |_, _| {
@@ -417,6 +435,60 @@ pub(super) async fn run(
         ))),
         _ => Err(Error::server(59, Some("CommandNotFound".to_owned()), format!("no such command: '{name}'"))),
     }
+}
+
+/// What `listCollections` lists of a database, by name: its collections, views and time series
+/// collections, and what MongoDB 7.0 and 8.0 list beside them: the collection of each time
+/// series collection's buckets, and `system.views` once a view or a time series collection was
+/// created (it stays when they are dropped).
+pub(super) fn listed(database: Option<&super::state::Database>, name_only: bool) -> Vec<(String, RawDocumentBuf)> {
+    let mut entries: Vec<(String, RawDocumentBuf)> = Vec::new();
+    if let Some(collections) = database {
+        for (name, collection) in &collections.collections {
+            let entry = if let Some(view) = &collection.view {
+                super::views::entry(name, view, name_only)
+            } else if let Some(series) = &collection.timeseries {
+                // MongoDB 7.0 and 8.0 list the buckets' collection too.
+                entries.push((format!("system.buckets.{name}"), timeseries::buckets_entry(name, series, name_only)));
+                timeseries::entry(name, series, name_only)
+            } else if name_only {
+                rawdoc! { "name": name.as_str(), "type": "collection" }
+            } else {
+                let options = if collection.images {
+                    rawdoc! { "changeStreamPreAndPostImages": { "enabled": true } }
+                } else {
+                    rawdoc! {}
+                };
+                rawdoc! {
+                    "name": name.as_str(),
+                    "type": "collection",
+                    "options": options,
+                    "info": { "readOnly": false },
+                    "idIndex": { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
+                }
+            };
+            entries.push((name.clone(), entry));
+        }
+        // The collection a view or a time series collection creates (and keeps).
+        if (collections.views_made || collections.timeseries_made)
+            && !collections.collections.contains_key("system.views")
+        {
+            let views = if name_only {
+                rawdoc! { "name": "system.views", "type": "collection" }
+            } else {
+                rawdoc! {
+                    "name": "system.views",
+                    "type": "collection",
+                    "options": {},
+                    "info": { "readOnly": false },
+                    "idIndex": { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
+                }
+            };
+            entries.push(("system.views".to_owned(), views));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
 }
 
 /// A command's `{ok: 1}`.

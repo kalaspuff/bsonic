@@ -457,6 +457,20 @@ impl Collection {
 pub(super) struct Database {
     /// Its collections.
     pub collections: BTreeMap<String, Collection>,
+    /// Whether a view was created in it, which creates `system.views` (listed from then on, even
+    /// after the views are dropped).
+    pub views_made: bool,
+    /// Whether a time series collection was created in it, which MongoDB 7.0 and 8.0 keep a view
+    /// of in `system.views` (and 9.0 does not).
+    pub timeseries_made: bool,
+}
+
+impl Database {
+    /// Whether the database has nothing to keep it: no collection, and no `system.views` that a
+    /// view or a time series collection created.
+    pub(super) fn is_empty(&self) -> bool {
+        self.collections.is_empty() && !self.views_made && !self.timeseries_made
+    }
 }
 
 /// The data of a deployment.
@@ -497,11 +511,10 @@ impl State {
     /// Adds `collection` as `namespace` (which does not exist).
     pub(super) fn insert_collection(&mut self, namespace: &Namespace, collection: Collection) {
         self.log_creation(namespace, &collection, Writer::Direct);
-        self.databases
-            .entry(namespace.database.clone())
-            .or_default()
-            .collections
-            .insert(namespace.collection.clone(), collection);
+        let database = self.databases.entry(namespace.database.clone()).or_default();
+        database.views_made |= collection.view.is_some();
+        database.timeseries_made |= collection.timeseries.is_some();
+        database.collections.insert(namespace.collection.clone(), collection);
     }
 
     /// The collection, created (with the index of `_id`) when it does not exist.
