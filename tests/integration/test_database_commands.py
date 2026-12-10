@@ -44,8 +44,10 @@ async def test_a_write_concern_is_refused_on_a_command_that_does_not_write(
 
 
 async def test_what_a_command_checks_before_its_write_concern_is_reported_first(
-    database: bsonic.Database, client: bsonic.Client
+    database: bsonic.Database, topology: str
 ) -> None:
+    if topology == "sharded":
+        pytest.skip("a mongos refuses the write concern before anything else")
     with pytest.raises(bsonic.CommandError, match="may only be run against the admin database") as not_admin:
         await database.command({"listDatabases": 1, "writeConcern": {"w": 1}})
     assert not_admin.value.code == 13
