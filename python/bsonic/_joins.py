@@ -22,10 +22,21 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from bsonic._core import Ref
-from bsonic.expressions import _ABSOLUTE, Condition, Path, _compile, _Context, and_, searches
+from bsonic.expressions import (
+    _ABSOLUTE,
+    _ARRAYS,
+    Condition,
+    Path,
+    _compile,
+    _Context,
+    _type_at,
+    _unwrap,
+    and_,
+    searches,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from bsonic._core import RawBatch
     from bsonic.query import DecodeErrorPolicy, Query
@@ -47,6 +58,10 @@ class Reference:
             (``Ref[Post] | Ref[Photo]``, ADR 0056).
         model: The model that declares the path's first field (the query's model, a base or a
             subclass): instances of other classes of the hierarchy hold none.
+        stored_names: Of a union, the name stored with the references to each of ``targets``
+            (``{"model": name, "id": ...}``), in their order; empty for references to one model.
+        levels: The arrays the path goes through or ends at (``Post.comments.authors``: 2), which
+            the field path ``$path`` of an aggregation expression nests.
     """
 
     path: Path[Any]
@@ -54,6 +69,8 @@ class Reference:
     key: str
     targets: tuple[type, ...]
     model: type
+    stored_names: tuple[str, ...] = ()
+    levels: int = 0
 
     @property
     def target(self) -> type:
@@ -119,7 +136,93 @@ def reference(model: type, path: object, method: str) -> Reference:
     key = _Context(model).key(typed)  # a path of this model, a base or a subclass
     targets = _targets(typed, f"{method}()")
     names = tuple(typed._python.split("."))
-    return Reference(typed, names, key, targets, _declaring(typed._model, names[0]))
+    stored_names = stored_names_of(typed) if len(targets) > 1 else ()
+    return Reference(typed, names, key, targets, _declaring(typed._model, names[0]), stored_names, array_levels(typed))
+
+
+def stored_names_of(path: Path[Any]) -> tuple[str, ...]:
+    """The names a union of references at ``path`` stores for each of its members, in their order (ADR 0056)."""
+    spec = _unwrap(path._type())
+    if spec is not None and spec.form in _ARRAYS:
+        spec = _unwrap(spec.element)
+    assert spec is not None
+    assert spec.form == "refs"
+    return tuple(name for name, _, _ in spec.kind[2])  # ("refs", name, [(stored name, id kind, model), ...])
+
+
+def array_levels(path: Path[Any]) -> int:
+    """How many arrays ``path`` goes through or ends at: how deep ``$path`` nests the values it reads."""
+    stored = path._stored
+    levels = 0
+    for depth in range(1, len(stored) + 1):
+        spec = _unwrap(_type_at(path, stored[:depth]))
+        if spec is not None and spec.form in _ARRAYS:
+            levels += 1
+    return levels
+
+
+def references_contain(field: str, value: Any, levels: int) -> dict[str, Any]:
+    """An expression: whether ``value`` is one of the references that the field path ``field`` reads.
+
+    ``$items.target`` reads one value per element of ``items``, and an array per array it goes
+    through (``levels`` of them): each level is looked into with ``$filter``, a single value (or
+    none) taken as an array of it.
+    """
+
+    def contains(array: Any, depth: int) -> dict[str, Any]:
+        if depth <= 1:
+            return {"$in": [value, array]}
+        name = f"level{depth}"
+        element = f"$${name}"
+        inner = contains({"$cond": [{"$isArray": element}, element, [element]]}, depth - 1)
+        return {"$gt": [{"$size": {"$filter": {"input": array, "as": name, "cond": inner}}}, 0]}
+
+    refs = {"$cond": [{"$isArray": field}, field, [field]]}
+    return {"$let": {"vars": {"refs": refs}, "in": contains("$$refs", levels)}}
+
+
+def found_filter(
+    into: str,
+    *,
+    union: tuple[str, str, int] | None = None,
+    scope: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """The ``$set`` that keeps of the documents a ``$lookup`` put in ``into`` those it should (:func:`found_kept`)."""
+    kept = found_kept(into, union=union, scope=scope)
+    return {"$set": {into: kept}} if kept is not None else None
+
+
+def found_kept(
+    into: str,
+    *,
+    union: tuple[str, str, int] | None = None,
+    scope: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """An expression of the documents a ``$lookup`` put in ``into`` that the references point to.
+
+    ``union``: the references are to one of several models (the field path of the references,
+    the name stored with those to the looked-up model, and the arrays the path goes through): a
+    document is kept where ``{"model": name, "id": its _id}`` is one of the references, since
+    the lookup matched ids only, and those of another model may be equal (ADR 0056). ``scope``: the
+    looked-up model is a subclass of a polymorphic model, whose own entities are kept. ``None``:
+    the lookup keeps all it found.
+    """
+    conditions: list[dict[str, Any]] = []
+    if union is not None:
+        named = {"model": {"$literal": union[1]}, "id": "$$found._id"}
+        conditions.append(references_contain(union[0], named, union[2]))
+    if scope is not None:
+        ((attribute, condition),) = scope.items()
+        conditions.append({"$in": [f"$$found.{attribute}", {"$literal": list(condition["$in"])}]})
+    if not conditions:
+        return None
+    return {
+        "$filter": {
+            "input": f"${into}",
+            "as": "found",
+            "cond": conditions[0] if len(conditions) == 1 else {"$and": conditions},
+        }
+    }
 
 
 def _declaring(model: type, name: str) -> type:
@@ -147,10 +250,66 @@ def _declaring(model: type, name: str) -> type:
 
 @dataclass(frozen=True, slots=True)
 class Join:
-    """A path of references joined with the read, and the conditions on the documents they point to."""
+    """A path of references joined with the read, and the conditions on the documents they point to.
+
+    Attributes:
+        reference: The path.
+        conditions: The conditions (none: the join loads the references and keeps every document).
+        target: The model the conditions are on: the references' target, or the member of a union
+            that they name (``None``: a union joined without conditions).
+    """
 
     reference: Reference
     conditions: tuple[Condition, ...]
+    target: type | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Lookup:
+    """One ``$lookup`` of a joined read: the documents of ``target`` that the references at a path point to.
+
+    A path of references to one model is one lookup; a union (``Ref[Post] | Ref[Photo]``) is one
+    per member, each keeping the documents whose model and id one of the references names.
+    """
+
+    reference: Reference
+    target: type
+
+
+def member_of(found: Reference, conditions: Sequence[object], shown: str) -> type | None:
+    """The member of a union of references that the conditions of ``join()`` are on (``None``: no conditions).
+
+    Raises:
+        TypeError: The conditions name no member's fields, or the fields of several: a document is
+            of one model, and a reference matches by the model it names and its id.
+    """
+    from bsonic.expressions import models_of
+
+    if not conditions:
+        return None
+    try:
+        models = models_of(and_(*typing.cast("tuple[Condition | bool, ...]", tuple(conditions))))
+    except TypeError:
+        models = set()  # refused by check_conditions(), which says why
+    members = [
+        target
+        for target in found.targets
+        if any(issubclass(model, target) or issubclass(target, model) for model in models)
+    ]
+    if len(members) == 1:
+        return members[0]
+    names = " or ".join(target.__name__ for target in found.targets)
+    first = found.targets[0].__name__
+    if members:
+        named = " and ".join(member.__name__ for member in members)
+        why = f"and they name the fields of {named}, while a document is of one model"
+    else:
+        why = "and they name the fields of none of them"
+    raise TypeError(
+        f"join({shown}, ...): its references point to one of several models ({names}), and the conditions are on "
+        f"the documents of one of them, which they name by its fields ({first}.field == ...), {why}: join with the "
+        f"conditions of one model, and filter by model with {shown}.refers_to(...)"
+    )
 
 
 #: The BSON types of ids that a collation compares other than exactly: text, and what holds text.
@@ -177,7 +336,8 @@ def check_collation(query: Query[Any]) -> None:
     for join in query._joins:
         if not join.conditions:
             continue
-        target = join.reference.target
+        target = join.target
+        assert target is not None
         spec = _unwrap(target_repository(query, target)._id_path._type())
         if spec is None or not spec.bson.isdisjoint(_COLLATED):
             name = target.__name__
@@ -194,7 +354,8 @@ def compile_join(join: Join) -> dict[str, Any] | None:
     """The conditions of a join, as the filter of one of the documents it looked up (``None``: none)."""
     if not join.conditions:
         return None
-    return _compile(and_(*join.conditions), _Context(join.reference.target))
+    assert join.target is not None
+    return _compile(and_(*join.conditions), _Context(join.target))
 
 
 def check_conditions(target: type, conditions: Sequence[object], shown: str) -> tuple[Condition, ...]:
@@ -261,11 +422,18 @@ def target_repository(query: Query[Any], target: type) -> Repository[Any]:
 
 def joinable(query: Query[Any], references: Iterable[Reference]) -> bool:
     """Whether a ``$lookup`` can read the targets of ``references``: their collections are in the query's database."""
+    return not outside(query, references)
+
+
+def outside(query: Query[Any], references: Iterable[Reference]) -> type | None:
+    """The first target of ``references`` whose collection is in another database than the query's (``None``: none)."""
     database = query._repository.collection.database.name
-    return all(
-        query._repository.client.model(typing.cast("Any", reference.target)).collection.database.name == database
-        for reference in references
-    )
+    client = query._repository.client
+    for reference in references:
+        for target in reference.targets:
+            if client.model(typing.cast("Any", target)).collection.database.name != database:
+                return target
+    return None
 
 
 def finds_all(query: Query[Any], references: Iterable[Reference]) -> bool:
@@ -276,7 +444,11 @@ def finds_all(query: Query[Any], references: Iterable[Reference]) -> bool:
     """
     from bsonic.repository import Repository
 
-    return all(type(target_repository(query, reference.target)).find is Repository.find for reference in references)
+    return all(
+        type(target_repository(query, target)).find is Repository.find
+        for reference in references
+        for target in reference.targets
+    )
 
 
 async def fetch(query: Query[Any], instances: list[Any], references: Sequence[Reference]) -> None:
@@ -404,27 +576,25 @@ async def load_through(
             await _load(level, repositories)
 
 
-def lookups(query: Query[Any], references: Sequence[Reference], first: int) -> list[dict[str, Any]]:
-    """The stages that look up the targets of ``references`` into ``j<first>``, ``j<first + 1>``, ..."""
+def lookups(query: Query[Any], looked: Sequence[Lookup], first: int) -> list[dict[str, Any]]:
+    """The stages that look up the documents of ``looked`` into ``j<first>``, ``j<first + 1>``, ..."""
     stages: list[dict[str, Any]] = []
-    for position, reference in enumerate(references, start=first):
-        other = target_repository(query, reference.target)
+    for position, lookup in enumerate(looked, start=first):
+        reference = lookup.reference
+        other = target_repository(query, lookup.target)
         into = f"j{position}"
+        union = None
+        local = f"{DOCUMENT}.{reference.key}"
+        if reference.stored_names:  # {"model": name, "id": id}: the ids, then those the references name
+            name = reference.stored_names[reference.targets.index(lookup.target)]
+            union = (f"${local}", name, reference.levels)
+            local = f"{local}.id"
         stages.append(
-            {
-                "$lookup": {
-                    "from": other.collection.name,
-                    "localField": f"{DOCUMENT}.{reference.key}",
-                    "foreignField": "_id",
-                    "as": into,
-                }
-            }
+            {"$lookup": {"from": other.collection.name, "localField": local, "foreignField": "_id", "as": into}}
         )
-        scope = other._scope
-        if scope is not None:  # a subclass of a polymorphic model: its own entities
-            ((attribute, condition),) = scope.items()
-            matching = {"$in": [f"$$found.{attribute}", {"$literal": list(condition["$in"])}]}
-            stages.append({"$set": {into: {"$filter": {"input": f"${into}", "as": "found", "cond": matching}}}})
+        kept = found_filter(into, union=union, scope=other._scope)
+        if kept is not None:
+            stages.append(kept)
     return stages
 
 
@@ -449,9 +619,7 @@ def pipeline(
     if order:
         stages.append({"$sort": order})
     filtering = [join for join in joins if join.conditions]
-    loading = [join.reference for join in joins if not join.conditions]
-    if load:
-        loading.extend(fetched(query))
+    loading = _loading(query, load)
     window: list[dict[str, Any]] = []
     if query._skip:
         window.append({"$skip": query._skip})
@@ -460,7 +628,7 @@ def pipeline(
     if not filtering:  # the documents are chosen before any lookup (a $sort and its $limit go together)
         stages.extend(window)
     stages.append({"$replaceWith": {DOCUMENT: "$$ROOT"}})
-    stages.extend(lookups(query, [join.reference for join in filtering], 0))
+    stages.extend(lookups(query, _filtering(query), 0))
     for position, join in enumerate(filtering):
         compiled = compile_join(join)
         assert compiled is not None
@@ -483,14 +651,31 @@ def pipeline(
     return stages
 
 
-def loaded_references(query: Query[Any]) -> list[Reference]:
-    """The references a joined read loads, in the order of the lookups' arrays (``j0``, ``j1``, ...)."""
-    joins = query._joins
-    return [
-        *(join.reference for join in joins if join.conditions),
-        *(join.reference for join in joins if not join.conditions),
-        *fetched(query),
+def _filtering(query: Query[Any]) -> list[Lookup]:
+    """The lookups of the joins with conditions, whose ``$match`` follows them (``j0``, ``j1``, ...)."""
+    return [Lookup(join.reference, join.target) for join in query._joins if join.conditions and join.target]
+
+
+def _loading(query: Query[Any], load: bool) -> list[Lookup]:
+    """The lookups that load references and keep every document, after those of :func:`_filtering`.
+
+    The joins without conditions, the members of a union that a join's conditions are not on, and
+    (``load``) the paths of ``fetch()`` that a lookup reads.
+    """
+    found = [
+        Lookup(join.reference, target)
+        for join in query._joins
+        for target in join.reference.targets
+        if not join.conditions or target is not join.target
     ]
+    if load:
+        found.extend(Lookup(reference, target) for reference in fetched(query) for target in reference.targets)
+    return found
+
+
+def loaded_lookups(query: Query[Any]) -> list[Lookup]:
+    """The lookups of a joined read, in the order of their arrays (``j0``, ``j1``, ...)."""
+    return [*_filtering(query), *_loading(query, True)]
 
 
 def fetched(query: Query[Any]) -> list[Reference]:
@@ -512,30 +697,31 @@ def fetched_apart(query: Query[Any]) -> tuple[Reference, ...]:
 
 
 def looked_up(query: Query[Any], reference: Reference) -> bool:
-    """Whether a ``$lookup`` reads what ``fetch()`` would read for ``reference``.
-
-    Not for references to one of several models: a ``$lookup`` reads one collection.
-    """
-    return len(reference.targets) == 1 and joinable(query, (reference,)) and finds_all(query, (reference,))
+    """Whether ``$lookup`` stages read what ``fetch()`` would read for ``reference`` (one per model of a union)."""
+    return joinable(query, (reference,)) and finds_all(query, (reference,))
 
 
 def decode(query: Query[Any], batch: RawBatch, policy: DecodeErrorPolicy) -> list[Any]:
     """The results of a joined read as instances of the model, their references loaded."""
-    references = loaded_references(query)
-    documents, found = batch.split(DOCUMENT, [f"j{position}" for position in range(len(references))])
+    looked = loaded_lookups(query)
+    documents, found = batch.split(DOCUMENT, [f"j{position}" for position in range(len(looked))])
     instances = query._load_batch(documents, policy)
     by_model: dict[type, dict[Any, Any]] = {}
     from bsonic.refs import id_key
 
-    for reference, targets in zip(references, found, strict=True):
-        repository = target_repository(query, reference.target)
-        known = by_model.setdefault(reference.target, {})
+    for lookup, targets in zip(looked, found, strict=True):
+        model = lookup.target
+        repository = target_repository(query, model)
+        known = by_model.setdefault(model, {})
         key = id_key(repository)
         if len(targets):
             name = repository._id_name
             for target in repository._load_batch(targets, repository._on_decode_error):
                 known[key(getattr(target, name))] = target
-        for ref in reference.refs(instances):
+        union = bool(lookup.reference.stored_names)
+        for ref in lookup.reference.refs(instances):
+            if union and not issubclass(ref.model, model):
+                continue  # a reference to another member: its own lookup loads it
             ref._set_value(known.get(key(ref.key)))
     return instances
 

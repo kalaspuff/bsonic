@@ -127,7 +127,7 @@ async def loaded_with_the_read(client: bsonic.Client, loans: bsonic.Query[Loan])
     found = await bsonic.fetch_refs(deep, Order.customer, through=(Customer.region,))
     assert_type(found, dict[bsonic.Ref[Customer], Customer])
     Order.find(client).fetch(Order.customer, through=(Customer.name,))  # type: ignore[arg-type]
-    Order.find(client).join(Order.customer, "name")  # type: ignore[arg-type]
+    Order.find(client).join(Order.customer, "name")  # type: ignore[call-overload]
     Order.find(client).join(Customer.name, Customer.name == "Ada")  # type: ignore[arg-type]
 
 
@@ -228,6 +228,17 @@ async def unions(client: bsonic.Client, notes: list[Note], ada: Customer, produc
     # models go in a call of their own.
     assert_type(await Note.find(client).fetch(Note.about, Note.pinned).fetch(Note.filed, Note.kept).all(), list[Note])
     assert_type(await Note.find(client).fetch(Note.any_of, Note.all_of).all(), list[Note])
+    # join() and lookup() of a union (#387): the joined value is typed by the union.
+    joined = await Note.find(client).join(Note.about, Customer.name == "Ada").join(Note.seen).first()
+    assert joined is not None
+    assert_type(joined.about.value, Customer | Product | None)
+    assert_type(Note.find(client).join(Note.pinned).join(Note.kept), bsonic.Query[Note])
+    assert_type(Note.find(client).join(Note.any_of).join(Note.all_of, Tag.id == 1), bsonic.Query[Note])
+    assert_type(
+        Note.aggregate(client).lookup(Note.about, into="about").lookup(Note.all_of, into="all"),
+        bsonic.Aggregation[dict[str, Any]],
+    )
+    Note.find(client).join(Note.about, "name")  # type: ignore[call-overload]
     pinned: dict[bsonic.Ref[Customer] | bsonic.Ref[Product], Customer | Product] = await bsonic.fetch_refs(
         notes, Note.pinned
     )

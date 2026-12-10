@@ -790,27 +790,10 @@ def _same(value: Any) -> Any:
     return value
 
 
-def _target(path: Path[Any], call: str) -> type[_Persistence]:
-    """The model that the references at ``path`` point to (one, optional, or a list, tuple or set of them).
-
-    Raises:
-        TypeError: ``path`` does not hold references, or holds references to one of several models
-            (``Ref[Post] | Ref[Photo]``), which ``call`` does not take.
-    """
-    targets = _targets(path, call)
-    if len(targets) > 1:
-        shown = " or ".join(target.__name__ for target in targets)
-        raise TypeError(
-            f"{call}: {path!r} holds references to one of several models ({shown}), and {call} reads one collection: "
-            f"{_LOAD_UNION.format(path=path)}"
-        )
-    return targets[0]
-
-
-#: What to do with references to one of several models in place of a $lookup, which reads one collection.
+#: What to do with references to one of several models in place of a $lookup that compares their paths.
 _LOAD_UNION: Final = (
-    "filter by model and ids ({path!r}.refers_to(...), {path!r}.is_in(...)) and load them with fetch() or "
-    "bsonic.fetch_refs(), which read each model's collection"
+    "look up what they point to with lookup({path!r}, into=...), which reads each model's collection by the "
+    "model and the id the references name"
 )
 
 

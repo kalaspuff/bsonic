@@ -35,6 +35,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, LiteralString, Self, cast, overload, override
 
 from bsonic import _core
+from bsonic._joins import found_kept
 from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_keys, plan_of, raise_invalid, schema_of
 from bsonic._utils import count as _count
 from bsonic._utils import seconds, slot_copier
@@ -1232,10 +1233,24 @@ class Aggregation[R]:
         self, model: type[_Persistence], /, *, local: Path[Any], foreign: Path[Any], into: LiteralString
     ) -> Aggregation[dict[str, Any]]: ...
     @overload
-    def lookup(self, reference: _RefPath, /, *, into: LiteralString) -> Aggregation[dict[str, Any]]: ...
+    def lookup[A, B](
+        self,
+        reference: _RefPath | Path[Ref[A] | Ref[B] | None] | Path[list[Ref[A] | Ref[B]] | None],
+        /,
+        *,
+        into: LiteralString,
+    ) -> Aggregation[dict[str, Any]]: ...
+    @overload
+    def lookup[A, B, C](
+        self,
+        reference: _RefPath | Path[Ref[A] | Ref[B] | Ref[C] | None] | Path[list[Ref[A] | Ref[B] | Ref[C]] | None],
+        /,
+        *,
+        into: LiteralString,
+    ) -> Aggregation[dict[str, Any]]: ...
     def lookup(
         self,
-        model: type[_Persistence] | _RefPath,
+        model: type[_Persistence] | _RefPath | Path[Any],
         /,
         *,
         local: Path[Any] | None = None,
@@ -1251,7 +1266,10 @@ class Aggregation[R]:
         Given a path of references (``Attr[bsonic.Ref[Customer]]``, optional, or a list of them)
         instead of a model, it adds the documents they refer to: the model is the references'
         target, ``local`` the path and ``foreign`` the target's id. A reference to no document adds
-        nothing, so the list is empty, or shorter than a list of references.
+        nothing, so the list is empty, or shorter than a list of references. A path of references
+        to one of several models (``Attr[Ref[Post] | Ref[Photo]]``) is one ``$lookup`` per model,
+        each keeping the documents whose model and id a reference names (the ids of two models may
+        be equal): the list holds the documents of each model in turn.
 
         Example::
 
@@ -1274,10 +1292,13 @@ class Aggregation[R]:
                     f"lookup({model!r}, ...) joins the documents its references point to: leave out local= and "
                     "foreign=, or pass the model instead of the path"
                 )
-            from bsonic.refs import _target
+            from bsonic.refs import _targets
 
+            targets = _targets(model, "lookup()")
+            if len(targets) > 1:
+                return self._lookup_union(model, targets, into)
             local = model
-            model = _target(model, "lookup()")
+            model = targets[0]
             foreign = repository.client.model(model)._id_path
         elif local is None or foreign is None:
             raise TypeError(
@@ -1304,25 +1325,62 @@ class Aggregation[R]:
             "as": name,
         }
         aggregation = self._then({"$lookup": stage})
-        scope = other._scope
-        if scope is not None:  # a subclass of a polymorphic model: its own entities
-            ((attribute, condition),) = scope.items()
-            entities = condition["$in"]
-            matching = {"$in": [f"$$found.{attribute}", {"$literal": list(entities)}]}
-            only = {"$filter": {"input": f"${name}", "as": "found", "cond": matching}}
+        only = found_kept(name, scope=other._scope)
+        if only is not None:  # a subclass of a polymorphic model: its own entities
             aggregation = aggregation._then({"$set": {name: only}})
+        return self._looked_up(aggregation, (model,), name)
+
+    def _lookup_union(self, path: Path[Any], targets: tuple[type, ...], into: str) -> Aggregation[dict[str, Any]]:
+        """``lookup()`` of a path of references to one of several models (ADR 0056): one ``$lookup`` per model.
+
+        Each looks up the documents of its model by the references' ids and keeps those whose
+        model and id a reference names (``{"model": name, "id": _id}``: the ids of two models may
+        be equal), into a field of its own; ``into`` gets them all, model after model.
+        """
+        from bsonic._joins import array_levels, stored_names_of
+
+        repository = self._repository
+        name = _name(into, "lookup(into=...)")
+        key = self._context().key(path)
+        stored = stored_names_of(path)
+        levels = array_levels(path)
+        aggregation: Aggregation[Any] = self
+        parts: list[str] = []
+        for position, target in enumerate(targets):
+            other = repository.client.model(cast("Any", target))
+            if other.collection.database.name != repository.collection.database.name:
+                raise TypeError(
+                    f"lookup(): {target.__name__} is stored in the database {other.collection.database.name!r}, and "
+                    f"$lookup reads collections of {repository.collection.database.name!r} only"
+                )
+            part = f"{name}_{position}" if position else name
+            parts.append(part)
+            stage = {"from": other.collection.name, "localField": f"{key}.id", "foreignField": "_id", "as": part}
+            aggregation = aggregation._then({"$lookup": stage})
+            kept = found_kept(part, union=(f"${key}", stored[position], levels), scope=other._scope)
+            assert kept is not None
+            aggregation = aggregation._then({"$set": {part: kept}})
+        aggregation = aggregation._then({"$set": {name: {"$concatArrays": [f"${part}" for part in parts]}}})
+        aggregation = aggregation._then({"$unset": parts[1:]}) if len(parts) > 1 else aggregation
+        return self._looked_up(aggregation, targets, name)
+
+    def _looked_up(
+        self, aggregation: Aggregation[Any], models: tuple[type, ...], name: str
+    ) -> Aggregation[dict[str, Any]]:
+        """``aggregation`` (this one with a lookup into ``name`` of the documents of ``models``), its shape updated."""
         fields = self._fields
         if fields is not None:
             names = {**fields.names, name: None}
             # The documents the lookup added replace what the field held.
             nulls = {key: reason for key, reason in fields.nulls.items() if key != name}
             element_nulls = {key: reason for key, reason in fields.element_nulls.items() if key != name}
-            fields = _Fields(
-                names, f"lookup({model.__name__})", exact=fields.exact, nulls=nulls, element_nulls=element_nulls
-            )
-        # A model looked up twice: its paths are ambiguous.
-        twice = any(issubclass(known, model) or issubclass(model, known) for known, _ in self._joined)
-        joined = (*self._joined, (model, None if twice else name))
+            shown = " | ".join(model.__name__ for model in models)
+            fields = _Fields(names, f"lookup({shown})", exact=fields.exact, nulls=nulls, element_nulls=element_nulls)
+        joined = self._joined
+        for model in models:
+            # A model looked up twice: its paths are ambiguous.
+            twice = any(issubclass(known, model) or issubclass(model, known) for known, _ in joined)
+            joined = (*joined, (model, None if twice else name))
         unwound = frozenset(_overwritten(self._unwound, name))
         return cast(
             "Aggregation[dict[str, Any]]",
