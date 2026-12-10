@@ -25,6 +25,11 @@ the code said. The changes that may break a caller are listed first.
   a `Cat` that stores a `toy` of its own, nor do updates, deletes, counts, `join(Dog.toy, ...)` and
   aggregation matches through `Pet`. To match the stored field whatever the entity, use
   `bsonic.F("toy")`.
+- **An update through a polymorphic base whose action writes a field that a subclass declares is
+  refused** ([#469](https://github.com/kalaspuff/bsonic/pull/469)):
+  `Pet.find(...).update(Dog.toy.set(x))` (and `update_many()`, `find_one_and_update()`, `update()` of a
+  base instance or by id, batches, a transaction's `update_many(..., model=Pet)`) raises
+  `ValueError` before anything is sent; update through `client.model(Dog)`.
 - **A pydantic field that defaults to `None` declares `None` in its type**
   ([#360](https://github.com/kalaspuff/bsonic/pull/360)): `n: int = None`, `tags: list[str] = None`
   or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic model it embeds) is refused
@@ -246,6 +251,17 @@ the code said. The changes that may break a caller are listed first.
   models without subclasses compile as before; aggregation `lookup()`s of such a field keep what
   they find for that subclass's documents only
   ([ADR 0061](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
+
+- **An update action on a subclass's own field, through its polymorphic base, is refused**
+  ([#469](https://github.com/kalaspuff/bsonic/pull/469), [#454](https://github.com/kalaspuff/bsonic/issues/454)).
+  `Pet.find(Pet.name == "tom").update(Dog.toy.set(Ref(Ball, 1)))` set `toy` on every pet the filter
+  found, the cat Tom too, whose `toy` is a `Ref[Mouse]`: it then read back as a reference to mouse
+  1, or failed to decode where the types differ. An update through a repository of the base
+  (`find().update()`, `update_many()`, `find_one_and_update()`, `update()` of a base instance or by
+  id, batches and transactions) whose actions write a field that only a subclass declares now
+  raises `ValueError` before any I/O, pointing to the subclass's repository (`client.model(Dog)`),
+  even where the filter narrows to dogs. Fields the base declares, reached through a subclass
+  (`Dog.name`), and `F()` paths are taken as before.
 
 - **`get_or_create()` refuses an equality of a unique list field with an empty list** ([#451](https://github.com/kalaspuff/bsonic/pull/451), [#446](https://github.com/kalaspuff/bsonic/issues/446)). The
   unique index of a list field holds only the documents with an element, so it never refused the

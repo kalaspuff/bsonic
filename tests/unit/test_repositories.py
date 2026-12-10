@@ -430,6 +430,73 @@ class PetCard(bsonic.Document):
     nickname: Attr[str] = field(default="")
 
 
+async def test_updates_through_the_base_of_a_field_a_subclass_declares_are_refused(client: bsonic.Client) -> None:
+    # Other subclasses may store a field of that name of their own: the update would write it on
+    # their documents too (#454). The subclass's own repository says what is meant.
+    pets, dogs = client.model(Pet), client.model(Dog)
+    refused = r"Dog\.tricks is a field that Dog declares, .* client\.model\(Dog\)"
+    pet = Pet(name="tom", owner="ann")
+    batch = client.batch_writer()
+    for write in (
+        lambda: pets.find(Pet.name == "rex").update(Dog.tricks.set(1)),
+        lambda: pets.update_many(Pet.name == "rex", Dog.tricks.increment()),
+        lambda: pets.update_many(Pet.name == "rex", Pet.name.set("max"), Dog.tricks.set(1), upsert=True),
+        lambda: pets.find_one_and_update(Pet.name == "rex", Dog.tricks.set(1)),
+        lambda: pets.update(pet, Dog.tricks.set(1)),
+        lambda: pets.update(ObjectId(), Dog.tricks.set(1), shard_key={"owner": "ann"}),
+    ):
+        with pytest.raises(ValueError, match=refused):
+            await write()
+    with pytest.raises(ValueError, match=refused):
+        batch.update(pet, Dog.tricks.set(1))
+    with pytest.raises(ValueError, match=refused):
+        client.transaction().update_many(Pet.name == "rex", Dog.tricks.set(1), model=Pet)
+    client.transaction().update_many(Pet.name == "rex", Dog.tricks.set(1))  # (its model: the narrowest, Dog)
+    # Fields the base declares, reached through the subclass too, and the subclass's own updates are taken.
+    assert pets._plan_update_many(Pet.name == "rex", (Dog.name.set("max"),), False, "update_many") is not None
+    assert dogs._plan_update_many(Dog.name == "rex", (Dog.tricks.set(1),), False, "update_many") is not None
+    assert pets._plan_update_many(Pet.name == "rex", (F("tricks").set(1),), False, "update_many") is not None
+
+
+class Animal(bsonic.Model, collection="unit_animals", type_attribute="kind"):
+    name: Attr[str] = field(default="")
+
+
+class Mammal(Animal, entity="mammal"):
+    legs: Attr[int] = field(default=4)
+
+
+class Horse(Mammal, entity="horse"):
+    name: Attr[Literal["star", "bolt"]] = field(default="star")  # type: ignore[bad-override]  # another type
+
+
+class Person(bsonic.Model, collection="unit_persons"):
+    name: Attr[str] = field(default="")
+
+
+class Admin(Person):  # no entity=: its documents carry no type attribute, as its base's
+    perms: Attr[int] = field(default=0)
+
+
+def test_updates_through_the_base_name_the_class_that_declares_the_field(client: bsonic.Client) -> None:
+    animals, mammals, horses = client.model(Animal), client.model(Mammal), client.model(Horse)
+
+    def plan(repository: bsonic.Repository[Any], *actions: bsonic.UpdateAction) -> object:
+        return repository._plan_update_many(F("name") == "x", actions, False, "update_many")
+
+    # A field of an intermediate class, reached through a subclass: that class's repository.
+    with pytest.raises(ValueError, match=r"Horse\.legs is a field that Mammal declares, .* client\.model\(Mammal\)"):
+        plan(animals, Horse.legs.set(3))
+    assert plan(mammals, Horse.legs.set(3)) is not None
+    # A field that a subclass declares again with another type is its own.
+    with pytest.raises(ValueError, match=r"Horse\.name is a field that Horse declares, .* client\.model\(Horse\)"):
+        plan(animals, Horse.name.set("bolt"))
+    assert plan(horses, Horse.name.set("bolt")) is not None
+    assert plan(animals, Mammal.name.set("x")) is not None  # the base's field, reached through a subclass
+    # Without entities, the subclass's repository writes the same documents: nothing to refuse.
+    assert plan(client.model(Person), Admin.perms.set(1)) is not None
+
+
 def test_only_and_exclude_read_the_fields_partial_instances_need(client: bsonic.Client) -> None:
     users, pets = client.model(User), client.model(Pet)
     assert users.find()._projection() is None
