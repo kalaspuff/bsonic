@@ -10,6 +10,22 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`client.transaction()` applies the delete rules of a collection that its own writes create**:
+  since 0.7.0 a delete skips the rules of collections that do not exist, and asks
+  `listCollections` outside the transaction, which does not list a collection that an earlier write
+  of the same transaction created (`tx.create()` of the first document of a model, then
+  `tx.delete()` of what it refers to). The cascade, nullify and pull of such a rule were left out,
+  leaving references to deleted documents, and its `"deny"` rule let the delete through. The
+  collections that the transaction writes to are no longer asked about (ADR 0059).
+
+- **`async with session.start_transaction():` is entered once, and closes cleanly**: entering the
+  same handle again inside its block was let through, and the inner block's exit committed, so the
+  rest of the outer block ran outside any transaction (and its error aborted nothing); a handle
+  that was awaited, then ended, took the session's next transaction for its own. Both now raise
+  `RuntimeError`. A coroutine closed in the block (`GeneratorExit`, as when a task's coroutine is
+  collected) raised `RuntimeError: coroutine ignored GeneratorExit` from the abort it awaited: it
+  aborts in the background, as a cancelled block and `run_transaction()` do.
+
 - **The in-memory MongoDB lists a collection that a transaction creates once it commits**:
   `listCollections` and `list_collection_names()` outside an open transaction listed the
   collections it had created (by a write, or an explicit `create`), which a server lists only once
