@@ -564,14 +564,21 @@ def _ref_resolver(name: str, entries: tuple[_Entry, ...], *, many: bool, optiona
     and the field's type is the GraphQL union of the entries' types.
     """
 
-    def entry(ref: Ref[Any]) -> tuple[builtins.type[Any], Callable[[Any], Any]]:
+    def chosen(ref: Ref[Any]) -> tuple[builtins.type[Any], Callable[[Any], Any]]:
         for target_type, convert, model in entries:
             if model is None or issubclass(ref.model, model):
                 return target_type, convert
         raise TypeError(f"bsonic.strawberry: {name}: a reference to {ref.model.__name__}, which refs= gives no type")
 
+    only = (entries[0][0], entries[0][1]) if len(entries) == 1 else None  # one model: nothing to choose
+
+    def entry(ref: Ref[Any]) -> tuple[builtins.type[Any], Callable[[Any], Any]]:
+        return only if only is not None else chosen(ref)
+
     def converted(ref: Ref[Any]) -> Any:
-        return None if ref.value is None else entry(ref)[1](ref.value)
+        if ref.value is None:
+            return None
+        return only[1](ref.value) if only is not None else chosen(ref)[1](ref.value)
 
     async def loaded(context: Any, ref: Ref[Any]) -> Any:
         return await _loader(context, *entry(ref)).load(ref)
@@ -589,6 +596,9 @@ def _ref_resolver(name: str, entries: tuple[_Entry, ...], *, many: bool, optiona
         if many:
             refs = list(held)
             if all(ref.fetched for ref in refs):  # loaded with the read (fetch()): no further query
+                if only is not None:
+                    convert = only[1]
+                    return [convert(ref.value) for ref in refs if ref.value is not None]
                 return [item for item in map(converted, refs) if item is not None]
             if len(entries) == 1:
                 found = await _loader(info.context, entries[0][0], entries[0][1]).load_many(refs)
