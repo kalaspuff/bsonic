@@ -8,6 +8,22 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
+  in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
+  union with a discriminator) was left out, though `fetch()` takes such paths, so a port that
+  fetched `ref_paths()` loaded none of them. Each field name of the members is listed once, as
+  `Post.attachment.owner`. `depth=` refuses what is not an int (`TypeError`), where `1.5` read as
+  2 and `True` as 1.
+
+### Performance
+
+- **`fetch(through=...)` checks its paths for cycles in linear time**: the check walked every chain
+  of references, which grows exponentially with the models: building `fetch()` of
+  `ref_paths()`'s paths on 16 models that each refer to the later ones took 856 ms, and
+  `ref_paths()` itself 5.5 s; they take 3.9 ms and 0.1 s.
+
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:

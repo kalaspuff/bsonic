@@ -488,7 +488,7 @@ checkers see the instances as the query's model, and `house.owner.value` as `Own
   after level without end), are refused when `fetch()` is called. `bsonic.fetch_refs(orders,
   Order.customer, through=(Customer.region,))` does the same for instances read before.
 - **Every reference, at every level.** `bsonic.ref_paths(Order)` lists the paths of references of
-  the model (`refs.paths`: its fields of references, and those of the documents it embeds) and,
+  the model (`refs.paths`: its fields of references, and those of the documents it embeds, unions of them included) and,
   level by level, of the models they refer to (`refs.through`), leaving out the paths that
   `fetch()` would refuse as leading back to a model before them: `Order.find(client).fetch(*refs.paths,
   through=refs.through)` loads every reference the documents lead to, as an ODM that loaded
