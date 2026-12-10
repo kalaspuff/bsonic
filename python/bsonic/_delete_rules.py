@@ -1001,12 +1001,35 @@ class Applying:
 
                         self._add(deleted, part, cascade, (repository, found_part) if followed else None)
 
-    async def _read_whole(self, repository: Repository[Any], condition: Condition) -> list[Any]:
-        """The documents of ``repository`` that meet ``condition``, read whole (as instances)."""
-        query = stored(repository, condition)
+    async def _read_whole(
+        self, repository: Repository[Any], condition: Condition, *, planning: bool = True
+    ) -> list[Any]:
+        """The documents of ``repository`` that meet ``condition``, read whole (as instances).
+
+        Every one of them, whatever the model's ``on_decode_error=``: the rule's writes reach the
+        ids read only, so one left out (``"skip"``) would be neither deleted nor changed, and its
+        hooks cannot run on what does not fit the model.
+
+        Raises:
+            DocumentDecodeError: A document does not fit the model (as the rules are planned: nothing
+                of the delete is applied).
+        """
+        from bsonic.errors import DocumentDecodeError
+
+        query = stored(repository, condition).on_decode_error("raise")
         if not self.transaction:
             query = query.read_preference("primary")  # what is stored now
-        return await query.all()
+        try:
+            return await query.all()
+        except DocumentDecodeError as error:
+            if not planning:  # (read again after the writes: those are told of by the caller's notes)
+                raise
+            error.add_note(
+                f"{self.method}() of {_a(self.model)}: a delete rule with hooks=True reads the "
+                f"{repository.model_class.__name__} documents it reaches whole to run their hooks, and this one does "
+                "not fit the model, so nothing was deleted: fix or delete the document, or delete with rules=False"
+            )
+            raise
 
     async def _cascade_hooked(
         self,
@@ -1139,7 +1162,7 @@ class Applying:
             key = self._key(root)
             id_name = repository._id_name
             for part in _chunks(list(ids.values())):
-                for instance in await self._read_whole(repository, repository._id_path.is_in(part)):
+                for instance in await self._read_whole(repository, repository._id_path.is_in(part), planning=False):
                     marked = ("after_update", root, key(_get(instance, id_name)))
                     if marked not in self._hooked:
                         self._hooked.add(marked)

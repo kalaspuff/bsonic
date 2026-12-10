@@ -408,3 +408,32 @@ async def test_a_document_that_a_cascade_without_hooks_reaches_too_runs_its_hook
         await board.delete(atomic=mode == "atomic")
     assert [entry for entry in log if "clip" in entry] == ["before_delete clip", "after_delete clip"]
     assert await ready.model(Clip).find().count() == 0
+
+
+class Tag(bsonic.Model, collection="ch_tags", on_decode_error="skip"):
+    """A model whose reads skip the documents that do not fit it."""
+
+    board: Attr[Ref[Board]] = field(on_delete="cascade", hooks=True, index=True)
+    label: Attr[str] = field(default="")
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_a_cascade_with_hooks_refuses_a_document_that_does_not_fit_though_reads_skip_it(
+    ready: bsonic.Client, topology: str, atomic: bool, log: list[str]
+) -> None:
+    if atomic and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    await ready.model(Tag).collection.database.command({"create": ready.model(Tag).collection.name})
+    board = await ready.model(Board).create(Board(name="b"))
+    tags = ready.model(Tag)
+    await tags.create(Tag(board=Ref(board), label="fits"))
+    await tags.collection.insert_one({"board": board.id, "label": 5})  # does not fit: reads skip it
+    # Its hooks cannot run, and the cascade deletes what it read only: it would be left referring.
+    with pytest.raises(bsonic.DocumentDecodeError) as raised:
+        await board.delete(atomic=atomic)
+    assert "a delete rule with hooks=True reads the Tag documents" in "\n".join(raised.value.__notes__)
+    assert await ready.model(Board).get(board.id) is not None  # nothing was deleted
+    assert await tags.collection.count_documents({}) == 2
+    assert await tags.find().count() == 2
+    await board.delete(atomic=atomic, rules=False)
+    assert log == ["after_delete board b"]
