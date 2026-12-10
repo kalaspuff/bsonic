@@ -12,6 +12,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import sys
+import time
 import warnings
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -270,14 +271,16 @@ class TimeSeries:
         time_field: The field of each document's time: a required ``datetime`` field (its Python
             name), stored at the top level.
         meta_field: The field that tells the series apart (a sensor, a source), which buckets
-            group documents by: any field other than the id and the time field (``None``: none).
+            group documents by: any field other than the id and the time field, and one that holds
+            no reference to one of several models (``Ref[A] | Ref[B]``, whose stored order MongoDB's
+            sorting of the meta field would turn round) (``None``: none).
         granularity: How far apart a series' documents usually are: ``"seconds"``,
             ``"minutes"`` or ``"hours"`` (``None``: MongoDB's default, ``"seconds"``, unless
             ``bucket_max_span`` is given).
         bucket_max_span: The longest time a bucket holds, in whole seconds (at most a year),
             in place of a granularity.
-        expire_after: Delete documents this long (whole seconds) after their time; ``None``
-            keeps them.
+        expire_after: Delete documents this long (whole seconds) after their time, at most the
+            time since 1970 (MongoDB's bound); ``None`` keeps them.
     """
 
     time_field: str
@@ -319,6 +322,12 @@ class TimeSeries:
         expire = _whole_seconds(expire_after, "expire_after", allow_zero=True)
         if expire is not None and expire > MAX_EXPIRE_AFTER:
             raise ValueError(f"TimeSeries: expire_after is at most {MAX_EXPIRE_AFTER} seconds, got {expire}")
+        if expire is not None and expire > (since := int(time.time())):
+            # MongoDB 7.0-9.0 refuse it on create and collMod (unlike a TTL index's, which goes to MAX_EXPIRE_AFTER).
+            raise ValueError(
+                f"TimeSeries: expire_after is at most the time since 1970 ({since} seconds now), as MongoDB takes it "
+                f"for a time series collection, got {expire}: leave it out (None) to keep the documents"
+            )
         object.__setattr__(self, "time_field", time_field)
         object.__setattr__(self, "meta_field", meta_field)
         object.__setattr__(self, "granularity", granularity)
@@ -795,6 +804,17 @@ def _check_timeseries(
             f"(MongoDB refuses a document without one), and {time.name} is {time.type.name}: declare it "
             f"{time.name}: Attr[datetime]"
         )
+    if timeseries.meta_field is not None:
+        for klass in classes:
+            spec = schema_of(klass).declared.get(timeseries.meta_field)
+            if spec is not None and _holds_ref_union(spec.type, frozenset()):
+                raise TypeError(
+                    f"{klass.__name__}.{spec.name}: MongoDB stores the meta field of a time series collection with "
+                    "the fields of its documents sorted by name, and a reference to one of several models "
+                    '(Ref[A] | Ref[B]) is stored, read and joined as {"model": name, "id": id}, in that order: its '
+                    f"documents would not read back. Hold the reference in a field other than the meta field "
+                    f"({timeseries.meta_field}), or refer to one model"
+                )
     stored_time, meta = timeseries_fields(root)
     for index in declared:
         refused = f"{index.declared_by}: {name}'s collection is a time series collection, and MongoDB refuses"
@@ -874,6 +894,26 @@ def _check_timeseries(
                     f'in one (263): declare on_delete="deny", or delete them yourself '
                     f"({name}.delete_many(client, ...)) before what they refer to"
                 )
+
+
+def _holds_ref_union(spec: Any, seen: frozenset[type]) -> bool:
+    """Whether values of the type ``spec`` can hold a reference to one of several models, at any depth."""
+    from bsonic.models import schema_of
+
+    def in_kind(kind: Any) -> bool:
+        # (A plain union lists its members' kinds: ("union", name, [kinds]).)
+        if isinstance(kind, list):
+            return any(in_kind(part) for part in kind)
+        return isinstance(kind, tuple) and (kind[:1] == ("refs",) or any(in_kind(part) for part in kind))
+
+    if in_kind(spec.kind):
+        return True
+    for document in spec.documents:
+        if document not in seen and any(
+            _holds_ref_union(field.type, seen | {document}) for field in schema_of(document).fields.values()
+        ):
+            return True
+    return False
 
 
 def _on_meta(index: DeclaredIndex, meta: str | None) -> bool:
@@ -1609,14 +1649,20 @@ def lint_rules(collection: str, model: type, declared: Sequence[DeclaredIndex]) 
 
     A delete of a document they refer to looks for the documents that hold it by the field (each
     delete, for each rule): without an index, that is a scan of the collection. Hidden indexes
-    do not count (the query planner ignores them); a partial one does.
+    do not count (the query planner ignores them); a partial one does. Nor does the meta field of
+    a time series collection, which MongoDB indexes itself (with the time field) when it creates
+    the collection.
     """
     from bsonic._delete_rules import held_by
     from bsonic._schema import schema_of
 
     found: list[IndexLint] = []
-    for rule in held_by(collection_root(model)):
-        if rule.stored == "_id" or any(index.keys[0][0] == rule.stored and not index.hidden for index in declared):
+    root = collection_root(model)
+    meta = timeseries_fields(root)[1] if type.__getattribute__(root, "__bsonic_options__").timeseries else None
+    for rule in held_by(root):
+        if rule.stored in ("_id", meta) or any(
+            index.keys[0][0] == rule.stored and not index.hidden for index in declared
+        ):
             continue
         name = f"{rule.stored}_1"
         holder = rule.holder()
@@ -1800,6 +1846,8 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
             raise _not_plain(collection, group, info)
         plan.exists = info is not None
         existing = {index["name"]: index for index in await collection.list_indexes()} if plan.exists else {}
+        if plan.create_collection and plan.timeseries is not None:
+            existing.update(_created_with(plan.timeseries))  # the index the collection comes with
         shard_keys = next((keys for model in group if (keys := _shard_keys(model))), ())
         plan.lint = lint_indexes(collection.full_name, declared, shard_keys)
         for model in group:
@@ -2147,6 +2195,22 @@ def _plan_timeseries(plan: _CollectionPlan, info: Mapping[str, Any] | None, *, m
         )
     plan.modify_collection = tuple(changed)
     plan.change = change or None
+
+
+def _created_with(create: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The index that MongoDB creates with a time series collection of ``create``'s options, by name, as listed.
+
+    A collection with a meta field gets ``{meta: 1, time: 1}`` (``<meta>_1_<time>_1``): a declared
+    index of those keys under another name is that one (``createIndexes`` would refuse it beside
+    it, 85), and one of that name exists already.
+    """
+    options = create["timeseries"]
+    meta = options.get("metaField")
+    if meta is None:
+        return {}
+    time = options["timeField"]
+    name = f"{meta}_1_{time}_1"
+    return {name: {"v": 2, "key": {meta: 1, time: 1}, "name": name}}
 
 
 #: The granularities of time series collections, finest first (MongoDB makes them coarser only).

@@ -184,6 +184,39 @@ fn expr_documents() -> Vec<Document> {
     ]
 }
 
+/// Documents with embedded documents of each number of fields, and fields that are not documents.
+fn key_documents() -> Vec<Document> {
+    vec![
+        doc! {"_id": 1, "d": {}},
+        doc! {"_id": 2, "d": {"a": 1}},
+        doc! {"_id": 3, "d": {"a": 1, "b": Bson::Null}},
+        doc! {"_id": 4, "d": {"b": 1, "c": {"x": 1}, "e": []}},
+        doc! {"_id": 5, "d": Bson::Null},
+        doc! {"_id": 6},
+    ]
+}
+
+/// `$expr` over the fields of embedded documents (`$objectToArray`): how many there are (as bsonic
+/// counts the keys of a dict), and its error on what is not a document.
+fn expr_on_keys() -> Vec<(&'static str, Document)> {
+    let count = doc! {"$size": {"$objectToArray": {"$ifNull": ["$d", {}]}}};
+    vec![
+        ("number-of-fields-at-most", doc! {"$expr": {"$lte": [count.clone(), 1]}}),
+        (
+            "number-of-fields-below-a-bound-or-holds-the-key",
+            doc! {"$expr": {"$or": [
+                {"$ne": [{"$type": "$d.b"}, "missing"]},
+                {"$lt": [count.clone(), 2]},
+            ]}},
+        ),
+        ("object-to-array-of-a-number-fails-the-find", doc! {"$expr": {"$objectToArray": "$_id"}}),
+        (
+            "object-to-array-of-null-and-missing-is-null",
+            doc! {"$expr": {"$eq": [{"$objectToArray": "$d"}, Bson::Null]}},
+        ),
+    ]
+}
+
 /// `$expr` over arrays: their sizes (as bsonic counts them), errors while it runs, and the order
 /// the server evaluates conditions in.
 fn expr_on_documents() -> Vec<(&'static str, Document)> {
@@ -847,6 +880,7 @@ pub fn cases() -> Vec<Case> {
     ));
     cases.extend(cases_on("expr", &mixed(), expr_on_values()));
     cases.extend(cases_on("expr", &expr_documents(), expr_on_documents()));
+    cases.extend(cases_on("expr", &key_documents(), expr_on_keys()));
     cases.extend(
         cases_on(
             "refused",

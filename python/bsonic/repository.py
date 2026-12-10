@@ -80,7 +80,7 @@ from bsonic.expressions import (
     raw_filter,
 )
 from bsonic.hooks import HookContext
-from bsonic.indexes import collection_root, index_named, model_indexes, shard_key_fields
+from bsonic.indexes import NON_EMPTY, DeclaredIndex, collection_root, index_named, model_indexes, shard_key_fields
 from bsonic.models import (
     _PARTIAL,
     _READ_ONLY,
@@ -2274,8 +2274,11 @@ class Repository[M: _Persistence]:
             DocumentDecodeError: The update was applied, and the document it returned does not
                 fit the model (it ran no rules); the message says so: do not send it again.
             ValueError: The instance has unsaved changes (``save()`` or ``refresh()`` it first), an
-                upsert would leave a required field without a value, there is no action, or
-                MongoDB 7.0 would refuse the write without the shard key.
+                upsert would leave a required field without a value or has an action whose guard
+                is counted with ``$expr``, which MongoDB refuses in an upsert's filter (a key of a
+                dict with ``max_length=``, an ``append()`` to a list of embedded documents with
+                ``max_length=``), there is no action, or MongoDB 7.0 would refuse the write
+                without the shard key.
         """
         with self.client._model_span(self.model_class, "update"):
             planned = self._plan_update(target, actions, condition, upsert, shard_key, "update")
@@ -2424,6 +2427,7 @@ class Repository[M: _Persistence]:
         filter = self._write_filter(write.id_value, kind, write.expected, conditions, write.shard)
         write.filter = self._scoped(filter) if instance is None else filter
         if write.upsert:
+            _refuse_counted_upsert(write.cls, "update", write.guards, guard_filters)
             given: set[str] = {"_id"}
             partial: dict[str, str] = {}
             nulls: set[str] = set()
@@ -2756,7 +2760,8 @@ class Repository[M: _Persistence]:
             TypeError: The filter is not equality on the fields of a unique index of the model, or
                 a keyword names no field.
             ValueError: A field without a default has no value, a value is for a field of the
-                filter, or the filter compares a field with ``None``.
+                filter, or the filter compares a field with ``None`` or a list field with an
+                empty list (which its unique index leaves out).
             UniqueConstraintError: Another unique index refused the new document.
         """
         if self._read_only is not None:
@@ -2771,7 +2776,10 @@ class Repository[M: _Persistence]:
             condition = _condition(filter)
             document = compile_filter(condition, model)
             equal = _equal_values(document)
-            index = self._unique_index(frozenset(equal)) if equal else None
+            declared = self._unique_declared(frozenset(equal)) if equal else None
+            index = declared.name if declared is not None else None
+            if equal is not None and equal.keys() == {"_id"}:
+                index = "_id_"
             if equal is None or index is None:
                 raise TypeError(
                     f"get_or_create() of {name} takes equality on the fields of one of its unique indexes "
@@ -2782,6 +2790,15 @@ class Repository[M: _Persistence]:
                     raise ValueError(
                         f"get_or_create() of {name}: the filter compares {path} with None; a unique index tells "
                         "documents apart by their values, so give one"
+                    )
+                if declared is not None and not _held(declared.types.get(path), value):
+                    # The partial filter of the unique index of a list leaves the document out: the index
+                    # would not refuse the second of two callers that race.
+                    raise ValueError(
+                        f"get_or_create() of {name}: the filter compares {path} with an empty list (or one of nulls "
+                        f"only), which its unique index leaves out, so callers that race could each "
+                        f"create a document; give {path} an element, or look the document up with find_one() and "
+                        "create() it where a race cannot happen"
                     )
             paths: Mapping[str, Path[Any]] = type.__getattribute__(model, "__bsonic_paths__")
             actions: list[UpdateAction] = []
@@ -2839,10 +2856,8 @@ class Repository[M: _Persistence]:
                 holder[last] = value
             return self._load(_core.encode(inserted)), True
 
-    def _unique_index(self, paths: frozenset[str]) -> str | None:
-        """The name of a unique index of the model's documents on exactly these stored paths."""
-        if paths == {"_id"}:
-            return "_id_"
+    def _unique_declared(self, paths: frozenset[str]) -> DeclaredIndex | None:
+        """A unique index that the model declares, of its documents, on exactly these stored paths."""
         model = self.model_class
         for index in model_indexes(model):
             if (
@@ -2851,7 +2866,7 @@ class Repository[M: _Persistence]:
                 and (index.model is None or issubclass(model, index.model))
                 and (index.source is None or index.source.partial_filter is None)
             ):
-                return index.name
+                return index
         return None
 
     def _refuse_guarded_upsert(
@@ -2891,7 +2906,7 @@ class Repository[M: _Persistence]:
                 if index.types:
                     if values is None:
                         values = _equal_values(document, only=False) or {}
-                    missing = [key for key in index.types if not _indexed(values.get(key))]
+                    missing = [key for key, types in index.types.items() if not _held(types, values.get(key))]
                     if missing:
                         left_out.extend(key for key in missing if key not in left_out)
                         continue
@@ -3253,8 +3268,10 @@ class Repository[M: _Persistence]:
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key; or an upsert's action has a bound or
                 ``max_length=`` (or the dict that holds a key it changes) checked in the filter
-                and no unique index holds the filter's equalities, or its insert would store what
-                a field refuses or leave a required field out.
+                and no unique index holds the filter's equalities, or one counted with ``$expr``,
+                which MongoDB refuses in an upsert's filter (a key of a dict with ``max_length=``,
+                an ``append()`` to a list of embedded documents with ``max_length=``), or its insert
+                would store what a field refuses or leave a required field out.
         """
         if self._read_only is not None:
             self._refuse_write("find_one_and_update")
@@ -3275,6 +3292,7 @@ class Repository[M: _Persistence]:
             guard_filters = [compile_filter(guard, model) for guard, _ in guards]
             query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
             if upsert:
+                _refuse_counted_upsert(model, "find_one_and_update", guards, guard_filters)
                 given, partial, nulls = _equalities(document, kind)
                 self._complete(update, model, kind, None, given, partial, nulls, pinned, _dict_keys((document,), kind))
                 self._refuse_guarded_upsert("find_one_and_update", guards, given, document)
@@ -3376,9 +3394,12 @@ class Repository[M: _Persistence]:
                 changes part of a field that an insert would create with that part only, or an
                 action's bound or ``max_length=`` (or the dict that holds a key it changes) is
                 checked in the filter and no unique index holds the filter's equalities (a
-                document that the check skips would get another beside it), or the insert would
-                store what a field refuses (an increment's amount, too few elements for
-                ``min_length=``) or leave a required field out (``pull()``).
+                document that the check skips would get another beside it), or is counted with
+                ``$expr``, which MongoDB refuses in an upsert's filter (a key of a dict with
+                ``max_length=``, an ``append()`` to a list of embedded documents with
+                ``max_length=``), or the insert would store what a field refuses (an increment's
+                amount, too few elements or keys for ``min_length=``) or leave a required field
+                out (``pull()``).
             TypeError: An upsert takes a ``raw_pipeline()``.
         """
         write = self._plan_update_many(filter, actions, upsert, "update_many")
@@ -3413,6 +3434,7 @@ class Repository[M: _Persistence]:
         if self._timeseries is not None:
             self._check_timeseries_update(method, query, update, upsert)
         if upsert:
+            _refuse_counted_upsert(model, method, guards, guard_filters)
             given, partial, nulls = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial, nulls, pinned, _dict_keys((document,), kind))
             self._refuse_guarded_upsert(method, guards, given, document)
@@ -4467,12 +4489,12 @@ def _check_inserted(
 
     In a new document, ``$inc`` stores the amount (``increment(1)`` of a field with ``ge=3``
     would insert 1), ``$push`` and ``$addToSet`` store the elements they add (which
-    ``min_length=`` counts), an action on a key of a dict field stores a dict of the keys the
-    actions give (``min_length=`` counts them), and ``$pull``, ``$pullAll`` and ``$pop`` store nothing (a required
-    field that only they name would be missing, and every read of the document would fail). A
-    field that the filter's equalities give is left alone: the actions apply to its value. An
-    equality of a key of a dict (``keyed``: ``labels.de``) gives that key, which the insert's dict
-    holds beside those of the actions.
+    ``min_length=`` counts), actions on keys of a dict store a dict of those keys (which
+    ``min_length=`` and ``max_length=`` count), and ``$pull``, ``$pullAll`` and ``$pop`` store
+    nothing (a required field that only they name would be missing, and every read of the
+    document would fail). A field that the filter's equalities give is left alone: the actions
+    apply to its value. An equality of a key of a dict (``keyed``: ``labels.de``) gives that key,
+    which the insert's dict holds beside those of the actions.
 
     Raises:
         ValueError: The field refuses what the insert would store, or would have no value.
@@ -4480,34 +4502,7 @@ def _check_inserted(
     created = {
         key.partition(".")[0] for operator, fields in update.items() if operator not in _REMOVING for key in fields
     }
-    # The keys of a dict field that the actions create (labels.de): an insert's dict holds those alone.
-    keys: dict[str, set[str]] = {}
-    for operator, fields in update.items():
-        if operator in _REMOVING or operator in ("$unset", "$rename"):
-            continue
-        for key in fields:
-            top, dot, rest = key.partition(".")
-            spec = schema.by_stored.get(top)
-            if dot and (top not in given or top in keyed) and spec is not None and spec.info.min_length:
-                base = _unwrap(spec.type)
-                if base is not None and base.form == "dict":
-                    keys.setdefault(top, set(keyed.get(top, ()))).add(rest.partition(".")[0])
-    # A dict the filter's keys alone give (the actions name none of its keys, nor set it whole).
-    whole = {key for operator, fields in update.items() if operator not in _REMOVING for key in fields}
-    for top, given_keys in keyed.items():
-        spec = schema.by_stored.get(top)
-        if top not in keys and top not in whole and spec is not None and spec.info.min_length:
-            keys[top] = set(given_keys)
-    for top, made in keys.items():
-        spec = schema.by_stored[top]
-        least = spec.info.min_length
-        assert least is not None
-        if len(made) < least:
-            raise ValueError(
-                f"upsert of {cls.__name__}: an insert would store {len(made)} key{'' if len(made) == 1 else 's'} of "
-                f"{spec.name}, which takes at least min_length={least}; create the document first (get_or_create()), "
-                "or set() the whole dict"
-            )
+    _check_inserted_keys(cls, schema, update, given, keyed)
     for operator, fields in update.items():
         for key, value in fields.items():
             spec = schema.by_stored.get(key)
@@ -4553,6 +4548,86 @@ def _check_inserted(
                     f"it, and it is required: create the document first (get_or_create()), or give {spec.name} in "
                     f"the filter ({cls.__name__}.{spec.name} == ...)"
                 )
+
+
+def _refuse_counted_upsert(
+    cls: type, method: str, guards: Sequence[tuple[Condition, FieldError]], filters: Sequence[Mapping[str, Any]]
+) -> None:
+    """Refuses an upsert whose actions are checked in its filter by ``$expr``, which MongoDB refuses there.
+
+    The room of a dict with ``max_length=`` for a key (``labels['de'].set(1)``) is counted by
+    ``$expr``, and MongoDB answers an upsert whose filter holds one with an error ("$expr is not
+    allowed in the query predicate for an upsert"), whether it inserts or not.
+
+    Raises:
+        ValueError: A guard of the update holds ``$expr``.
+    """
+    for (_, error), compiled in zip(guards, filters, strict=True):
+        if _holds_expr(compiled):
+            raise ValueError(
+                f"{method}(upsert=True) of {cls.__name__}: {mask_keys(error.path)}: {error.message}, which the update "
+                "checks in its filter with $expr, and MongoDB takes no $expr in the filter of an upsert: create the "
+                "document first (get_or_create() or create()) and update it without upsert=True"
+            )
+
+
+def _holds_expr(value: Any) -> bool:
+    """Whether a compiled filter holds ``$expr`` at any level."""
+    if isinstance(value, Mapping):
+        return any(key == "$expr" or _holds_expr(inner) for key, inner in value.items())
+    if isinstance(value, list):
+        return any(_holds_expr(item) for item in value)
+    return False
+
+
+def _check_inserted_keys(
+    cls: type, schema: Schema, update: Mapping[str, Any], given: frozenset[str], keyed: Mapping[str, frozenset[str]]
+) -> None:
+    """Refuses an upsert whose insert would store a dict of fewer or more keys than it takes, from actions on its keys.
+
+    An action on a key (``labels['de'].set(1)``) of a dict that a new document lacks creates the
+    dict with that key: the insert holds the keys that the actions other than ``$unset``,
+    ``$rename``, ``$pull``, ``$pullAll`` and ``$pop`` name, and those that the filter's equalities
+    give (``keyed``: ``labels.de == 1``), or the latter alone where no action names the dict.
+
+    Raises:
+        ValueError: The dict's ``min_length=`` or ``max_length=`` refuses that many keys.
+    """
+
+    def bounded(top: str) -> Any:
+        spec = schema.by_stored.get(top)
+        if spec is None or (spec.info.min_length is None and spec.info.max_length is None):
+            return None
+        base = _unwrap(spec.type)
+        return spec if base is not None and base.form == "dict" else None
+
+    keys: dict[str, set[str]] = {}
+    for operator, fields in update.items():
+        if operator in _REMOVING or operator in ("$unset", "$rename"):
+            continue
+        for key in fields:
+            top, dot, rest = key.partition(".")
+            if dot and (top not in given or top in keyed) and bounded(top) is not None:
+                keys.setdefault(top, set(keyed.get(top, ()))).add(rest.partition(".")[0])
+    # A dict the filter's keys alone give (the actions name none of its keys, nor set it whole).
+    whole = {key for operator, fields in update.items() if operator not in _REMOVING for key in fields}
+    for top, given_keys in keyed.items():
+        if top not in keys and top not in whole and bounded(top) is not None:
+            keys[top] = set(given_keys)
+    for top, made in keys.items():
+        spec = bounded(top)
+        least, most = spec.info.min_length, spec.info.max_length
+        count = len(made)
+        if least is not None and count < least:
+            bound = f"at least min_length={least}"
+        elif most is not None and count > most:
+            bound = f"at most max_length={most}"
+        else:
+            continue
+        raise ValueError(
+            f"upsert of {cls.__name__}: an insert would store {count} key{'' if count == 1 else 's'} of {spec.name}, "
+            f"which takes {bound}; create the document first (get_or_create()), or set() the whole dict"
+        )
 
 
 def _set_on_insert(update: Mapping[str, Any], key: str) -> Any:
@@ -4836,17 +4911,23 @@ def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str
     return found
 
 
-def _indexed(value: Any) -> bool:
-    """Whether a filter's equality value has what the partial filter of an optional or array unique key takes.
+def _held(types: Any, value: Any) -> bool:
+    """Whether a unique index holds a document whose key field equals ``value``.
 
-    That filter holds a value of the field's types (``$type``), or, for an array, an element: not
-    ``None``, nor an empty array (or one of nulls), which a document then holds instead.
+    ``types`` is what the index's partial filter asks of the field (:attr:`DeclaredIndex.types`):
+    nothing (``None``: it holds every document), a first element (``NON_EMPTY``), or a value of
+    these BSON types (``$type``, which an array meets with an element of one of them, or with
+    ``"array"`` itself).
     """
+    if types is None:
+        return True
     if isinstance(value, _core.EncodedValue):
         value = value.decode()
-    if isinstance(value, list):
-        return any(item is not None for item in value)
-    return value is not None
+    if not isinstance(value, list):
+        return value is not None
+    if types == NON_EMPTY:
+        return bool(value)
+    return "array" in ([types] if isinstance(types, str) else types) or any(item is not None for item in value)
 
 
 def _sort(sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None, model: type) -> dict[str, int] | None:
