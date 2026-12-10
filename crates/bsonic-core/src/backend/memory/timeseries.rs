@@ -9,9 +9,11 @@
 //! server. What MongoDB checks, it checks:
 //!
 //! * `create` refuses what MongoDB refuses of the options (40414, 40415, 2, 72, and the range
-//!   of `bucketMaxSpanSeconds`, 51024 on 7.0 and 2 on 8.0), creates the index of the meta and
-//!   time fields that MongoDB creates, and refuses a name that exists otherwise (48);
-//!   `listCollections` lists it as `type: "timeseries"` with its options as MongoDB does;
+//!   of `bucketMaxSpanSeconds`, 51024 on 7.0 and 2 on 8.0; a number of any type, converted to 32
+//!   bits first), creates the index of the meta and time fields that MongoDB creates, and refuses a
+//!   name that exists otherwise (48); `listCollections` lists it as `type: "timeseries"` with its
+//!   options as MongoDB does, and beside it the collection of its buckets (`system.buckets.*`) and
+//!   `system.views`, as 7.0 and 8.0 do;
 //! * `collMod` changes `expireAfterSeconds` (or `"off"`), makes the granularity coarser and the
 //!   bucket span longer, and a bucket span of its own a granularity whose span and rounding are
 //!   at least as long, and refuses the rest (72);
@@ -283,11 +285,9 @@ pub(super) fn modify(
                         )
                     })?);
                 }
-                "bucketMaxSpanSeconds" => {
-                    span = Some(seconds(value, &field, "bucketMaxSpanSeconds", mql::Version::V8_0)?)
-                }
+                "bucketMaxSpanSeconds" => span = Some(seconds(value, &field, "bucketMaxSpanSeconds", version)?),
                 "bucketRoundingSeconds" => {
-                    rounding = Some(seconds(value, &field, "bucketRoundingSeconds", mql::Version::V8_0)?);
+                    rounding = Some(seconds(value, &field, "bucketRoundingSeconds", version)?);
                 }
                 _ => return Err(unknown_field(&field)),
             }
@@ -372,15 +372,8 @@ pub(super) fn definition(name: &str, series: &TimeSeries) -> RawDocumentBuf {
     rawdoc! { "viewOn": format!("system.buckets.{name}"), "pipeline": pipeline }
 }
 
-/// A time series collection's entry of `listCollections`, as MongoDB 7.0 and 8.0 list it.
-pub(super) fn entry(name: &str, series: &TimeSeries, name_only: bool) -> RawDocumentBuf {
-    if name_only {
-        return rawdoc! { "name": name, "type": "timeseries" };
-    }
-    let mut options = RawDocumentBuf::new();
-    if let Some(expire) = series.expire_after {
-        options.append(bson::cstr!("expireAfterSeconds"), expire);
-    }
+/// The options of a time series collection as `listCollections` lists them (`timeseries`).
+fn listed_options(series: &TimeSeries) -> RawDocumentBuf {
     let mut timeseries = rawdoc! { "timeField": series.time_field.as_str() };
     if let Some(meta) = &series.meta_field {
         timeseries.append(bson::cstr!("metaField"), meta.as_str());
@@ -390,8 +383,66 @@ pub(super) fn entry(name: &str, series: &TimeSeries, name_only: bool) -> RawDocu
         None => timeseries.append(bson::cstr!("bucketRoundingSeconds"), clamp(series.rounding)),
     }
     timeseries.append(bson::cstr!("bucketMaxSpanSeconds"), clamp(series.span));
-    options.append(bson::cstr!("timeseries"), timeseries);
+    timeseries
+}
+
+/// A time series collection's entry of `listCollections`, as MongoDB 7.0 and 8.0 list it.
+pub(super) fn entry(name: &str, series: &TimeSeries, name_only: bool) -> RawDocumentBuf {
+    if name_only {
+        return rawdoc! { "name": name, "type": "timeseries" };
+    }
+    let mut options = RawDocumentBuf::new();
+    if let Some(expire) = series.expire_after {
+        options.append(bson::cstr!("expireAfterSeconds"), expire);
+    }
+    options.append(bson::cstr!("timeseries"), listed_options(series));
     rawdoc! { "name": name, "type": "timeseries", "options": options, "info": { "readOnly": false } }
+}
+
+/// The entry of `listCollections` for the collection of the buckets of the time series collection
+/// `name` (`system.buckets.<name>`), which MongoDB 7.0 and 8.0 list as a collection of its own:
+/// clustered by `_id`, with the validator of the buckets it holds.
+pub(super) fn buckets_entry(name: &str, series: &TimeSeries, name_only: bool) -> RawDocumentBuf {
+    let buckets = format!("system.buckets.{name}");
+    if name_only {
+        return rawdoc! { "name": buckets, "type": "collection" };
+    }
+    let time = series.time_field.as_str();
+    let bound = || {
+        let mut properties = RawDocumentBuf::new();
+        if let Ok(key) = cstr(time) {
+            properties.append(key, rawdoc! { "bsonType": "date" });
+        }
+        rawdoc! { "bsonType": "object", "required": [time], "properties": properties }
+    };
+    let schema = rawdoc! {
+        "bsonType": "object",
+        "required": ["_id", "control", "data"],
+        "properties": {
+            "_id": { "bsonType": "objectId" },
+            "control": {
+                "bsonType": "object",
+                "required": ["version", "min", "max"],
+                "properties": {
+                    "version": { "bsonType": "number" },
+                    "min": bound(),
+                    "max": bound(),
+                    "closed": { "bsonType": "bool" },
+                    "count": { "bsonType": "number", "minimum": 1 },
+                },
+                "additionalProperties": false,
+            },
+            "data": { "bsonType": "object" },
+            "meta": {},
+        },
+        "additionalProperties": false,
+    };
+    let mut options = rawdoc! { "validator": { "$jsonSchema": schema }, "clusteredIndex": true };
+    if let Some(expire) = series.expire_after {
+        options.append(bson::cstr!("expireAfterSeconds"), expire);
+    }
+    options.append(bson::cstr!("timeseries"), listed_options(series));
+    rawdoc! { "name": buckets, "type": "collection", "options": options, "info": { "readOnly": false } }
 }
 
 // ---- writes ------------------------------------------------------------------------------------
@@ -454,42 +505,64 @@ pub(super) fn in_transaction(namespace: &Namespace, kind: &str, version: mql::Ve
 }
 
 /// The refusal of an update of a time series collection (72, unwrapped: the caller makes it a
-/// write error): `update` is `None` for a replacement.
+/// write error): `update` is `None` for a replacement. When several rules are broken at once it
+/// names the one a server checks first: 7.0 checks for a meta field, then a non-multi update, an
+/// upsert, `$expr`, the fields of the filter, a pipeline or a replacement, and the fields of the
+/// update; 8.0 and later check the non-multi update and the upsert before the meta field. A
+/// retryable non-multi update (`retryable`) fails inside an internal transaction on 8.0 and later.
 pub(super) fn check_update(
     series: &TimeSeries,
     filter: &RawDocument,
     update: Option<&Update>,
     many: bool,
     upsert: bool,
+    retryable: bool,
+    version: mql::Version,
 ) -> Option<Error> {
     let refused = |message: String| Some(Error::server(72, None, message));
-    let Some(update) = update.filter(|_| many) else {
-        return refused("Cannot perform a non-multi update on a time-series collection".to_owned());
-    };
     let meta = series.meta_field.as_deref();
+    let named = meta.map(|meta| format!(" '{meta}'")).unwrap_or_default();
+    let no_meta =
+        || refused("Cannot perform an update on a time-series collection that does not have a metaField".to_owned());
+    let legacy = version < mql::Version::V8_0;
+    if legacy && meta.is_none() {
+        return no_meta();
+    }
+    if !many {
+        let message = "Cannot perform a non-multi update on a time-series collection";
+        return refused(if retryable && !legacy {
+            format!("Command error committing internal transaction :: caused by :: {message}")
+        } else {
+            message.to_owned()
+        });
+    }
+    if upsert {
+        return refused("Cannot perform an upsert on a time-series collection".to_owned());
+    }
+    if meta.is_none() {
+        return no_meta();
+    }
     let mut read = Vec::new();
     filter_fields(filter, &mut read);
     if read.iter().any(|field| field == "$expr") {
         return refused("Cannot use $expr when performing an update or delete on a time-series collection".to_owned());
     }
-    let named = meta.map(|meta| format!(" '{meta}'")).unwrap_or_default();
-    if read.iter().any(|field| !under(field, meta)) {
+    if read.iter().any(|field| !under(field, meta)) || compares_documents_in_arrays(filter) {
         return refused(format!(
             "Cannot perform an update or delete on a time-series collection when querying on a field that is not \
              the metaField{named}"
         ));
     }
-    if compares_documents_in_arrays(filter) {
-        return refused(format!(
-            "Cannot perform an update or delete on a time-series collection when querying on a field that is not \
-             the metaField{named}"
-        ));
-    }
-    if upsert {
-        return refused("Cannot perform an upsert on a time-series collection".to_owned());
-    }
-    let Update::Document(update) = update else {
-        return refused("Cannot perform an update on a time-series collection using a pipeline update".to_owned());
+    let update = match update {
+        Some(Update::Document(update)) => update,
+        Some(_) => {
+            return refused("Cannot perform an update on a time-series collection using a pipeline update".to_owned());
+        }
+        None => {
+            return refused(
+                "Cannot perform an update on a time-series collection using a replacement document".to_owned(),
+            );
+        }
     };
     for (operator, changes) in update.into_iter().flatten() {
         let RawBsonRef::Document(changes) = changes else { continue };
@@ -534,6 +607,16 @@ pub(super) fn check_find_and_modify(
             "Retryable findAndModify on a timeseries is not supported",
         )
     })
+}
+
+/// Whether the index `spec` has a `2dsphere` key of a measurement field (neither the time field
+/// nor under the meta field): MongoDB 7.0 lists no `2dsphereIndexVersion` for such an index.
+pub(super) fn sphere_of_measurements(series: &TimeSeries, spec: &IndexSpec) -> bool {
+    let meta = series.meta_field.as_deref();
+    spec.keys
+        .into_iter()
+        .flatten()
+        .any(|(path, kind)| matches!(kind, RawBsonRef::String("2dsphere")) && !under(path.as_str(), meta))
 }
 
 /// The refusal of an index that a time series collection cannot have, as MongoDB checks them:
@@ -707,14 +790,19 @@ fn expire_after(command: &RawDocument) -> Result<Option<i64>> {
     Ok(Some(seconds))
 }
 
-/// A bucket span or rounding, in range (51024 on 7.0, 2 on 8.0).
+/// A bucket span or rounding, in range (51024 on 7.0, 2 on 8.0). MongoDB takes any number (an
+/// integer, a double or a decimal) and converts it to 32 bits first: a double is truncated toward
+/// zero, a decimal rounded to the nearest integer (half to even), a value out of range saturates
+/// and NaN is 0; the range check and its message use the result.
 fn seconds(value: RawBsonRef<'_>, field: &str, name: &str, version: mql::Version) -> Result<i64> {
     let seconds = match value {
         RawBsonRef::Int32(value) => i64::from(value),
-        RawBsonRef::Int64(value) => value,
+        RawBsonRef::Int64(value) => value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)),
+        // A cast to i32 truncates, saturates and makes NaN 0.
         #[allow(clippy::cast_possible_truncation)]
-        RawBsonRef::Double(value) if value.is_finite() && value.fract() == 0.0 => value as i64,
-        other => return Err(wrong_type(field, other, "int")),
+        RawBsonRef::Double(value) => i64::from(value as i32),
+        RawBsonRef::Decimal128(value) => decimal_seconds(value),
+        other => return Err(wrong_number(field, other, version)),
     };
     let bound = if seconds < 1 {
         Some(format!("BSON field '{name}' value must be >= 1, actual value '{seconds}'"))
@@ -729,6 +817,21 @@ fn seconds(value: RawBsonRef<'_>, field: &str, name: &str, version: mql::Version
         }
         Some(message) => Err(Error::server(2, Some("BadValue".to_owned()), message)),
         None => Ok(seconds),
+    }
+}
+
+/// A decimal as 32 bits: rounded to the nearest integer (half to even), saturating, NaN as 0.
+fn decimal_seconds(value: bson::Decimal128) -> i64 {
+    use crate::mql::decimal::Dec;
+    let value = Dec::from(value);
+    let saturated = |negative: bool| if negative { i64::from(i32::MIN) } else { i64::from(i32::MAX) };
+    match value {
+        Dec::NaN => 0,
+        Dec::Infinity { negative } => saturated(negative),
+        Dec::Finite { negative, .. } => match value.to_i64_rounded() {
+            Some(rounded) => rounded.clamp(i64::from(i32::MIN), i64::from(i32::MAX)),
+            None => saturated(negative),
+        },
     }
 }
 
@@ -749,6 +852,20 @@ fn wrong_type(field: &str, value: RawBsonRef<'_>, expected: &str) -> Error {
         Some("TypeMismatch".to_owned()),
         format!(
             "BSON field '{field}' is the wrong type '{}', expected type '{expected}'",
+            super::views::type_name(value)
+        ),
+    )
+}
+
+/// The refusal of a value that is not a number where a bucket span or rounding is (the list of
+/// types is in the order a server prints it: 7.0's, then 8.0's).
+fn wrong_number(field: &str, value: RawBsonRef<'_>, version: mql::Version) -> Error {
+    let types = if version < mql::Version::V8_0 { "long, int, decimal, double" } else { "decimal, int, double, long" };
+    Error::server(
+        14,
+        Some("TypeMismatch".to_owned()),
+        format!(
+            "BSON field '{field}' is the wrong type '{}', expected types '[{types}']",
             super::views::type_name(value)
         ),
     )

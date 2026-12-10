@@ -370,6 +370,37 @@ def test_pydantic_models_validate_and_dump_the_union() -> None:
     assert on["required"] == ["model", "id"]
 
 
+class Label(bsonic.PydanticModel, collection="union_labels"):
+    id: Annotated[str, bsonic.Id()]
+
+
+class Tagging(bsonic.PydanticModel, collection="union_taggings"):
+    on: Ref[Article] | Ref[Label]
+    pinned: Annotated[Ref[Label] | Ref[Video], bsonic.RefUnion()] | None = None
+
+
+def test_json_reads_the_id_as_the_id_of_the_model_it_names() -> None:
+    # A text id that looks like an ObjectId is the Label's text: the ObjectId of Article's ids, which
+    # come first in the union, would make it a value the Label refuses.
+    text = str(ObjectId())
+    tagging = Tagging(on=Ref(Label, text), pinned=Ref(Label, "12"))
+    read = Tagging.model_validate_json(tagging.model_dump_json())
+    assert (read.on, read.pinned) == (Ref(Label, text), Ref(Label, "12"))
+    read = Tagging.model_validate_json(json.dumps({"on": {"model": "Label", "id": text}}))
+    assert read.on == Ref(Label, text)
+    assert type(read.on.key) is str
+    article = Article()
+    read = Tagging.model_validate_json(json.dumps({"on": {"model": "Article", "id": str(article.id)}}))
+    assert read.on == Ref(article)
+    with pytest.raises(pydantic.ValidationError):
+        Tagging.model_validate_json('{"on": {"model": "Article", "id": "not an ObjectId"}}')
+    with pytest.raises(pydantic.ValidationError):
+        Tagging.model_validate_json('{"on": {"model": "Post", "id": "x"}}')
+    on = Tagging.model_json_schema()["properties"]["on"]
+    assert on["properties"]["model"]["enum"] == ["Article", "Label"]
+    assert on["required"] == ["model", "id"]
+
+
 def test_a_union_of_models_declared_later_validates_as_one_from_the_first_instance() -> None:
     # The class is incomplete when it is created: pydantic completes it on its first use.
     class Pin(bsonic.PydanticModel, collection="union_pins"):
