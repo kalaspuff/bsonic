@@ -416,6 +416,9 @@ class _Settling:
     unresolved: _Unresolved
     info: _Kind
     filter: dict[str, Any]
+    #: A delete found applied: the document as the instance was read, which its rules take (the
+    #: ids of the files it owned), once :meth:`Repository._settled` unloaded the instance.
+    deleted: bytes | None = None
 
 
 def _actions(write: _Prepared) -> Any:
@@ -2097,6 +2100,9 @@ class Repository[M: _Persistence]:
                 object.__setattr__(instance, name, value)
         elif kind == "delete":
             _forget(instance)
+            raw = _get(instance, "_bsonic_raw")
+            if raw is not None and raw is not MISSING:
+                settling.deleted = bytes(raw)
             object.__setattr__(instance, "_bsonic_raw", None)
         else:
             _forget(instance)
@@ -2115,7 +2121,7 @@ class Repository[M: _Persistence]:
         wrote none: they are written first, as that delete would have before its hooks.
         """
         if settling.unresolved.rules_after:
-            await self._settled_rules(instance)
+            await self._settled_rules(instance, settling.deleted)
         await _run_hooks(
             instance,
             settling.info.schema,
@@ -2839,7 +2845,11 @@ class Repository[M: _Persistence]:
         return None
 
     def _refuse_guarded_upsert(
-        self, method: str, guards: Sequence[tuple[Condition, FieldError]], given: frozenset[str]
+        self,
+        method: str,
+        guards: Sequence[tuple[Condition, FieldError]],
+        given: frozenset[str],
+        document: Mapping[str, Any],
     ) -> None:
         """Refuses an upsert by filter whose actions are checked in its filter, unless a unique index holds them.
 
@@ -2848,7 +2858,9 @@ class Repository[M: _Persistence]:
         the field was declared has none): a document that the filter finds and the check skips
         does not match, and the upsert would insert another beside it. A unique index of the
         filter's equalities refuses that insert (``UniqueConstraintError``), as the ``_id`` index
-        refuses that of an update by id.
+        refuses that of an update by id. The unique index of an optional field, or of a list,
+        holds the documents with a value (an element) only: an equality with ``None`` (an empty
+        list) gives an insert that it leaves out, and so does not refuse.
 
         Raises:
             ValueError: The update has such a check, and no unique index of the model holds the
@@ -2857,6 +2869,8 @@ class Repository[M: _Persistence]:
         if not guards or "_id" in given:
             return
         model = self.model_class
+        values: dict[str, Any] | None = None
+        left_out: list[str] = []  # the keys whose equality the unique index leaves out (None, [])
         for index in model_indexes(model):
             if (
                 index.unique
@@ -2864,13 +2878,26 @@ class Repository[M: _Persistence]:
                 and (index.model is None or issubclass(model, index.model))
                 and (index.source is None or index.source.partial_filter is None)
             ):
+                if index.types:
+                    if values is None:
+                        values = _equal_values(document, only=False) or {}
+                    missing = [key for key in index.types if not _indexed(values.get(key))]
+                    if missing:
+                        left_out.extend(key for key in missing if key not in left_out)
+                        continue
                 return
         error = guards[0][1]
+        held = (
+            f" (an equality of {', '.join(left_out)} with None or an empty list does not count: the unique index "
+            "holds only the documents with a value, so it would not refuse that insert)"
+            if left_out
+            else ""
+        )
         raise ValueError(
             f"{method}(upsert=True) of {model.__name__}: {error.path}: {error.message}, which the update checks in its "
             "filter: a document that the filter finds and the check skips would not match, and the upsert would "
             "insert another beside it; filter with equalities on the fields of a unique index "
-            f"({self._unique_choices()}), whose index refuses that insert, or create the document first "
+            f"({self._unique_choices()}), whose index refuses that insert{held}, or create the document first "
             "(get_or_create()) and update it without upsert=True"
         )
 
@@ -3047,20 +3074,20 @@ class Repository[M: _Persistence]:
                 await cascaded.run_after()  # those of the documents its rules reached (hooks=True)
             return deleted
 
-    async def _settled_rules(self, instance: Any) -> None:
+    async def _settled_rules(self, instance: Any, raw: bytes | None) -> None:
         """Applies the delete rules of ``instance``, whose earlier ``atomic=False`` delete was found applied.
 
         Such a delete writes its rules after the delete, so one whose outcome was unknown wrote
-        none. Its ``"deny"`` rules were checked before it: the document is gone.
+        none. Its ``"deny"`` rules were checked before it: the document is gone. ``raw`` is the
+        document as the instance was read (the files it owned), ``None`` when it was not read.
         """
         cls = type(instance)
         if not self._delete_rules(cls):
             return
         deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
-        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip)
-        raw = _get(instance, "_bsonic_raw")
-        if raw is not None and raw is not MISSING and applying.owned(cls):
-            applying.own(cls, [bytes(raw)])  # the files of the document as it was read
+        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip, gone=True)
+        if raw is not None and applying.owned(cls):
+            applying.own(cls, [raw])  # the files of the document as it was read
         try:
             await applying.plan(cls, [_get(instance, self._id_name)])
         except Exception as error:
@@ -3240,7 +3267,7 @@ class Repository[M: _Persistence]:
             if upsert:
                 given, partial, nulls = _equalities(document, kind)
                 self._complete(update, model, kind, None, given, partial, nulls, pinned)
-                self._refuse_guarded_upsert("find_one_and_update", guards, given)
+                self._refuse_guarded_upsert("find_one_and_update", guards, given, document)
             await self._check_shard_key(query, "find_one_and_update")
             try:
                 data = await self.collection._find_and_modify_raw(
@@ -3378,7 +3405,7 @@ class Repository[M: _Persistence]:
         if upsert:
             given, partial, nulls = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial, nulls, pinned)
-            self._refuse_guarded_upsert(method, guards, given)
+            self._refuse_guarded_upsert(method, guards, given, document)
         return _Prepared(
             "update",
             self,
@@ -4738,6 +4765,19 @@ def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str
         elif only:
             return None
     return found
+
+
+def _indexed(value: Any) -> bool:
+    """Whether a filter's equality value has what the partial filter of an optional or array unique key takes.
+
+    That filter holds a value of the field's types (``$type``), or, for an array, an element: not
+    ``None``, nor an empty array (or one of nulls), which a document then holds instead.
+    """
+    if isinstance(value, _core.EncodedValue):
+        value = value.decode()
+    if isinstance(value, list):
+        return any(item is not None for item in value)
+    return value is not None
 
 
 def _sort(sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None, model: type) -> dict[str, int] | None:

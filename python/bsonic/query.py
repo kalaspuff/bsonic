@@ -638,6 +638,17 @@ class Query[M: _Persistence]:
         *paths: _RefPath | Path[Ref[A] | Ref[B] | Ref[C] | None] | Path[list[Ref[A] | Ref[B] | Ref[C]] | None],
         through: Sequence[_RefPath] = (),
     ) -> Self: ...
+    @overload
+    def fetch[R: Ref[Any]](
+        self,
+        *paths: _RefPath
+        | Path[R | None]
+        | Path[list[R] | None]
+        | Path[tuple[R, ...] | None]
+        | Path[set[R] | None]
+        | Path[frozenset[R] | None],
+        through: Sequence[_RefPath] = (),
+    ) -> Self: ...
     def fetch(self, *paths: _RefPath | Path[Any], through: Sequence[_RefPath] = ()) -> Self:
         """The query loading the references at these paths with each read: ``ref.value`` is then the document.
 
@@ -673,9 +684,9 @@ class Query[M: _Persistence]:
         path); a model that none loads, and paths that lead back to their own model
         (``Region.parent``, which would read level after level), are refused.
 
-        Two fields of references to one of several models (``Ref[Post] | Ref[Photo]``, of two or
-        three models) that name different models go in calls of their own for pyright, which
-        solves the models once per call: ``.fetch(Note.about).fetch(Note.filed)``.
+        Two fields of references to one of several models (``Ref[Post] | Ref[Photo]``) that name
+        different models go in calls of their own for pyright, which solves the models once per
+        call: ``.fetch(Note.about).fetch(Note.filed)``.
 
         Raises:
             TypeError: A path is not a field of references of the model, or names elements
@@ -712,6 +723,18 @@ class Query[M: _Persistence]:
     def join[A, B, C](
         self,
         path: _RefPath | Path[Ref[A] | Ref[B] | Ref[C] | None] | Path[list[Ref[A] | Ref[B] | Ref[C]] | None],
+        /,
+        *conditions: Condition | bool,
+    ) -> Self: ...
+    @overload
+    def join[R: Ref[Any]](
+        self,
+        path: _RefPath
+        | Path[R | None]
+        | Path[list[R] | None]
+        | Path[tuple[R, ...] | None]
+        | Path[set[R] | None]
+        | Path[frozenset[R] | None],
         /,
         *conditions: Condition | bool,
     ) -> Self: ...
