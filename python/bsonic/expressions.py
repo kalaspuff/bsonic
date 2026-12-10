@@ -1638,8 +1638,12 @@ class Path[T](_Operand[T]):
             raise TypeError(f"{path!r} is {base.name}: add_to_set() is for lists")
         given = _values(path, values, "add_to_set")
         items = path._new_elements(given, "add_to_set")
-        # $addToSet stores each distinct value once (BSON equality: field order counts).
-        distinct = len({_core.encode({"": item}) for item in items})
+        field = path._field_spec()
+        if field is not None and field.info.min_length:
+            # $addToSet stores each distinct value once (BSON equality: field order counts).
+            distinct = len({_core.encode({"": item}) for item in items})
+        else:
+            distinct = len(items)  # (only min_length= asks how many it stores)
         return UpdateAction(
             "$addToSet",
             path,
@@ -1936,6 +1940,8 @@ class Path[T](_Operand[T]):
         if field is None:
             return None
         info = field.info
+        if info.ge is None and info.gt is None and info.le is None and info.lt is None:
+            return None  # (a field without bounds pays these four reads, and nothing else)
         parts: list[Condition] = []
         messages: list[str] = []
         names: list[str] = []  # the bounds the comparisons keep (``le=150``)
@@ -2017,6 +2023,8 @@ class Path[T](_Operand[T]):
         stored = self._stored
         if len(stored) < 2 or not isinstance(stored[-1], str) or self._root != _ABSOLUTE:
             return guard  # (a path relative to an embedded document is refused when the update compiles)
+        if self._field is not None:
+            return guard  # a declared field, of a document: a dict's keys have no field
         holder, holder_type = _walk(self, stored[:-1])
         holder_type = _unwrap(holder_type)
         if holder is None or holder_type is None or holder_type.form != "dict" or holder.info.max_length is None:
@@ -2169,14 +2177,14 @@ class Path[T](_Operand[T]):
 
 def _out_of_bounds(info: Any, value: Any) -> str | None:
     """Which bound of a field (``ge=``, ``gt=``, ``le=``, ``lt=``) ``value`` breaks (``ge=5``); ``None``: none."""
-    for bound, broken, name in (
-        (info.ge, lambda bound: value < bound, "ge"),
-        (info.gt, lambda bound: value <= bound, "gt"),
-        (info.le, lambda bound: value > bound, "le"),
-        (info.lt, lambda bound: value >= bound, "lt"),
-    ):
-        if bound is not None and broken(bound):
-            return f"{name}={bound!r}"
+    if (bound := info.ge) is not None and value < bound:
+        return f"ge={bound!r}"
+    if (bound := info.gt) is not None and value <= bound:
+        return f"gt={bound!r}"
+    if (bound := info.le) is not None and value > bound:
+        return f"le={bound!r}"
+    if (bound := info.lt) is not None and value >= bound:
+        return f"lt={bound!r}"
     return None
 
 
