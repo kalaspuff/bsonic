@@ -2839,7 +2839,11 @@ class Repository[M: _Persistence]:
         return None
 
     def _refuse_guarded_upsert(
-        self, method: str, guards: Sequence[tuple[Condition, FieldError]], given: frozenset[str]
+        self,
+        method: str,
+        guards: Sequence[tuple[Condition, FieldError]],
+        given: frozenset[str],
+        document: Mapping[str, Any],
     ) -> None:
         """Refuses an upsert by filter whose actions are checked in its filter, unless a unique index holds them.
 
@@ -2848,7 +2852,9 @@ class Repository[M: _Persistence]:
         the field was declared has none): a document that the filter finds and the check skips
         does not match, and the upsert would insert another beside it. A unique index of the
         filter's equalities refuses that insert (``UniqueConstraintError``), as the ``_id`` index
-        refuses that of an update by id.
+        refuses that of an update by id. The unique index of an optional field, or of a list,
+        holds the documents with a value (an element) only: an equality with ``None`` (an empty
+        list) gives an insert that it leaves out, and so does not refuse.
 
         Raises:
             ValueError: The update has such a check, and no unique index of the model holds the
@@ -2857,6 +2863,7 @@ class Repository[M: _Persistence]:
         if not guards or "_id" in given:
             return
         model = self.model_class
+        values: dict[str, Any] | None = None
         for index in model_indexes(model):
             if (
                 index.unique
@@ -2864,6 +2871,11 @@ class Repository[M: _Persistence]:
                 and (index.model is None or issubclass(model, index.model))
                 and (index.source is None or index.source.partial_filter is None)
             ):
+                if index.types:
+                    if values is None:
+                        values = _equal_values(document, only=False) or {}
+                    if not all(_indexed(values.get(key)) for key in index.types):
+                        continue
                 return
         error = guards[0][1]
         raise ValueError(
@@ -3240,7 +3252,7 @@ class Repository[M: _Persistence]:
             if upsert:
                 given, partial, nulls = _equalities(document, kind)
                 self._complete(update, model, kind, None, given, partial, nulls, pinned)
-                self._refuse_guarded_upsert("find_one_and_update", guards, given)
+                self._refuse_guarded_upsert("find_one_and_update", guards, given, document)
             await self._check_shard_key(query, "find_one_and_update")
             try:
                 data = await self.collection._find_and_modify_raw(
@@ -3378,7 +3390,7 @@ class Repository[M: _Persistence]:
         if upsert:
             given, partial, nulls = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial, nulls, pinned)
-            self._refuse_guarded_upsert(method, guards, given)
+            self._refuse_guarded_upsert(method, guards, given, document)
         return _Prepared(
             "update",
             self,
@@ -4738,6 +4750,19 @@ def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str
         elif only:
             return None
     return found
+
+
+def _indexed(value: Any) -> bool:
+    """Whether a filter's equality value has what the partial filter of an optional or array unique key takes.
+
+    That filter holds a value of the field's types (``$type``), or, for an array, an element: not
+    ``None``, nor an empty array (or one of nulls), which a document then holds instead.
+    """
+    if isinstance(value, _core.EncodedValue):
+        value = value.decode()
+    if isinstance(value, list):
+        return any(item is not None for item in value)
+    return value is not None
 
 
 def _sort(sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None, model: type) -> dict[str, int] | None:

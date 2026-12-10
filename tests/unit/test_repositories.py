@@ -752,6 +752,32 @@ async def test_upserts_by_a_unique_key_take_guards_whose_insert_the_index_refuse
         assert [(quota.key, quota.used) for quota in await Quota.find(client).all()] == [("a", 2)]
 
 
+class Visitor(bsonic.Model, collection="visitors"):
+    email: Attr[str | None] = field(default=None, unique=True)
+    tags: Attr[list[str]] = field(default_factory=list, unique=True)
+    visits: Attr[int] = field(default=0, le=2)
+
+
+async def test_upserts_by_a_unique_key_that_its_index_leaves_out_refuse_guards() -> None:
+    # The unique index of an optional field holds the documents with a value only (its partial
+    # filter is on the value's type), and that of a list those with an element: an equality with
+    # None, or with an empty list, gives a new document that the index does not refuse.
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Visitor)
+        visitors = client.model(Visitor)
+        await Visitor.create(client, visits=2)
+        for filter, name in ((Visitor.email == None, "update_many"), (Visitor.tags == [], "find_one_and_update")):  # noqa: E711
+            refused = rf"{name}\(upsert=True\) of Visitor: visits: would be above its bound le=2, which the update"
+            with pytest.raises(ValueError, match=refused):
+                await getattr(visitors, name)(filter, Visitor.visits.increment(), upsert=True)
+        assert [visitor.visits for visitor in await Visitor.find(client).all()] == [2]
+        # With a value, the index refuses the second document.
+        await Visitor.create(client, email="ada@example.com", tags=["a"], visits=2)
+        for filter in (Visitor.email == "ada@example.com", Visitor.tags == ["a"]):
+            with pytest.raises(bsonic.UniqueConstraintError):
+                await visitors.update_many(filter, Visitor.visits.increment(), upsert=True)
+
+
 class Bag(bsonic.Model, collection="bags"):
     key: Attr[str] = field(default="")
     pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
