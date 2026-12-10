@@ -833,6 +833,17 @@ class Level(bsonic.Model, collection="levels"):
     needed: Attr[int] = field(ge=5)
 
 
+class Span(bsonic.Document):
+    wait: Attr[timedelta] = field(
+        default=timedelta(days=1, seconds=1), ge=timedelta(days=1, seconds=1), le=timedelta(days=2, seconds=1)
+    )
+
+
+class Spans(bsonic.Model, collection="spans"):
+    items: Attr[list[Span]] = field(default_factory=list)
+    one: Attr[Span] = field(default_factory=Span)
+
+
 def test_guards_leave_out_documents_without_the_field_where_the_amount_alone_breaks_a_bound() -> None:
     # $inc of a field that a document lacks stores the amount, and $push or $addToSet the elements
     # added: a document without the field (read as its default) would get what the field refuses.
@@ -853,6 +864,15 @@ def test_guards_leave_out_documents_without_the_field_where_the_amount_alone_bre
             "default) would store datetime.timedelta(seconds=1), out of its bound ge=datetime.timedelta(seconds=5)",
         )
     ]
+    # A bound whose repr holds spaces is told apart whole.
+    assert guards(Spans.one.wait.increment(timedelta(seconds=1)))[0][2] == (
+        "would be above its bound le=datetime.timedelta(days=2, seconds=1), or a document without it (read as its "
+        "default) would store datetime.timedelta(seconds=1), out of its bound ge=datetime.timedelta(days=1, seconds=1)"
+    )
+    with pytest.raises(
+        bsonic.ValidationError, match=re.escape("the bounds (le=datetime.timedelta(days=2, seconds=1)) cannot")
+    ):
+        Spans.items.each().wait.increment(timedelta(seconds=1))
     assert guards(Level.pair.append(["x"])) == [
         (
             {"pair": {"$exists": True}},

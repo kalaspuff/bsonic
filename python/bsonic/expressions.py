@@ -1905,6 +1905,7 @@ class Path[T](_Operand[T]):
         info = field.info
         parts: list[Condition] = []
         messages: list[str] = []
+        names: list[str] = []  # the bounds the comparisons keep (``le=150``)
         zero = type(delta)()
         positive = delta > zero
         negative = delta < zero
@@ -1913,11 +1914,13 @@ class Path[T](_Operand[T]):
                 if bound is not None:
                     parts.append(_Field(self, ((operator, self._encode(bound - delta)),)))
                     messages.append(f"would be above its bound {name}={bound!r}")
+                    names.append(f"{name}={bound!r}")
         if negative:
             for bound, operator, name in ((info.ge, "$gte", "ge"), (info.gt, "$gt", "gt")):
                 if bound is not None:
                     parts.append(_Field(self, ((operator, self._encode(bound - delta)),)))
                     messages.append(f"would be below its bound {name}={bound!r}")
+                    names.append(f"{name}={bound!r}")
         # What a document without the field would store, where it can have none (a default).
         alone = _out_of_bounds(info, delta) if field.missing[0] != "required" else None
         if not parts and alone is None:
@@ -1925,19 +1928,18 @@ class Path[T](_Operand[T]):
         if self._positional():
             if not parts:  # (the elements' field has its value: bsonic cannot check that it has)
                 return None
-            names = ", ".join(message.rsplit(" ", 1)[-1] for message in messages)
             raise _refuse(
                 self,
-                f"the bounds ({names}) cannot be checked in several elements at once; update one element ([0]), or "
-                "set() the value",
+                f"the bounds ({', '.join(names)}) cannot be checked in several elements at once; update one element "
+                "([0]), or set() the value",
             )
         if alone is not None:
             # A comparison leaves out a document without the field, as the amount would break a bound.
-            lacking = f"a document without it (read as its default) would store {delta!r}, {alone}"
+            lacking = f"a document without it (read as its default) would store {delta!r}, out of its bound {alone}"
             if not parts:
                 parts.append(self.exists())
                 messages.append(lacking)
-            elif not any(message.endswith(alone.rsplit(" ", 1)[-1]) for message in messages):
+            elif alone not in names:
                 # Either may be why the guard failed: name both bounds.
                 messages = [f"{' and '.join(messages)}, or {lacking}"]
         elif field.missing[0] != "required":
@@ -2102,7 +2104,7 @@ class Path[T](_Operand[T]):
 
 
 def _out_of_bounds(info: Any, value: Any) -> str | None:
-    """Which bound of a field (``ge=``, ``gt=``, ``le=``, ``lt=``) ``value`` breaks, as a message; ``None``: none."""
+    """Which bound of a field (``ge=``, ``gt=``, ``le=``, ``lt=``) ``value`` breaks (``ge=5``); ``None``: none."""
     for bound, broken, name in (
         (info.ge, lambda bound: value < bound, "ge"),
         (info.gt, lambda bound: value <= bound, "gt"),
@@ -2110,7 +2112,7 @@ def _out_of_bounds(info: Any, value: Any) -> str | None:
         (info.lt, lambda bound: value >= bound, "lt"),
     ):
         if bound is not None and broken(bound):
-            return f"out of its bound {name}={bound!r}"
+            return f"{name}={bound!r}"
     return None
 
 
