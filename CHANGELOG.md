@@ -221,6 +221,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   its id: `model_dump_json()` failed with "Unable to serialize unknown type: <class
   'bsonic.ObjectId'>". The build of the reference's schema now reads the class's fields as pydantic
   has resolved them.
+- **An update of a part of one member of a union changes only the documents that hold that
+  member**: with `payment: Attr[Card | Invoice]` told apart by `kind`, `User.payment.last4.set("1234")`
+  (`last4` a field of `Card` alone) on a document whose `payment` is an `Invoice` reported success
+  and stored a `last4` key that reads of the `Invoice` ignore. Such an action now comes with a guard
+  in the update's filter that the stored `kind` names a member that declares the field: an update
+  of one document raises `ValidationError` saying what the document holds and to set the union
+  whole, and `update_many()` leaves such documents as they are. Through `each()` or `where()`, the
+  array filter takes the elements that hold such a member (`Wallet.payments.each().last4.set("0")`
+  changes the cards and leaves the invoices, where it wrote the key into every element). Fields
+  that every member declares are changed as before. A union whose member another field chooses
+  (`chosen_by=`) is guarded by that field the same way
+  ([#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **A union of documents that reads cannot tell apart names both forms of the discriminator**: the
   refusal said only "give documents a discriminator (`field(discriminator=...)`)". It now names a
   `Literal` field that each member declares (`field(discriminator="kind")`, pydantic's

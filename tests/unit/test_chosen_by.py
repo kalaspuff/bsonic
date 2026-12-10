@@ -10,7 +10,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, expr, field
-from bsonic.expressions import compile_update
+from bsonic.expressions import _plain, compile_update
 from bsonic.testing import memory_client
 
 # ---- native models ---------------------------------------------------------------------------------
@@ -715,3 +715,121 @@ def test_an_equality_of_a_chosen_union_has_an_expression_form() -> None:
             "else": {"$literal": 0},
         }
     }
+
+
+class Tiles(bsonic.Document):
+    size: Attr[int] = field(default=1)
+    columns: Attr[int] = field(default=2, ge=1)
+    rows: Attr[list[int]] = field(default_factory=list)
+
+
+class Flow(bsonic.Document):
+    size: Attr[int] = field(default=1)
+    gap: Attr[int] = field(default=0)
+
+
+class Section(bsonic.Document):
+    layout: Attr[Literal["tiles", "flow"]] = field(default="tiles")  # documents without it read as tiles
+    body: Attr[Tiles | Flow] = field(default_factory=Tiles, chosen_by=("layout", {"tiles": Tiles, "flow": Flow}))
+
+
+class Layout(bsonic.Model, collection="chosen_layouts"):
+    layout: Attr[Literal["tiles", "flow"]]
+    body: Attr[Tiles | Flow] = field(chosen_by=("layout", {"tiles": Tiles, "flow": Flow}))
+    main: Attr[Section] = field(default_factory=Section)
+    sections: Attr[list[Section]] = field(default_factory=list)
+
+
+def _member_guards(*actions: bsonic.UpdateAction) -> list[tuple[dict[str, Any], str]]:
+    return [
+        (condition.to_filter(), error.message)
+        for condition, error in compile_update(actions, Layout).guards
+        if "is a field of" in error.message
+    ]
+
+
+def test_an_action_on_a_part_of_one_member_is_guarded_by_the_field_that_chooses() -> None:
+    message = (
+        "the document's body is a Flow (layout chooses it), and columns is a field of Tiles: set Layout.body whole, "
+        "to a Tiles, and layout to 'tiles' with it"
+    )
+    for action in (
+        Layout.body.columns.set(3),
+        Layout.body.columns.increment(),
+        Layout.body.columns.remove(),
+        Layout.body.columns.set(Layout.body.columns.if_null(1) + 1),  # a pipeline
+    ):
+        assert _member_guards(action) == [({"layout": {"$in": ["tiles"]}}, message)]
+    assert _member_guards(Layout.body.rows.append([1]), Layout.body.columns.set(3)) == [
+        ({"layout": {"$in": ["tiles"]}}, message.replace("columns is", "rows is"))
+    ]  # one guard for the union
+    assert _member_guards(Layout.body["size"].set(2)) == []  # a field of every member
+    assert _member_guards(Layout.body.columns.set_on_insert(3)) == []  # changes no document that exists
+    # In an embedded document, read as reads take the field that chooses (its default).
+    assert _member_guards(Layout.main.body.gap.set(1)) == [
+        (
+            {"main.layout": {"$in": ["flow"]}},
+            "the document's main.body is a Tiles (layout chooses it), and gap is a field of Flow: set Layout.main.body "
+            "whole, to a Flow, and layout to 'flow' with it",
+        )
+    ]
+    assert _member_guards(Layout.sections[1].body.columns.set(3))[0][0] == {
+        "$or": [{"sections.1.layout": {"$in": ["tiles"]}}, {"sections.1.layout": {"$exists": False}}]
+    }
+
+
+def test_each_and_where_change_the_elements_that_hold_the_member() -> None:
+    compiled = compile_update([Layout.sections.each().body.gap.set(1)], Layout)
+    assert _plain(compiled.update) == {"$set": {"sections.$[l0].body.gap": 1}}
+    assert _plain(compiled.array_filters) == [{"l0.layout": {"$in": ["flow"]}}]
+    assert compiled.guards == []
+    compiled = compile_update([Layout.sections.where(Section.body["size"] > 1).body.columns.set(3)], Layout)
+    assert _plain(compiled.update) == {"$set": {"sections.$[l0].body.columns": 3}}
+    assert _plain(compiled.array_filters) == [
+        {"l0.body.size": {"$gt": 1}, "$or": [{"l0.layout": {"$in": ["tiles"]}}, {"l0.layout": {"$exists": False}}]}
+    ]
+    # A field of every member: every element.
+    assert _plain(compile_update([Layout.sections.each().body["size"].set(1)], Layout).update) == {
+        "$set": {"sections.$[].body.size": 1}
+    }
+
+
+async def test_an_update_of_a_part_of_another_member_than_the_document_holds_changes_nothing() -> None:
+    async with memory_client() as client:
+        repository = client.model(Layout)
+        collection = client.collection("chosen_layouts")
+        flow = await Layout.create(
+            client, layout="flow", body=Flow(), main=Section(layout="flow", body=Flow()), sections=[Section()]
+        )
+        tiles = await Layout.create(
+            client,
+            layout="tiles",
+            body=Tiles(),
+            sections=[Section(), Section(layout="flow", body=Flow()), Section(body=Tiles(size=2))],
+        )
+        before = await collection.find_one({"_id": flow.id})
+        with pytest.raises(
+            bsonic.ValidationError,
+            match=r"^Layout\.body\.columns: the document's body is a Flow \(layout chooses it\), and columns is a "
+            r"field of Tiles: set Layout\.body whole, to a Tiles, and layout to 'tiles' with it",
+        ):
+            await repository.update(flow, Layout.body.columns.set(3))
+        with pytest.raises(bsonic.ValidationError, match=r"main\.body\.columns: the document's main\.body is a Flow"):
+            await repository.update(flow, Layout.main.body.columns.increment())
+        assert await collection.find_one({"_id": flow.id}) == before
+        result = await repository.update_many(Layout.id.is_in([flow.id, tiles.id]), Layout.body.columns.set(4))
+        assert result.modified_count == 1
+        assert await collection.find_one({"_id": flow.id}) == before
+        tiles = await repository.update(tiles, Layout.main.body.rows.append([1]))  # main.layout is tiles by default
+        assert tiles.body == Tiles(columns=4)
+        assert tiles.main.body == Tiles(rows=[1])
+        # each() and where() change the elements that hold the member, and leave the others.
+        tiles = await repository.update(tiles, Layout.sections.each().body.columns.set(5))
+        assert [section.body for section in tiles.sections] == [Tiles(columns=5), Flow(), Tiles(size=2, columns=5)]
+        tiles = await repository.update(tiles, Layout.sections.where(Section.body["size"] == 2).body.columns.set(6))
+        assert [section.body for section in tiles.sections] == [Tiles(columns=5), Flow(), Tiles(size=2, columns=6)]
+        stored = await collection.find_one({"_id": tiles.id})
+        assert stored is not None
+        assert stored["sections"][1]["body"] == {"size": 1, "gap": 0}
+        with pytest.raises(bsonic.ValidationError, match=r"sections\[1\]\.body\.columns: the document's sections"):
+            await repository.update(tiles, Layout.sections[1].body.columns.set(1))

@@ -556,6 +556,10 @@ drawing = await Drawing.create(client, shapes=[Circle(radius=1), Square(side=2)]
 read = await client.model(Drawing).get_or_raise(drawing.id)
 assert isinstance(read.shapes[1], Square)  # stored as {"kind": "square", "side": 2.0}
 assert await Drawing.find(client, Drawing.shapes.contains(Square(side=2))).count() == 1
+
+# A field of one member changes where the union holds that member: here the circles alone.
+read = await client.model(Drawing).update(read, Drawing.shapes.each().radius.set(3))
+assert read.shapes == [Circle(radius=3), Square(side=2)]
 ```
 
 `discriminator=` names the field, and a union whose members have several such fields (a `kind`
@@ -564,7 +568,12 @@ repeats or that is stored under different names, the union is refused when the c
 Reads, writes and conditions do the same with the field inferred as with it named: a stored
 document is read as the member its value names, and one with another value, or none, fails to read
 with `DocumentDecodeError`. The discriminator applies to the union wherever it is in the field:
-alone, in a list or a dict, or with `| None`.
+alone, in a list or a dict, or with `| None`. An update action on a field that only some members
+declare (`Drawing.main.radius.set(2)`) changes the documents whose union is such a member: its
+guard in the update's filter checks the stored discriminator, so an update of one document that
+holds another member raises `ValidationError` (set the union whole to change the member), and
+`update_many()` leaves such documents as they are; through `each()` or `where()`, the array filter
+takes the elements that are such a member. Fields that every member declares take no such guard.
 
 Documents stored without such a field (written by another application, or before the union
 existed) are told apart by a function: `discriminator=` takes one that returns the class of a stored
@@ -687,7 +696,11 @@ asyncio.run(main())
   beside the field as the instance or its default has it. An upsert that sets the field alone with
   `set_on_insert()` inserts the union as the instance or its default has it (`None` takes any
   value), checked against the field's value; one that sets it alone with `set()` is refused, since
-  a document that its guard skips would be inserted again.
+  a document that its guard skips would be inserted again. An action on a field of some members
+  alone (`Page.content.columns.set(3)`, were `columns` a field of `Grid` only) is guarded by the
+  field too, as a discriminator guards it in [Unions](#unions): a document whose `layout` chooses
+  `Stack` is not changed, and through `each()` or `where()` only the elements whose field chooses
+  such a member are.
   An upsert's filter may give either by an equality, which MongoDB copies into the document it
   inserts (`update_many(Page.layout == "stack", Page.content.set(Stack()), upsert=True)`, where
   `set_on_insert()` of the other alone is fine too): the values must agree, or the call is refused
