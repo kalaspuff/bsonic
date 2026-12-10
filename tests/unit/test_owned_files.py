@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 
@@ -166,3 +166,71 @@ async def test_the_bucket_is_the_one_client_gridfs_names() -> None:
         photo = await Photo.create(client, file_id=await photos.upload("a.png", b"png"))
         await photo.delete()
         assert [file async for file in photos.find()] == []
+
+
+class Scanned(bsonic.Model, collection="uof_scanned"):
+    name: Attr[str] = field(default="")
+    file_id: Attr[bsonic.ObjectId] = field(owns_files="uof_scans")
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_delete_many_stopped_part_way_deletes_or_reports_the_files_of_what_it_deleted(
+    monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    import asyncio
+
+    from bsonic.repository import Repository
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        scans = client.gridfs("uof_scans")
+        file_ids = [await scans.upload(f"{n}.png", b"png") for n in range(1500)]
+        await client.model(Scanned).batch_create([Scanned(name="x", file_id=file_id) for file_id in file_ids])
+        send = Repository._send_delete_many
+        calls = 0
+
+        async def failing(self: Repository[Any], *args: Any, **kwargs: Any) -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # the second chunk of a thousand ids
+                raise asyncio.CancelledError if cancelled else RuntimeError("the network went away")
+            return await send(self, *args, **kwargs)
+
+        monkeypatch.setattr(Repository, "_send_delete_many", failing)
+        with (
+            capture_events(client, "gridfs.*") as events,
+            pytest.raises(asyncio.CancelledError if cancelled else RuntimeError) as raised,
+        ):
+            await client.model(Scanned).delete_many(Scanned.name == "x")
+        assert await client.model(Scanned).find().count() == 500
+        notes = "\n".join(getattr(raised.value, "__notes__", []))
+        assert "atomic=False" not in notes
+        assert "references" not in notes
+        left = [event for event in events if event.kind == "gridfs.files_left"]
+        if cancelled:  # nothing is read once cancelled: the files of what it sent are reported left
+            assert [event.fields["files"] for event in left] == [1500]
+            assert len([file async for file in scans.find()]) == 1500
+        else:  # the first thousand were deleted, and their files with them
+            assert left == []
+            assert len([file async for file in scans.find()]) == 500
+
+
+async def test_a_delete_by_id_not_returning_checks_the_shard_key_as_its_find_and_modify_needs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bsonic.repository import Repository
+
+    checked: list[str] = []
+    check = Repository._check_shard_key
+
+    async def recording(self: Repository[Any], *args: Any, **kwargs: Any) -> None:
+        checked.append(self.model_class.__name__)
+        await check(self, *args, **kwargs)
+
+    monkeypatch.setattr(Repository, "_check_shard_key", recording)
+    async with memory_client() as client:
+        scan = await client.model(Scanned).create(Scanned(file_id=await client.gridfs("uof_scans").upload("a", b"a")))
+        # A model that owns files deletes with findAndModify (to read the files' ids), whose
+        # shard key MongoDB 7.0 needs: checked as a delete that returns the document is.
+        assert await client.model(Scanned).delete(scan.id, returning=False) is True
+    assert checked == ["Scanned"]
