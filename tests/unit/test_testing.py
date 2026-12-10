@@ -231,7 +231,7 @@ async def test_what_it_does_not_implement_it_refuses_naming_it() -> None:
             (items.find({}, collation={"locale": "en"}).to_list(), "collations"),
             (items.aggregate([{"$sort": {"name": 1}}], collation={"locale": "en"}).to_list(), "collations"),
             (items.count_documents({}, collation={"locale": "en", "strength": 2}), "collations"),
-            (items.update_one({}, [{"$set": {"a": {"$objectToArray": "$$ROOT"}}}]), "$objectToArray"),
+            (items.update_one({}, [{"$set": {"a": {"$arrayToObject": [[["k", 1]]]}}}]), "$arrayToObject"),
             (items.aggregate([{"$facet": {}}]).to_list(), "$facet"),
             (items.create_indexes([bsonic.Index("name", unique=True, collation={"locale": "en"})]), "unique indexes"),
             (items.create_indexes([bsonic.Index("$**")]), "wildcard indexes"),

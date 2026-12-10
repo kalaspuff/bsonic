@@ -390,6 +390,87 @@ async def test_an_instance_updates_without_reading_back_with_returning_false(mod
     assert ada.visits == 1
 
 
+class Bin(bsonic.Document):
+    counts: Attr[dict[str, int]] = field(default_factory=dict, max_length=2)
+
+
+class Rack(bsonic.Model, collection="racks"):
+    name: Attr[str]
+    counts: Attr[dict[str, int]] = field(default_factory=dict, max_length=2)
+    lists: Attr[dict[str, list[int]]] = field(default_factory=dict, max_length=1)
+    bin: Attr[Bin] = field(default_factory=Bin)
+    bins: Attr[list[Bin]] = field(default_factory=list, max_length=3)
+
+
+async def test_key_actions_keep_the_max_length_of_a_dict(models: bsonic.Client) -> None:
+    racks = models.model(Rack)
+    full = await racks.create(Rack(name="full", counts={"a": 1, "b": 2}, lists={"a": [1]}, bin=Bin(counts={"a": 1})))
+    # A key the dict holds changes; a new key is refused, naming the bound.
+    await racks.update(full.id, Rack.counts["a"].increment(), Rack.lists["a"].append([2]), returning=False)
+    for action in (
+        Rack.counts["c"].set(3),
+        Rack.counts["c"].increment(),
+        Rack.counts["c"].max(3),
+        Rack.lists["b"].append([1]),
+    ):
+        with pytest.raises(bsonic.ValidationError, match="more keys than max_length") as refused:
+            await racks.update(full.id, action)
+        name = refused.value.errors[0].path
+        assert name in ("counts", "lists")
+        assert str(refused.value).startswith(f"Rack.{name}: would have more keys than max_length")
+    assert (await stored(models, Rack, full.id))["counts"] == {"a": 2, "b": 2}
+    # Inside an embedded document, and where the dict has room.
+    await racks.update(full.id, Rack.bin.counts["b"].set(2), returning=False)
+    with pytest.raises(bsonic.ValidationError, match=r"Rack\.bin\.counts: would have more keys than max_length=2"):
+        await racks.update(full.id, Rack.bin.counts["c"].set(3))
+    # A dict a document lacks has room (the guard of the dict that holds the key refuses it first).
+    empty = await racks.create(Rack(name="empty"))
+    await racks.collection.update_one({"_id": empty.id}, {"$unset": {"counts": ""}})
+    with pytest.raises(bsonic.ValidationError, match="the document that holds the field is missing or null"):
+        await racks.update(empty.id, Rack.counts["a"].set(1))
+    await racks.collection.update_one({"_id": empty.id}, {"$set": {"counts": {}}})
+    updated = await racks.update(empty.id, Rack.counts["a"].set(1), Rack.counts["b"].set(2))
+    assert updated is not None
+    assert updated.counts == {"a": 1, "b": 2}
+    # Updates by filter leave the full dicts alone.
+    result = await racks.update_many(Rack.name.is_in(["full", "empty"]), Rack.counts["z"].set(9))
+    assert (result.matched_count, result.modified_count) == (0, 0)
+    result = await racks.update_many(Rack.name.is_in(["full", "empty"]), Rack.counts["a"].set(9))
+    assert result.modified_count == 2
+
+
+async def test_upserts_of_a_key_of_a_dict_with_max_length_are_refused(models: bsonic.Client) -> None:
+    # The room for the key is counted by $expr, which MongoDB refuses in the filter of an upsert:
+    # such upserts are refused before anything is sent.
+    racks = models.model(Rack)
+    refused = r"counts: would have more keys than max_length=2, which the update checks in its filter with \$expr"
+    with pytest.raises(ValueError, match=rf"update\(upsert=True\) of Rack: {refused}"):
+        await racks.update(ObjectId(), Rack.name.set_on_insert("new"), Rack.counts["a"].set(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"update_many\(upsert=True\) of Rack: {refused}"):
+        await racks.update_many(Rack.name == "new", Rack.counts["a"].set(1), upsert=True)
+    with pytest.raises(ValueError, match=rf"find_one_and_update\(upsert=True\) of Rack: {refused}"):
+        await racks.find_one_and_update(Rack.name == "new", Rack.counts["a"].increment(), upsert=True)
+    with pytest.raises(ValueError, match=rf"update\(upsert=True\) of Rack: {refused}"):
+        async with models.batch_writer() as batch:
+            batch.update(Rack(name="new"), Rack.counts["a"].set(1), upsert=True)
+    # So is an append() to a list of embedded documents with max_length=, whose room $expr counts.
+    with pytest.raises(ValueError, match=r"update\(upsert=True\) of Rack: bins: would have more elements .* \$expr"):
+        await racks.update(ObjectId(), Rack.name.set_on_insert("new"), Rack.bins.append([Bin()]), upsert=True)
+    assert await racks.find(Rack.name == "new").count() == 0
+    # What MongoDB answers such an upsert (as it answered these before they were refused).
+    with pytest.raises((bsonic.WriteError, bsonic.CommandError), match=r"\$expr is not allowed in the query predicate"):
+        await racks.collection.update_one(
+            {"$expr": {"$lt": [{"$size": {"$objectToArray": "$counts"}}, 2]}}, {"$set": {"counts.a": 1}}, upsert=True
+        )
+    # Whether the document exists or not (MongoDB refuses the filter either way); without upsert it works.
+    created = await racks.create(Rack(name="new"))
+    with pytest.raises(ValueError, match=r"bin\.counts: would have more keys"):
+        await racks.update(created.id, Rack.bin.counts["b"].set(1), upsert=True)
+    updated = await racks.update(created.id, Rack.counts["a"].set(1))
+    assert updated is not None
+    assert updated.counts == {"a": 1}
+
+
 async def test_update_explains_what_did_not_hold(models: bsonic.Client) -> None:
     users = models.model(User)
     ada = await users.create(User(email="ada@example.com", name="Ada", visits=9))

@@ -556,6 +556,10 @@ drawing = await Drawing.create(client, shapes=[Circle(radius=1), Square(side=2)]
 read = await client.model(Drawing).get_or_raise(drawing.id)
 assert isinstance(read.shapes[1], Square)  # stored as {"kind": "square", "side": 2.0}
 assert await Drawing.find(client, Drawing.shapes.contains(Square(side=2))).count() == 1
+
+# A field of one member changes where the union holds that member: here the circles alone.
+read = await client.model(Drawing).update(read, Drawing.shapes.each().radius.set(3))
+assert read.shapes == [Circle(radius=3), Square(side=2)]
 ```
 
 `discriminator=` names the field, and a union whose members have several such fields (a `kind`
@@ -564,7 +568,12 @@ repeats or that is stored under different names, the union is refused when the c
 Reads, writes and conditions do the same with the field inferred as with it named: a stored
 document is read as the member its value names, and one with another value, or none, fails to read
 with `DocumentDecodeError`. The discriminator applies to the union wherever it is in the field:
-alone, in a list or a dict, or with `| None`.
+alone, in a list or a dict, or with `| None`. An update action on a field that only some members
+declare (`Drawing.main.radius.set(2)`) changes the documents whose union is such a member: its
+guard in the update's filter checks the stored discriminator, so an update of one document that
+holds another member raises `ValidationError` (set the union whole to change the member), and
+`update_many()` leaves such documents as they are; through `each()` or `where()`, the array filter
+takes the elements that are such a member. Fields that every member declares take no such guard.
 
 Documents stored without such a field (written by another application, or before the union
 existed) are told apart by a function: `discriminator=` takes one that returns the class of a stored
@@ -687,7 +696,11 @@ asyncio.run(main())
   beside the field as the instance or its default has it. An upsert that sets the field alone with
   `set_on_insert()` inserts the union as the instance or its default has it (`None` takes any
   value), checked against the field's value; one that sets it alone with `set()` is refused, since
-  a document that its guard skips would be inserted again.
+  a document that its guard skips would be inserted again. An action on a field of some members
+  alone (`Page.content.columns.set(3)`, were `columns` a field of `Grid` only) is guarded by the
+  field too, as a discriminator guards it in [Unions](#unions): a document whose `layout` chooses
+  `Stack` is not changed, and through `each()` or `where()` only the elements whose field chooses
+  such a member are.
   An upsert's filter may give either by an equality, which MongoDB copies into the document it
   inserts (`update_many(Page.layout == "stack", Page.content.set(Stack()), upsert=True)`, where
   `set_on_insert()` of the other alone is fine too): the values must agree, or the call is refused
@@ -1164,7 +1177,10 @@ assert unindexed == ["Launch"]
   a session's), before it commits, as the delete's own hooks do; in `client.transaction()`, after
   it committed, with the hooks of its other writes. Without a transaction, a cascade keeps a
   document that changed since it was read (it no longer refers to what is deleted): its
-  `after_delete` hooks do not run.
+  `after_delete` hooks do not run, nor the `after_update` hooks of the documents that refer to it
+  alone (a `"nullify"` or `"pull"` leaves them as they were). A document that `delete_many()` named
+  but kept (it no longer meets the filter) and that a cascade then deletes runs its `before_delete`
+  hooks before that cascade, and its `after_delete` hooks after it.
 - **How a hook stops the delete.** A `before_*` hook that raises stops it, and its error is raised
   as it is: the transaction is aborted, or, without one, nothing was written yet. A hook may run
   for a delete that does not happen after all (a `"deny"` that holds, a later hook that raises, a
@@ -1223,8 +1239,11 @@ writes outside the model layer (a collection's `delete_many()`, a TTL index).
 
 **After the delete is applied.** The files go once the delete commits: in the transaction that
 bsonic opens for delete rules, as it commits; in a transaction of the application's, as the
-application commits it (an abort, or a commit whose outcome stays unknown, deletes none); without
-one, after the delete. A delete reads the file ids of the documents it deletes with them, not more:
+application commits it (an abort deletes none); without one, after the delete. A commit whose
+outcome stays unknown deletes none either, and since the delete may have been applied, a
+`gridfs.files_left` event reports the files (when `run_transaction()` gives up or is cancelled while
+it commits; after a `commit_transaction()` that raised such an error, when the next transaction
+starts or the session ends without a commit again). A delete reads the file ids of the documents it deletes with them, not more:
 `delete()` asks `findAndModify` for the document (with `returning=False`, for the fields of the
 files alone), `delete_many()` reads them with the ids it reads anyway, and a cascade reads them with
 the ids of the documents it deletes (a projection, not whole documents), under an old key of
@@ -1238,6 +1257,16 @@ in the bucket with no document that names them, which a cleanup can find; a docu
 a file that is gone. The delete then returns as applied, and a `gridfs.files_left` event (a
 warning, [Observability](observability.md)) names the model, the bucket and how many files were
 left, never their ids. A file that is gone already is no error.
+
+**One case goes without an event.** A delete of one document without a transaction (`delete()` and
+`find_one_and_delete()` of a model whose only rules are its files, or with `atomic=False`) learns
+the ids of its files from the document that the delete returns. When its outcome is unknown
+(`WriteOutcomeUnknownError`) or it is cancelled once sent, that document never arrived: bsonic
+does not know which files it owned, and can neither delete them nor say how many were left. If
+the delete was applied, its files stay in the bucket with no event, for a cleanup to find,
+unless the instance is deleted again: its next `delete()` finds the earlier one applied, and
+deletes the files of the document as it was read. `delete_many()` reads the ids before its delete, and deletes or reports the files of what it may
+have deleted.
 
 **What may declare it.** A model's own field (an abstract base may declare it for its models), of
 file ids stored as they are: refused when the class is created are the option on a field of other

@@ -675,7 +675,19 @@ class Path[T](_Operand[T]):
     ``"_id"``). Paths are immutable; ``==`` builds a condition, so paths are hashed by identity.
     """
 
-    __slots__ = ("_array", "_chooser", "_field", "_model", "_python", "_root", "_scope", "_spec", "_stored", "_unique")
+    __slots__ = (
+        "_array",
+        "_chooser",
+        "_field",
+        "_members",
+        "_model",
+        "_python",
+        "_root",
+        "_scope",
+        "_spec",
+        "_stored",
+        "_unique",
+    )
 
     _model: type | None
     _python: str
@@ -687,6 +699,9 @@ class Path[T](_Operand[T]):
     #: The path of a union told apart by a discriminator function that this path goes into a member
     #: of (``None``: none), whose parts update actions leave alone (:meth:`_writable`).
     _chooser: Path[Any] | None
+    #: The unions this path goes into a part of that some of their members declare: each union's
+    #: path, those members and the field's name, for the guards of update actions (:func:`_member_guard`).
+    _members: tuple[tuple[Path[Any], tuple[type, ...], str], ...]
     #: What limits conditions on the path in queries of a model (:meth:`_Context.scope`): the model,
     #: the token of the model classes, and the scope. Unset until a query of a base asks.
     _scope: tuple[type, object, dict[str, Any] | None]
@@ -706,6 +721,7 @@ class Path[T](_Operand[T]):
         self._array = False
         self._unique: Any = _UNRESOLVED
         self._chooser = None
+        self._members = ()
 
     @staticmethod
     def _make(
@@ -727,6 +743,7 @@ class Path[T](_Operand[T]):
         path._array = array
         path._unique = _UNRESOLVED
         path._chooser = None
+        path._members = ()
         return path
 
     # ---- what the path is -------------------------------------------------------------------
@@ -778,11 +795,13 @@ class Path[T](_Operand[T]):
         """A path inside this one; ``through``: a field of the elements of this array (any element)."""
         path = Path._make(self._model, self._root, python, (*self._stored, stored), field, spec, self._array or through)
         path._chooser = self._chooser
+        path._members = self._members
         return path
 
     def _untyped(self, python: str, stored: str) -> Path[Any]:
         path = Path._make(self._model, self._root, python, (*self._stored, stored), None, None, self._array)
         path._chooser = self._chooser
+        path._members = self._members
         return path
 
     def _element(self) -> Path[Any]:
@@ -884,10 +903,12 @@ class Path[T](_Operand[T]):
                 )
             raise AttributeError(f"{self!r} is {spec.name}, which has no fields{hint}")
         found = []
+        declaring: list[type] = []
         for cls in classes:
             field = schema_of(cls).declared.get(name)
             if field is not None:
                 found.append(field)
+                declaring.append(cls)
         if not found:
             names = sorted({field for cls in classes for field in schema_of(cls).declared})
             close = difflib.get_close_matches(name, [*names, *_METHODS], n=1)
@@ -902,8 +923,11 @@ class Path[T](_Operand[T]):
                     f'name it with bsonic.F("{".".join(map(str, self._stored))}.{other.stored}")'
                 )
         path = self._child(f"{self._python}.{name}", field.stored, field, field.type, through=base.form in _ARRAYS)
-        if path._chooser is None and _told_by_function(base):  # (the outermost: only it may be set whole)
-            path._chooser = self
+        if _told_by_function(base):
+            if path._chooser is None:  # (the outermost: only it may be set whole)
+                path._chooser = self
+        elif len(declaring) < len(classes) and base.form == "tagged":
+            path = _of_members(self, path, tuple(declaring), name)
         return path
 
     # Concrete self types rather than the protocols of the methods below: pyright does not match
@@ -1486,7 +1510,11 @@ class Path[T](_Operand[T]):
                 self._validated(value, "set")
                 return self.remove()
         action = UpdateAction(
-            "$set", self, self._validated(value, "set"), self._parent_guard(), self._unwritten_in([value], False)
+            "$set",
+            self,
+            self._validated(value, "set"),
+            self._key_room(self._parent_guard(), "set"),
+            self._unwritten_in([value], False),
         )
         field = self._field  # resolved by _validated()
         if field is not None and field.paired:
@@ -1587,7 +1615,7 @@ class Path[T](_Operand[T]):
                 "$addToSet",
                 self,
                 {"$each": items},
-                self._grow_guard(len(items), "add") or self._parent_guard(),
+                self._key_room(self._grow_guard(len(items), "add") or self._parent_guard(), "add"),
                 self._unwritten_in(given, True),
             )
         return self._increment(values, negate=False, what="add")
@@ -1612,7 +1640,7 @@ class Path[T](_Operand[T]):
             "$addToSet",
             path,
             {"$each": items},
-            path._grow_guard(len(items), "add_to_set") or path._parent_guard(),
+            path._key_room(path._grow_guard(len(items), "add_to_set") or path._parent_guard(), "add_to_set"),
             path._unwritten_in(given, True),
         )
 
@@ -1640,7 +1668,7 @@ class Path[T](_Operand[T]):
         field = self._field_spec()
         if field is not None and any(bound is not None for bound in _bounds(field)):
             raise _refuse(self, "mul() of a field with bounds (ge=, gt=, le=, lt=) cannot be checked; set() the value")
-        return UpdateAction("$mul", self, self._encode(factor, base), self._parent_guard())
+        return UpdateAction("$mul", self, self._encode(factor, base), self._key_room(self._parent_guard(), "mul"))
 
     @overload
     def min(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
@@ -1648,7 +1676,7 @@ class Path[T](_Operand[T]):
     def min(self, value: T, /) -> UpdateAction: ...
     def min(self, value: Any, /) -> UpdateAction:
         """``$min``: sets the field to ``value`` if it is smaller than the stored value."""
-        return UpdateAction("$min", self, self._validated(value, "min"), self._parent_guard())
+        return UpdateAction("$min", self, self._validated(value, "min"), self._key_room(self._parent_guard(), "min"))
 
     @overload
     def max(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
@@ -1656,7 +1684,7 @@ class Path[T](_Operand[T]):
     def max(self, value: T, /) -> UpdateAction: ...
     def max(self, value: Any, /) -> UpdateAction:
         """``$max``: sets the field to ``value`` if it is larger than the stored value."""
-        return UpdateAction("$max", self, self._validated(value, "max"), self._parent_guard())
+        return UpdateAction("$max", self, self._validated(value, "max"), self._key_room(self._parent_guard(), "max"))
 
     def append[E](self: _Sequence[E], values: Iterable[E], /) -> UpdateAction:
         """``$push`` with ``$each``: adds ``values`` at the end (creating the array if missing)."""
@@ -1734,7 +1762,7 @@ class Path[T](_Operand[T]):
             info = field.info
             if info.validators or any(bound is not None for bound in (info.ge, info.gt, info.le, info.lt)):
                 raise _refuse(path, "set_now() cannot check the server's time against the field's bounds or validators")
-        return UpdateAction("$currentDate", path, {"$type": "date"}, path._parent_guard())
+        return UpdateAction("$currentDate", path, {"$type": "date"}, path._key_room(path._parent_guard(), "set_now"))
 
     def rename_to(self, key: str, /) -> UpdateAction:
         """``$rename``: moves the value of this field to the stored key ``key``, next to it (a migration step).
@@ -1887,7 +1915,7 @@ class Path[T](_Operand[T]):
             except (ValueError, Invalid) as error:
                 raise _invalid(self, error, amount) from None
         delta = -checked if negate else checked
-        guard = self._bound_guard(delta) or self._parent_guard()
+        guard = self._key_room(self._bound_guard(delta) or self._parent_guard(), what)
         return UpdateAction("$inc", self, self._encode(delta, base), guard)
 
     def _bound_guard(self, delta: Any) -> _Guard | None:
@@ -1947,6 +1975,36 @@ class Path[T](_Operand[T]):
                 FieldError(self._python, "the document that holds the field is missing or null"),
             )
         return None
+
+    def _key_room(self, guard: _Guard | None, what: str) -> _Guard | tuple[_Guard, ...] | None:
+        """``guard``, and the guard that a dict with ``max_length=`` has room for the key the action may add.
+
+        An action on a key of such a dict (``labels["de"].set(1)``) adds the key when the dict
+        lacks it: the filter requires that the dict holds the key already, or fewer keys than
+        ``max_length`` (counted by ``$expr``, ``$objectToArray``).
+        """
+        stored = self._stored
+        if len(stored) < 2 or not isinstance(stored[-1], str) or self._root != _ABSOLUTE:
+            return guard  # (a path relative to an embedded document is refused when the update compiles)
+        holder, holder_type = _walk(self, stored[:-1])
+        holder_type = _unwrap(holder_type)
+        if holder is None or holder_type is None or holder_type.form != "dict" or holder.info.max_length is None:
+            return guard
+        most = holder.info.max_length
+        python = self._python.removesuffix(f"[{stored[-1]!r}]")
+        holder_path = Path._make(self._model, self._root, python, stored[:-1], holder, holder.type, False)
+        if not Size(holder_path)._flat():
+            raise _refuse(
+                self,
+                f"{what}() cannot check max_length={most} of {python}: $expr counts the keys of a dict only where no "
+                "array holds it; set() the dict",
+            )
+        key_path = Path._make(self._model, self._root, self._python, stored, None, None, False)
+        room = _Guard(
+            _Or((key_path.exists(), _KeyCount(holder_path, most))),
+            FieldError(python, f"would have more keys than max_length={most}"),
+        )
+        return room if guard is None else (guard, room)
 
     def _new_elements(self, values: Any, what: str) -> list[EncodedValue]:
         items = [self._encode_element(value, what, stored=True) for value in _values(self, values, what)]
@@ -2013,7 +2071,8 @@ class Path[T](_Operand[T]):
             guard = None if most is None or abs(slice) <= most else self._grow_guard(len(items), what)
         else:
             guard = self._grow_guard(len(items), what)
-        return UpdateAction("$push", self, modifiers, guard or self._parent_guard(), self._unwritten_in(values, True))
+        guarded = self._key_room(guard or self._parent_guard(), what)
+        return UpdateAction("$push", self, modifiers, guarded, self._unwritten_in(values, True))
 
     def _pop(self, side: int, what: str) -> UpdateAction:
         self._writable(what)
@@ -2113,6 +2172,122 @@ def _walk(path: Path[Any], stored: tuple[_Segment, ...]) -> tuple[FieldSpec | No
                 return None, None
             field, spec = found, found.type
     return field, spec
+
+
+def _of_members(union: Path[Any], path: Path[Any], members: tuple[type, ...], name: str) -> Path[Any]:
+    """``path``, a field ``name`` of the union at ``union`` that only ``members`` declare, kept to them.
+
+    A change of it in a document that holds another member would store a key that reads of that
+    member ignore. Where the union is in the elements that ``each()`` or ``where()`` names, the
+    array filter of the nearest such segment takes the elements that hold one of ``members``
+    (others are left as they are); else update actions guard that the document holds one
+    (:func:`_member_guard`).
+    """
+    stored = union._stored
+    positions = [index for index, segment in enumerate(stored) if not isinstance(segment, str)]
+    if not positions:
+        path._members = (*path._members, (union, members, name))
+        return path
+    at = positions[-1]
+    chosen = _member_condition(union, members, at + 1)
+    segment = stored[at]
+    if isinstance(segment, _Matching):
+        matching = _Matching(segment.condition & chosen, segment.element)
+    else:
+        matching = _Matching(chosen, _type_at(union, stored[: at + 1]))
+    kept = Path._make(
+        path._model,
+        path._root,
+        path._python,
+        (*stored[:at], matching, *path._stored[at + 1 :]),
+        path._field,
+        path._spec,
+        path._array,
+    )
+    kept._chooser = path._chooser
+    kept._members = path._members
+    return kept
+
+
+def _field_paths(near: Path[Any], field: FieldSpec, stored: tuple[_Segment, ...], root: int) -> list[Path[Any]]:
+    """The paths of ``field`` of the document at ``stored``, where ``near`` names another of its fields.
+
+    Its key, then its old names (``read_names``), where reads take it from. ``root``: of ``near``,
+    or of an element (an array filter's).
+    """
+    prefix = near._python.rpartition(".")[0]
+    python = f"{prefix}.{field.name}" if prefix else field.name
+    array = near._array if root != _ELEMENT else False
+    return [
+        Path._make(near._model, root, python, (*stored, key), field, field.type, array)
+        for key in (field.stored, *field.info.read_names)
+    ]
+
+
+def _member_condition(union: Path[Any], members: Sequence[type], start: int | None = None) -> Condition:
+    """Where what tells the member of the union at ``union`` names one of ``members``.
+
+    That is the field that chooses it (``chosen_by=``), read as reads take it, or the union's
+    discriminator field. ``start``: relative to the element of the array whose segment ends before
+    it (for an array filter), rather than to the document.
+    """
+    base = _unwrap(union._type())
+    assert base is not None
+    kind = base.kind
+    stored = union._stored if start is None else union._stored[start:]
+    root = union._root if start is None else _ELEMENT
+    if len(kind) > 5:  # ("tagged", name, "", plans, None, the stored name of the field that chooses)
+        field = union._field_spec()
+        chosen = field.chosen if field is not None else None
+        assert chosen is not None
+        sibling = chosen.sibling
+        values = [value for member in members for value in chosen.values_of(member)]
+        return _read_as(
+            _field_paths(union, sibling, stored[:-1], root),
+            lambda stored, values=values: stored.is_in(values),
+            sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) in members,
+        )
+    key = kind[2]  # ("tagged", name, the discriminator's stored name, {tag: plan})
+    tags = dict(zip(base.documents, kind[3], strict=True))
+    array = union._array if root != _ELEMENT else False
+    tag = Path._make(union._model, root, f"{union._python}.{key}", (*stored, key), None, None, array)
+    return tag.is_in([tags[member] for member in members])
+
+
+def _member_guard(path: Path[Any], union: Path[Any], members: tuple[type, ...], name: str) -> _Guard:
+    """The guard that the document holds one of ``members`` of the union at ``union``.
+
+    An action on ``path`` goes through ``name``, a field that only they declare.
+    """
+    base = _unwrap(union._type())
+    assert base is not None
+    others = " or ".join(cls.__name__ for cls in base.documents if cls not in members)
+    owners = " or ".join(cls.__name__ for cls in members)
+    kind = base.kind
+    if len(kind) > 5:
+        field = union._field_spec()
+        chosen = field.chosen if field is not None else None
+        assert chosen is not None
+        values = " or ".join(repr(value) for member in members for value in chosen.values_of(member))
+        told = f"{chosen.sibling.name} chooses it"
+        advice = f"set {union!r} whole, to {_a(owners)}, and {chosen.sibling.name} to {values} with it"
+    else:
+        told = f"by its {kind[2]}"
+        advice = f"set {union!r} whole, to {_a(owners)}"
+    # A document without the union passes: the action's own guards say it is missing.
+    absent = ~_Field(union, (("$type", "object"),))
+    return _Guard(
+        absent | _member_condition(union, members),
+        FieldError(
+            path._python,
+            f"the document's {union._python} is {_a(others)} ({told}), and {name} is a field of {owners}: {advice}",
+        ),
+    )
+
+
+def _a(name: str) -> str:
+    """``name`` (of a class) after "a" or "an"."""
+    return f"{'an' if name[:1] in 'AEIOU' else 'a'} {name}"
 
 
 def _matching(element: Path[Any], condition: object, what: str) -> Condition:
@@ -3401,6 +3576,22 @@ class _SizeExpression(Condition):
         return _scoped(document, context.scope(self.path))
 
 
+class _KeyCount(Condition):
+    """Fewer keys than ``length`` in a dict (none when it is missing or null), counted by ``$expr``."""
+
+    __slots__ = ("length", "path")
+
+    def __init__(self, path: Path[Any], length: int) -> None:
+        self.path = path
+        self.length = length
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        field = f"${context.key(self.path)}"
+        keys = {"$objectToArray": {"$ifNull": [field, {"$literal": {}}]}}
+        return {"$expr": {"$lt": [{"$size": keys}, {"$literal": self.length}]}}
+
+
 def raw_filter(document: Mapping[str, Any]) -> Condition:
     """A filter in MongoDB's own language, sent as given; it combines with typed conditions.
 
@@ -3680,7 +3871,7 @@ class UpdateAction:
         operator: str,
         path: Path[Any] | None,
         value: Any,
-        guard: _Guard | None = None,
+        guard: _Guard | tuple[_Guard, ...] | None = None,
         unwritten: list[tuple[str, Any]] | None = None,
     ) -> None:
         self.operator = operator
@@ -3819,6 +4010,8 @@ def compile_update(
     # Whether an action changes a union whose member a field chooses, or that field (or one whose
     # field is not resolved yet): only then are the pairs looked for.
     paired = False
+    # The unions whose member actions are guarded already (_add_member_guards()).
+    kept: set[tuple[tuple[_Segment, ...], tuple[type, ...]]] = set()
 
     def describe(operator: str, target: Path[Any] | str) -> str:
         return f"{operator} of {target!r}" if isinstance(target, Path) else f"{operator} of {target!r} (raw_update)"
@@ -3864,8 +4057,10 @@ def compile_update(
         elif isinstance(value, dict) and isinstance(value.get("$sort"), _PushSort):
             value = {**value, "$sort": value["$sort"].compile(context)}
         update.setdefault(action.operator, {})[key] = value
+        if path._members and not lenient:  # (first: the member explains what fails in the others)
+            _add_member_guards(action, guards, kept)
         if action._guard is not None:
-            guards.append((action._guard.condition, action._guard.error))
+            _add_guards(guards, action._guard)
     if not update:
         raise ValueError("an update needs at least one action")
     if paired and not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
@@ -3881,8 +4076,38 @@ def compile_update(
     return CompiledUpdate(update, array_filters, guards)
 
 
+def _add_guards(guards: list[tuple[Condition, FieldError]], guard: _Guard | tuple[_Guard, ...]) -> None:
+    """Adds the guard of an action, or its guards (a tuple of them), to ``guards``."""
+    if isinstance(guard, _Guard):
+        guards.append((guard.condition, guard.error))
+    else:
+        guards.extend((each.condition, each.error) for each in guard)
+
+
 #: The values of update actions that :func:`compile_update` completes with the other actions.
 _LATER: Final = (_Computed, _Unchosen)
+
+
+def _add_member_guards(
+    action: UpdateAction,
+    guards: list[tuple[Condition, FieldError]],
+    kept: set[tuple[tuple[_Segment, ...], tuple[type, ...]]],
+) -> None:
+    """Adds the guards that the document holds the members of unions that ``action``'s path goes into a part of.
+
+    ``set_on_insert()`` takes none: it changes no document that exists. ``kept`` holds the unions
+    guarded already (by their stored paths and members), which take one guard.
+    """
+    if action.operator == "$setOnInsert":
+        return
+    path = action.path
+    assert path is not None
+    for union, members, name in path._members:
+        key = (union._stored, members)
+        if key not in kept:
+            kept.add(key)
+            guard = _member_guard(path, union, members, name)
+            guards.append((guard.condition, guard.error))
 
 
 def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[UpdateAction]:
@@ -4069,20 +4294,7 @@ def _chosen_guards(
                 f"several elements at once: set {other} with it"
             )
         parent = path._stored[:-1]
-        prefix = path._python.rpartition(".")[0]
-        # The field's key, then its old names (read_names), where reads take it from.
-        sibling_paths = [
-            Path._make(
-                path._model,
-                path._root,
-                f"{prefix}.{sibling.name}" if prefix else sibling.name,
-                (*parent, key),
-                sibling,
-                sibling.type,
-                path._array,
-            )
-            for key in (sibling.stored, *sibling.info.read_names)
-        ]
+        sibling_paths = _field_paths(path, sibling, parent, path._root)
         if alone == "union":
             member = getattr(action, "_given", None)
             if action.operator == "$unset" or member is None:
@@ -4110,18 +4322,7 @@ def _chosen_guards(
                 sibling.missing[0] == "value" and chosen.member(sibling.missing[-1]) is member,
             )
             if union.type.nullable:
-                union_paths = [
-                    Path._make(
-                        path._model,
-                        path._root,
-                        f"{prefix}.{union.name}" if prefix else union.name,
-                        (*parent, key),
-                        union,
-                        union.type,
-                        path._array,
-                    )
-                    for key in (union.stored, *union.info.read_names)
-                ]
+                union_paths = _field_paths(path, union, parent, path._root)
                 missing = union.missing == ("value", None)  # not a default factory's member
                 if len(union_paths) == 1 and missing:
                     none = union_paths[0] == None  # noqa: E711 - a condition, not a comparison
@@ -4305,6 +4506,7 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
     sets: dict[str, Any] = {}
     unsets: list[str] = []
     guards: list[tuple[Condition, FieldError]] = []
+    kept: set[tuple[tuple[_Segment, ...], tuple[type, ...]]] = set()
     written: list[tuple[tuple[str, ...], Path[Any]]] = []
     computed = next(action for action in actions if type(action._value) is _Computed)
     read: set[tuple[_Segment, ...]] = set()  # the fields whose guards are in (_read_guards)
@@ -4340,10 +4542,12 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
             sets[key] = context.operand(operand, "set()") if isinstance(operand, Path) else operand._compile(context)
         else:
             sets[key] = {"$literal": _SECRET if lenient and _hides(path) else value}
-        if type(value) is _Computed and not lenient:  # (first: a missing field explains a failed bound)
+        if path._members and not lenient:  # (first: the member explains what fails in the others)
+            _add_member_guards(action, guards, kept)
+        if type(value) is _Computed and not lenient:  # (then: a missing field explains a failed bound)
             _read_guards(value.value, path, guards, read)
         if action._guard is not None:
-            guards.append((action._guard.condition, action._guard.error))
+            _add_guards(guards, action._guard)
     stages: list[dict[str, Any]] = []
     if sets:
         stages.append({"$set": sets})

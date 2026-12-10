@@ -110,8 +110,9 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
     EventKind.GRIDFS_FILES_LEFT: (
         "warning",
         "A delete of documents that own GridFS files (owns_files=) was applied, and deleting their files after it "
-        "failed or was cancelled: the files are left behind. The event names the model, the database, the bucket, "
-        "how many files and the exception's class, never the ids.",
+        "failed or was cancelled: the files are left behind. Also when the commit of the delete's transaction has an "
+        "unknown outcome: the delete may have been applied, and its files were not deleted. The event names the "
+        "model, the database, the bucket, how many files and the exception's class, never the ids.",
     ),
 }
 
