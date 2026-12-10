@@ -22,7 +22,9 @@
 use bson::{Bson, DateTime};
 
 use super::{Comparison, Engine, Node, Num, Op, Rounding, Scope};
-use super::{abs, compare_values, date_millis, date_overflow, date_string, divide, modulo, nullish, round};
+use super::{
+    abs, compare_values, date_millis, date_overflow, date_string, divide, modulo, nullish, object_to_array, round,
+};
 use crate::mql::Version;
 use crate::mql::error::{Error, Result};
 
@@ -57,6 +59,7 @@ impl Scope<'_, '_> {
             Op::Case(upper, a) => self.slots_case(*upper, a),
             Op::StrLen("$strLenBytes", a) => self.slots_str_len_bytes(a),
             Op::ReverseArray(a) => self.slots_reverse_array(a),
+            Op::ObjectToArray(a) => self.slots_object_to_array(a),
             _ => return None,
         })
     }
@@ -298,6 +301,15 @@ impl Scope<'_, '_> {
                 Ok(Some(Bson::Array(items)))
             }
             _ => Err(Error::server(7158002, "$reverseArray argument must be an array")),
+        }
+    }
+
+    /// `$objectToArray`: its own error for what is not a document.
+    fn slots_object_to_array(&mut self, a: &Node) -> Result<Option<Bson>> {
+        match self.eval(a)? {
+            value if nullish(&value) => Ok(Some(Bson::Null)),
+            Some(Bson::Document(fields)) => Ok(Some(object_to_array(fields))),
+            _ => Err(Error::server(5153215, "$objectToArray requires an object input")),
         }
     }
 }
