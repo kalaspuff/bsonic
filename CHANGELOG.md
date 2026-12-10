@@ -249,6 +249,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   model's annotation holds pydantic's `Discriminator`, which native models do not read, it says to
   move it to `field(discriminator=...)` or to declare the model a `PydanticModel`
   ([#371](https://github.com/kalaspuff/bsonic/issues/371)).
+- **A computed update leaves alone a document without a field it reads**: an expression of `set()`
+  reads a field's stored key, so a document stored before a field with a default was declared (or one
+  holding it under an old name, `read_names=`) computed with null and stored it: `Late.total.set(Late.price
+  + Late.bonus)` stored `total: null` in a float field, and every later read of the document failed.
+  `update()` of such a document now raises `ValidationError`, saying to write the field first or give
+  the expression a default with `if_null()`, and `update_many()` leaves it as it is.
 - **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
   fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
   transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each
