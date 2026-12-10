@@ -130,6 +130,33 @@ async def test_transactions_can_be_run_step_by_step(client: bsonic.Client, accou
 
 
 @pytest.mark.usefixtures("replicated")
+async def test_start_transaction_as_a_context_manager_commits_or_aborts(
+    client: bsonic.Client, accounts: bsonic.Collection
+) -> None:
+    async with client.start_session() as session:
+        async with session.start_transaction():  # as PyMongo's: committed when the block ends
+            await accounts.update_one({"_id": "a"}, {"$inc": {"balance": -10}}, session=session)
+            await accounts.update_one({"_id": "b"}, {"$inc": {"balance": 10}}, session=session)
+            assert await balances(accounts) == {"a": 100, "b": 0}  # outside the transaction: not yet
+        assert not session.in_transaction
+        assert await balances(accounts) == {"a": 90, "b": 10}
+
+        async def fails() -> None:
+            async with session.start_transaction(write_concern=bsonic.WriteConcern(w="majority")):
+                await accounts.update_one({"_id": "a"}, {"$set": {"balance": 0}}, session=session)
+                raise LookupError("aborted: the block raised")
+
+        with pytest.raises(LookupError):
+            await fails()
+        assert not session.in_transaction
+        assert await balances(accounts) == {"a": 90, "b": 10}
+
+        async with await session.start_transaction():  # PyMongo's async API
+            await accounts.update_one({"_id": "b"}, {"$set": {"balance": 20}}, session=session)
+    assert await balances(accounts) == {"a": 90, "b": 20}
+
+
+@pytest.mark.usefixtures("replicated")
 async def test_write_conflicts_run_the_transaction_again(client: bsonic.Client, accounts: bsonic.Collection) -> None:
     retried = asyncio.Event()
     retries: list[bsonic.Event] = []

@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import random
+import warnings
 from typing import TYPE_CHECKING, Any, Literal, Self, override
 
 from bsonic._core import ValidationError
@@ -31,7 +32,7 @@ from bsonic.errors import BsonicError, TransactionConflictError, WriteOutcomeUnk
 from bsonic.events import EventKind
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Generator
     from datetime import timedelta
     from types import TracebackType
 
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
     from bsonic.models import _Persistence
     from bsonic.repository import Repository
 
-__all__ = ["DEFAULT_TRANSACTION_TIMEOUT", "Session", "TransactionReadConcern"]
+__all__ = ["DEFAULT_TRANSACTION_TIMEOUT", "Session", "SessionTransaction", "TransactionReadConcern"]
 
 #: The read concerns a transaction may have: what its reads see.
 type TransactionReadConcern = Literal["snapshot", "majority", "local"]
@@ -284,13 +285,13 @@ class Session:
             "max_commit_time": seconds(max_commit_time, "max_commit_time"),
         }
 
-    async def start_transaction(
+    def start_transaction(
         self,
         *,
         read_concern: TransactionReadConcern = "snapshot",
         write_concern: WriteConcern | None = None,
         max_commit_time: float | timedelta | None = None,
-    ) -> None:
+    ) -> SessionTransaction:
         """Starts a transaction: the session's operations until the commit are applied together.
 
         Until :meth:`commit_transaction` (or :meth:`abort_transaction`), they are applied
@@ -298,6 +299,13 @@ class Session:
         :meth:`run_transaction` starts, commits and retries transactions as MongoDB recommends;
         use these methods when you need to control each step. Reads in a transaction see its
         snapshot and its own writes, and go to the primary.
+
+        Await it (``await session.start_transaction()``), or use it as an async context manager,
+        as PyMongo's: ``async with session.start_transaction():`` starts the transaction, commits
+        it when the block ends, and aborts it when the block raises (a commit or an abort in the
+        block ends it there). A failed commit is not retried: check ``error.labels``, as with
+        :meth:`commit_transaction`. Awaiting it returns the same context manager, so that
+        ``async with await session.start_transaction():`` (PyMongo's async API) works too.
 
         Args:
             read_concern: What the transaction's reads see: ``"snapshot"`` (the default: one
@@ -309,10 +317,15 @@ class Session:
         Raises:
             UnsupportedTopologyError: The client is connected to a standalone server (or, when
                 it has not found out yet, the transaction's first operation raises it).
-            ValidationError: A transaction is in progress already, or the session has ended.
-            ValueError: An invalid option, or a snapshot session.
+            ValidationError: A transaction is in progress already, or the session has ended (when
+                it is awaited or entered).
+            ValueError: An invalid option, or a snapshot session (when it is called).
+            TypeError: An option of the wrong type (when it is called).
         """
         options = self._transaction_options(read_concern, write_concern, max_commit_time)
+        return SessionTransaction(self, options)
+
+    async def _start_transaction(self, options: dict[str, Any]) -> None:
         native = await self._core_session(self._client)
         await self._client._run(native.start_transaction(**options))
         self._drop_after_commit()
@@ -700,6 +713,82 @@ class Session:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
         await self.end()
+
+
+class SessionTransaction:
+    """A transaction of a session, as :meth:`Session.start_transaction` starts it: await it, or ``async with`` it.
+
+    ``await`` starts the transaction (and returns this object); ``async with`` starts it unless it
+    was awaited already, commits it when the block ends and aborts it when the block raises, as
+    PyMongo's transaction context does::
+
+        async with client.start_session() as session:
+            async with session.start_transaction():
+                await orders.insert_one(order, session=session)
+                await stock.update_one({"_id": {"$eq": item}}, {"$inc": {"count": -1}}, session=session)
+
+    A transaction that the block committed or aborted itself is left as it is. A failed commit is
+    not retried (:meth:`Session.run_transaction` and :meth:`Client.transaction()
+    <bsonic.Client.transaction>` retry). Started neither way, it warns when it is garbage
+    collected, as a coroutine that was never awaited does: its session's operations would run
+    outside any transaction.
+    """
+
+    __slots__ = ("_options", "_session", "_started")
+
+    def __init__(self, session: Session, options: dict[str, Any]) -> None:
+        self._session = session
+        self._options = options
+        self._started = False
+
+    @override
+    def __repr__(self) -> str:
+        return f"<bsonic.SessionTransaction of {self._session!r}>"
+
+    def __await__(self) -> Generator[Any, None, Self]:
+        return self._start().__await__()
+
+    async def _start(self) -> Self:
+        if self._started:
+            raise RuntimeError(
+                "this transaction was started already: call session.start_transaction() again for another one"
+            )
+        self._started = True
+        await self._session._start_transaction(self._options)
+        return self
+
+    async def __aenter__(self) -> Self:
+        if not self._started:
+            await self._start()
+        elif not self._session.in_transaction:  # entered again after its block ended it
+            raise RuntimeError("this transaction has ended: call session.start_transaction() again for another one")
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        session = self._session
+        if not session.in_transaction:  # committed or aborted in the block, or the session ended
+            return
+        if exc is None:
+            await session.commit_transaction()
+        elif isinstance(exc, asyncio.CancelledError):
+            session._abort_in_background()  # a cancelled task must not wait
+        else:
+            # The block's error is what the caller needs to see (as in run_transaction()): MongoDB
+            # aborts the transaction by itself when the abort does not reach it.
+            native = session._native
+            assert native is not None  # (in a transaction)
+            await session._abort_quietly(native)
+
+    def __del__(self) -> None:
+        if not self._started:
+            warnings.warn(
+                "session.start_transaction() was neither awaited nor entered, so no transaction started: "
+                "`await session.start_transaction()`, or `async with session.start_transaction():`",
+                RuntimeWarning,
+                stacklevel=1,
+            )
 
 
 def _outcome_unknown(error: BsonicError, limit: float) -> WriteOutcomeUnknownError:
