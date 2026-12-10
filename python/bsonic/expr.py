@@ -51,6 +51,7 @@ from bsonic.expressions import (
     _Operand,
     _Or,
     _plain,
+    _scoped_all,
     _type_at,
     _unwrap,
     _Value,
@@ -696,7 +697,14 @@ class _Comparison(Condition):
                 f"{self!r}: $expr reads the fields of the top-level document, not those of the elements that "
                 "elem_match(), pull() and where() match: compare an element's field with a value there"
             )
-        return {"$expr": self._expression(context, context.lenient and self._secret())}
+        outer = context.scopes
+        scopes: list[dict[str, Any]] = []
+        context.scopes = scopes  # the scopes of the paths it compares (ADR 0061)
+        try:
+            expression = self._expression(context, context.lenient and self._secret())
+        finally:
+            context.scopes = outer
+        return _scoped_all({"$expr": expression}, scopes)
 
     def _expression(self, context: _Context, hide: bool) -> Any:
         """The boolean expression (also what ``expr.cond()`` puts in its ``if``)."""

@@ -881,7 +881,9 @@ upsert=True)` does: the filter's equalities, the actions and the defaults of the
 an action that would make only part of a field (`ValueError`). So is an action that a guard
 checks in the filter (a bound of an increment, the room of an `append()` under `max_length=`,
 the dict that holds a key it sets, `User.labels["de"]`) unless the filter's equalities hold the fields of a unique index, which refuses the second
-document that the upsert would insert beside one the guard skips
+document that the upsert would insert beside one the guard skips (an equality with `None`, or
+`[]`, holds no field of the unique index of an optional or list field, which leaves such
+documents out)
 ([guards](queries.md#update-actions)). A guard that MongoDB evaluates with `$expr` (the room of a dict
 with `max_length=` for a key, `User.labels["de"].set(1)`) is refused in every upsert, by id too, as
 MongoDB refuses `$expr` in an upsert's filter: create the document first and update it without

@@ -613,16 +613,19 @@ def test_set_of_an_expression_refuses_paths_of_its_value_that_a_pipeline_misread
 
 
 def test_set_of_an_expression_guards_the_bounds() -> None:
+    # (first: a document without qty reads 0, which the expression reads as null; the bounds then)
     assert guards(Bounded.qty.set(Bounded.qty + 1)) == [
+        {"qty": {"$exists": True}},
         {
             "$and": [
                 {"$expr": {"$gte": [{"$add": ["$qty", {"$literal": 1}]}, {"$literal": 0}]}},
                 {"$expr": {"$lte": [{"$add": ["$qty", {"$literal": 1}]}, {"$literal": 1000}]}},
             ]
-        }
+        },
     ]
     assert guards(Bounded.name.set(expr.upper(Bounded.name))) == [
-        {"$expr": {"$lte": [{"$strLenCP": {"$toUpper": "$name"}}, {"$literal": 10}]}}
+        {"name": {"$exists": True}},
+        {"$expr": {"$lte": [{"$strLenCP": {"$toUpper": "$name"}}, {"$literal": 10}]}},
     ]
     # None passes the bounds, as when it is set as a value
     assert guards(Bounded.rating.set(Bounded.rating * 2)) == [
@@ -639,6 +642,51 @@ def test_set_of_an_expression_guards_the_bounds() -> None:
     ]
     with pytest.raises(TypeError, match="validators or a pattern"):
         Bounded.code.set(expr.lower(Bounded.code))
+
+
+class Spot(bsonic.Document):
+    code: Attr[int]
+
+
+class Late(bsonic.Model, collection="late"):
+    qty: Attr[int]
+    bonus: Attr[int] = field(default=2)
+    total: Attr[int] = field(default=0)
+    note: Attr[str | None] = field(default=None)
+    old: Attr[int | None] = field(default=None, read_names=("legacy",))
+    renamed: Attr[int] = field(default=1, read_names=("was",))
+    home: Attr[Address] = field(default_factory=Address)
+    away: Attr[Address | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+    spot: Attr[Spot] = field(default_factory=lambda: Spot(code=0))
+
+
+def test_set_of_an_expression_leaves_out_documents_without_a_field_it_reads() -> None:
+    # A document stored before a field was declared reads its default, and an expression reads its
+    # stored key, as null: the sum would be null, which total (an int) does not take.
+    ((condition, error),) = compile_update([Late.total.set(Late.qty + Late.bonus)], Late).guards
+    assert condition.to_filter() == {"bonus": {"$exists": True}}
+    assert error.message.startswith("a document without it reads its default, and Late.total.set() would compute")
+    assert guards(Late.total.set(Late.qty * 2), model=Late) == []  # a required field: every document has it
+    assert guards(Late.note.set(Late.note + "!"), model=Late) == []  # None: what reads give, and the expression
+    assert guards(Late.total.set(Late.home.zip), model=Late) == [{"home.zip": {"$exists": True}}]
+    assert guards(Late.total.set(Late.away.zip.if_null(0)), model=Late) == []  # (away may be None: if_null()'s)
+    assert guards(Late.total.set(Late.renamed), model=Late) == [{"renamed": {"$exists": True}}]
+    assert guards(Late.old.set(Late.old), model=Late) == [
+        {"$or": [{"old": {"$exists": True}}, {"legacy": {"$exists": False}}]}
+    ]
+    assert guards(Late.total.set(expr.size(Late.tags)), model=Late) == []  # size() counts 0 of a missing array
+    # if_null() gives a field its default: nothing to guard, but an old key's value, which it would hide
+    assert guards(Late.total.set(Late.qty + Late.bonus.if_null(2)), model=Late) == []
+    assert guards(Late.total.set(Late.qty + Late.bonus.if_null(Late.qty)), model=Late) == []
+    assert guards(Late.total.set(Late.bonus.if_null(Late.renamed + 1)), model=Late) == [{"renamed": {"$exists": True}}]
+    assert guards(Late.total.set(Late.renamed.if_null(1)), model=Late) == [{"renamed": {"$exists": True}}]
+    # a required field of a document with a default: a document without spot reads spot.code 0
+    assert guards(Late.total.set(Late.spot.code), model=Late) == [{"spot": {"$exists": True}}]
+    assert guards(Late.total.set(expr.cond(Late.bonus > 1, then=Late.qty, otherwise=Late.total)), model=Late) == [
+        {"total": {"$exists": True}},
+        {"bonus": {"$exists": True}},
+    ]
 
 
 def test_set_of_an_expression_stores_none_as_set_of_none_does() -> None:
@@ -958,9 +1006,10 @@ def test_sum_of_in_set_takes_the_fields_type_and_bounds() -> None:
     total = expr.sum_of(Basket.lines, Priced.qty * Priced.unit_price) + Basket.fee
     compiled_update = compile_update([Basket.total.set(total)], Basket)
     assert compiled_update.update == [{"$set": {"total": compiled(total)}}]
-    ((guard, error),) = compiled_update.guards
+    (lacks, _), (guard, error) = compiled_update.guards
     assert guard.to_filter() == {"$expr": {"$gte": [compiled(total), {"$literal": 0}]}}
     assert error.message == "would be outside its bounds (ge=0)"
+    assert lacks.to_filter() == {"fee": {"$exists": True}}  # (a missing fee reads 0.0, the sum null)
     with pytest.raises(TypeError, match=r"Basket.count is int, and the values are float"):
         Basket.count.set(expr.sum_of(Basket.lines, Priced.unit_price))  # type: ignore[arg-type]
     Basket.count.set(expr.sum_of(Basket.lines, Priced.qty))  # never None: no if_null()

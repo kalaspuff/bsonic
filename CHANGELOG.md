@@ -10,6 +10,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 **Upgrading from 0.5.** Check these (details below, under "Changes in behaviour"):
 
+- **A condition on a field that a subclass declares finds that subclass's documents only** when
+  the query is of its polymorphic base: `Pet.find(Dog.toy == x)` no longer matches a `Cat` that
+  stores a `toy` of its own, nor do updates, deletes, counts, `join(Dog.toy, ...)` and aggregation
+  matches through `Pet`. To match the stored field whatever the entity, use `bsonic.F("toy")`.
 - **A pydantic field that defaults to `None` declares `None` in its type**: `n: int = None`,
   `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
   model it embeds) is refused when the class is created; write `int | None` (or give the field
@@ -151,6 +155,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changes in behaviour
 
+- **A condition on a subclass's own field, through a query of its polymorphic base, is scoped to
+  that subclass's entities** ([#436](https://github.com/kalaspuff/bsonic/issues/436)). Two
+  subclasses may store fields of the same name and different types (`Dog.toy: Ref[Ball]`,
+  `Cat.toy: Ref[Mouse]`); `Pet.find(Dog.toy == Ref(Ball, 1))` compiled to `{"toy": 1}` and found
+  the cat whose mouse 1 it is, `update()` and `delete()` through that query changed it, and
+  `join(Dog.toy, Ball.color == "red")` returned it with its toy unloaded. Each condition on a field
+  that a subclass declares now carries the type attribute beside it (`{"toy": 1, "kind": {"$in":
+  ["dog"]}}`: the entities of the class that declares the field, and of its subclasses), where it
+  stands, so `~(Dog.toy == x)` finds every pet but a dog with that toy, and `Dog.toy != x` the dogs
+  whose toy is another. Fields the base declares, the subclass's own queries, `F()` paths and
+  models without subclasses compile as before; aggregation `lookup()`s of such a field keep what
+  they find for that subclass's documents only
+  ([ADR 0061](docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
+
 - **An upsert no longer inserts a second document beside one that a guard skips, nor one that
   the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter
   (`increment()` of a field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`,
@@ -240,6 +258,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   model's annotation holds pydantic's `Discriminator`, which native models do not read, it says to
   move it to `field(discriminator=...)` or to declare the model a `PydanticModel`
   ([#371](https://github.com/kalaspuff/bsonic/issues/371)).
+- **A computed update leaves alone a document without a field it reads**: an expression of `set()`
+  reads a field's stored key, so a document stored before a field with a default was declared (or one
+  holding it under an old name, `read_names=`) computed with null and stored it: `Late.total.set(Late.price
+  + Late.bonus)` stored `total: null` in a float field, and every later read of the document failed.
+  `update()` of such a document now raises `ValidationError`, saying to write the field first or give
+  the expression a default with `if_null()`, and `update_many()` leaves it as it is.
 - **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
   fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
   transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each
@@ -263,8 +287,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refuses `$expr` in an upsert's filter: create the document first. An upsert with an `append()` to
   a list of embedded documents with `max_length=`, whose room is counted by `$expr` too and which
   the server failed with that error, is refused the same way. What an upsert inserts from
-  actions on a dict's keys, a dict of those keys only, is checked against `min_length=` and
-  `max_length=` too ([#446](https://github.com/kalaspuff/bsonic/issues/446)).
+  actions on a dict's keys, a dict of those keys only, is checked against `max_length=` too, as
+  against `min_length=` ([#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **An index's partial filter of a set of values is the same in every process**: `partial_filter=
   Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
   next, so the index's name and its filter differed between processes, and `ensure_indexes()` in
@@ -282,6 +306,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   store one (`create()`, `put()`, `save()`), and says so, as do the configuration reference and the
   guide: `update()` writes its actions' values, not the instance, and is not checked
   ([#350](https://github.com/kalaspuff/bsonic/issues/350)).
+- **An upsert no longer inserts a dict of fewer keys than its `min_length=`**: with `labels =
+  field(min_length=2)`, `update(id, Doc.labels["de"].set(1), upsert=True)` (or `increment()`/`max()` of a
+  key, or an upsert by a unique key through `update_many()`/`find_one_and_update()`) inserted
+  `labels={"de": 1}`; such an upsert is now refused with a `ValueError` before anything is sent.
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
   `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
   field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of
