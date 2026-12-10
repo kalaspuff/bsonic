@@ -1379,9 +1379,10 @@ class Applying:
     async def delete_files(self) -> None:
         """Deletes the files of the documents deleted, once the delete is applied.
 
-        In a transaction, as it commits (:meth:`Session._after_commit`); otherwise now. The
+        In a transaction, as it commits (:meth:`Session._on_commit`); otherwise now. The
         delete applied: a failure to delete a file leaves it behind, and is reported with a
-        ``gridfs.files_left`` event rather than raised.
+        ``gridfs.files_left`` event rather than raised. A commit whose outcome stays unknown
+        deletes none, and reports them so too (the delete may have been applied).
         """
         found = self.files()
         if not found:
@@ -1389,7 +1390,10 @@ class Applying:
         session = self.session
         if session is not None and session.in_transaction:
             client = self.client
-            session._on_commit(lambda: delete_files(client, found), lambda error: _report_left(client, found, error))
+            session._on_commit(
+                lambda: delete_files(client, found),
+                lambda error, unknown: _report_left(client, found, error, unknown=unknown),
+            )
             return
         await delete_files(self.client, found)
 
@@ -1555,21 +1559,50 @@ async def delete_files(client: Client, found: dict[tuple[str, str], tuple[str, l
             raise
 
 
-def _report_left(client: Client, found: dict[tuple[str, str], tuple[str, list[Any]]], error: BaseException) -> None:
-    """Reports the files of ``found`` (:meth:`Applying.files`) left behind, ``error`` having stopped their delete."""
+def _report_left(
+    client: Client,
+    found: dict[tuple[str, str], tuple[str, list[Any]]],
+    error: BaseException,
+    *,
+    unknown: bool = False,
+) -> None:
+    """Reports the files of ``found`` (:meth:`Applying.files`) left behind, ``error`` having stopped their delete.
+
+    ``unknown``: ``error`` ended the commit of the delete's transaction without saying whether it
+    was applied.
+    """
     for (database, bucket), (model, ids) in found.items():
-        _files_left(client, model, database, client._physical_name(bucket), len(ids), error)
+        _files_left(client, model, database, client._physical_name(bucket), len(ids), error, unknown=unknown)
 
 
-def _files_left(client: Client, model: str, database: str, bucket: str, count: int, error: BaseException) -> None:
+def _files_left(
+    client: Client,
+    model: str,
+    database: str,
+    bucket: str,
+    count: int,
+    error: BaseException,
+    *,
+    unknown: bool = False,
+) -> None:
     events = client.events
     if not events.wants(EventKind.GRIDFS_FILES_LEFT):
         return
     reason = "cancelled" if isinstance(error, asyncio.CancelledError) else type(error).__name__
+    if unknown:
+        what = (
+            f"a delete of {model} documents may have been applied (the outcome of its transaction's commit is "
+            f"unknown), and up to {count} files they owned in the GridFS bucket {bucket} were not deleted ({reason}): "
+            "if it was applied, a cleanup of the bucket's files that no document names finds them"
+        )
+    else:
+        what = (
+            f"a delete of {model} documents was applied, and up to {count} files they owned in the GridFS bucket "
+            f"{bucket} were left behind ({reason}): a cleanup of the bucket's files that no document names finds them"
+        )
     events.emit(
         EventKind.GRIDFS_FILES_LEFT,
-        f"a delete of {model} documents was applied, and up to {count} files they owned in the GridFS bucket "
-        f"{bucket} were left behind ({reason}): a cleanup of the bucket's files that no document names finds them",
+        what,
         {"model": model, "database": database, "bucket": bucket, "files": count, "error": reason},
     )
 

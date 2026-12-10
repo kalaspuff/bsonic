@@ -58,8 +58,12 @@ decision.
 * **The files go after the delete is applied, and never before.**
   * In the transaction bsonic opens for the rules, and in a transaction of the application's, the
     deletion waits for the commit: `Session._on_commit()` keeps it, a successful commit runs it
-    (`commit_transaction()`, `run_transaction()`, `client.transaction()`), and an abort, a retried
-    attempt or a commit whose outcome stays unknown drops it.
+    (`commit_transaction()`, `run_transaction()`, `client.transaction()`), and an abort or a retried
+    attempt drops it. A commit whose outcome stays unknown drops it too, and reports the files with
+    a `gridfs.files_left` event, since the delete may have been applied: when `run_transaction()`
+    gives up (or is cancelled while it commits), or, after a `commit_transaction()` that raised
+    such an error, when the next transaction starts or the session ends without a commit again
+    (which may still apply it, and then deletes them).
   * Without a transaction (`atomic=False`, or files alone), after the delete and the other rules'
     writes; only the files of the documents that were deleted: a cascade's document that changed
     since it was read, and was kept, keeps its files (the read that tells which were kept already

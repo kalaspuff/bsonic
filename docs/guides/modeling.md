@@ -1218,8 +1218,11 @@ writes outside the model layer (a collection's `delete_many()`, a TTL index).
 
 **After the delete is applied.** The files go once the delete commits: in the transaction that
 bsonic opens for delete rules, as it commits; in a transaction of the application's, as the
-application commits it (an abort, or a commit whose outcome stays unknown, deletes none); without
-one, after the delete. A delete reads the file ids of the documents it deletes with them, not more:
+application commits it (an abort deletes none); without one, after the delete. A commit whose
+outcome stays unknown deletes none either, and since the delete may have been applied, a
+`gridfs.files_left` event reports the files (when `run_transaction()` gives up or is cancelled while
+it commits; after a `commit_transaction()` that raised such an error, when the next transaction
+starts or the session ends without a commit again). A delete reads the file ids of the documents it deletes with them, not more:
 `delete()` asks `findAndModify` for the document (with `returning=False`, for the fields of the
 files alone), `delete_many()` reads them with the ids it reads anyway, and a cascade reads them with
 the ids of the documents it deletes (a projection, not whole documents). Then it deletes the files

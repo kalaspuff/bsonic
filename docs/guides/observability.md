@@ -63,7 +63,7 @@ primary, a member back). A level in `LoggingConfig(levels=...)` replaces both.
 | `pool` | `cleared`, `checkout_failed` | connections dropped after errors, a pool that cannot give a connection |
 | `transaction`, `change_stream` | `transaction.retry`, `change_stream.resumed` | transactions run again, streams that resumed after a failover |
 | `document` | `skipped` | documents a query left out because they do not fit their model |
-| `gridfs` | `files_left` (warning) | files that a delete of documents that own them (`owns_files=`) left behind: their delete failed or was cancelled after the documents' delete was applied |
+| `gridfs` | `files_left` (warning) | files that a delete of documents that own them (`owns_files=`) left behind: their delete failed or was cancelled after the documents' delete was applied, or the commit of the delete's transaction has an unknown outcome |
 | `client` | `connected`, `closed`, `close_timed_out`, `hooks_timed_out` | lifecycle; a driver that did not stop within `close()`'s 5 s; async hooks `close()` stopped waiting for |
 | `hook`, `events` | `hook.failed`, `events.dropped` | problems in your hooks, or an overloaded event buffer |
 

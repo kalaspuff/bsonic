@@ -129,6 +129,7 @@ class Session:
         "_snapshot",
         "_transaction_outer",
         "_transaction_span",
+        "_unknown_commit",
     )
 
     def __init__(self, client: Client, *, causal_consistency: bool, snapshot: bool) -> None:
@@ -147,8 +148,12 @@ class Session:
         # Its repositories (`model()`), built on first use.
         self._repositories: dict[type, Repository[Any]] = {}
         # What runs once the current transaction commits (bsonic's own effects outside the
-        # database: the files of deleted documents, ADR 0058), dropped when it does not.
-        self._after_commit: list[tuple[Callable[[], Awaitable[None]], Callable[[BaseException], None]]] = []
+        # database: the files of deleted documents, ADR 0058), dropped when it does not, and
+        # reported abandoned when its commit's outcome stays unknown.
+        self._after_commit: list[tuple[Callable[[], Awaitable[None]], Callable[[BaseException, bool], None]]] = []
+        # The error of a commit_transaction() whose outcome is unknown: a commit again may still
+        # run what waits for it; when none does, what waits is reported abandoned with it.
+        self._unknown_commit: BaseException | None = None
 
     @override
     def __repr__(self) -> str:
@@ -310,7 +315,7 @@ class Session:
         options = self._transaction_options(read_concern, write_concern, max_commit_time)
         native = await self._core_session(self._client)
         await self._client._run(native.start_transaction(**options))
-        self._after_commit = []
+        self._drop_after_commit()
         self._begin_span()
 
     def _begin_span(self) -> Any:
@@ -344,18 +349,46 @@ class Session:
             )
         except BaseException as error:
             self._end_span("failed", error)
+            if isinstance(error, asyncio.CancelledError):  # (the commit runs to its end, unseen)
+                self._abandon_after_commit(error)
+            elif isinstance(error, BsonicError) and _UNKNOWN_COMMIT in error.labels:
+                self._unknown_commit = error  # a commit again may settle it (see _drop_after_commit)
             raise
+        self._unknown_commit = None
         self._end_span("committed")
         await self._committed()
 
-    def _on_commit(self, effect: Callable[[], Awaitable[None]], abandoned: Callable[[BaseException], None]) -> None:
-        """Runs ``effect`` once the transaction in progress commits (not when it aborts, or its outcome is unknown).
+    def _on_commit(
+        self, effect: Callable[[], Awaitable[None]], abandoned: Callable[[BaseException, bool], None]
+    ) -> None:
+        """Runs ``effect`` once the transaction in progress commits (not when it aborts).
 
         For bsonic's effects outside the database that must follow the commit: ``effect`` reports
-        its own failures (it never raises but a cancellation), and ``abandoned`` reports that it
-        never ran, a cancellation of an effect before it having stopped them.
+        its own failures (it never raises but a cancellation), and ``abandoned(error, unknown)``
+        reports that it never ran: ``unknown=False`` when a cancellation of an effect before it
+        stopped them after the commit, ``True`` when the commit's outcome stays unknown (``error``
+        ended it: no answer, or a cancellation), so that the transaction may have been applied.
         """
         self._after_commit.append((effect, abandoned))
+
+    def _abandon_after_commit(self, error: BaseException) -> None:
+        """Reports what waited for a commit whose outcome stays unknown (``error`` ended it) abandoned."""
+        effects, self._after_commit = self._after_commit, []
+        self._unknown_commit = None
+        for _, abandoned in effects:
+            abandoned(error, True)
+
+    def _drop_after_commit(self) -> None:
+        """Drops what waited for the last transaction's commit: as it ends, or another one starts.
+
+        Nothing ran it: the transaction was aborted, or its commit's outcome stayed unknown, which
+        reports it abandoned (a commit again after an unknown outcome runs it).
+        """
+        unknown = self._unknown_commit
+        if unknown is not None and self._after_commit:
+            self._abandon_after_commit(unknown)
+        self._after_commit = []
+        self._unknown_commit = None
 
     async def _committed(self) -> None:
         """Runs what waited for the commit that just succeeded (:meth:`_on_commit`), in order.
@@ -371,7 +404,7 @@ class Session:
                 await effect()
             except asyncio.CancelledError as error:
                 for _, abandoned in effects[index + 1 :]:
-                    abandoned(error)
+                    abandoned(error, False)
                 raise
 
     async def _abort_native(self, native: CoreSession) -> None:
@@ -516,7 +549,7 @@ class Session:
             attempt += 1
             native = await self._core_session(self._client)
             await self._client._run(native.start_transaction(**options))
-            self._after_commit = []  # (an earlier attempt's: aborted)
+            self._drop_after_commit()  # (an earlier attempt's: aborted)
             span = self._begin_span()
             if span is not None:
                 span.set_attribute("bsonic.transaction.attempt", attempt)
@@ -535,9 +568,15 @@ class Session:
                         continue
                     raise
                 if not self.in_transaction:  # the function committed or aborted it
-                    self._after_commit = []  # (a commit of its own ran them)
+                    self._drop_after_commit()  # (a commit of its own ran them)
                     return result, attempt
-                if await self._commit(native, attempt, started, deadline, limit):
+                try:
+                    committed = await self._commit(native, attempt, started, deadline, limit)
+                except (WriteOutcomeUnknownError, asyncio.CancelledError) as error:
+                    # The transaction may have been applied, and nothing runs what waits for its commit.
+                    self._abandon_after_commit(error)
+                    raise
+                if committed:
                     await self._committed()
                     return result, attempt
 
@@ -639,6 +678,7 @@ class Session:
         self._ended = True
         self._repositories.clear()  # instances bound to them go through the client's now
         native = self._native
+        self._drop_after_commit()
         if native is not None:
             if native.in_transaction:
                 self._end_span("aborted")
