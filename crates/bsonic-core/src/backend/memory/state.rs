@@ -852,16 +852,14 @@ impl State {
         }
         // The collections it created are gone with it, as on a server, whose next write creates
         // one again (a new UUID, and a `create` event). One that others wrote to or indexed since
-        // stays.
+        // stays. Their database stays, even without collections, as on a server: dropping it is
+        // an event of change streams.
         for (namespace, uuid) in created {
             let Some(database) = self.databases.get_mut(&namespace.database) else { continue };
             if database.collections.get(&namespace.collection).is_some_and(|collection| {
                 collection.uuid == uuid && collection.records.is_empty() && collection.indexes.len() <= 1
             }) {
                 database.collections.remove(&namespace.collection);
-                if database.collections.is_empty() {
-                    self.databases.remove(&namespace.database);
-                }
             }
         }
         self.prune();

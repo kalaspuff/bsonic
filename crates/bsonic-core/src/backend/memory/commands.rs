@@ -928,14 +928,12 @@ pub(super) fn drop_indexes(state: &mut State, namespace: &Namespace, name: &str)
 }
 
 /// Drops a collection, aborting the open transactions that changed it; returns how many indexes
-/// it had, or `None` when it did not exist. A database without collections is gone.
+/// it had, or `None` when it did not exist. A database without collections stays, as on a server,
+/// until it is dropped: `dropDatabase` reports its drop to change streams.
 pub(super) fn drop_collection(state: &mut State, namespace: &Namespace) -> Option<usize> {
     state.abort_writers(&namespace.database, Some(&namespace.collection));
     let database = state.databases.get_mut(&namespace.database)?;
     let collection = database.collections.remove(&namespace.collection)?;
-    if database.collections.is_empty() {
-        state.databases.remove(&namespace.database);
-    }
     state.log_drop(namespace, &collection);
     Some(collection.indexes.len())
 }

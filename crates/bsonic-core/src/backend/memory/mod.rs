@@ -2777,7 +2777,7 @@ mod tests {
 
     /// An abort undoes the collections the transaction's writes created, as on a server: the next
     /// write creates the collection again, with a new UUID, and records its creation. The database
-    /// goes with its last collection.
+    /// stays without collections, as on a server, until it is dropped.
     #[test]
     fn an_aborted_transaction_undoes_the_collections_it_created() {
         let mut state = State::default();
@@ -2788,7 +2788,7 @@ mod tests {
         let created = state.collection(&namespace).expect("created in the transaction").uuid;
         state.abort(transaction, state::Aborted::Replaced);
         assert!(state.collection(&namespace).is_none());
-        assert!(!state.databases.contains_key("test"));
+        assert!(state.databases.get("test").is_some_and(|database| database.collections.is_empty()));
 
         state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
         state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 2})), Writer::Direct).expect("an insert");

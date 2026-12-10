@@ -280,6 +280,34 @@ async def test_dropping_the_collection_ends_its_stream(items: bsonic.Collection)
 
 
 @pytest.mark.usefixtures("replicated")
+async def test_dropping_a_database_without_collections_left_ends_its_stream(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # A server keeps a database whose last collection was dropped, or whose collection a transaction
+    # created and then aborted, until the database is dropped: that drop is an event.
+    await database["items"].insert_one({"_id": 1})
+    await database["items"].drop()
+    dropping = [database]
+    aborted = client[f"{database.name}_aborted"]
+    if topology != "sharded":  # a sharded cluster creates no database in a transaction
+        async with client.start_session() as session:
+            await session.start_transaction()
+            await aborted["items"].insert_one({"_id": 1}, session=session)
+            await session.abort_transaction()
+        dropping.append(aborted)
+    try:
+        for dropped in dropping:
+            async with dropped.watch(max_await_time=WAIT) as stream:
+                await dropped.drop()
+                seen = await changes(stream, 2)
+                assert [change["operationType"] for change in seen] == ["dropDatabase", "invalidate"]
+                assert seen[0]["ns"] == {"db": dropped.name}
+                assert not stream.alive
+    finally:
+        await aborted.drop()
+
+
+@pytest.mark.usefixtures("replicated")
 async def test_resumable_errors_are_resumed_without_losing_changes(
     client: bsonic.Client, items: bsonic.Collection, fail_points: FailPoints
 ) -> None:
