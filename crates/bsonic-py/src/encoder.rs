@@ -1115,13 +1115,9 @@ impl PyEncodedValue {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
-}
 
-#[pymethods]
-impl PyEncodedValue {
-    /// The value, decoded as bsonic decodes documents (an `int` for an int64, a `datetime` for a
-    /// date).
-    fn decode<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    /// The value as the document `{"v": value}`.
+    fn wrapped(&self) -> Vec<u8> {
         let mut document = Vec::with_capacity(self.bytes.len() + 8);
         document.extend_from_slice(&[0; 4]);
         document.push(self.tag);
@@ -1130,6 +1126,16 @@ impl PyEncodedValue {
         document.push(0);
         let length = document.len() as i32;
         document[..4].copy_from_slice(&length.to_le_bytes());
+        document
+    }
+}
+
+#[pymethods]
+impl PyEncodedValue {
+    /// The value, decoded as bsonic decodes documents (an `int` for an int64, a `datetime` for a
+    /// date).
+    fn decode<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let document = self.wrapped();
         let invalid =
             |error: bsonic_core::bson::error::Error| InvalidResponseError::new_err(format!("invalid BSON: {error}"));
         let document = bsonic_core::bson::RawDocument::from_bytes(&document).map_err(invalid)?;
@@ -1137,6 +1143,29 @@ impl PyEncodedValue {
         let value =
             value.ok_or_else(|| InvalidResponseError::new_err("invalid BSON: an encoded value without its value"))?;
         crate::codec::decode_value(py, value)
+    }
+
+    /// The value with the fields of each document in it sorted by name, byte by byte, at every
+    /// level, as a time series collection stores its meta field; itself when it holds no document.
+    fn sorted(slf: &Bound<'_, Self>) -> PyResult<Py<Self>> {
+        let this = slf.get();
+        if this.tag != 0x03 && this.tag != 0x04 {
+            return Ok(slf.clone().unbind());
+        }
+        let wrapped = this.wrapped();
+        let invalid =
+            |error: bsonic_core::bson::error::Error| InvalidResponseError::new_err(format!("invalid BSON: {error}"));
+        let document = bsonic_core::bson::RawDocument::from_bytes(&wrapped).map_err(invalid)?;
+        let value = document
+            .get("v")
+            .map_err(invalid)?
+            .ok_or_else(|| InvalidResponseError::new_err("invalid BSON: an encoded value without its value"))?;
+        let mut sorted = bsonic_core::bson::RawDocumentBuf::new();
+        sorted.append(bsonic_core::bson::cstr!("v"), bsonic_core::timeseries::sorted_fields(value));
+        let bytes = sorted.as_bytes();
+        // 4 bytes of length, the type, "v\0", the value, and the document's closing 0.
+        let value = PyEncodedValue { tag: bytes[4], bytes: bytes[7..bytes.len() - 1].to_vec() };
+        Py::new(slf.py(), value)
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {

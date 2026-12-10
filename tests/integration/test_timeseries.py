@@ -176,6 +176,109 @@ async def test_an_insert_stores_the_meta_fields_documents_with_their_fields_sort
     assert list(stored["sensor"]) == ["site", "name"]
 
 
+class Spot(bsonic.Document):
+    """Declared in another order than MongoDB stores it (``z`` after ``B``: names compare byte by byte)."""
+
+    z: Attr[int]
+    B: Attr[int]
+
+
+class Probe(bsonic.Document):
+    site: Attr[str]
+    name: Attr[str]
+    spots: Attr[list[Spot]] = field(default_factory=list)
+    labels: Attr[dict[str, Spot]] = field(default_factory=dict)
+
+
+class Sample(bsonic.Model, collection="probed", timeseries=bsonic.TimeSeries("at", meta_field="probe")):
+    at: Attr[datetime]
+    probe: Attr[Probe]
+    value: Attr[float] = field(default=0.0)
+
+
+async def test_conditions_and_updates_of_the_meta_field_compare_documents_as_mongodb_stores_them(
+    models: bsonic.Client,
+) -> None:
+    # MongoDB sorts the fields of the meta field's documents as it inserts them (#412): bsonic sorts
+    # those of the documents it compares the meta field with, and of those it sets, the same way.
+    await models.ensure_indexes(Sample)
+    repository = models.model(Sample)
+    roof = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)], labels={"x": Spot(z=3, B=4)})
+    cellar = Probe(site="cellar", name="b")
+    await repository.batch_create([Sample(at=START, probe=roof), Sample(at=START, probe=cellar, value=1.0)])
+    stored = await repository.collection.find_one({"probe.name": "a"})
+    assert stored is not None
+    assert list(stored["probe"]) == ["labels", "name", "site", "spots"]
+    assert await repository.find(Sample.probe == roof).count() == 1
+    assert await repository.find(Sample.probe != roof).count() == 1
+    assert await repository.find(Sample.probe.is_in([roof, cellar])).count() == 2
+    assert await repository.find(Sample.probe.not_in([roof])).count() == 1
+    assert await repository.find(Sample.probe.spots == [Spot(z=1, B=2)]).count() == 1
+    assert await repository.find(Sample.probe.spots.contains(Spot(z=1, B=2))).count() == 1
+    assert await repository.find(Sample.probe.labels == {"x": Spot(z=3, B=4)}).count() == 1
+    assert await repository.find(Sample.probe.labels["x"] == Spot(z=3, B=4)).count() == 1
+    assert await repository.find(Sample.probe == roof).distinct(Sample.value) == [0.0]
+    # An update's filter compares the meta field with a document that holds no list of documents
+    # (MongoDB refuses that in an update: the test below).
+    deep = Probe(site="cellar", name="b", labels={"x": Spot(z=3, B=4)})
+    await repository.update_many(Sample.probe == cellar, Sample.probe.set(deep))
+    stored = await repository.collection.find_one({"probe.name": "b"})
+    assert stored is not None
+    assert list(stored["probe"]["labels"]["x"]) == ["B", "z"]
+    assert await repository.find(Sample.probe == deep).count() == 1
+    moved = Probe(site="attic", name="b", spots=[Spot(z=5, B=6)])
+    result = await repository.update_many(Sample.probe == deep, Sample.probe.set(moved))
+    assert result.matched_count == 1
+    stored = await repository.collection.find_one({"probe.name": "b"})
+    assert stored is not None
+    assert list(stored["probe"]) == ["labels", "name", "site", "spots"]
+    assert list(stored["probe"]["spots"][0]) == ["B", "z"]
+    assert await repository.find(Sample.probe == moved).count() == 1
+    await repository.update_many(Sample.probe.site == "attic", Sample.probe.spots.push(Spot(z=7, B=8)))
+    assert await repository.find(Sample.probe.spots.contains(Spot(z=7, B=8))).count() == 1
+    assert await repository.delete_many(Sample.probe.is_in([roof, moved])) == 1  # the push changed moved
+    assert await repository.delete_many(Sample.probe.name == "b") == 1
+    assert await repository.find().count() == 0
+
+
+async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(
+    models: bsonic.Client,
+) -> None:
+    # MongoDB 7.0-9.0 refuse such an update of a time series collection as if its filter read
+    # another field than the meta field (72); deletes and reads take it.
+    await models.ensure_indexes(Sample)
+    repository = models.model(Sample)
+    roof = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)])
+    await repository.create(Sample(at=START, probe=roof))
+    for condition in (
+        Sample.probe == roof,
+        Sample.probe.is_in([Probe(site="roof", name="a")]),
+        Sample.probe.spots == [Spot(z=1, B=2)],
+        Sample.probe.spots.elem_match((Spot.z == 1) | (Spot.B == 2)),
+    ):
+        with pytest.raises(TypeError, match=r"compares '.+' with documents in a list .*\(72\)"):
+            await repository.update_many(condition, Sample.probe.name.set("b"))
+    collection = repository.collection
+    for query in (
+        {"probe": {"$in": [{"labels": {}, "name": "a", "site": "roof", "spots": [{"B": 2, "z": 1}]}]}},
+        {"probe.spots": {"$eq": [{"B": 2, "z": 1}]}},
+        {"probe.spots": {"$elemMatch": {"$or": [{"z": 1}, {"B": 2}]}}},
+        {"$or": [{"probe.spots": [{"B": 2, "z": 1}]}, {"probe.name": "b"}]},
+    ):
+        with pytest.raises(bsonic.WriteError, match="not the metaField 'probe'") as refused:
+            await collection.update_many(query, {"$set": {"probe.name": "b"}})
+        assert refused.value.code == 72
+        assert await collection.count_documents(query) == 1
+    # What the server takes: an equality with a list of lists, $elemMatch of a document, $all of $elemMatch.
+    for query in (
+        {"probe.spots": {"$elemMatch": {"$eq": {"B": 2, "z": 1}}}},
+        {"probe.spots": {"$all": [{"$elemMatch": {"z": 1}}]}},
+        {"probe.labels": {"$ne": {"x": [[1]]}}},
+    ):
+        assert (await collection.update_many(query, {"$set": {"probe.site": "roof"}})).matched_count == 1
+    assert await repository.delete_many(Sample.probe == roof) == 1
+
+
 async def test_a_coarser_granularity_and_another_expiry_are_changed_only_with_modify(models: bsonic.Client) -> None:
     await models.ensure_indexes(Reading)
     with pytest.raises(bsonic.CollectionMismatchError, match="another granularity and expireAfterSeconds") as raised:

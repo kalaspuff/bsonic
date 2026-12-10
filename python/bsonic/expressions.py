@@ -2696,7 +2696,68 @@ def compile_searched(condition: Condition, model: type | None = None) -> tuple[d
     """
     checked = _condition(condition)
     text, near = searches((checked,))
-    return _compile(checked, _Context(model)), text, near
+    compiled = _compile(checked, _Context(model))
+    if model is not None and model.__bsonic_options__.timeseries is not None:  # (~10 ns: other models pay no more)
+        meta = sorted_meta(model)
+        if meta is not None:
+            compiled = sort_meta(compiled, meta)
+    return compiled, text, near
+
+
+def sorted_meta(model: type | None) -> str | None:
+    """The stored name of the meta field of ``model``'s time series collection, if it is one with one.
+
+    MongoDB stores the embedded documents of that field with their fields sorted (ADR 0053), so
+    the documents that conditions compare it with and that updates set it to are sorted too
+    (:func:`sort_meta`).
+    """
+    if model is None:
+        return None
+    options = getattr(model, "__bsonic_options__", None)
+    timeseries = options.timeseries if options is not None else None
+    if timeseries is None or timeseries.meta_field is None:
+        return None
+    from bsonic.indexes import collection_root, timeseries_fields
+
+    return timeseries_fields(collection_root(model))[1]
+
+
+def sort_meta(compiled: dict[str, Any], meta: str) -> dict[str, Any]:
+    """``compiled`` (a filter, or an update document) with the documents of the meta field ``meta`` sorted.
+
+    The encoded values (bsonic's own: never those of ``raw_filter()`` or ``raw_update()``) given to
+    the paths of the meta field, or of what it holds, get the fields of their documents sorted by
+    name, byte by byte, at every level, as a time series collection stores its meta field when a
+    document is inserted (issue #412): an equality with a whole document then finds what bsonic
+    and other writers inserted, and what an update sets is stored as an insert stores it.
+    """
+    sorted_document: dict[str, Any] = {}
+    prefix = f"{meta}."
+    for key, value in compiled.items():
+        if key == meta or key.startswith(prefix):
+            value = _sorted_values(value)
+        elif key.startswith("$") and key not in ("$expr", "$text", "$where"):  # $and, $or, $nor; update operators
+            if isinstance(value, dict):
+                value = sort_meta(value, meta)
+            elif isinstance(value, list):
+                value = [sort_meta(part, meta) if isinstance(part, dict) else part for part in value]
+        sorted_document[key] = value
+    return sorted_document
+
+
+def sort_values(compiled: dict[str, Any]) -> dict[str, Any]:
+    """``compiled`` with the documents of all its encoded values sorted, as :func:`sort_meta` sorts them."""
+    return {key: _sorted_values(value) for key, value in compiled.items()}
+
+
+def _sorted_values(value: Any) -> Any:
+    if type(value) is EncodedValue:
+        return value.sorted()
+    if isinstance(value, dict):
+        return {key: _sorted_values(part) for key, part in value.items()}
+    if isinstance(value, list):
+        return [_sorted_values(part) for part in value]
+    return value
 
 
 class _Field(Condition):
@@ -3593,6 +3654,13 @@ def compile_update(
     if paired and not lenient:  # (a repr of one action shows it, and its refusals name it: they never compile it again)
         guards.extend(_chosen_guards(actions, pinned))
     array_filters = [compiled for _, compiled in filters.values()]
+    if model is not None and model.__bsonic_options__.timeseries is not None and not lenient:
+        meta = sorted_meta(model)
+        if meta is not None:
+            # A time series collection's update changes its meta field alone (refused otherwise), so
+            # its array filters are of what the meta field holds.
+            update = sort_meta(update, meta)
+            array_filters = [sort_values(compiled) for compiled in array_filters]
     return CompiledUpdate(update, array_filters, guards)
 
 
