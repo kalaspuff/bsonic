@@ -1587,7 +1587,7 @@ class Path[T](_Operand[T]):
                 "$addToSet",
                 self,
                 {"$each": items},
-                self._grow_guard(len(items), "add") or self._parent_guard(),
+                self._created_guard(len(items), self._grow_guard(len(items), "add")) or self._parent_guard(),
                 self._unwritten_in(given, True),
             )
         return self._increment(values, negate=False, what="add")
@@ -1608,11 +1608,13 @@ class Path[T](_Operand[T]):
             raise TypeError(f"{path!r} is {base.name}: add_to_set() is for lists")
         given = _values(path, values, "add_to_set")
         items = path._new_elements(given, "add_to_set")
+        # $addToSet stores each distinct value once (BSON equality: field order counts).
+        distinct = len({_core.encode({"": item}) for item in items})
         return UpdateAction(
             "$addToSet",
             path,
             {"$each": items},
-            path._grow_guard(len(items), "add_to_set") or path._parent_guard(),
+            path._created_guard(distinct, path._grow_guard(len(items), "add_to_set")) or path._parent_guard(),
             path._unwritten_in(given, True),
         )
 
@@ -1891,7 +1893,12 @@ class Path[T](_Operand[T]):
         return UpdateAction("$inc", self, self._encode(delta, base), guard)
 
     def _bound_guard(self, delta: Any) -> _Guard | None:
-        """The guard that keeps ``stored + delta`` within the field's bounds."""
+        """The guard that keeps ``stored + delta`` within the field's bounds.
+
+        ``$inc`` of a field that a document lacks (read as its default) stores ``delta``: the
+        guard takes such a document where ``delta`` keeps the bounds, and leaves it out where it
+        would not.
+        """
         field = self._field_spec()
         if field is None:
             return None
@@ -1911,15 +1918,28 @@ class Path[T](_Operand[T]):
                 if bound is not None:
                     parts.append(_Field(self, ((operator, self._encode(bound - delta)),)))
                     messages.append(f"would be below its bound {name}={bound!r}")
-        if not parts:
+        # What a document without the field would store, where it can have none (a default).
+        alone = _out_of_bounds(info, delta) if field.missing[0] != "required" else None
+        if not parts and alone is None:
             return None
         if self._positional():
+            if not parts:  # (the elements' field has its value: bsonic cannot check that it has)
+                return None
             names = ", ".join(message.rsplit(" ", 1)[-1] for message in messages)
             raise _refuse(
                 self,
                 f"the bounds ({names}) cannot be checked in several elements at once; update one element ([0]), or "
                 "set() the value",
             )
+        if alone is not None:
+            # A comparison leaves out a document without the field, as the amount would break a bound.
+            if not parts:
+                parts.append(self.exists())
+                messages.append(f"a document without it (read as its default) would store {delta!r}, {alone}")
+        elif field.missing[0] != "required":
+            # A document without the field stores the amount, within the bounds.
+            bounded = parts[0] if len(parts) == 1 else _And(tuple(parts))
+            parts = [bounded | self.not_exists()]
         parent = self._parent_guard()
         if parent is not None:
             parts.insert(0, parent.condition)
@@ -1974,6 +1994,31 @@ class Path[T](_Operand[T]):
             condition = _And((parent.condition, condition))
         return _Guard(condition, FieldError(self._python, f"would have more elements than max_length={most}", count))
 
+    def _created_guard(self, count: int, guard: _Guard | None) -> _Guard | None:
+        """``guard``, with the field required where ``count`` elements alone are fewer than its ``min_length=``.
+
+        ``$push`` and ``$addToSet`` of a field that a document lacks (read as its default) store
+        the elements they add alone.
+        """
+        field = self._field_spec()
+        least = field.info.min_length if field is not None else None
+        if field is None or not least or count >= least or field.missing[0] == "required" or self._positional():
+            return guard
+        condition: Condition = self.exists()
+        message = (
+            f"a document without it (read as its default) would store {count} element{'' if count == 1 else 's'}, "
+            f"fewer than min_length={least}"
+        )
+        if guard is None:
+            parent = self._parent_guard()
+            if parent is not None:
+                condition = _And((parent.condition, condition))
+            return _Guard(condition, FieldError(self._python, message, count))
+        return _Guard(
+            _And((guard.condition, condition)),
+            FieldError(self._python, f"{guard.error.message} and {message}", guard.error.value),
+        )
+
     def _shrinkable(self, what: str) -> None:
         field = self._field_spec()
         if field is not None and field.info.min_length:
@@ -2011,8 +2056,11 @@ class Path[T](_Operand[T]):
                 raise _refuse(self, f"push(slice={slice}) keeps fewer elements than min_length={least}")
             most = field.info.max_length if field is not None else None
             guard = None if most is None or abs(slice) <= most else self._grow_guard(len(items), what)
+            created = min(len(items), abs(slice))
         else:
             guard = self._grow_guard(len(items), what)
+            created = len(items)
+        guard = self._created_guard(created, guard)
         return UpdateAction("$push", self, modifiers, guard or self._parent_guard(), self._unwritten_in(values, True))
 
     def _pop(self, side: int, what: str) -> UpdateAction:
@@ -2047,6 +2095,19 @@ class Path[T](_Operand[T]):
     @override
     def __str__(self) -> str:
         return ".".join(segment if isinstance(segment, str) else repr(segment) for segment in self._stored)
+
+
+def _out_of_bounds(info: Any, value: Any) -> str | None:
+    """Which bound of a field (``ge=``, ``gt=``, ``le=``, ``lt=``) ``value`` breaks, as a message; ``None``: none."""
+    for bound, broken, name in (
+        (info.ge, lambda bound: value < bound, "ge"),
+        (info.gt, lambda bound: value <= bound, "gt"),
+        (info.le, lambda bound: value > bound, "le"),
+        (info.lt, lambda bound: value >= bound, "lt"),
+    ):
+        if bound is not None and broken(bound):
+            return f"out of its bound {name}={bound!r}"
+    return None
 
 
 def _distance(path: Path[Any], method: str, name: str, value: object) -> float | None:

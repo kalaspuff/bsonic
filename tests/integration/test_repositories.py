@@ -2244,6 +2244,40 @@ async def test_an_increment_that_overflows_an_int64_names_the_model_and_the_fiel
     assert (await counters.get_or_raise(full.id)).hits == 2**63 - 1
 
 
+class Level(bsonic.Model, collection="levels"):
+    name: Attr[str] = field(default="")
+    level: Attr[int] = field(default=5, ge=5)
+    views: Attr[int] = field(default=0, le=3)
+    pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
+
+
+async def test_updates_of_a_field_that_a_document_lacks_keep_its_bounds(models: bsonic.Client) -> None:
+    # $inc of a field that a document lacks (read as its default) stores the amount, and $push the
+    # elements it adds: where that breaks a bound, the guard leaves the document alone.
+    levels = models.model(Level)
+    collection = models.collection("levels")
+    oid = ObjectId()
+    await collection.insert_one({"_id": oid})
+    assert await levels.get_or_raise(oid) == Level(id=oid)
+    with pytest.raises(bsonic.ValidationError, match=r"level: a document without it .* would store 1, out of its"):
+        await levels.update(oid, Level.level.increment())
+    with pytest.raises(bsonic.ValidationError, match=r"pair: a document without it .* would store 1 element, fewer"):
+        await levels.update(oid, Level.pair.append(["x"]))
+    assert (await levels.update_many(Level.id == oid, Level.level.increment())).modified_count == 0
+    assert (await levels.update_many(Level.id == oid, Level.pair.add_to_set(["x", "x"]))).modified_count == 0
+    assert await collection.find_one({"_id": oid}) == {"_id": oid}
+    # Where the amount keeps the bounds, the document takes it.
+    updated = await levels.update(
+        oid, Level.views.increment(2), Level.level.increment(6), Level.pair.append(["x", "y"])
+    )
+    assert updated is not None
+    assert (updated.views, updated.level, updated.pair) == (2, 6, ["x", "y"])
+    assert (await levels.update_many(Level.id == oid, Level.level.increment())).modified_count == 1
+    # An upsert whose filter gives the field holds it: its guard is met.
+    await levels.update_many((Level.name == "new") & (Level.level == 5), Level.level.increment(), upsert=True)
+    assert (await Level.find(models, Level.name == "new").one()).level == 6
+
+
 class Upgradable(bsonic.Model, collection="upgradable_notes"):
     title: Attr[str]
     stars: Attr[int] = field(default=0)

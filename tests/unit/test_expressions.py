@@ -800,10 +800,17 @@ def test_positional_updates() -> None:
 
 def test_guards_keep_bounds_that_depend_on_the_stored_value() -> None:
     assert guards(User.age.decrement(5)) == [({"age": {"$gte": 5}}, "age", "would be below its bound ge=0")]
-    assert guards(User.age.increment(10)) == [({"age": {"$lte": 140}}, "age", "would be above its bound le=150")]
+    # A document without the field (read as its default) gets the amount, which keeps the bounds.
+    assert guards(User.age.increment(10)) == [
+        ({"$or": [{"age": {"$lte": 140}}, {"age": {"$exists": False}}]}, "age", "would be above its bound le=150")
+    ]
     assert guards(User.age.increment(-1)) == [({"age": {"$gte": 1}}, "age", "would be below its bound ge=0")]
     assert guards(User.session.increment(timedelta(minutes=1))) == [
-        ({"session": {"$lte": 3540000}}, "session", "would be above its bound le=datetime.timedelta(seconds=3600)")
+        (
+            {"$or": [{"session": {"$lte": 3540000}}, {"session": {"$exists": False}}]},
+            "session",
+            "would be above its bound le=datetime.timedelta(seconds=3600)",
+        )
     ]
     assert guards(User.balance.decrement(Decimal("2.5"))) == [
         ({"balance": {"$gte": Decimal("2.5")}}, "balance", "would be below its bound ge=0")
@@ -816,6 +823,47 @@ def test_guards_keep_bounds_that_depend_on_the_stored_value() -> None:
     assert guards(User.scores.pop_first()) == [
         ({"scores.1": {"$exists": True}}, "scores", "would have fewer elements than min_length=1")
     ]
+
+
+class Level(bsonic.Model, collection="levels"):
+    level: Attr[int] = field(default=5, ge=5)
+    wait: Attr[timedelta] = field(default=timedelta(seconds=10), ge=timedelta(seconds=5), le=timedelta(minutes=1))
+    pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
+    roles: Attr[set[str]] = field(default_factory=lambda: {"a", "b"}, min_length=2)
+    needed: Attr[int] = field(ge=5)
+
+
+def test_guards_leave_out_documents_without_the_field_where_the_amount_alone_breaks_a_bound() -> None:
+    # $inc of a field that a document lacks stores the amount, and $push or $addToSet the elements
+    # added: a document without the field (read as its default) would get what the field refuses.
+    assert guards(Level.level.increment(1)) == [
+        (
+            {"level": {"$exists": True}},
+            "level",
+            "a document without it (read as its default) would store 1, out of its bound ge=5",
+        )
+    ]
+    assert guards(Level.level.increment(5)) == []  # 5 keeps ge=5
+    assert guards(Level.needed.increment(1)) == []  # required: every document has it
+    assert guards(Level.wait.increment(timedelta(seconds=1))) == [
+        ({"wait": {"$lte": 59000}}, "wait", "would be above its bound le=datetime.timedelta(seconds=60)")
+    ]
+    assert guards(Level.pair.append(["x"])) == [
+        (
+            {"pair": {"$exists": True}},
+            "pair",
+            "a document without it (read as its default) would store 1 element, fewer than min_length=2",
+        )
+    ]
+    assert guards(Level.pair.append(["x", "y"])) == []
+    assert guards(Level.pair.add_to_set(["x", "x"])) == [
+        (
+            {"pair": {"$exists": True}},
+            "pair",
+            "a document without it (read as its default) would store 1 element, fewer than min_length=2",
+        )
+    ]
+    assert guards(Level.roles.add(["x"]))[0][0] == {"roles": {"$exists": True}}
 
 
 def test_guards_keep_embedded_documents_whole() -> None:

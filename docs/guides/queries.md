@@ -568,7 +568,11 @@ when the action is built, before any I/O:
   update's filter: `User.age.increment(10)` with `le=150` needs `{"age": {"$lte": 140}}`,
   `decrement(n)` with `ge=0` needs `{"$gte": n}`, `append()` to an array with `max_length=` needs
   room for its elements, and `pop_first()` of one with `min_length=` needs one element more.
-  Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
+  A document without the field (read as its default) gets the amount of an increment (or the
+  elements that `append()` or `add_to_set()` add) as its value: it takes the action where that
+  keeps the bounds (`{"$or": [{"age": {"$lte": 140}}, {"age": {"$exists": false}}]}`), and is
+  left out where it would not (`increment(1)` of a field with `default=5, ge=5`, or `append()` of
+  one element under `min_length=2`, needs `{"$exists": true}`). Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
   and setting an element needs the element. An update whose guard fails changes nothing, and
   raises `ValidationError` for the field. An upsert by filter (`update_many()`,
   `find_one_and_update()`) with such a guard (also that of a dict's key: a document stored before
