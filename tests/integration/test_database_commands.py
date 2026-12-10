@@ -34,6 +34,14 @@ async def test_a_write_concern_is_refused_on_a_command_that_does_not_write(
         (database, {"listIndexes": "missing"}),
         (database, {"dbStats": 1}),
         (admin, {"listDatabases": 1}),
+        (database, {"buildinfo": 1}),
+        (database, {"ismaster": 1}),
+        (database, {"killCursors": "items", "cursors": [2**40]}),
+        (database, {"getMore": 2**40, "collection": "items"}),
+        (admin, {"endSessions": []}),
+        (admin, {"killSessions": []}),
+        (admin, {"killAllSessions": []}),
+        (admin, {"configureFailPoint": "failCommand", "mode": "off"}),
     ]
     for target, command in commands:
         with pytest.raises(bsonic.CommandError) as refused:
