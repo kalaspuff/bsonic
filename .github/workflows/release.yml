@@ -112,7 +112,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Build a wheel for each interpreter
         # Interpreters that are not installed (all of them, for other targets) come from
         # maturin's bundled sysconfig: zig links without them.
@@ -152,7 +152,7 @@ jobs:
         with:
           ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Build a wheel for each interpreter
         run: |
           read -ra pythons <<< "$PYTHONS"
@@ -189,7 +189,7 @@ jobs:
         with:
           ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       # bash, not the Windows default (PowerShell), so that $MATURIN_VERSION reads the env var.
       - name: Build a wheel for each interpreter
         shell: bash
@@ -230,7 +230,7 @@ jobs:
         with:
           ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       # bash, not the Windows default (PowerShell), so that $MATURIN_VERSION reads the env var.
       - name: Build a wheel for each interpreter uv can install
         shell: bash
@@ -270,7 +270,7 @@ jobs:
         with:
           ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: |
           uv run --no-project python scripts/stage_docs.py  # the pages `bsonic guide` prints, into the package
           uvx --from "maturin==$MATURIN_VERSION" maturin sdist --out dist
@@ -306,7 +306,7 @@ jobs:
         with:
           name: wheel-${{ matrix.platform.wheel }}
           path: dist
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Install each wheel and run the smoke test
         shell: bash
         run: |
@@ -376,7 +376,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       # The platforms of the wheel jobs above: a wheel for another one, or none for one of these
       # (but Windows arm64), fails the release.
       - name: Every wheel and the sdist
