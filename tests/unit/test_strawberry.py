@@ -968,12 +968,15 @@ class Pinboard(bsonic.PydanticModel, collection="gql_pinboards"):
     pinned: bsonic.Ref[Writer] | bsonic.Ref[Note]
 
 
-def test_a_union_of_references_is_refused_with_what_to_write_instead() -> None:
+def test_a_union_of_references_as_auto_alone_is_refused_with_what_to_write_instead() -> None:
     resolver = (
         r"declare it in the Strawberry type with a resolver of its own \(ref\.model and ref\.key name the document\)"
     )
     with pytest.raises(
-        TypeError, match=rf"Pinboard\.pinned holds references to one of several models.*{resolver}, or leave it out$"
+        TypeError,
+        match=r"Pinboard\.pinned holds references to one of several models, which strawberry\.auto alone gives no "
+        r"GraphQL type: give refs= a Strawberry type of each model, in the union's order \(refs=\{'pinned': "
+        rf"\(WriterType, NoteType\)\}}: .*GraphQL union of them; or {resolver}, or leave it out$",
     ):
 
         @bsonic_strawberry.type(model=Pinboard, name="PinboardAuto")
@@ -987,12 +990,136 @@ def test_a_union_of_references_is_refused_with_what_to_write_instead() -> None:
         class All:
             pass
 
-    with pytest.raises(
-        TypeError,
-        match=rf"refs={{'pinned': \.\.\.}}: Pinboard\.pinned holds references to one of several models, for which "
-        rf"refs= gives no GraphQL type: {resolver}",
-    ):
+    # An input type takes no objects: refs= is no way out there.
+    with pytest.raises(TypeError, match=rf"which strawberry\.auto alone gives no GraphQL type: {resolver}"):
 
-        @bsonic_strawberry.type(model=Pinboard, refs={"pinned": WriterType}, name="PinboardRefs")
-        class Refs:
+        @bsonic_strawberry.input(model=Pinboard, name="PinboardIn")
+        class In:
             pinned: strawberry.auto
+
+
+def test_refs_of_a_union_takes_one_type_of_each_member_in_its_order() -> None:
+    for given, why in (
+        (
+            WriterType,
+            r"give a Strawberry type of each, in that order \(refs=\{'pinned': \(WriterType, NoteType\)\}; "
+            r".*got WriterType",
+        ),
+        ((WriterType,), "got 1 items"),
+        ((NoteType, WriterType), "is not a Strawberry type of Writer, which Pinboard.pinned refers to, but of Note"),
+        ((WriterType, (WriterType, lambda note: note)), "give each model of the union .* a Strawberry type of its own"),
+    ):
+        with pytest.raises(TypeError, match=rf"refs={{'pinned': \.\.\.}}: .*{why}"):
+
+            @bsonic_strawberry.type(model=Pinboard, refs={"pinned": given}, name="PinboardRefs")
+            class Refs:
+                pinned: strawberry.auto
+
+
+@strawberry.type
+class Show:
+    title: str
+
+
+def show_of(gig: "Gig") -> Show:
+    return Show(title=gig.title)
+
+
+class Corkboard(bsonic.PydanticModel, collection="gql_corkboards"):
+    title: str
+    pinned: bsonic.Ref[Writer] | bsonic.Ref[Note] | bsonic.Ref[Gig]
+    seen: list[bsonic.Ref[Writer] | bsonic.Ref[Note] | bsonic.Ref[Gig]] = pydantic.Field(default_factory=list)
+    backup: bsonic.Ref[Writer] | bsonic.Ref[Note] | bsonic.Ref[Gig] | None = None
+
+
+@bsonic_strawberry.type(model=Note, name="NoteText")
+class NoteTextType:
+    text: strawberry.auto
+
+
+MEMBERS = (WriterType, NoteTextType, (Show, show_of))
+
+
+@bsonic_strawberry.type(model=Corkboard, refs={"pinned": MEMBERS, "seen": MEMBERS, "backup": MEMBERS})
+class CorkboardType:
+    title: strawberry.auto
+    pinned: strawberry.auto
+    seen: strawberry.auto
+    backup: strawberry.auto
+
+
+@strawberry.type
+class CorkboardQuery:
+    @strawberry.field
+    async def boards(self) -> list[CorkboardType]:
+        found = await Corkboard.find().sort(bsonic.attr(Corkboard.title)).all()
+        return [CorkboardType.from_pydantic(board) for board in found]  # type: ignore[attr-defined]
+
+    @strawberry.field
+    async def fetched(self) -> list[CorkboardType]:
+        found = await Corkboard.find().sort(bsonic.attr(Corkboard.title)).fetch(bsonic.attr(Corkboard.seen)).all()
+        return [CorkboardType.from_pydantic(board) for board in found]  # type: ignore[attr-defined]
+
+
+@in_memory_client
+async def test_refs_of_a_union_makes_a_graphql_union_read_through_each_models_loader(client: bsonic.Client) -> None:
+    ada = await Writer.create(name="Ada")
+    note = await Note.create(text="hello", writer=bsonic.Ref(ada))
+    gig = await Gig.create(title="tour", venue=bsonic.Ref(Venue, bsonic.ObjectId()))
+    gone = await Writer.create(name="Gone")
+    await Corkboard.create(
+        title="a", pinned=bsonic.Ref(ada), seen=[bsonic.Ref(note), bsonic.Ref(gone), bsonic.Ref(gig)]
+    )
+    await Corkboard.create(title="b", pinned=bsonic.Ref(note), backup=bsonic.Ref(gig))
+    await Corkboard.create(title="c", pinned=bsonic.Ref(gig), seen=[bsonic.Ref(ada)])
+    await gone.delete()
+    schema = strawberry.Schema(CorkboardQuery)
+    printed = str(schema)
+    assert "union WriterTypeNoteTextShow = WriterType | NoteText | Show" in printed
+    assert "  pinned: WriterTypeNoteTextShow\n" in printed  # None for a deleted document, as one model's
+    assert "  seen: [WriterTypeNoteTextShow!]!\n" in printed
+    assert "  backup: WriterTypeNoteTextShow\n" in printed
+    members = "__typename ... on WriterType { name } ... on NoteText { text } ... on Show { title }"
+    query = f"{{ boards {{ title pinned {{ {members} }} seen {{ {members} }} backup {{ {members} }} }} }}"
+    with bsonic.collect() as usage:
+        result = await schema.execute(query, context_value={})
+    assert result.errors is None
+    assert result.data == {
+        "boards": [
+            {
+                "title": "a",
+                "pinned": {"__typename": "WriterType", "name": "Ada"},
+                "seen": [{"__typename": "NoteText", "text": "hello"}, {"__typename": "Show", "title": "tour"}],
+                "backup": None,
+            },
+            {
+                "title": "b",
+                "pinned": {"__typename": "NoteText", "text": "hello"},
+                "seen": [],
+                "backup": {"__typename": "Show", "title": "tour"},
+            },
+            {
+                "title": "c",
+                "pinned": {"__typename": "Show", "title": "tour"},
+                "seen": [{"__typename": "WriterType", "name": "Ada"}],
+                "backup": None,
+            },
+        ]
+    }
+    # The boards, then one query per model, for every field and board of the request.
+    assert sorted(record.collection for record in usage.records) == sorted(
+        ["gql_corkboards", "gql_writers", "gql_notes", "gql_gigs"]
+    )
+    # References fetch() loaded with the read need no further query.
+    with bsonic.collect() as usage:
+        result = await schema.execute(f"{{ fetched {{ seen {{ {members} }} }} }}", context_value={})
+    assert result.errors is None
+    assert result.data is not None
+    assert [len(board["seen"]) for board in result.data["fetched"]] == [2, 0, 1]
+    assert usage.records[0].collection == "gql_corkboards"
+    assert len(usage.records) == 4  # the boards, and fetch()'s read of each model
+    # to_pydantic() gives the kept references back.
+    board = await Corkboard.find().sort(bsonic.attr(Corkboard.title)).first()
+    assert board is not None
+    back = CorkboardType.from_pydantic(board).to_pydantic()  # type: ignore[attr-defined]
+    assert (back.pinned, back.seen, back.backup) == (board.pinned, board.seen, board.backup)
