@@ -82,7 +82,9 @@ decision.
   one document without a transaction (files alone, or `atomic=False`) takes the file ids from the
   document its `findAndModify` returns, so when its outcome is unknown or it is cancelled once
   sent, bsonic never knew them; the files of a document it deleted then stay without an event
-  (reading the ids first would cost a read per delete for a rare failure).
+  (reading the ids first would cost a read per delete for a rare failure), unless the instance's
+  next `delete()` finds the earlier one applied, and deletes the files of the document as it was
+  read.
 * **What it does not do.** A change of the field (`save()` of another id, an update that pulls an
   id) deletes nothing: the document still exists, and only the application knows that the old file
   is unused. Writes outside the model layer (a collection's `delete_many()`, a TTL index, `drop()`)

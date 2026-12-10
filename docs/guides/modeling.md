@@ -1245,8 +1245,9 @@ left, never their ids. A file that is gone already is no error.
 the ids of its files from the document that the delete returns. When its outcome is unknown
 (`WriteOutcomeUnknownError`) or it is cancelled once sent, that document never arrived: bsonic
 does not know which files it owned, and can neither delete them nor say how many were left. If
-the delete was applied, its files stay in the bucket with no event, for a cleanup to find.
-`delete_many()` reads the ids before its delete, and deletes or reports the files of what it may
+the delete was applied, its files stay in the bucket with no event, for a cleanup to find,
+unless the instance is deleted again: its next `delete()` finds the earlier one applied, and
+deletes the files of the document as it was read. `delete_many()` reads the ids before its delete, and deletes or reports the files of what it may
 have deleted.
 
 **What may declare it.** A model's own field (an abstract base may declare it for its models), of
