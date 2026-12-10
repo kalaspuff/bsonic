@@ -434,7 +434,8 @@ given to a native field as `field(codec=MoneyCodec())` and to a pydantic field a
 IP addresses, dataclasses) need no codec: they are stored as pydantic dumps them.
 A field of such a type whose default is `None` declares `None` in its type (`due: Moment | None =
 None`): the old ODM may have taken `due: Moment = None` when the type's own schema accepts `None`,
-and bsonic refuses that class when it is created, since it would hand `None` to the codec. The same
+and bsonic refuses that class when it is created, since it would hand `None` to the codec; a field
+`due: Moment` without a default refuses `None` where the instance is built, assigned or written. The same
 goes for pydantic types without a codec, such as `website: HttpUrl = None` or `password: SecretStr =
 None`, which pydantic accepts as they are: declare `HttpUrl | None`.
 

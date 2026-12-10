@@ -1475,8 +1475,9 @@ assert await Draft.find(client).count() == 1
 That a `Draft` is not an `Article` is the point of the pattern: a reference `Ref[Article]` refuses a
 `Draft` (their ids are different documents of different collections), a function that takes an
 `Article` does not take a `Draft`, and a delete rule on `Ref[Article]` never applies to one.
-Shared behaviour that does not need a collection (a method, a validator, a Protocol) goes on the
-abstract base too. A pydantic model does the same with `bsonic.PydanticModel` and `abstract=True`.
+A query of one refuses the other's paths (`Draft.find(client, Article.title == "x")`); the base's
+path, `ArticleBase.title`, is a path of both, and the refusal says so. Shared behaviour that does
+not need a collection (a method, a validator, a Protocol) goes on the abstract base too. A pydantic model does the same with `bsonic.PydanticModel` and `abstract=True`.
 Polymorphic subclasses of either model (`entity=`) stay in the collection of the model they extend. [ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md) has the reasons for not letting a subclass name another collection.
 
 ## Indexes
@@ -2001,7 +2002,12 @@ or does what its `on_decode_error` says ([Documents that do not fit](repositorie
 `MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
 
 `None` never reaches the codec of an optional field (`Attr[Money | None]`), which stores `None` as
-`null` itself; only a field of `Any` or `object` hands `None` to its codec. A field stored by a codec whose default is `None` while its type does not allow `None`
+`null` itself; only a field of `Any` or `object` hands `None` to its codec. A field of a type
+without `| None` refuses `None` even when the codec's `validate()` or the type's own pydantic schema
+takes it: where the instance is built or the field assigned (`bsonic.ValidationError`, or pydantic's
+`ValidationError` on a `bsonic.PydanticModel`), and in any write, at any depth (`list[Money]`), with
+`InvalidDocumentError` (`Invoice.total: got None, which Money does not allow: declare Money | None
+to store None as null`), rather than hand it to `encode()`. A field stored by a codec whose default is `None` while its type does not allow `None`
 (`total: Attr[Money] = field(default=None)`, or a pydantic `total: Money = None`) is refused when
 the class is created, also when the codec's `validate()` or the type's own pydantic schema takes
 `None`: declare it `Money | None`. So is a pydantic field of a type bsonic stores as pydantic dumps

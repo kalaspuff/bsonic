@@ -27,6 +27,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   unknown tag is, while the field keeps its type for the application, `bsonic.schema_of()` and
   `bsonic.strawberry` ([#485](https://github.com/kalaspuff/bsonic/issues/485)).
 
+- **The refusal of a subclass that names another collection fits the model it is on**: a
+  `bsonic.PydanticModel` is shown `class Shared(bsonic.PydanticModel, abstract=True)`, and the
+  message cites `bsonic guide modeling#the-same-shape-in-two-collections`, which an installed bsonic
+  prints, rather than paths of the repository. After the split, a query of one model given the
+  other's path names the path of their abstract base, which is a path of both
+  ([#484](https://github.com/kalaspuff/bsonic/issues/484)).
+
 ### Bug fixes
 
 - **`save()` writes what a validated read's validators changed**: a `bsonic.PydanticModel` that
@@ -39,6 +46,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `after_update` hooks, and `unsaved_refs=` reporting a fetched reference whose validators changed
   it; `update()` still lets them through, and exact models are unchanged
   ([#477](https://github.com/kalaspuff/bsonic/issues/477), [ADR 0062](docs/adr/0062-what-a-validated-read-changes-is-saved.md)).
+
+- **A field stored by a codec refuses `None` when its type does not allow it**: a field declared
+  without `| None` (`sku: Sku`) whose type's own pydantic schema, or whose codec's `validate()`,
+  takes `None` let `None` through, and the write handed it to the codec's `encode()`, which failed
+  with whatever it raised (`'NoneType' object has no attribute 'value'`). The constructor and
+  assignments now refuse it (pydantic's `ValidationError` on a `bsonic.PydanticModel`,
+  `bsonic.ValidationError` on a native model), and so do writes and update actions, at any depth,
+  with a message that names the field and the type to declare (`LineItem.sku: got None, which Sku
+  does not allow: declare Sku | None to store None as null`). A field with a validator of its own
+  that runs before its type's (`@field_validator(mode="before")`) may still turn `None` into a value;
+  a `None` it leaves is refused by the write. Fields of `Any` or `object` still
+  hand `None` to their codec ([#478](https://github.com/kalaspuff/bsonic/issues/478)).
 
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that
   does not exist (`TransientTransactionError`, 13388, "sharding status of collection ... is not

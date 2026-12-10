@@ -54,6 +54,7 @@ from pydantic import (
     AliasChoices,
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     FutureDate,
@@ -62,6 +63,7 @@ from pydantic import (
     NaiveDatetime,
     PastDate,
     PastDatetime,
+    PlainValidator,
     PrivateAttr,
     PydanticSchemaGenerationError,
     PydanticUndefinedAnnotation,
@@ -69,6 +71,7 @@ from pydantic import (
     SecretStr,
     StringConstraints,
     TypeAdapter,
+    WrapValidator,
     model_validator,
 )
 from pydantic import ValidationError as PydanticValidationError
@@ -87,6 +90,7 @@ from bsonic._schema import (
     _ALL_BSON,
     _BUILD_LOCK,
     _TAG_TYPES,
+    NONE_REFUSED,
     Chosen,
     Declared,
     FieldSpec,
@@ -160,7 +164,7 @@ from bsonic.refs import RefUnion, ref_union
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from pydantic import ValidationInfo
     from pydantic._internal._namespace_utils import MappingNamespace
@@ -565,6 +569,65 @@ def _drop_default_id(cls: type[BaseModel]) -> None:
     cls.model_rebuild(force=True, raise_errors=False, _parent_namespace_depth=0)
 
 
+def _refuses_none(cls: type) -> dict[str, str]:
+    """The fields of a model that refuse ``None`` (by name: the type shown), once its schema is built.
+
+    A class whose schema is not built yet (an annotation that names a class defined later) refuses
+    none: its writes refuse it.
+    """
+    return type.__getattribute__(cls, "__dict__").get("__bsonic_refuses_none__") or {}
+
+
+def _none_refused(cls: type, name: str, shown: str) -> PydanticValidationError:
+    """The pydantic error of ``None`` in a field whose codec's type does not allow it."""
+    return PydanticValidationError.from_exception_data(
+        cls.__name__,
+        [{"type": PydanticCustomError("none_refused", NONE_REFUSED, {"type": shown}), "loc": (name,), "input": None}],
+    )
+
+
+def _find_none_refused(cls: type, specs: Sequence[FieldSpec], decorators: Any) -> None:
+    """Keeps on the class the fields stored by a codec whose type takes no None (its own schema may).
+
+    Construction, validation and assignments refuse ``None`` in them, rather than the write that
+    would hand it to ``encode()``: ``__bsonic_refuses_none__`` (by name: the type shown) for
+    assignments, ``__bsonic_none_inputs__`` (the input keys, the name, the type shown) for input,
+    worked out here once. A field with a validator of its own that runs before its type's (a
+    ``@field_validator`` of mode before, wrap or plain, or such a validator in its ``Annotated``
+    metadata) may turn ``None`` into a value: its input is left to it, and so are its assignments
+    when the model validates them; a ``None`` it leaves is refused by the write.
+    """
+    validated: set[str] = set()
+    for decorator in decorators.field_validators.values():
+        if decorator.info.mode != "after":
+            validated.update(decorator.info.fields)
+    fields = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
+    validates_assignment = bool(cls.model_config.get("validate_assignment"))  # pyrefly: ignore[missing-attribute]
+    refused: dict[str, str] = {}
+    inputs: list[tuple[tuple[str, ...], str, str]] = []
+    for spec in specs:
+        kind = spec.type.kind
+        if spec.type.form != "codec" or len(kind) <= 5 or kind[5] is None:
+            continue
+        shown: str = kind[5]
+        field = fields[spec.name]
+        own = (
+            spec.name in validated
+            or "*" in validated
+            or any(isinstance(item, _VALIDATORS_BEFORE) for item in field.metadata)
+        )
+        if not (own and validates_assignment):
+            refused[spec.name] = shown
+        if own:
+            continue
+        alias = field.validation_alias if field.validation_alias is not None else field.alias
+        choices = alias.choices if isinstance(alias, AliasChoices) else (alias,)
+        keys = (spec.name, *(choice for choice in choices if isinstance(choice, str) and choice != spec.name))
+        inputs.append((keys, spec.name, shown))
+    type.__setattr__(cls, "__bsonic_refuses_none__", refused)
+    type.__setattr__(cls, "__bsonic_none_inputs__", tuple(inputs))
+
+
 def _install(cls: type[PydanticModel]) -> None:
     """Gives a new ``PydanticModel`` class what bsonic keeps on model classes: its paths, plan and options."""
     name = cls.__name__
@@ -736,6 +799,8 @@ def _inner_problems(annotation: Any, where: str) -> list[str]:
 
 
 _INPUT_CHECK: Final = "_refuse_stored_input"
+#: Validators in a field's ``Annotated`` metadata that run before its type's, and may take ``None``.
+_VALIDATORS_BEFORE: Final = (BeforeValidator, WrapValidator, PlainValidator)
 _AUTOMATIC_ROLES: Final = frozenset({"created_at", "updated_at", "version"})
 
 
@@ -1070,8 +1135,9 @@ class _Fallback:
         origin = typing.get_origin(base)
         if held is None and isinstance(origin, type) and origin.__module__ != "builtins":
             held = origin  # a generic class, parameterized (Box[int]): a codec of Box would store it
-        # The class last: bsonic.register_codec() refuses a class that a model stores as pydantic dumps it.
-        return TypeSpec(name, ("codec", name, inner, form, held), form.validate, accepts, bson)
+        # The class fifth: bsonic.register_codec() refuses a class that a model stores as pydantic dumps it.
+        # Then the type, which takes no None (a union with None is optional around it), even when its schema does.
+        return TypeSpec(name, ("codec", name, inner, form, held, name), form.validate, accepts, bson)
 
 
 # ---- validation outside pydantic's own calls -----------------------------------------------------
@@ -1621,6 +1687,8 @@ def build_schema(cls: type) -> Schema:
     extra = PydanticSchema(exact=exact, reasons=reasons, inputs=inputs, times=())
     schema.pydantic = extra
     type.__setattr__(cls, "__bsonic_schema__", schema)
+    if is_model:
+        _find_none_refused(cls, specs, decorators)
     finish(cls, schema, nested)
     extra.times = tuple(spec.name for spec in specs if _holds_times(spec.type.kind, {cls}))
     return schema
@@ -1817,6 +1885,8 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         __init__.__pydantic_base_init__ = True
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if value is None and (shown := _refuses_none(type(self)).get(name)) is not None:
+            raise _none_refused(type(self), name, shown)
         token = _ASSIGNING.set(type(self))
         try:
             super().__setattr__(name, value)
@@ -1859,6 +1929,13 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                     "`{model}.from_document()`",
                     {"key": key, "model": cls.__name__, "name": name},
                 )
+        # None given to a field stored by a codec whose type takes none (its own schema may).
+        for keys, name, shown in type.__getattribute__(cls, "__dict__").get("__bsonic_none_inputs__", ()):
+            for key in keys:
+                if key in data and data[key] is None:
+                    raise PydanticCustomError(
+                        "none_refused", "{field}: " + NONE_REFUSED, {"field": name, "type": shown}
+                    )
         return data
 
     def __init_subclass__(
@@ -1886,6 +1963,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             cls.__name__,
             [type.__getattribute__(base, "__bsonic_options__") for base in bases],
             is_model=True,
+            base="bsonic.PydanticModel",
             abstract=abstract,
             collection=collection,
             database=database,
