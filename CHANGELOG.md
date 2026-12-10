@@ -32,6 +32,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   where pyright and pyrefly accepted it. `Ref` is covariant for all three now
   ([#510](https://github.com/kalaspuff/bsonic/issues/510)).
 
+- **A raw cursor's `sort()` takes PyMongo's lists of names**: `cursor.sort(["name", "total"])` (a
+  name alone is ascending) and `[name, direction]` lists, as PyMongo takes them, were refused with
+  a `TypeError`.
+
 - **A `datetime` field of a `PydanticModel` is a GraphQL `DateTime` in `bsonic.strawberry`**: a
   plain `datetime` field (alone, optional or in a list) as `strawberry.auto` of
   `bsonic.strawberry.type()` or `input()` failed when the schema was built (`Unexpected type
