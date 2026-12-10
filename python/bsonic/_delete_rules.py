@@ -1578,6 +1578,7 @@ async def delete_many(
             await _files_of_failed(first, repository, sent, error)
             raise
     if count < len(ids):  # some changed since they were read and were kept: only the rules of those it deleted
+        gone: list[Any] | None = None
         try:
             gone = await _gone(repository, ids)
             first.confirm(model, gone)
@@ -1585,11 +1586,21 @@ async def delete_many(
             # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
             await applying.plan(model, gone)
         except Exception as error:
-            if count:
+            if gone is not None:
+                await first.delete_files()  # (those of the documents found deleted)
+            else:  # which were deleted is not known: the files of every one read are reported left
+                first.confirm(model, ids)
+                first.left(error)
+            if count and not files:
                 error.add_note(
                     f"atomic=False: {count} {model.__name__} documents were deleted, and the delete rules of their "
                     "references were not applied: the references to them remain (a delete again with the same "
                     "filter finds nothing to delete)"
+                )
+            elif count:
+                error.add_note(
+                    f"{count} {model.__name__} documents were deleted before this failed: their files were deleted, "
+                    "or a gridfs.files_left event says how many were left"
                 )
             raise
     else:
