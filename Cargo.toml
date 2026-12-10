@@ -4,7 +4,7 @@ members = ["crates/bsonic-core", "crates/bsonic-py"]
 
 # The single version of the project: the Python package takes it from the binding crate.
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -12,7 +12,7 @@ repository = "https://github.com/kalaspuff/bsonic"
 authors = ["Carl Oscar Aaro <hello@carloscar.com>"]
 
 [workspace.dependencies]
-bsonic-core = { path = "crates/bsonic-core", version = "0.6.0" }
+bsonic-core = { path = "crates/bsonic-core", version = "0.7.0" }
 async-trait = "0.1"
 # The `bson` crate the driver uses (bson 3, selected by the driver's `bson-3` feature).
 bson = { version = "3.1", default-features = false, features = ["compat-3-0-0", "serde"] }
