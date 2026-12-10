@@ -2479,10 +2479,39 @@ _OTHER_SPELLINGS: Final[Mapping[str, str]] = {
 }
 
 
+#: The spellings of membership on arrays: their elements are compared (is_in() compares whole arrays).
+_ARRAY_SPELLINGS: Final[Mapping[str, str]] = {
+    **dict.fromkeys(
+        ("in_", "is_in_", "any_of"),
+        "bsonic's contains_any() matches arrays that hold one of the values: {path}.contains_any([...])",
+    ),
+    **dict.fromkeys(
+        ("nin", "nin_", "not_in_", "notin", "notin_"),
+        "~{path}.contains_any([...]) matches arrays that hold none of the values",
+    ),
+}
+#: The spellings whose bsonic method is for str fields alone (``_text_field``).
+_TEXT_SPELLINGS: Final = frozenset(
+    {"match", "regexp", "iregex", "startswith", "istartswith", "endswith", "iendswith", "icontains", "like", "ilike"}
+)
+
+
 def _spelling_hint(path: Path[Any], name: str, methods: Sequence[str]) -> str:
-    """The hint of a path's attribute error for ``name``: another ODM's spelling, else the closest method."""
+    """The hint of a path's attribute error for ``name``: another ODM's spelling, else the closest method.
+
+    Another ODM's spelling is named as bsonic spells it for the path's type: membership on arrays
+    is ``contains_any()``, and a method that the type refuses (``starts_with()`` of a number,
+    ``contains_all()`` of what is not an array) is not named.
+    """
     known = _OTHER_SPELLINGS.get(name)
     if known is not None:
+        base = _unwrap(path._type())
+        if base is not None and base.form != "any":
+            arrays = base.form in _ARRAYS
+            if arrays and name in _ARRAY_SPELLINGS:
+                known = _ARRAY_SPELLINGS[name]
+            elif (name in _TEXT_SPELLINGS and not _is_text(base)) or (name == "all" and not arrays):
+                return ""  # (the method bsonic spells it with would refuse the path)
         return f"; {known.format(path=_spelled(path))}"
     close = difflib.get_close_matches(name, methods, n=1)
     return f"; did you mean {close[0]}()?" if close else ""
@@ -3083,6 +3112,14 @@ def _shared(path: Path[Any], model: type) -> str:
         infos = type.__getattribute__(base, "__dict__").get("__bsonic_infos__") or {}
         if field not in infos:
             continue
+        declared = schema_of(base).declared.get(field)
+        if declared is None or any(
+            (found := schema_of(cls).declared.get(field)) is None
+            or found.stored != declared.stored
+            or found.type.name != declared.type.name
+            for cls in (owner, model)
+        ):
+            return ""  # one of them declares it again, otherwise: the base's path would not read its documents
         written = f"{base.__name__}.{path._python}"
         if is_pydantic(base):
             written = f"bsonic.attr({base.__name__}.{field}){path._python[len(field) :]}"
