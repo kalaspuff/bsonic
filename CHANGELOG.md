@@ -18,6 +18,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   leaving references to deleted documents, and its `"deny"` rule let the delete through. The
   collections that the transaction writes to are no longer asked about (ADR 0059).
 
+- **`async with session.start_transaction():` is entered once, and closes cleanly**: entering the
+  same handle again inside its block was let through, and the inner block's exit committed, so the
+  rest of the outer block ran outside any transaction (and its error aborted nothing); a handle
+  that was awaited, then ended, took the session's next transaction for its own. Both now raise
+  `RuntimeError`. A coroutine closed in the block (`GeneratorExit`, as when a task's coroutine is
+  collected) raised `RuntimeError: coroutine ignored GeneratorExit` from the abort it awaited: it
+  aborts in the background, as a cancelled block and `run_transaction()` do.
+
 - **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
   `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
   refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
