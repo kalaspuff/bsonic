@@ -416,6 +416,9 @@ class _Settling:
     unresolved: _Unresolved
     info: _Kind
     filter: dict[str, Any]
+    #: A delete found applied: the document as the instance was read, which its rules take (the
+    #: ids of the files it owned), once :meth:`Repository._settled` unloaded the instance.
+    deleted: bytes | None = None
 
 
 def _actions(write: _Prepared) -> Any:
@@ -2097,6 +2100,9 @@ class Repository[M: _Persistence]:
                 object.__setattr__(instance, name, value)
         elif kind == "delete":
             _forget(instance)
+            raw = _get(instance, "_bsonic_raw")
+            if raw is not None and raw is not MISSING:
+                settling.deleted = bytes(raw)
             object.__setattr__(instance, "_bsonic_raw", None)
         else:
             _forget(instance)
@@ -2115,7 +2121,7 @@ class Repository[M: _Persistence]:
         wrote none: they are written first, as that delete would have before its hooks.
         """
         if settling.unresolved.rules_after:
-            await self._settled_rules(instance)
+            await self._settled_rules(instance, settling.deleted)
         await _run_hooks(
             instance,
             settling.info.schema,
@@ -3068,20 +3074,20 @@ class Repository[M: _Persistence]:
                 await cascaded.run_after()  # those of the documents its rules reached (hooks=True)
             return deleted
 
-    async def _settled_rules(self, instance: Any) -> None:
+    async def _settled_rules(self, instance: Any, raw: bytes | None) -> None:
         """Applies the delete rules of ``instance``, whose earlier ``atomic=False`` delete was found applied.
 
         Such a delete writes its rules after the delete, so one whose outcome was unknown wrote
-        none. Its ``"deny"`` rules were checked before it: the document is gone.
+        none. Its ``"deny"`` rules were checked before it: the document is gone. ``raw`` is the
+        document as the instance was read (the files it owned), ``None`` when it was not read.
         """
         cls = type(instance)
         if not self._delete_rules(cls):
             return
         deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
-        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip)
-        raw = _get(instance, "_bsonic_raw")
-        if raw is not None and raw is not MISSING and applying.owned(cls):
-            applying.own(cls, [bytes(raw)])  # the files of the document as it was read
+        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip, gone=True)
+        if raw is not None and applying.owned(cls):
+            applying.own(cls, [raw])  # the files of the document as it was read
         try:
             await applying.plan(cls, [_get(instance, self._id_name)])
         except Exception as error:

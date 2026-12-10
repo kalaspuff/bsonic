@@ -10,6 +10,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 **Upgrading from 0.5.** Check these (details below, under "Changes in behaviour"):
 
+- **A condition on a field that a subclass declares finds that subclass's documents only** when
+  the query is of its polymorphic base: `Pet.find(Dog.toy == x)` no longer matches a `Cat` that
+  stores a `toy` of its own, nor do updates, deletes, counts, `join(Dog.toy, ...)` and aggregation
+  matches through `Pet`. To match the stored field whatever the entity, use `bsonic.F("toy")`.
 - **A pydantic field that defaults to `None` declares `None` in its type**: `n: int = None`,
   `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
   model it embeds) is refused when the class is created; write `int | None` (or give the field
@@ -141,6 +145,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changes in behaviour
 
+- **A condition on a subclass's own field, through a query of its polymorphic base, is scoped to
+  that subclass's entities** ([#436](https://github.com/kalaspuff/bsonic/issues/436)). Two
+  subclasses may store fields of the same name and different types (`Dog.toy: Ref[Ball]`,
+  `Cat.toy: Ref[Mouse]`); `Pet.find(Dog.toy == Ref(Ball, 1))` compiled to `{"toy": 1}` and found
+  the cat whose mouse 1 it is, `update()` and `delete()` through that query changed it, and
+  `join(Dog.toy, Ball.color == "red")` returned it with its toy unloaded. Each condition on a field
+  that a subclass declares now carries the type attribute beside it (`{"toy": 1, "kind": {"$in":
+  ["dog"]}}`: the entities of the class that declares the field, and of its subclasses), where it
+  stands, so `~(Dog.toy == x)` finds every pet but a dog with that toy, and `Dog.toy != x` the dogs
+  whose toy is another. Fields the base declares, the subclass's own queries, `F()` paths and
+  models without subclasses compile as before; aggregation `lookup()`s of such a field keep what
+  they find for that subclass's documents only
+  ([ADR 0061](docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
+
 - **An upsert no longer inserts a second document beside one that a guard skips, nor one that
   the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter
   (`increment()` of a field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`,
@@ -172,6 +190,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **The in-memory MongoDB refuses a write concern on a command that does not write**:
+  `database.command({"listCollections": 1, "writeConcern": {"w": "majority"}})` (and `count`,
+  `distinct`, `listIndexes`, `listDatabases`, `dbStats`, `ping`, `hello`, `buildInfo`) was answered,
+  where MongoDB 7.0 to 9.0 fail with `CommandError` 72, "Command does not support writeConcern", so
+  a test passed on the in-memory MongoDB and the same code failed on a server. It is refused as a
+  server refuses it; `create`, `collMod`, `drop` and `dropDatabase` still take one
+  ([#422](https://github.com/kalaspuff/bsonic/issues/422)).
 - **The in-memory MongoDB undoes the collections an aborted transaction created**: a write in a
   transaction that created its collection left the collection behind when the transaction
   aborted, listed by `list_collection_names()`. It is now gone with the transaction, as on a
@@ -231,6 +256,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
   docstring, the configuration reference and the guide say the same
   ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
+- **Type checkers take `fetch_refs()` of a frozenset of references, and of an optional set or
+  tuple of them**: pyright, mypy and pyrefly refused `bsonic.fetch_refs(items, Shelf.books)` for such
+  fields, which run as the others do.
 - **An index's partial filter of a set of values is the same in every process**: `partial_filter=
   Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
   next, so the index's name and its filter differed between processes, and `ensure_indexes()` in

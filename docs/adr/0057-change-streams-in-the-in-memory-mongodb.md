@@ -23,14 +23,16 @@ tests that never watch anything, and how close to the server's events the report
   It records nothing until the first `watch()` on the store, so that a write costs a check of a
   flag before then, and goes on recording afterwards, so that a stream resumed after it was closed
   finds the changes it has not read. The update engine computes the delta only while the log
-  records.
+  records, or in a transaction, which keeps its changes until it commits whether or not the log
+  records yet.
 * **The server's cluster times.** Each entry has a cluster time of its own, but those the server
   writes as one oplog entry share one: a transaction's changes, recorded as it commits with its
   `lsid` and `txnNumber`; a batch of an insert of several documents on MongoDB 8.0 (up to 500
   documents, until they hold 256 KiB, each document of a batch that failed again alone); and a
   batch of a delete of many documents (10 documents, or 2 MiB of them, reported last first), but on
-  a collection that keeps pre-images. A transaction that began before the log recorded has its
-  changes found as it commits. Time series collections, whose buckets change streams leave out,
+  a collection that keeps pre-images. A transaction that began before the log recorded reports
+  each of its writes as one that began after (an update as an update) when it commits after the
+  log started. Time series collections, whose buckets change streams leave out,
   and views record nothing.
 * **Bounded.** The log keeps its most recent 64 MiB (documents, deltas and keys, and 96 bytes for
   each entry). A stream whose resume point is older than its oldest entry, or older than the start

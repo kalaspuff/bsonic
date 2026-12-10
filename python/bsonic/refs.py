@@ -256,6 +256,27 @@ class RefUnion:
                 "id": core_schema.typed_dict_field(core_schema.union_schema(ids)),
             }
         )
+        # JSON reads the id by the model the document names: a union of the ids would take the
+        # first member's that accepts it (a str id of 24 hex digits as an ObjectId). The JSON
+        # schema stays the one of `stored`.
+        named = core_schema.tagged_union_schema(
+            {
+                name: core_schema.typed_dict_schema(
+                    {
+                        "model": core_schema.typed_dict_field(core_schema.literal_schema([name])),
+                        "id": core_schema.typed_dict_field(id_),
+                    }
+                )
+                for name, id_ in zip(names, ids, strict=True)
+            },
+            discriminator="model",
+            custom_error_type="ref_union",
+            custom_error_message=(
+                'a reference to one of several models is {"model": name, "id": id}, the name one of '
+                + ", ".join(repr(name) for name in names)
+            ),
+            metadata={"pydantic_js_functions": [lambda _schema, handler: handler(stored)]},
+        )
         # What `dump` returns has the id as JSON has it already: a union of the ids would dump it
         # with the first member's serializer (an int id as an ObjectId's text).
         dumped = core_schema.typed_dict_schema(
@@ -283,7 +304,7 @@ class RefUnion:
 
         validator = core_schema.no_info_plain_validator_function(check)
         return core_schema.json_or_python_schema(
-            json_schema=core_schema.chain_schema([stored, validator]),
+            json_schema=core_schema.chain_schema([named, validator]),
             python_schema=validator,
             serialization=core_schema.plain_serializer_function_ser_schema(dump, info_arg=True, return_schema=dumped),
         )
@@ -678,6 +699,18 @@ async def fetch_refs[M](
     through: Sequence[_RefPath] = (),
 ) -> dict[Ref[M], M]: ...
 @overload
+async def fetch_refs[M](
+    instances: Iterable[object],
+    path: Path[set[Ref[M]] | None]
+    | Path[tuple[Ref[M], ...] | None]
+    | Path[frozenset[Ref[M]]]
+    | Path[frozenset[Ref[M]] | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[M], M]: ...
+@overload
 async def fetch_refs[R: Ref[Any]](
     instances: Iterable[object],
     path: Path[R],
@@ -704,6 +737,30 @@ async def fetch_refs[R: Ref[Any]](
     client: Client | Session | None = None,
     through: Sequence[_RefPath] = (),
 ) -> dict[R, Any]: ...
+@overload
+async def fetch_refs[R: Ref[Any]](
+    instances: Iterable[object],
+    path: Path[list[R] | None]
+    | Path[tuple[R, ...]]
+    | Path[tuple[R, ...] | None]
+    | Path[set[R]]
+    | Path[set[R] | None]
+    | Path[frozenset[R]]
+    | Path[frozenset[R] | None],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[R, Any]: ...
+@overload
+async def fetch_refs[R: Ref[Any] | None](
+    instances: Iterable[object],
+    path: Path[R],
+    /,
+    *,
+    client: Client | Session | None = None,
+    through: Sequence[_RefPath] = (),
+) -> dict[Ref[Any], Any]: ...
 async def fetch_refs(
     items: Iterable[Any],
     path: Path[Any] | None = None,

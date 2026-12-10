@@ -85,6 +85,31 @@ they are always a mistake; combine conditions with `&`, `|` and `~`.
 `to_filter()` gives the filter with values as bsonic reads them back, for logs and tests, and
 `repr(condition)` shows it.
 
+### Subclasses of a polymorphic model
+
+A query of a [polymorphic model](modeling.md#polymorphic-models) takes the paths of its
+subclasses, and a condition on a field that a subclass declares means that subclass's field: other
+subclasses may store a field of the same name with another type (`Dog.toy: Ref[Ball]`,
+`Cat.toy: Ref[Mouse]`). So the condition carries the type attribute of that class's entities (and
+of its subclasses') beside it, where it stands
+([ADR 0061](../adr/0061-conditions-on-a-subclass-field-through-its-base.md)):
+
+| In a query of `Pet` | MongoDB filter | Finds |
+| --- | --- | --- |
+| `Dog.toy == ball` | `{"toy": {"$eq": 1}, "kind": {"$in": ["dog"]}}` | the dogs with that toy |
+| `Dog.toy != ball` | `{"toy": {"$ne": 1}, "kind": {"$in": ["dog"]}}` | the dogs whose toy is another |
+| `~(Dog.toy == ball)` | `{"$nor": [{"toy": {"$eq": 1}, "kind": {"$in": ["dog"]}}]}` | every pet but a dog with that toy |
+| `(Dog.toy == ball) \| (Cat.toy == mouse)` | `$or` of each, with its own entities | those dogs and those cats |
+| `Dog.name == "rex"` (a field `Pet` declares) | `{"name": {"$eq": "rex"}}` | any pet of that name |
+| `bsonic.F("toy") == 1` | `{"toy": {"$eq": 1}}` | any pet that stores it, whatever its class |
+
+It holds wherever the condition goes: reads, counts, `update()` and `delete()` through the query,
+`update_many()` and `delete_many()`, `join(Dog.toy, ...)` (dogs only) and an aggregation's
+`match()`; an aggregation's `lookup(Dog.toy, ...)` adds balls to the dogs' documents only. A field
+of an intermediate class (`Mammal.legs`, reached as `Dog.legs`) is every mammal's, and a query of
+the subclass itself (`client.model(Dog)`) finds its own documents only already. Update actions are
+not scoped: `Pet.find(...).update(Dog.toy.set(ball))` sets the field on every pet the filter finds.
+
 ## References
 
 A condition on a reference field (`Attr[bsonic.Ref[Customer]]`,
