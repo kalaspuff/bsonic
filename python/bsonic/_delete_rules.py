@@ -835,6 +835,9 @@ class Applying:
         self._before = before
         self._after: list[tuple[Repository[Any], Any, str, HookSkips, type, bytes | None]] = []
         self._hooked: set[tuple[str, type, bytes]] = set()
+        #: The documents that rules with hooks changed, read again once every write was sent: by
+        #: repository and skips, the repository, its collection's class, the skips, and the ids by key.
+        self._updated: dict[tuple[int, HookSkips], tuple[Repository[Any], type, HookSkips, dict[bytes, Any]]] = {}
         #: Without a transaction: the documents that cascades were found to have deleted, by the
         #: class that declares their collection (their ``after_delete`` hooks run).
         self._removed: dict[type, set[bytes]] = {}
@@ -843,8 +846,11 @@ class Applying:
         session = self.session
         return session.model(model) if session is not None else self.client.model(model)
 
-    def deleting(self, model: type, ids: Sequence[Any]) -> list[Any]:
-        """Notes that the delete deletes the documents of ``model`` with ``ids``: those it did not already."""
+    def deleting(self, model: type, ids: Sequence[Any], *, named: bool = False) -> list[Any]:
+        """Notes that the delete deletes the documents of ``model`` with ``ids``: those it did not already.
+
+        ``named``: the call names them (their hooks are the call's, never a rule's).
+        """
         from bsonic.indexes import collection_root
 
         root = collection_root(model)
@@ -856,6 +862,8 @@ class Applying:
             if key not in seen:
                 seen[key] = value
                 new.append(value)
+            if named:
+                self._hooked.add(("delete", root, key))
         return new
 
     async def plan(
@@ -884,7 +892,7 @@ class Applying:
             self.method = method
         self._tag = tag
         self._budget = _Budget(max_cascade, self.method, model, tag)
-        level: list[tuple[type, list[Any]]] = [(model, self.deleting(model, ids))]
+        level: list[tuple[type, list[Any]]] = [(model, self.deleting(model, ids, named=True))]
         depth = 0
         while level:
             following: list[tuple[type, list[Any]]] = []
@@ -1043,13 +1051,16 @@ class Applying:
             following.append((holder, new))
         root = collection_root(holder)
         key = self._key(root)
-        fresh = {key(value) for value in new}
         documents: list[bytes] = []
         for instance in instances:
             marked = key(_get(instance, id_name))
-            if marked not in fresh:
-                continue  # another rule's (or the delete's own): its hooks run there
-            fresh.discard(marked)
+            # Once for each document: not again for one that another rule with hooks reaches, nor
+            # for those the call names (their hooks are the call's), but for one that a cascade
+            # without hooks planned first (it runs none).
+            hooked = ("delete", root, marked)
+            if hooked in self._hooked:
+                continue
+            self._hooked.add(hooked)
             if self._before:
                 await self._hook(repository, instance, "before_delete", self.skip)
             raw = _get(instance, "_bsonic_raw")
@@ -1098,7 +1109,9 @@ class Applying:
                     self._hooked.add(marked)
                     await self._hook(repository, instance, "before_update", self.skip)
         id_path = repository._id_path
-        skip = self.skip
+        # What the update changed is read again once every write of the rules was sent (an
+        # after_update hook sees the document as all of them left it): see _read_updated().
+        updated = self._updated.setdefault((id(repository), self.skip), (repository, root, self.skip, {}))[3]
         for found_part in _chunks(found):
 
             def update(part: Sequence[Any], found_part: Sequence[Any] = found_part) -> Callable[[], Awaitable[object]]:
@@ -1106,16 +1119,30 @@ class Applying:
 
                 async def sent() -> object:
                     result = await send()
-                    for instance in await self._read_whole(repository, id_path.is_in(found_part)):
-                        marked = ("after_update", root, key(_get(instance, id_name)))
-                        if marked not in self._hooked:
-                            self._hooked.add(marked)
-                            self._after.append((repository, instance, "after_update", skip, root, None))
+                    updated.update((key(value), value) for value in found_part)
                     return result
 
                 return sent
 
             self._add(deleted, part, update)
+
+    async def _read_updated(self) -> None:
+        """Reads the documents that rules with ``hooks=True`` changed, as all the rules' writes left them.
+
+        For their ``after_update`` hooks, which :meth:`run_after` runs.
+        """
+        from bsonic.models import _get
+
+        updated, self._updated = self._updated, {}
+        for repository, root, skip, ids in updated.values():
+            key = self._key(root)
+            id_name = repository._id_name
+            for part in _chunks(list(ids.values())):
+                for instance in await self._read_whole(repository, repository._id_path.is_in(part)):
+                    marked = ("after_update", root, key(_get(instance, id_name)))
+                    if marked not in self._hooked:
+                        self._hooked.add(marked)
+                        self._after.append((repository, instance, "after_update", skip, root, None))
 
     async def _hook(self, repository: Repository[Any], instance: Any, kind: str, skip: HookSkips) -> None:
         """Runs the hooks of ``kind`` of a document that a rule deletes or changes: the model's, then the client's."""
@@ -1375,6 +1402,8 @@ class Applying:
         """
         for write in self.writes:
             await self._send(write, write.ids)
+        if self._updated:
+            await self._read_updated()
 
     async def _send(self, write: _Write, ids: Sequence[Any]) -> None:
         """Sends ``write`` for the documents of ``ids`` that were not kept; those kept wait."""

@@ -110,7 +110,37 @@ class Badge(bsonic.PydanticModel, collection="ch_badges"):
         LOG.append("before_delete badge")
 
 
-MODELS = (Board, Card, Comment, Pin, Shelf, Sticker, Sheet, Badge)
+class Marker(bsonic.Model, collection="ch_markers"):
+    """Two rules with hooks that change the same document."""
+
+    first: Attr[Ref[Board] | None] = field(default=None, on_delete="nullify", hooks=True, index=True)
+    second: Attr[Ref[Board] | None] = field(default=None, on_delete="nullify", hooks=True, index=True)
+
+    @bsonic.before_update
+    def changing(self) -> None:
+        LOG.append(f"before_update marker first={self.first is not None} second={self.second is not None}")
+
+    @bsonic.after_update
+    def changed(self) -> None:
+        LOG.append(f"after_update marker first={self.first is not None} second={self.second is not None}")
+
+
+class Clip(bsonic.Model, collection="ch_clips"):
+    """A cascade without hooks declared before one with them, to the same board."""
+
+    plain: Attr[Ref[Board] | None] = field(default=None, on_delete="cascade", index=True)
+    hooked: Attr[Ref[Board] | None] = field(default=None, on_delete="cascade", hooks=True, index=True)
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        LOG.append("before_delete clip")
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        LOG.append("after_delete clip")
+
+
+MODELS = (Board, Card, Comment, Pin, Shelf, Sticker, Sheet, Badge, Marker, Clip)
 
 
 @pytest.fixture(autouse=True)
@@ -340,3 +370,41 @@ async def test_pydantic_models_run_the_hooks_of_their_rules(library: bsonic.Clie
     await board.delete()
     assert log == ["before_delete badge", "after_delete board b"]
     assert await library.model(Badge).find().count() == 0
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_after_update_sees_the_document_as_every_rule_left_it(
+    ready: bsonic.Client, topology: str, atomic: bool, log: list[str]
+) -> None:
+    if atomic and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    board = await ready.model(Board).create(Board(name="b"))
+    await ready.model(Marker).create(Marker(first=Ref(board), second=Ref(board)))
+    log.clear()
+    await board.delete(atomic=atomic)
+    assert log == [
+        "before_update marker first=True second=True",  # once, though two rules change it
+        "after_delete board b",
+        "after_update marker first=False second=False",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["atomic", "not atomic", "in a transaction of the application's"])
+async def test_a_document_that_a_cascade_without_hooks_reaches_too_runs_its_hooks(
+    ready: bsonic.Client, topology: str, mode: str, log: list[str]
+) -> None:
+    if mode != "not atomic" and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    board = await ready.model(Board).create(Board(name="b"))
+    await ready.model(Clip).create(Clip(plain=Ref(board), hooked=Ref(board)))
+    log.clear()
+    if mode == "in a transaction of the application's":
+
+        async def work(session: bsonic.Session) -> None:
+            await session.model(Board).delete(board.id)
+
+        await ready.run_transaction(work)
+    else:
+        await board.delete(atomic=mode == "atomic")
+    assert [entry for entry in log if "clip" in entry] == ["before_delete clip", "after_delete clip"]
+    assert await ready.model(Clip).find().count() == 0
