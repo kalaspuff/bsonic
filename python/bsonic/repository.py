@@ -986,6 +986,15 @@ class Repository[M: _Persistence]:
                 f"and MongoDB updates its documents by a filter on {about} alone, and this one reads {what} (72): "
                 "delete the documents and create them again to change them",
             )
+        nested = _nested_documents(query)
+        if nested is not None:
+            self._refuse_timeseries(
+                method,
+                f"and MongoDB refuses an update of its documents whose filter compares {nested!r} with documents in "
+                "a list (is_in() or not_in() of documents, == of a list of documents or of a document holding one) "
+                "(72): compare their fields (Reading.sensor.name == ...), or delete the documents and create them "
+                "again",
+            )
         for operator, changes in update.items():
             paths = list(changes) if isinstance(changes, Mapping) else []
             if operator == "$rename":
@@ -4560,6 +4569,53 @@ def _filter_fields(query: Mapping[str, Any]) -> list[str]:
         else:
             found.append(key)
     return found
+
+
+def _nested_documents(query: Mapping[str, Any]) -> str | None:
+    """The first field of a filter compared with a value that holds a document inside an array, if any.
+
+    ``is_in()`` or ``not_in()`` of documents, an equality with a list of documents or a document
+    that holds one: MongoDB 7.0-9.0 refuse such a filter in an update of a time series collection
+    (72), as if it read another field than the meta field (a ``$all`` of ``$elemMatch`` conditions
+    aside).
+    """
+    for key, value in query.items():
+        if key in ("$and", "$or", "$nor") and isinstance(value, list):
+            for part in value:
+                if isinstance(part, Mapping):
+                    found = _nested_documents(part)
+                    if found is not None:
+                        return found
+        elif key != "$comment" and _nests_documents(value):
+            return key
+    return None
+
+
+def _nests_documents(value: Any) -> bool:
+    if type(value) is _core.EncodedValue:
+        value = value.decode()
+    if isinstance(value, Mapping):
+        for key, part in value.items():
+            if key == "$all" and isinstance(part, list) and part and all(_element_match(e) is not None for e in part):
+                if any(_nests_documents(_element_match(element)) for element in part):
+                    return True
+            elif _nests_documents(part):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        for element in value:
+            if type(element) is _core.EncodedValue:
+                element = element.decode()
+            if isinstance(element, Mapping) or _nests_documents(element):
+                return True
+    return False
+
+
+def _element_match(element: Any) -> Any:
+    """The condition of ``{"$elemMatch": condition}`` (an element of a ``$all``), else ``None``."""
+    if isinstance(element, Mapping) and len(element) == 1 and "$elemMatch" in element:
+        return element["$elemMatch"]
+    return None
 
 
 def _under(path: str, field: str | None) -> bool:
