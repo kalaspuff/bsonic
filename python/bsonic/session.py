@@ -353,6 +353,9 @@ class Session:
                 self._abandon_after_commit(error)
             elif isinstance(error, BsonicError) and _UNKNOWN_COMMIT in error.labels:
                 self._unknown_commit = error  # a commit again may settle it (see _drop_after_commit)
+            elif isinstance(error, BsonicError) and _TRANSIENT in error.labels:
+                self._unknown_commit = None  # MongoDB aborted it: nothing was applied, nor is to run
+                self._after_commit = []
             raise
         self._unknown_commit = None
         self._end_span("committed")
@@ -604,11 +607,15 @@ class Session:
                     raise _outcome_unknown(error, limit) from error
                 self._end_span("failed", error)
                 if unknown is None and _TRANSIENT in labels:
+                    # MongoDB aborted it: nothing was applied, so nothing waits for this commit (a
+                    # cancellation while waiting to run the transaction again leaves no files).
+                    self._after_commit = []
                     await self._before_retry(attempt, error, "transaction", started, deadline, limit)
                     return False
                 if unknown is not None and _TRANSIENT in labels:
                     # MongoDB now says the transaction was aborted, but an earlier commit got no
                     # answer: bsonic never runs the function again after that.
+                    self._after_commit = []  # (nothing was applied)
                     message = (
                         "the transaction's commit got no answer, and when it was sent again MongoDB reported the "
                         "transaction aborted, so nothing was applied; run_transaction() does not run the function "

@@ -418,6 +418,7 @@ async def test_a_cancellation_of_a_delete_many_without_a_transaction_reports_its
 
 #: The label of a commit whose outcome is unknown; MaxTimeMSExpired (50) with it ends the retries of a commit.
 UNKNOWN_COMMIT = "UnknownTransactionCommitResult"
+TRANSIENT = "TransientTransactionError"
 
 
 async def test_a_commit_whose_outcome_stays_unknown_reports_the_files_left() -> None:
@@ -504,3 +505,46 @@ async def test_a_commit_again_after_an_unknown_outcome_deletes_the_files() -> No
         assert events == []
         assert await client.model(Album).find().count() == 0
         assert [file async for file in covers.find()] == []
+
+
+async def test_a_cancellation_after_mongodb_aborted_the_commit_reports_no_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bsonic.session
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers = client.gridfs("uof_covers")
+        await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        # MongoDB aborts the commit (NoSuchTransaction): nothing was applied, and the cancellation
+        # comes while run_transaction() waits to run the transaction again.
+        bsonic.testing.inject_fault(client, commands="commitTransaction", error=251, labels=[TRANSIENT])
+        monkeypatch.setattr(bsonic.session, "_backoff", lambda attempt: 5.0)
+        with capture_events(client, "gridfs.*") as events:
+            deleting = asyncio.ensure_future(client.model(Album).delete_many(Album.name == "a"))
+            await asyncio.sleep(0.2)
+            deleting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await deleting
+        assert events == []
+        assert await client.model(Album).find().count() == 1
+
+
+async def test_a_commit_again_that_mongodb_aborts_settles_an_unknown_outcome() -> None:
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers = client.gridfs("uof_covers")
+        album = await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        with capture_events(client, "gridfs.*") as events:
+            async with client.start_session() as session:
+                await session.start_transaction()
+                await session.model(Album).delete(album.id)
+                bsonic.testing.inject_fault(client, commands="commitTransaction", error=50, labels=[UNKNOWN_COMMIT])
+                with pytest.raises(bsonic.BsonicError):
+                    await session.commit_transaction()
+                bsonic.testing.inject_fault(client, commands="commitTransaction", error=251, labels=[TRANSIENT])
+                with pytest.raises(bsonic.BsonicError) as raised:
+                    await session.commit_transaction()
+                assert TRANSIENT in raised.value.labels  # aborted: nothing was applied
+        assert events == []
