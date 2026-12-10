@@ -2432,8 +2432,17 @@ class Repository[M: _Persistence]:
                 given |= whole
                 partial.update(parts)
                 nulls |= empty
+            keyed = _dict_keys((*write.conditions, write.shard or {}), kind)
             self._complete(
-                write.update, write.cls, kind, instance, frozenset(given), partial, frozenset(nulls), write.pinned
+                write.update,
+                write.cls,
+                kind,
+                instance,
+                frozenset(given),
+                partial,
+                frozenset(nulls),
+                write.pinned,
+                keyed,
             )
         return write
 
@@ -2605,6 +2614,7 @@ class Repository[M: _Persistence]:
         partial: Mapping[str, str] | None = None,
         nulls: frozenset[str] = frozenset(),
         pinned: Mapping[str, Any] | None = None,
+        keyed: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
         """Completes an upsert's update: what an insert needs and the actions leave alone, by ``$setOnInsert``.
 
@@ -2634,7 +2644,7 @@ class Repository[M: _Persistence]:
         acted: set[str] = set()  # the fields that the actions change
         set_whole: set[str] = set()
         schema = kind.schema
-        _check_inserted(cls, schema, update, given)
+        _check_inserted(cls, schema, update, given, keyed or {})
         # MongoDB copies an equality with None into the insert as a null: a field that leaves None
         # out has no key then (and documents that match keep none).
         removed = [key for key in sorted(nulls) if not any(key in fields for fields in update.values())]
@@ -2799,7 +2809,7 @@ class Repository[M: _Persistence]:
                 if spec is not None:
                     inserts[spec.stored] = _token() if value is None else _stamp(spec, value)
             given, partial, nulls = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial, nulls, pinned)
+            self._complete(update, model, kind, None, given, partial, nulls, pinned, _dict_keys((document,), kind))
             query = self._scoped(document)
             await self._check_shard_key(query, "get_or_create")
             try:
@@ -3266,7 +3276,7 @@ class Repository[M: _Persistence]:
             query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
             if upsert:
                 given, partial, nulls = _equalities(document, kind)
-                self._complete(update, model, kind, None, given, partial, nulls, pinned)
+                self._complete(update, model, kind, None, given, partial, nulls, pinned, _dict_keys((document,), kind))
                 self._refuse_guarded_upsert("find_one_and_update", guards, given, document)
             await self._check_shard_key(query, "find_one_and_update")
             try:
@@ -3404,7 +3414,7 @@ class Repository[M: _Persistence]:
             self._check_timeseries_update(method, query, update, upsert)
         if upsert:
             given, partial, nulls = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial, nulls, pinned)
+            self._complete(update, model, kind, None, given, partial, nulls, pinned, _dict_keys((document,), kind))
             self._refuse_guarded_upsert(method, guards, given, document)
         return _Prepared(
             "update",
@@ -4450,14 +4460,19 @@ def _check_chosen_inserts(
 _REMOVING: Final = {"$pull": "pull() or discard()", "$pullAll": "pull()", "$pop": "pop_first() or pop_last()"}
 
 
-def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given: frozenset[str]) -> None:
+def _check_inserted(
+    cls: type, schema: Schema, update: Mapping[str, Any], given: frozenset[str], keyed: Mapping[str, frozenset[str]]
+) -> None:
     """Refuses an upsert whose insert would store, from what its actions give a new document, what the model refuses.
 
     In a new document, ``$inc`` stores the amount (``increment(1)`` of a field with ``ge=3``
     would insert 1), ``$push`` and ``$addToSet`` store the elements they add (which
-    ``min_length=`` counts), and ``$pull``, ``$pullAll`` and ``$pop`` store nothing (a required
+    ``min_length=`` counts), an action on a key of a dict field stores a dict of the keys the
+    actions give (``min_length=`` counts them), and ``$pull``, ``$pullAll`` and ``$pop`` store nothing (a required
     field that only they name would be missing, and every read of the document would fail). A
-    field that the filter's equalities give is left alone: the actions apply to its value.
+    field that the filter's equalities give is left alone: the actions apply to its value. An
+    equality of a key of a dict (``keyed``: ``labels.de``) gives that key, which the insert's dict
+    holds beside those of the actions.
 
     Raises:
         ValueError: The field refuses what the insert would store, or would have no value.
@@ -4465,6 +4480,34 @@ def _check_inserted(cls: type, schema: Schema, update: Mapping[str, Any], given:
     created = {
         key.partition(".")[0] for operator, fields in update.items() if operator not in _REMOVING for key in fields
     }
+    # The keys of a dict field that the actions create (labels.de): an insert's dict holds those alone.
+    keys: dict[str, set[str]] = {}
+    for operator, fields in update.items():
+        if operator in _REMOVING or operator in ("$unset", "$rename"):
+            continue
+        for key in fields:
+            top, dot, rest = key.partition(".")
+            spec = schema.by_stored.get(top)
+            if dot and (top not in given or top in keyed) and spec is not None and spec.info.min_length:
+                base = _unwrap(spec.type)
+                if base is not None and base.form == "dict":
+                    keys.setdefault(top, set(keyed.get(top, ()))).add(rest.partition(".")[0])
+    # A dict the filter's keys alone give (the actions name none of its keys, nor set it whole).
+    whole = {key for operator, fields in update.items() if operator not in _REMOVING for key in fields}
+    for top, given_keys in keyed.items():
+        spec = schema.by_stored.get(top)
+        if top not in keys and top not in whole and spec is not None and spec.info.min_length:
+            keys[top] = set(given_keys)
+    for top, made in keys.items():
+        spec = schema.by_stored[top]
+        least = spec.info.min_length
+        assert least is not None
+        if len(made) < least:
+            raise ValueError(
+                f"upsert of {cls.__name__}: an insert would store {len(made)} key{'' if len(made) == 1 else 's'} of "
+                f"{spec.name}, which takes at least min_length={least}; create the document first (get_or_create()), "
+                "or set() the whole dict"
+            )
     for operator, fields in update.items():
         for key, value in fields.items():
             spec = schema.by_stored.get(key)
@@ -4739,6 +4782,32 @@ def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], 
             else:
                 whole.add(top)
     return frozenset(whole), partial, frozenset(nulls)
+
+
+def _dict_keys(documents: Iterable[Mapping[str, Any]], kind: _Kind) -> dict[str, frozenset[str]]:
+    """The keys of dict fields that filters' equalities give an upsert's insert (``labels.de``), by field.
+
+    A dict that an equality gives whole (``labels == {...}``) is not among them.
+    """
+    found: dict[str, set[str]] = {}
+    whole: set[str] = set()
+    pending = list(documents)
+    while pending:
+        document = pending.pop()
+        for key, value in document.items():
+            if key == "$and" and isinstance(value, list):
+                pending.extend(part for part in value if isinstance(part, Mapping))
+            elif not key.startswith("$") and isinstance(value, Mapping) and "$eq" in value:
+                top, dot, rest = key.partition(".")
+                spec = kind.schema.by_stored.get(top)
+                base = _unwrap(spec.type) if spec is not None else None
+                if base is None or base.form != "dict":
+                    continue
+                if not dot:
+                    whole.add(top)
+                elif "." not in rest:
+                    found.setdefault(top, set()).add(rest)
+    return {top: frozenset(keys) for top, keys in found.items() if top not in whole}
 
 
 def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str, Any] | None:
