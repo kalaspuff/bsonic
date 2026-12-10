@@ -8,6 +8,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **`Session.start_transaction()` works as `async with session.start_transaction():`**, as
+  PyMongo's does: it returns a `bsonic.SessionTransaction`, which starts the transaction when it is
+  awaited (as before) or entered, commits it when the block ends and aborts it when the block raises
+  (`async with await session.start_transaction():`, PyMongo's async form, works too). A failed commit
+  is not retried. Its options are checked when it is called, and one that is neither awaited nor
+  entered warns when it is garbage collected, as a coroutine never awaited did
+  ([#486](https://github.com/kalaspuff/bsonic/issues/486)).
+
 ### Bug fixes
 
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that

@@ -266,6 +266,78 @@ async def test_cancelling_aborts_the_transaction() -> None:
     assert not session.in_transaction
 
 
+async def test_start_transaction_is_awaited_or_an_async_context_manager() -> None:
+    _, session, native = scripted()
+    started = await session.start_transaction(read_concern="majority")  # as before: started at once
+    assert isinstance(started, bsonic.SessionTransaction)
+    assert native.calls == ["start"]
+    assert native.options["read_concern"] == "majority"
+    await session.commit_transaction()
+    async with session.start_transaction() as transaction:  # PyMongo's: commits when the block ends
+        assert isinstance(transaction, bsonic.SessionTransaction)
+        assert session.in_transaction
+    assert native.calls == ["start", "commit", "start", "commit"]
+    assert not session.in_transaction
+    async with await session.start_transaction():  # PyMongo's async API: awaited, then entered
+        assert session.in_transaction
+    assert native.calls == ["start", "commit", "start", "commit", "start", "commit"]
+
+
+async def test_start_transaction_as_a_context_manager_aborts_when_the_block_raises() -> None:
+    _, session, native = scripted()
+    with pytest.raises(LookupError, match="out of stock"):
+        async with session.start_transaction():
+            raise LookupError("out of stock")
+    assert native.calls == ["start", "abort"]
+    # A block that ends the transaction itself is left as it is.
+    async with session.start_transaction():
+        await session.abort_transaction()
+    async with session.start_transaction():
+        await session.commit_transaction()
+    assert native.calls == ["start", "abort", "start", "abort", "start", "commit"]
+    # A failed commit is raised, not retried (run_transaction() and client.transaction() retry).
+    _, session, native = scripted(failure(errors.CommandError, TRANSIENT, code=112))
+    with pytest.raises(errors.CommandError) as caught:
+        async with session.start_transaction():
+            pass
+    assert TRANSIENT in caught.value.labels
+    assert native.calls == ["start", "commit"]
+
+
+async def test_start_transaction_as_a_context_manager_aborts_without_waiting_when_cancelled() -> None:
+    _, session, native = scripted()
+    started = asyncio.Event()
+
+    async def waits() -> None:
+        async with session.start_transaction():
+            started.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.ensure_future(waits())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)  # the abort runs in the background
+    assert native.calls == ["start", "abort"]
+    assert not session.in_transaction
+
+
+async def test_a_started_transaction_starts_once_and_warns_when_never_started() -> None:
+    _, session, native = scripted()
+    transaction = session.start_transaction()
+    await transaction
+    with pytest.raises(RuntimeError, match="this transaction was started already"):
+        await transaction
+    async with transaction:  # entering what was awaited does not start it again
+        pass
+    assert native.calls == ["start", "commit"]
+    forgotten = session.start_transaction()
+    with pytest.warns(RuntimeWarning, match=r"session\.start_transaction\(\) was neither awaited nor entered"):
+        del forgotten  # (gone at once: nothing else refers to it)
+    assert native.calls == ["start", "commit"]
+
+
 async def test_invalid_arguments_are_refused_before_anything_starts() -> None:
     _, session, native = scripted()
     with pytest.raises(ValueError, match="read_concern is one of 'snapshot', 'majority', 'local'"):
@@ -277,7 +349,7 @@ async def test_invalid_arguments_are_refused_before_anything_starts() -> None:
     with pytest.raises(ValueError, match="timeout"):
         await session.run_transaction(Function(), timeout=-1)
     with pytest.raises(ValueError, match="read_concern"):
-        await session.start_transaction(read_concern="available")  # type: ignore[arg-type]
+        session.start_transaction(read_concern="available")  # type: ignore[arg-type]  # refused when called
     assert native.calls == []
 
 
