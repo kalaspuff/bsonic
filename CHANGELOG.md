@@ -53,6 +53,14 @@ the code said. The changes that may break a caller are listed first.
   ([#451](https://github.com/kalaspuff/bsonic/pull/451)): `get_or_create(Bundle.skus == [], ...)`
   raises `ValueError`; give the field an element, or look the document up with `find_one()` and
   `create()` it where callers cannot race.
+- **An increment, append or other action that reads a field with `read_names=` needs the document
+  under the field's key** ([#PRNUM](https://github.com/kalaspuff/bsonic/pull/PRNUM)):
+  `points.increment()` (or `append()`, `max()`, `pull()`, ...) of a document that still holds the
+  field under an old name (`{"pts": 7}`) raises `ValidationError` (`update()`) or leaves it as it is
+  (`update_many()`), and an upsert by filter of such an action
+  (`update_many(Score.key == k, Score.points.increment(), upsert=True)`) is refused unless a unique
+  index holds the filter's equalities; `save()` the documents read (which moves the value to the
+  field's key), or `set()` the field, first.
 - **Calls that 0.5.0 took raise now when the class, query or update is built**, with a message that
   says what to write instead:
   - `expr.year()`, `month()`, `day()` and the other date parts and `expr.date_diff()` with
@@ -298,6 +306,16 @@ the code said. The changes that may break a caller are listed first.
   types (`qty: int`), refer to a native `bsonic.Model` with `bsonic.Ref[...]`, or declare the model
   that holds it a native one throughout. A model with `arbitrary_types_allowed=True` still holds
   native documents as they are ([#377](https://github.com/kalaspuff/bsonic/pull/377), [#372](https://github.com/kalaspuff/bsonic/issues/372)).
+- **Update actions keep the value of a field read under an old name**: a field with `read_names=`
+  reads an old key where a document lacks its key, but an update operator changed the field's key
+  alone: of a document stored before the rename (`{"pts": 7}`), `points.increment()` stored
+  `points=1` beside it and every read gave 1, losing the 7; `append()` lost the old list the same
+  way, and `remove()` left the old key, which reads then took rather than the default. Actions
+  whose result depends on the stored value now carry a guard that the document holds the field's
+  key or none of its old keys (an update of such a document raises `ValidationError`, saying to
+  `set()` the field or `save()` the document first), and `remove()` unsets the old keys too.
+  Through `each()` or `where()`, which a filter cannot name, nothing changes
+  ([#PRNUM](https://github.com/kalaspuff/bsonic/pull/PRNUM), [#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **`bsonic.strawberry` says what to do with a native model**: `refs={"customer": CustomerType}`
   whose target is a native `bsonic.Model` advised `@bsonic.strawberry.type(model=Customer)`, which
   refuses native models, so the two messages sent the reader in a circle. Both now say that
