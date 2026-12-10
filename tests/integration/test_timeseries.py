@@ -315,6 +315,10 @@ async def test_an_aggregation_compares_the_meta_field_of_what_it_looked_up_as_mo
     looked_up = models.model(Flagged).aggregate().lookup(Flagged.sample, into="found")
     assert len(await looked_up.match(Sample.probe == roof).all()) == 1
     assert len(await looked_up.match(Sample.probe.spots.contains(Spot(z=1, B=2))).all()) == 1
+    # So do an expression's constants, in group() and project().
+    unwound = looked_up.unwind(bsonic.F("found"))
+    grouped = await unwound.group(expr.cond(Sample.probe == roof, then="roof", otherwise="other")).all()
+    assert [group["_id"] for group in grouped] == ["roof"]
 
 
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(

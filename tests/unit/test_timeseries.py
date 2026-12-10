@@ -742,7 +742,7 @@ class Watched(bsonic.Model, collection="watched"):
 def test_an_aggregation_compares_the_meta_field_of_the_documents_it_looked_up_with_its_documents_sorted(
     client: bsonic.Client,
 ) -> None:
-    looked_up = client.model(Located).aggregate().lookup(Located.measured, into="m")
+    looked_up = client.model(Located).aggregate().lookup(Located.measured, into="m").unwind(bsonic.F("m"))
     pipeline = looked_up.match(Measured.probe == PROBE).match(Located.probe == PROBE).to_pipeline()
     assert keys(pipeline[-2]["$match"]["m.p"]["$eq"]) == SORTED
     assert keys(pipeline[-1]["$match"]["probe"]["$eq"])[0] == ("site", "roof")  # Located's own: as declared
@@ -757,6 +757,21 @@ def test_an_aggregation_compares_the_meta_field_of_the_documents_it_looked_up_wi
         .to_pipeline()
     )
     assert keys(pipeline[-1]["$match"]["probe.p"]["$eq"]) == SORTED
+
+
+class Hit(bsonic.Model, collection="hits"):
+    hit: Attr[int] = field(default=0)
+
+
+def test_group_and_project_compare_the_meta_field_of_looked_up_documents_with_its_documents_sorted(
+    client: bsonic.Client,
+) -> None:
+    looked_up = client.model(Located).aggregate().lookup(Located.measured, into="m").unwind(bsonic.F("m"))
+    hit = expr.cond(Measured.probe == PROBE, then=1, otherwise=0)
+    grouped = looked_up.group(hit, count=bsonic.count()).to_pipeline()
+    assert keys(grouped[-1]["$group"]["_id"]["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
+    projected = looked_up.project(Hit, hit=hit).to_pipeline()
+    assert keys(projected[-1]["$project"]["hit"]["$cond"]["if"]["$eq"][1]["$literal"]) == SORTED
 
 
 def test_a_view_of_a_time_series_collection_compares_the_meta_field_with_its_documents_sorted(

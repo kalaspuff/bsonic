@@ -931,18 +931,27 @@ class Aggregation[R]:
     def _then(self, stage: dict[str, Any], **changes: Any) -> Any:
         return self._replace(_stages=(*self._stages, stage), **changes)
 
-    def _stored_meta(self) -> str | None:
-        """The stored name of a time series meta field (or a view's), if the documents are as they are stored.
+    def _stored_metas(self) -> list[str]:
+        """The paths of the time series meta fields that the documents here hold as their collections store them.
 
-        MongoDB stores the embedded documents of that field with their fields sorted (#412): the
+        MongoDB stores the embedded documents of a meta field with their fields sorted (#412): the
         documents that conditions and expressions compare it with are sorted too (``sort_meta()``).
+        The model's own (of a time series collection, or a view of one, whose documents are as its
+        source stores them), while the documents keep its shape, and that of each time series
+        model whose documents :meth:`lookup` added (``into.meta``).
         """
+        paths: list[str] = []
         repository = self._repository
-        if repository._timeseries is None and repository._read_only is None:
-            return None  # (a view's documents are as its source stores them: sorted_meta() of the view says)
-        if self._shape is not repository.model_class:
-            return None
-        return sorted_meta(self._shape)
+        if (repository._timeseries is not None or repository._read_only is not None) and (
+            self._shape is repository.model_class
+        ):
+            meta = sorted_meta(self._shape)
+            if meta is not None:
+                paths.append(meta)
+        for model, into in self._joined:
+            if into is not None and sorts_meta(model) and (meta := sorted_meta(model)) is not None:
+                paths.append(f"{into}.{meta}")
+        return paths
 
     def _context(self) -> _Shape:
         return _Shape(self._shape, self._joined, self._unwound, self._preserved)
@@ -990,13 +999,8 @@ class Aggregation[R]:
                 raise TypeError(refused)
         context = self._context()
         compiled = _compile(condition, context)
-        meta = self._stored_meta()
-        if meta is not None:
+        for meta in self._stored_metas():
             compiled = sort_meta(compiled, meta)
-        for model, into in self._joined:
-            # The documents lookup() put in ``into`` are as their collection stores them too.
-            if into is not None and sorts_meta(model) and (meta := sorted_meta(model)) is not None:
-                compiled = sort_meta(compiled, f"{into}.{meta}")
         if self._preserved:
             _refuse_failing(condition, context, "match()")
         return cast("Self", self._then({"$match": compiled}, _searched=self._searched or text))
@@ -1145,8 +1149,7 @@ class Aggregation[R]:
                     where = _null_where(operand, context, self._preserved)
                     if where is not None:
                         element_nulls[name] = f"{accumulator!r} adds None for the documents where {where}"
-        meta = self._stored_meta()
-        if meta is not None:
+        for meta in self._stored_metas():
             document = sort_meta_expression(document, meta)
         return self._then(
             {"$group": document},
@@ -1198,8 +1201,7 @@ class Aggregation[R]:
         entity = _entity_key(cls)
         if entity is not None and entity not in document:
             document[entity] = 1
-        meta = self._stored_meta()
-        if meta is not None:
+        for meta in self._stored_metas():
             document = sort_meta_expression(document, meta)
         made = _class_fields(cls, "project()", exact=True)
         return self._then(
