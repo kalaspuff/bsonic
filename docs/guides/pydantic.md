@@ -381,6 +381,42 @@ keyword. A document that does not validate fails to read with `DocumentDecodeErr
 messages give the fields and pydantic's message, never the values. Queries skip such documents,
 or replace them, when `on_decode_error=` says so ([repositories](repositories.md)).
 
+What the validators change on a read is a change of the instance, as an assignment is:
+`bsonic.changed(instance)` lists the fields whose validated values differ from the document as
+stored (a lower-cased email, a flag derived from another field, a default that a validator fills
+in for a document stored before the field existed, stored properties that read them), and `save()`
+writes them, so that queries on those fields and other readers of the document agree with the
+instances the application holds. `update()` lets them through (its result replaces the instance's
+values, validated again), and a validator that keeps what was stored
+(`bsonic.is_stored_validation(info)`, below) changes nothing. Validated models embedded in a
+document count too, whatever model holds them.
+
+<!-- check: alone -->
+```python
+from pydantic import ValidationInfo, field_validator
+
+import bsonic
+
+
+class Coupon(bsonic.PydanticModel, collection="coupons"):
+    code: str
+    uses_left: int = 0
+    exhausted: bool = False
+
+    @field_validator("exhausted")
+    @classmethod
+    def derived(cls, value: bool, info: ValidationInfo) -> bool:
+        return info.data.get("uses_left", 0) <= 0
+
+
+coupons = client.model(Coupon)
+await coupons.collection.insert_one({"_id": bsonic.ObjectId(), "code": "A", "uses_left": 0, "exhausted": False})
+coupon = await coupons.find(Coupon.code == "A").one()
+assert coupon.exhausted and bsonic.changed(coupon) == {"exhausted"}
+await coupon.save()  # writes exhausted: true
+assert await coupons.find(Coupon.exhausted == True).count() == 1  # noqa: E712
+```
+
 ### Validators that read referenced documents
 
 A validated read runs the validators before any reference is fetched (`.fetch(Order.customer)` on
@@ -455,7 +491,8 @@ where the documents are at hand (fetch them first), or let the guard leave it em
   ([constraints](constraints-and-concurrency.md#conditions-as-business-rules)).
 - `save()` sends what changed since the document was read, and `put()` replaces it, keeping the
   keys that the model does not declare. `bsonic.changed(instance)` lists those fields, as on
-  native models ([what changed](repositories.md#what-changed)).
+  native models ([what changed](repositories.md#what-changed)), and what the validators of a
+  validated read changed in the document as stored (above).
 
 ## Stored computed fields
 

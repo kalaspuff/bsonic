@@ -249,6 +249,10 @@ pub struct Decoder<'py> {
     /// Whether the document being read validates what it builds (its model's
     /// `validate_reads=True`): pydantic validates the exact pydantic models it embeds too.
     validating: bool,
+    /// Whether the call builds every pydantic model as `model_construct()` does, validating
+    /// nothing (`decode_model(..., construct=True)`): the document as stored, which `save()`
+    /// compares with, so that what a validated read changed is a change.
+    constructing: bool,
     /// The repository reading the documents: the references they hold fetch through it.
     pub source: Option<Bound<'py, PyAny>>,
     /// What the field that chooses the member of the union being decoded holds (its holder's
@@ -277,6 +281,7 @@ impl<'py> Decoder<'py> {
             keys: crate::plan::FxMap::default(),
             values: Vec::with_capacity(64),
             validating: false,
+            constructing: false,
             source: None,
             sibling: Sibling::Unknown,
         })
@@ -820,7 +825,15 @@ impl<'py> Decoder<'py> {
             }
             Kind::Codec(codec) => {
                 let stored = self.value(&codec.inner, tag, value, depth)?;
-                match codec.codec.bind(py).call_method1(intern!(py, "decode"), (stored,)) {
+                let found = codec.codec.bind(py);
+                // A value that a validated read leaves in its stored form for pydantic (a type
+                // stored as pydantic dumps it): built here, since nothing validates it after.
+                let method = if self.constructing && found.hasattr(intern!(py, "__bsonic_construct__"))? {
+                    intern!(py, "__bsonic_construct__")
+                } else {
+                    intern!(py, "decode")
+                };
+                match found.call_method1(method, (stored,)) {
                     Ok(decoded) => Ok(decoded),
                     Err(error)
                         if error.is_instance_of::<PyValueError>(py)
@@ -889,7 +902,7 @@ impl<'py> Decoder<'py> {
         let plan_ref = plan.get();
         let body = plan_ref.body()?;
         if top.is_some() {
-            self.validating = body.validate_reads;
+            self.validating = body.validate_reads && !self.constructing;
         }
         let fields = &body.fields;
         let count = fields.len();
@@ -971,7 +984,7 @@ impl<'py> Decoder<'py> {
                 }
             }
             if let Some(pydantic) = pydantic {
-                if !pydantic.exact || self.validating {
+                if (!pydantic.exact || self.validating) && !self.constructing {
                     return Ok(()); // pydantic gives defaults, and reports the fields it needs
                 }
                 present = (base..base + count).map(|slot| self.values[slot].is_some()).collect();
@@ -983,6 +996,8 @@ impl<'py> Decoder<'py> {
                     continue;
                 }
                 match &field.missing {
+                    // Pydantic would fill it (a factory that takes the validated data): left out.
+                    Missing::Required if self.constructing => {}
                     // (Unless its stored value was the problem.)
                     Missing::Required
                         if !problems.iter().any(|problem| {
@@ -1023,7 +1038,7 @@ impl<'py> Decoder<'py> {
             return Err(Problem::Fields(problems));
         }
         if let Some(pydantic) = pydantic {
-            let built = if pydantic.exact && !self.validating {
+            let built = if (pydantic.exact && !self.validating) || self.constructing {
                 self.construct(plan_ref, body, base, &present, extras.as_ref(), top, doc).map_err(Problem::from)
             } else {
                 self.validated(body, pydantic, base, extras, top, doc)
@@ -1051,7 +1066,7 @@ impl<'py> Decoder<'py> {
         })();
         self.values.truncate(base);
         let instance = built?;
-        if let (Some(check), Some(_)) = (&body.check, top) {
+        if let (Some(check), Some(_), false) = (&body.check, top, self.constructing) {
             let found = check.bind(py).call1((&instance,))?;
             if !found.is_none() {
                 return Err(Problem::Fields(problems_of(&found)?));
@@ -1240,10 +1255,12 @@ fn repository<'py>(bind: &[(Bound<'py, PyString>, Bound<'py, PyAny>)]) -> Option
 /// `keep_raw` keeps `data` in the plan's raw slot (for `save()`'s diff); `partial` leaves the
 /// fields that `data` lacks empty, rather than defaulted (a projection read them); `bind` sets
 /// slots of the instance (the repository in `_bsonic_repo` is also what the references it holds
-/// fetch through); `target` fills that instance rather than a new one. Raises
-/// `DocumentDecodeError` when the document does not fit.
+/// fetch through); `target` fills that instance rather than a new one; `construct` builds every
+/// pydantic model it holds as `model_construct()` does, validating nothing and checking no bounds
+/// (the document as stored, before what validators change; a field that only pydantic fills is
+/// left out). Raises `DocumentDecodeError` when the document does not fit.
 #[pyfunction]
-#[pyo3(signature = (plan, data, *, keep_raw = true, partial = false, bind = None, target = None))]
+#[pyo3(signature = (plan, data, *, keep_raw = true, partial = false, bind = None, target = None, construct = false))]
 pub fn decode_model<'py>(
     plan: &Bound<'py, DocumentPlan>,
     data: &[u8],
@@ -1251,11 +1268,13 @@ pub fn decode_model<'py>(
     partial: bool,
     bind: Bind<'py>,
     target: Option<Bound<'py, PyAny>>,
+    construct: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = plan.py();
     let bind = bind.unwrap_or_default();
     let top = Top { keep_raw, partial, bind: &bind, target: target.as_ref() };
     let mut decoder = Decoder::new(py)?;
+    decoder.constructing = construct;
     decoder.source = repository(&bind);
     decode_instance(&mut decoder, plan, data, &top)
 }
