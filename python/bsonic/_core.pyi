@@ -837,6 +837,7 @@ class EncodedValue:
     """One BSON value, encoded once and written as it is wherever a value goes."""
 
     def decode(self) -> Any: ...
+    def sorted(self) -> EncodedValue: ...
 
 def decode_model(
     plan: DocumentPlan,
