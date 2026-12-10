@@ -628,6 +628,8 @@ class _Written:
     documents: dict[int, bytes] = dataclasses.field(default_factory=dict)
     #: The deletes whose document was gone already (as ``delete()`` returns ``None`` for).
     gone: set[int] = dataclasses.field(default_factory=set)
+    #: What applied the delete rules: the ``after_*`` hooks of the documents they reached (``hooks=True``).
+    rules: _rules.Applying | None = None
 
 
 async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
@@ -724,7 +726,7 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
         raise _canceled(planned, outcomes, errors)
     if applying is not None:
         await _apply_rules(applying, planned, outcomes, ruled, deleting, documents, gone)
-    return _Written(await _read_updated(session, planned), gone)
+    return _Written(await _read_updated(session, planned), gone, applying)
 
 
 def _ruled(planned: Sequence[_Planned]) -> set[int]:
@@ -760,6 +762,7 @@ async def _apply_rules(
             if index in gone:
                 continue
             _, step, write = planned[index]
+            applying.skip = step.repository._skip  # (the hooks of what its rules reach skip what it skips)
             if step.kind == "delete":
                 if not _matched_nothing(outcomes[index]):
                     if index in documents:
@@ -922,6 +925,11 @@ async def _settle(planned: Sequence[_Planned], written: _Written) -> None:
                 skip=write.repository._skip,
                 repository=write.repository,
             )
+        except Exception as problem:  # noqa: BLE001 - raised once every hook ran
+            hook_errors.append(problem)
+    if written.rules is not None:
+        try:
+            await written.rules.run_after()  # of the documents the delete rules reached (hooks=True)
         except Exception as problem:  # noqa: BLE001 - raised once every hook ran
             hook_errors.append(problem)
     if hook_errors:

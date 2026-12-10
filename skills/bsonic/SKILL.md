@@ -85,7 +85,8 @@ each command).
     `field(owns_files="avatars")`: every delete of the model layer, a delete rule's cascade too,
     deletes the files of the documents it deletes once it is applied (`bsonic guide
     gridfs#files-and-models`). Don't delete such files in an `after_delete` hook: hooks run for
-    writes of instances only, never for writes by id or filter or a cascade's documents.
+    writes of instances only, never for writes by id or filter, nor for a cascade's documents
+    unless its rule says `hooks=True` (which reads them whole).
 
 ## Skeleton
 

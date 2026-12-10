@@ -64,6 +64,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `immutable=` | The value cannot change once stored. |
 | `store_none=` | `False` leaves the key out of the stored document while the value is `None`; `True` stores a null, where the class says `store_none=False` (see [Leaving None out](#leaving-none-out-of-stored-documents)). |
 | `on_delete=` | On a field of references: what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` (the default; see [Delete rules](#delete-rules)). |
+| `hooks=` | With `on_delete="cascade"`, `"nullify"` or `"pull"`: `True` runs the hooks of the documents the rule deletes or changes, which it then reads whole (see [Hooks of the documents a rule reaches](#hooks-of-the-documents-a-rule-reaches)). |
 | `owns_files=` | On a field of GridFS file ids: the bucket of the files, which a delete of the document deletes once it is applied, cascades of delete rules included (see [Files that documents own](#files-that-documents-own)). |
 | `secret=` | Keep the value out of `repr()`, and out of the reprs of conditions, updates, queries and change descriptions (they show `<secret>`), of page cursors and of paths that API clients choose. |
 | `repr=` | Whether `repr()` shows the field (default `True`). |
@@ -1028,7 +1029,7 @@ the transaction's snapshot, so a reference that another writer adds while the de
 still be left dangling; a writer that must never leave one also updates the referenced document in
 its transaction, which then conflicts with the delete. Hooks run for the
 document the call deletes, not for the documents of a cascade (deleted by filter, as
-`delete_many()` deletes). The commands of the rules are seen by `bsonic.collect()`, events and
+`delete_many()` deletes), unless its rule says `hooks=True` ([below](#hooks-of-the-documents-a-rule-reaches)). The commands of the rules are seen by `bsonic.collect()`, events and
 OpenTelemetry as the delete's.
 
 **Cascades are bounded.** One delete's cascades may delete at most 10,000 documents, at every
@@ -1103,6 +1104,76 @@ collection). A subclass may add a rule where its base has none, for its own docu
 Each delete looks for the documents that hold a reference by its field, so give each such field an
 index (`index=True`); [the index lint](#the-index-lint) warns about one without.
 [ADR 0038](../adr/0038-delete-rules-of-references.md) has the reasons.
+
+#### Hooks of the documents a rule reaches
+
+A rule deletes or changes documents by filter, as `delete_many()` and `update_many()` do, so their
+[hooks](repositories.md#hooks) do not run. A rule whose documents' hooks must run, because
+they clean up what lives outside MongoDB (a search index, a cache) or keep an audit log, says
+`hooks=True` (in a pydantic model, `bsonic.OnDelete("cascade", hooks=True)`): a `"cascade"` runs the
+`before_delete` and `after_delete` hooks of the documents it deletes, and `"nullify"` and `"pull"`
+the `before_update` and `after_update` hooks of the documents they change, the model's and the
+client's (`client.hook()`, whose `HookContext.operation` says `"delete"` or `"update"`):
+
+<!-- check -->
+```python
+unindexed: list[str] = []
+
+
+class Project(bsonic.Model, collection="projects"):
+    name: Attr[str]
+
+
+class Task(bsonic.Model, collection="tasks"):
+    project: Attr[bsonic.Ref[Project]] = field(on_delete="cascade", hooks=True, index=True)
+    title: Attr[str]
+
+
+def unindex(task: Task, context: bsonic.HookContext) -> None:
+    unindexed.append(task.title)  # a search index, a cache: what lives outside MongoDB
+
+
+client.hook("after_delete", Task, unindex)  # (or an @bsonic.after_delete method of Task)
+apollo = await Project.create(client, name="Apollo")
+await Task.create(client, project=bsonic.Ref(apollo), title="Launch")
+await apollo.delete()  # the task is deleted, and its after_delete hook runs
+assert unindexed == ["Launch"]
+```
+
+- **What the hooks see.** `before_*` hooks see the document as it is stored before the delete,
+  read whole (in the delete's transaction, when there is one); `after_delete` the same instance,
+  which no longer counts as stored; `after_update` the document as the rules' writes left it, read
+  again once they were all sent (several rules that change one document: once, with every change).
+- **When they run.** The `before_*` hooks run as the rules are planned, level by level, before any
+  write of the documents they reach: in the transaction that bsonic opens for the delete, after the
+  document the call deletes was deleted in it (and again in each attempt, when MongoDB has the
+  transaction run again); without a transaction (`atomic=False`) and in a transaction of the
+  application's, before anything is written. The `after_*` hooks run once the delete applied,
+  after the `after_delete` hooks of the document the call deletes: after the commit of the
+  transaction that bsonic opens; in a transaction of the application's (`client.run_transaction()`,
+  a session's), before it commits, as the delete's own hooks do; in `client.transaction()`, after
+  it committed, with the hooks of its other writes. Without a transaction, a cascade keeps a
+  document that changed since it was read (it no longer refers to what is deleted): its
+  `after_delete` hooks do not run.
+- **How a hook stops the delete.** A `before_*` hook that raises stops it, and its error is raised
+  as it is: the transaction is aborted, or, without one, nothing was written yet. A hook may run
+  for a delete that does not happen after all (a `"deny"` that holds, a later hook that raises, a
+  transaction that is aborted): keep work that must happen once in `after_*` hooks. An `after_*`
+  hook that raises does not keep the others from running; the first error is raised after them,
+  and the delete stays applied.
+- `without_hooks()` of the repository that deletes skips the hooks of the documents its rules reach
+  too (all of them, or those it names), and `rules=False` skips the rules and their hooks.
+- Refused when the class is created: `hooks=True` with `"deny"` (which changes nothing) or without
+  a rule, and a subclass whose field drops or adds `hooks=True` to the rule of its base.
+
+**What it costs.** Without hooks, a rule reads the ids of the documents it reaches, or nothing (a
+cascade in the transaction bsonic opens, to documents no rule refers to, deletes by its filter).
+With `hooks=True`, it reads every document whole, holds them until the delete returns, and runs
+their hooks one by one; `"nullify"` and `"pull"` read them again after their update. A cascade to
+10,000 documents reads 10,000 documents in the delete's transaction, which MongoDB aborts once it
+has run longer than its limit (60 seconds by default). Keep `hooks=True` for rules that reach few
+documents, or whose hooks must run; `max_cascade=` bounds a cascade either way.
+[ADR 0059](../adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md) has the reasons.
 
 ### Files that documents own
 
@@ -1626,6 +1697,18 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
   `bsonic.Aggregation[dict[str, Any]]`; mypy and pyrefly check no class keywords of a model, so for
   them give a function of your own with that annotation (`def active(products:
   bsonic.Aggregation[dict[str, Any]]) -> bsonic.Aggregation[Any]`).
+- **A view of a [polymorphic model](#polymorphic-models)'s subclass** (`view_on=Food`) reads its
+  documents as a read of the subclass does: its pipeline starts with a `$match` of the entities of
+  the subclass and of its own subclasses (`{"_type": {"$in": ["drink", "food"]}}`), and so does a
+  `lookup()` of a subclass in a pipeline. The server stores that list, so it must be the same in
+  every process: the subclasses that declare an entity must be declared in the subclass's module,
+  which any process that builds the pipeline imports. `plan_indexes()`, `ensure_indexes()` and
+  `verify_indexes()` raise `TypeError` for a view whose source, or a model it looks up, has one
+  declared in another module, since a process that does not import that module would store or
+  expect another pipeline, and the view would show other documents. To view a subtree whose
+  subclasses live in several modules, declare the view on the collection's model and name the
+  entities in its pipeline (`view_on=Product, pipeline=bsonic.raw_pipeline([{"$match": {"_type":
+  {"$in": ["food", "drink"]}}}])`).
 - The in-memory MongoDB of `bsonic.testing` answers views as a server does.
 
 ## Time series collections
@@ -2093,7 +2176,7 @@ print(schema)  # a table of the fields, the indexes, the shard key and the entit
 | Part | What it holds |
 | --- | --- |
 | `ModelSchema` | `model`, `kind` (`"model"` or `"document"`), `collection`, `database`, `id`, `fields`, `properties` (stored properties), `indexes`, `shard_key`, `entity`, `type_attribute`, `entities` and the class options |
-| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory` / `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `owns_files`, `store_none`, `reference`, `description` |
+| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory` / `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `on_delete_hooks`, `owns_files`, `store_none`, `reference`, `description` |
 | `TypeSchema` | `kind` (`"str"`, `"list"`, `"document"`, `"union"`, `"enum"`, `"ref"`, `"refs"`, `"codec"`, ...), `name`, `nullable`, `bson` (the BSON types it is stored as), and by kind `element`, `members`, `classes`, `model`, `models` (of `"refs"`: each model by the name its references store), `enum`, `values`, `codec` |
 | `IndexSchema`, `ShardKeySchema` | The indexes `ensure_indexes()` creates (stored keys, unique, TTL, partial filter, who declares them) and the shard key |
 

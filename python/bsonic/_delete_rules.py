@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from bsonic.client import Client
     from bsonic.expressions import Condition, Path
     from bsonic.query import Query
-    from bsonic.repository import Repository, _Prepared
+    from bsonic.repository import HookSkips, Repository, _Prepared
     from bsonic.session import Session
 
 #: How many levels of ``"cascade"`` a delete follows: deeper, it is refused (``ReferencedError``),
@@ -130,6 +130,13 @@ def check_fields(
     ruled: list[FieldSpec] = []
     for spec in specs:
         rule = spec.info.on_delete
+        if spec.info.on_delete_hooks and rule in ("ignore", "deny"):
+            hooks = f"bsonic.OnDelete({rule!r}, hooks=True)" if pydantic else "hooks=True"
+            raise TypeError(
+                f"{name}.{spec.name}: {hooks} runs the hooks of the documents that a delete rule deletes or changes, "
+                f"and {_spelled(rule, pydantic)} {'declares no rule' if rule == 'ignore' else 'changes none'}: "
+                f"declare {_spelled('cascade', pydantic)}, 'nullify' or 'pull' with it, or leave it out"
+            )
         if rule == "ignore":
             continue
         where = f"{name}.{spec.name}"
@@ -200,8 +207,10 @@ def _view_source(model: type) -> type | None:
     return getattr(options, "view_on", None)
 
 
-def _spelled(rule: str, pydantic: bool) -> str:
-    return f"bsonic.OnDelete({rule!r})" if pydantic else f"on_delete={rule!r}"
+def _spelled(rule: str, pydantic: bool, *, hooks: bool = False) -> str:
+    if pydantic:
+        return f"bsonic.OnDelete({rule!r}, hooks=True)" if hooks else f"bsonic.OnDelete({rule!r})"
+    return f"on_delete={rule!r}, hooks=True" if hooks else f"on_delete={rule!r}"
 
 
 def file_ids(spec: TypeSpec) -> bool | None:
@@ -303,11 +312,12 @@ def _check_bases(cls: type, specs: Sequence[FieldSpec], pydantic: bool) -> None:
             if declared is None or declared.info.on_delete == "ignore":
                 continue
             rule = declared.info.on_delete
-            if spec.info.on_delete != rule:
+            if spec.info.on_delete != rule or spec.info.on_delete_hooks != declared.info.on_delete_hooks:
+                said = _spelled(rule, pydantic, hooks=declared.info.on_delete_hooks)
                 raise TypeError(
-                    f"{cls.__name__}.{spec.name}: {base.__name__}.{spec.name} declares {_spelled(rule, pydantic)}, "
-                    f"which applies to every {base.__name__} document, those of {cls.__name__} too: a subclass keeps "
-                    f"the rule (declare {_spelled(rule, pydantic)} here as well)"
+                    f"{cls.__name__}.{spec.name}: {base.__name__}.{spec.name} declares {said}, which applies to every "
+                    f"{base.__name__} document, those of {cls.__name__} too: a subclass keeps the rule (declare "
+                    f"{said} here as well)"
                 )
 
 
@@ -331,6 +341,7 @@ class Rule:
             for ``"files"``, the holder: the rule applies to deletes of its own documents.
         many: The field holds several references (a list, tuple or set), or several file ids.
         bucket: For ``"files"``: the logical name of the files' GridFS bucket.
+        hooks: The rule runs the hooks of the documents it deletes or changes (``hooks=True``, ADR 0059).
     """
 
     holder: weakref.ref[type]
@@ -340,6 +351,7 @@ class Rule:
     targets: tuple[weakref.ref[type], ...]
     many: bool
     bucket: str | None = None
+    hooks: bool = False
 
     def related(self, model: type) -> list[type]:
         """The models the field refers to whose documents may be of ``model`` (bases or subclasses of it).
@@ -366,7 +378,9 @@ class Rule:
     @property
     def said(self) -> str:
         """The rule as its field declares it: ``on_delete='cascade'``, ``owns_files='attachments'``."""
-        return f"owns_files={self.bucket!r}" if self.action == "files" else f"on_delete={self.action!r}"
+        if self.action == "files":
+            return f"owns_files={self.bucket!r}"
+        return f"on_delete={self.action!r}, hooks=True" if self.hooks else f"on_delete={self.action!r}"
 
 
 #: The rules found, by the class that declares the collection of their targets, and the generation
@@ -421,6 +435,7 @@ def _find() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
                 declared.info.on_delete,
                 tuple(weakref.ref(target) for target in targets),
                 many,
+                hooks=declared.info.on_delete_hooks,
             )
             for root in dict.fromkeys(collection_root(target) for target in targets):
                 by_root.setdefault(root, []).append(rule)
@@ -503,7 +518,11 @@ def _holder(cls: type, spec: FieldSpec) -> type:
         if options is None or not options.is_model or options.collection is None:
             continue
         declared = schema_of(klass).fields.get(spec.name)
-        if declared is not None and declared.info.on_delete == spec.info.on_delete:
+        if (
+            declared is not None
+            and declared.info.on_delete == spec.info.on_delete
+            and declared.info.on_delete_hooks == spec.info.on_delete_hooks
+        ):
             return klass
     return cls
 
@@ -767,7 +786,15 @@ class Applying:
     """
 
     def __init__(
-        self, client: Client, session: Session | None, method: str, model: type, *, ahead: bool = False
+        self,
+        client: Client,
+        session: Session | None,
+        method: str,
+        model: type,
+        *,
+        ahead: bool = False,
+        skip: HookSkips = None,
+        before: bool = True,
     ) -> None:
         self.client = client
         self.session = session
@@ -799,13 +826,31 @@ class Applying:
         self._confirmed: dict[type, set[bytes]] = {}
         #: The rules of fields that own files, by the model whose documents are read.
         self._owners: dict[type, tuple[Rule, ...]] = {}
+        #: The hooks of the documents that rules with ``hooks=True`` reach (ADR 0059): which the
+        #: delete skips (``skip_hooks()``), whether their ``before_*`` hooks run (not when a plan
+        #: again of what a delete without a transaction deleted follows one that ran them), and the
+        #: ``after_*`` hooks to run once the delete applied: the repository, the instance, the
+        #: hooks' kind, what they skip, and for a delete, its collection's class and the id's key.
+        self.skip: HookSkips = skip
+        self._before = before
+        self._after: list[tuple[Repository[Any], Any, str, HookSkips, type, bytes | None]] = []
+        self._hooked: set[tuple[str, type, bytes]] = set()
+        #: The documents that rules with hooks changed, read again once every write was sent: by
+        #: repository and skips, the repository, its collection's class, the skips, and the ids by key.
+        self._updated: dict[tuple[int, HookSkips], tuple[Repository[Any], type, HookSkips, dict[bytes, Any]]] = {}
+        #: Without a transaction: the documents that cascades were found to have deleted, by the
+        #: class that declares their collection (their ``after_delete`` hooks run).
+        self._removed: dict[type, set[bytes]] = {}
 
     def _repository(self, model: type) -> Repository[Any]:
         session = self.session
         return session.model(model) if session is not None else self.client.model(model)
 
-    def deleting(self, model: type, ids: Sequence[Any]) -> list[Any]:
-        """Notes that the delete deletes the documents of ``model`` with ``ids``: those it did not already."""
+    def deleting(self, model: type, ids: Sequence[Any], *, named: bool = False) -> list[Any]:
+        """Notes that the delete deletes the documents of ``model`` with ``ids``: those it did not already.
+
+        ``named``: the call names them (their hooks are the call's, never a rule's).
+        """
         from bsonic.indexes import collection_root
 
         root = collection_root(model)
@@ -817,6 +862,8 @@ class Applying:
             if key not in seen:
                 seen[key] = value
                 new.append(value)
+            if named:
+                self._hooked.add(("delete", root, key))
         return new
 
     async def plan(
@@ -845,7 +892,7 @@ class Applying:
             self.method = method
         self._tag = tag
         self._budget = _Budget(max_cascade, self.method, model, tag)
-        level: list[tuple[type, list[Any]]] = [(model, self.deleting(model, ids))]
+        level: list[tuple[type, list[Any]]] = [(model, self.deleting(model, ids, named=True))]
         depth = 0
         while level:
             following: list[tuple[type, list[Any]]] = []
@@ -895,6 +942,19 @@ class Applying:
         def delete(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
             return self._delete(repository, referring(part))
 
+        def changing(part: Sequence[Any]) -> Any:
+            if rule.action == "nullify":
+                return path.set(None)
+            held = values(part)
+            return path.pull(lambda element: element.is_in(held))
+
+        if rule.hooks:  # the documents are read whole, and their hooks run (ADR 0059)
+            for part in _chunks(ids):
+                if rule.action == "cascade":
+                    await self._cascade_hooked(rule, holder, repository, deleted, part, referring, depth, following)
+                else:
+                    await self._update_hooked(holder, repository, deleted, part, referring, changing)
+            return
         for part in _chunks(ids):
             condition = referring(part)
             if rule.action == "deny":
@@ -940,6 +1000,187 @@ class Applying:
                             )
 
                         self._add(deleted, part, cascade, (repository, found_part) if followed else None)
+
+    async def _read_whole(self, repository: Repository[Any], condition: Condition) -> list[Any]:
+        """The documents of ``repository`` that meet ``condition``, read whole (as instances)."""
+        query = stored(repository, condition)
+        if not self.transaction:
+            query = query.read_preference("primary")  # what is stored now
+        return await query.all()
+
+    async def _cascade_hooked(
+        self,
+        rule: Rule,
+        holder: type,
+        repository: Repository[Any],
+        deleted: type,
+        part: Sequence[Any],
+        referring: Callable[[Sequence[Any]], Condition],
+        depth: int,
+        following: list[tuple[type, list[Any]]],
+    ) -> None:
+        """Plans the cascade of ``rule`` with ``hooks=True`` for the documents of ``deleted`` with ``part`` ids.
+
+        The documents it deletes are read whole, and their ``before_delete`` hooks run now, before
+        the delete writes anything of theirs (one that raises stops the delete); their
+        ``after_delete`` hooks run once it applied (:meth:`run_after`), for those it deleted.
+        """
+        from bsonic.attributes import MISSING
+        from bsonic.expressions import and_
+        from bsonic.indexes import collection_root
+        from bsonic.models import _get
+
+        instances = await self._read_whole(repository, referring(part))
+        if not instances:
+            return
+        id_name = repository._id_name
+        found = [_get(instance, id_name) for instance in instances]
+        new = self.deleting(holder, found)
+        self._count(self._budget, len(new), rule, holder, deleted)
+        if new and depth >= MAX_DEPTH:
+            self.refused = self._tag
+            raise ReferencedError(
+                f"{self.method}() of {_a(self.model)}: the cascade of {rule.where} (on_delete='cascade') goes "
+                f"deeper than {MAX_DEPTH} levels, which bsonic does not follow, so nothing was deleted: delete "
+                "the deepest documents first",
+                model=holder,
+                field=rule.field,
+                target=deleted,
+            )
+        if new:
+            following.append((holder, new))
+        root = collection_root(holder)
+        key = self._key(root)
+        documents: list[bytes] = []
+        for instance in instances:
+            marked = key(_get(instance, id_name))
+            # Once for each document: not again for one that another rule with hooks reaches, nor
+            # for those the call names (their hooks are the call's), but for one that a cascade
+            # without hooks planned first (it runs none).
+            hooked = ("delete", root, marked)
+            if hooked in self._hooked:
+                continue
+            self._hooked.add(hooked)
+            if self._before:
+                await self._hook(repository, instance, "before_delete", self.skip)
+            raw = _get(instance, "_bsonic_raw")
+            if raw is not None and raw is not MISSING:
+                documents.append(bytes(raw))
+            self._after.append((repository, instance, "after_delete", self.skip, root, marked))
+        self.own(holder, documents, confirmed=False)  # (in a transaction, all; else those found deleted)
+        id_path = repository._id_path
+        for found_part in _chunks(found):
+
+            def cascade(part: Sequence[Any], found_part: Sequence[Any] = found_part) -> Any:
+                return self._delete(repository, and_(referring(part), id_path.is_in(found_part)))
+
+            self._add(deleted, part, cascade, None if self.transaction else (repository, found_part))
+
+    async def _update_hooked(
+        self,
+        holder: type,
+        repository: Repository[Any],
+        deleted: type,
+        part: Sequence[Any],
+        referring: Callable[[Sequence[Any]], Condition],
+        changing: Callable[[Sequence[Any]], Any],
+    ) -> None:
+        """Plans a ``"nullify"`` or ``"pull"`` with ``hooks=True`` for the documents of ``deleted`` with ``part`` ids.
+
+        The documents it changes are read whole, and their ``before_update`` hooks run now; their
+        ``after_update`` hooks run once the delete applied (:meth:`run_after`), on the documents
+        read again once every write of the rules was sent (in the transaction, when there is one):
+        see :meth:`_read_updated`.
+        """
+        from bsonic.expressions import and_
+        from bsonic.indexes import collection_root
+        from bsonic.models import _get
+
+        instances = await self._read_whole(repository, referring(part))
+        if not instances:
+            return
+        root = collection_root(holder)
+        key = self._key(root)
+        id_name = repository._id_name
+        found = [_get(instance, id_name) for instance in instances]
+        if self._before:
+            for instance in instances:
+                marked = ("before_update", root, key(_get(instance, id_name)))
+                if marked not in self._hooked:  # (once, though several of its references are deleted)
+                    self._hooked.add(marked)
+                    await self._hook(repository, instance, "before_update", self.skip)
+        id_path = repository._id_path
+        # What the update changed is read again once every write of the rules was sent (an
+        # after_update hook sees the document as all of them left it): see _read_updated().
+        updated = self._updated.setdefault((id(repository), self.skip), (repository, root, self.skip, {}))[3]
+        for found_part in _chunks(found):
+
+            def update(part: Sequence[Any], found_part: Sequence[Any] = found_part) -> Callable[[], Awaitable[object]]:
+                send = self._update(repository, and_(referring(part), id_path.is_in(found_part)), changing(part))
+
+                async def sent() -> object:
+                    result = await send()
+                    updated.update((key(value), value) for value in found_part)
+                    return result
+
+                return sent
+
+            self._add(deleted, part, update)
+
+    async def _read_updated(self) -> None:
+        """Reads the documents that rules with ``hooks=True`` changed, as all the rules' writes left them.
+
+        For their ``after_update`` hooks, which :meth:`run_after` runs.
+        """
+        from bsonic.models import _get
+
+        updated, self._updated = self._updated, {}
+        for repository, root, skip, ids in updated.values():
+            key = self._key(root)
+            id_name = repository._id_name
+            for part in _chunks(list(ids.values())):
+                for instance in await self._read_whole(repository, repository._id_path.is_in(part)):
+                    marked = ("after_update", root, key(_get(instance, id_name)))
+                    if marked not in self._hooked:
+                        self._hooked.add(marked)
+                        self._after.append((repository, instance, "after_update", skip, root, None))
+
+    async def _hook(self, repository: Repository[Any], instance: Any, kind: str, skip: HookSkips) -> None:
+        """Runs the hooks of ``kind`` of a document that a rule deletes or changes: the model's, then the client's."""
+        from bsonic.repository import _run_hooks
+
+        schema = _schema(type(instance))
+        if schema is None:
+            return
+        operation = "delete" if kind.endswith("_delete") else "update"
+        await _run_hooks(instance, schema, kind, skip=skip, repository=repository, operation=operation)
+
+    async def run_after(self) -> None:
+        """Runs the ``after_*`` hooks of the documents that rules with ``hooks=True`` deleted or changed.
+
+        Once the delete applied: in bsonic's transaction, after it committed; in the application's,
+        before it commits (as the ``after_delete`` hooks of the delete itself). Without a
+        transaction, the ``after_delete`` hooks of the documents found deleted only. A hook that
+        raises does not keep the others from running: the first error is raised after them.
+
+        Raises:
+            Exception: The first hook that raised, once every hook ran.
+        """
+        if not self._after:
+            return
+        hooks, self._after = self._after, []
+        failed: list[Exception] = []
+        for repository, instance, kind, skip, root, marked in hooks:
+            if kind == "after_delete":
+                if not self.transaction and marked not in self._removed.get(root, ()):
+                    continue  # kept: a cascade without a transaction deletes what still refers only
+                object.__setattr__(instance, "_bsonic_raw", None)
+            try:
+                await self._hook(repository, instance, kind, skip)
+            except Exception as error:  # noqa: BLE001 - raised once every hook ran
+                failed.append(error)
+        if failed:
+            raise failed[0]
 
     def _count(self, budget: _Budget, count: int, rule: Rule, holder: type, deleted: type) -> None:
         """Counts ``count`` documents that the cascade of ``rule`` deletes, against the bound of their delete.
@@ -1162,6 +1403,8 @@ class Applying:
         """
         for write in self.writes:
             await self._send(write, write.ids)
+        if self._updated:
+            await self._read_updated()
 
     async def _send(self, write: _Write, ids: Sequence[Any]) -> None:
         """Sends ``write`` for the documents of ``ids`` that were not kept; those kept wait."""
@@ -1194,6 +1437,7 @@ class Applying:
             child = collection_root(repository.model_class)
             key = self._key(child)
             left = {key(value) for value in gone}
+            self._removed.setdefault(child, set()).update(left)
             marked = self._kept.setdefault(child, set())
             freed = marked & left
             marked -= left
@@ -1278,6 +1522,16 @@ class Applying:
                     if errors or key(found.get("_id")) not in excluded:
                         return True
         return False
+
+
+async def run_after_besides(applying: Applying, raised: BaseException) -> None:
+    """Runs the ``after_*`` hooks of :meth:`Applying.run_after` while ``raised`` is raised: a note tells of theirs."""
+    try:
+        await applying.run_after()
+    except Exception as error:  # noqa: BLE001 - told by a note of the error raised already
+        raised.add_note(
+            f"An after_* hook of a document that the delete rules reached raised too ({type(error).__name__}: {error})"
+        )
 
 
 async def delete_files(client: Client, found: dict[tuple[str, str], tuple[str, list[Any]]]) -> None:
@@ -1370,10 +1624,12 @@ async def delete_one(
     atomic: bool,
     returning: bool = True,
     max_cascade: int | None = MAX_CASCADE,
-) -> tuple[bytes | bool | None, _Prepared]:
+) -> tuple[bytes | bool | None, _Prepared, Applying | None]:
     """The delete of one document (``repository._plan_delete``) with its rules.
 
-    Returns its document as it was (``None``: gone, or its condition does not hold), and the write;
+    Returns its document as it was (``None``: gone, or its condition does not hold), the write,
+    and what applied the rules, whose ``after_*`` hooks of the documents they reached
+    (``hooks=True``) the caller runs (:meth:`Applying.run_after`) after the document's own;
     ``returning=False`` sends ``deleteOne``, and returns whether it deleted the document.
 
     Its ``before_delete`` hooks run once, before the delete is sent (in the transaction's first
@@ -1384,6 +1640,8 @@ async def delete_one(
     client = repository.client
     instance = planned.instance
     prepared: _Prepared | None = None
+    skip = repository._skip
+    applied: Applying | None = None  # the last attempt's
     owns = any(rule.action == "files" for rule in rules)
 
     async def prepare() -> _Prepared:
@@ -1397,9 +1655,10 @@ async def delete_one(
         return prepared
 
     async def attempt(session: Session) -> bytes | bool | None:
+        nonlocal applied
         write = await prepare()
         assert write.filter is not None
-        applying = Applying(client, session, "delete", write.cls)
+        applying = applied = Applying(client, session, "delete", write.cls, skip=skip)
         data = await _remove(
             _inside(repository, session).collection, write.filter, returning, applying.projection(write.cls)
         )
@@ -1417,13 +1676,13 @@ async def delete_one(
     if session is not None and session.in_transaction:  # the application's: checked before anything is sent
         write = await prepare()
         assert write.filter is not None
-        applying = Applying(client, session, "delete", write.cls, ahead=True)
+        applying = Applying(client, session, "delete", write.cls, ahead=True, skip=skip)
         try:
             await applying.plan(write.cls, [write.id_value], max_cascade=max_cascade)
             await applying.check_denies()
         except ReferencedError:
             if await repository.collection._find_one_raw(write.filter, projection={"_id": 1}) is None:
-                return (None if returning else False), write  # gone, or its condition does not hold
+                return (None if returning else False), write, None  # gone, or its condition does not hold
             raise
         with _sending(write, "delete"):
             data = await _remove(repository.collection, write.filter, returning, applying.projection(write.cls))
@@ -1432,12 +1691,12 @@ async def delete_one(
                 applying.own(write.cls, [data])
             await applying.write()
             await applying.delete_files()  # as the application's transaction commits
-        return (data if returning or not data else True), write
+        return (data if returning or not data else True), write, (applying if data else None)
     if not atomic or files_only(rules):  # (files alone: deleted after the delete, which needs no transaction)
         write = await prepare()
         assert write.filter is not None
         write.rules_after = True  # an unknown outcome leaves them to the delete that finds it applied
-        applying = Applying(client, session, "delete", write.cls)
+        applying = Applying(client, session, "delete", write.cls, skip=skip)
         await applying.plan(write.cls, [write.id_value], max_cascade=max_cascade)
         await applying.check_denies()
         with _sending(write, "delete"):
@@ -1449,7 +1708,7 @@ async def delete_one(
                 await _write_after(applying, f"the {write.cls.__name__} document was deleted")
             finally:
                 await applying.delete_files()  # (those of the documents found deleted)
-        return (data if returning or not data else True), write
+        return (data if returning or not data else True), write, (applying if data else None)
     sent = False  # the attempt sent everything, and its commit may have been sent
 
     async def run(session: Session) -> bytes | bool | None:
@@ -1473,7 +1732,7 @@ async def delete_one(
             _remember(prepared, cancelled=True)
         raise
     assert prepared is not None
-    return data, prepared
+    return data, prepared, (applied if data else None)
 
 
 async def delete_many(
@@ -1493,6 +1752,7 @@ async def delete_many(
 
     client = repository.client
     model = repository.model_class
+    skip = repository._skip
     if repository._timeseries is not None:
         repository._refuse_timeseries_delete_many(method, rules, atomic=atomic)
 
@@ -1506,9 +1766,12 @@ async def delete_many(
             found = found.comment(comment)
         return found
 
+    applied: Applying | None = None  # the last attempt's
+
     async def attempt(session: Session) -> int:
+        nonlocal applied
         inside = _inside(repository, session)
-        applying = Applying(client, session, method, model)
+        applying = applied = Applying(client, session, method, model, skip=skip)
         ids = await applying.read_ids(query(inside, filter), confirmed=True)
         if not ids:
             return 0
@@ -1523,7 +1786,7 @@ async def delete_many(
 
     session = repository.session
     if session is not None and session.in_transaction:  # the application's: checked before anything is sent
-        applying = Applying(client, session, method, model, ahead=True)
+        applying = Applying(client, session, method, model, ahead=True, skip=skip)
         ids = await applying.read_ids(query(repository, filter), confirmed=True)
         if not ids:
             return 0
@@ -1534,10 +1797,14 @@ async def delete_many(
         )
         await applying.write()
         await applying.delete_files()  # as the application's transaction commits
+        await applying.run_after()
         return count
     if atomic and not files_only(rules):  # (files alone: deleted after the delete, which needs no transaction)
-        return await _transaction(repository, method, model, rules, attempt)
-    applying = Applying(client, session, method, model)
+        count = await _transaction(repository, method, model, rules, attempt)
+        if applied is not None:
+            await applied.run_after()  # once it committed
+        return count
+    applying = Applying(client, session, method, model, skip=skip)
     ids = await applying.read_ids(query(repository, filter).read_preference("primary"), confirmed=False)
     if not ids:
         return 0
@@ -1589,7 +1856,8 @@ async def delete_many(
         try:
             gone = await _gone(repository, ids)
             first.confirm(model, gone)
-            applying = Applying(client, session, method, model)
+            # (Their before_* hooks ran as the first plan read them.)
+            applying = Applying(client, session, method, model, skip=skip, before=False)
             # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
             await applying.plan(model, gone)
         except (Exception, asyncio.CancelledError) as error:
@@ -1624,6 +1892,7 @@ async def delete_many(
             raise
         if applying is not first:
             await applying.delete_files()
+    await applying.run_after()
     return count
 
 
@@ -1699,13 +1968,17 @@ async def find_one_and_delete(
 
     await repository._check_shard_key(compiled(repository, filter), method)
     order = _sort(sort, model)
+    skip = repository._skip
+    applied: Applying | None = None  # the last attempt's
 
     async def attempt(session: Session) -> bytes | None:
+        nonlocal applied
+        applied = None
         inside = _inside(repository, session)
         data = await inside.collection._find_and_modify_raw(compiled(inside, filter), sort=order)
         if data is None:
             return None
-        applying = Applying(client, session, method, model)
+        applying = applied = Applying(client, session, method, model, skip=skip)
         applying.own(model, [data])
         await applying.plan(model, [_id_of(repository, data)], max_cascade=max_cascade)
         await applying.write()
@@ -1716,14 +1989,17 @@ async def find_one_and_delete(
     session = repository.session
     users = session is not None and session.in_transaction  # the application's: checked before anything is sent
     if atomic and not users and not files_only(rules):
-        return await _transaction(repository, method, model, rules, attempt)
+        data = await _transaction(repository, method, model, rules, attempt)
+        if applied is not None:
+            await applied.run_after()  # once it committed
+        return data
     first = await repository.collection._find_one_raw(
         compiled(repository, filter), projection={"_id": 1}, sort=order, read_preference=repository._primary()
     )
     if first is None:
         return None
     found = _id_of(repository, first)
-    applying = Applying(client, session, method, model, ahead=users)
+    applying = Applying(client, session, method, model, ahead=users, skip=skip)
     await applying.plan(model, [found], max_cascade=max_cascade)
     await applying.check_denies()
     try:
@@ -1750,6 +2026,7 @@ async def find_one_and_delete(
                 await _write_after(applying, f"the {model.__name__} document was deleted")
             finally:
                 await applying.delete_files()
+        await applying.run_after()
     return data
 
 

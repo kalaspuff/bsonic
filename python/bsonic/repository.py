@@ -2993,8 +2993,9 @@ class Repository[M: _Persistence]:
             ruled = rules and (known or known_at is not _rules._generation)
             applied = self._delete_rules(planned.cls) if ruled else ()
             data: bytes | bool | None
+            cascaded: _rules.Applying | None = None
             if applied:
-                data, write = await _rules.delete_one(
+                data, write, cascaded = await _rules.delete_one(
                     self, planned, applied, atomic=atomic, returning=returning, max_cascade=max_cascade
                 )
             else:
@@ -3033,9 +3034,17 @@ class Repository[M: _Persistence]:
                 if "after_delete" in write.info.schema.hooks or (
                     "after_delete" in self._hooks.points and self._hooks.matching("after_delete", type(instance))
                 ):
-                    await _run_hooks(
-                        instance, write.info.schema, "after_delete", write, skip=self._skip, repository=self
-                    )
+                    try:
+                        await _run_hooks(
+                            instance, write.info.schema, "after_delete", write, skip=self._skip, repository=self
+                        )
+                    except Exception as error:
+                        if cascaded is not None:
+                            # The documents its rules reached were deleted or changed too: their hooks run.
+                            await _rules.run_after_besides(cascaded, error)
+                        raise
+            if cascaded is not None:
+                await cascaded.run_after()  # those of the documents its rules reached (hooks=True)
             return deleted
 
     async def _settled_rules(self, instance: Any) -> None:
@@ -3048,7 +3057,7 @@ class Repository[M: _Persistence]:
         if not self._delete_rules(cls):
             return
         deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
-        applying = _rules.Applying(self.client, self.session, "delete", cls)
+        applying = _rules.Applying(self.client, self.session, "delete", cls, skip=self._skip)
         raw = _get(instance, "_bsonic_raw")
         if raw is not None and raw is not MISSING and applying.owned(cls):
             applying.own(cls, [bytes(raw)])  # the files of the document as it was read
@@ -3064,6 +3073,7 @@ class Repository[M: _Persistence]:
             await _rules._write_after(applying, deleted)
         finally:
             await applying.delete_files()
+        await applying.run_after()
 
     def _plan_delete(
         self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str

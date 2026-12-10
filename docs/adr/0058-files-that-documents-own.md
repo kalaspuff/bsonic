@@ -91,5 +91,6 @@ decision.
 * A crash after the commit leaves files that only a cleanup finds; the event is the signal that one
   is due. A periodic cleanup of a bucket (files older than an hour whose ids no document holds) is
   the application's, as before.
-* The hooks of cascaded documents still do not run (option 1 of issue 287): an audit log of
-  cascaded deletes still reads them before the delete.
+* The hooks of cascaded documents still do not run here (option 1 of issue 287): a rule runs them
+  when it says `hooks=True`, at the cost of reading its documents whole
+  ([ADR 0059](0059-hooks-of-the-documents-a-delete-rule-reaches.md)).

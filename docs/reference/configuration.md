@@ -192,6 +192,17 @@ The shard key of a model, a class attribute of the class that declares its colle
 | --- | --- | --- |
 | `keys` | required | Positional: the fields in order, names (ranged) or `bsonic.hashed("f")`, at most one hashed |
 
+## `bsonic.OnDelete(...)`
+
+The marker of a pydantic model's field of references that declares its delete rule,
+`Annotated[Ref[Author], bsonic.OnDelete("cascade")]`; a `bsonic.Model` says
+`field(on_delete="cascade", hooks=...)` ([Delete rules](../guides/modeling.md#delete-rules)).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `rule` | required | What a delete of the document referred to does to the documents that hold the reference: `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` |
+| `hooks` | `False` | With `"cascade"`, `"nullify"` or `"pull"`: run the hooks of the documents the rule deletes (`before_delete`, `after_delete`) or changes (`before_update`, `after_update`), which it then reads whole ([Hooks of the documents a rule reaches](../guides/modeling.md#hooks-of-the-documents-a-rule-reaches)) |
+
 ## `bsonic.OwnsFiles(...)`
 
 The marker of a pydantic model's field of GridFS file ids whose documents own the files,

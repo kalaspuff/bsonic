@@ -268,7 +268,10 @@ event says how many were left (never their ids). A document never names a file t
 Without `owns_files=`, delete the file where the document is deleted
 (`await avatars.delete(avatar.file_id)` after `await avatar.delete()`). Delete the document first:
 a file without a document is garbage a cleanup can find, a document whose file is gone is a broken
-link.
+link. A file that another store keeps (an object store, a CDN) is no GridFS file: an `after_delete`
+hook of the model deletes it, and a delete rule with
+[`hooks=True`](modeling.md#hooks-of-the-documents-a-rule-reaches) runs that hook for the
+documents its cascade deletes too, at the cost of reading them whole.
 
 ## Cancelled and failed uploads
 

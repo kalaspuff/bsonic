@@ -62,6 +62,19 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   entities only). A pipeline that sets what a view cannot keep (`let()`, `hint()`, `collation()`)
   is refused. A view is in its source's database, checked when the class is created (logical
   names) and by the ensure step (physical ones).
+* **A view of a polymorphic model's subclass stores the entities it reads** (issue #388). A read of
+  a subclass matches the entities of the subclass and of the subclasses the process has imported,
+  rebuilt for each query; a view's pipeline is stored on the server, where every process compares
+  its own with it. So the ensure step refuses (`TypeError`, in `plan_indexes()`, `ensure_indexes()`
+  and `verify_indexes()`) a view whose source, or a model its `lookup()` stages read, is a subclass
+  with a subclass that declares an entity in another module than its own: the subclasses declared
+  in its module are imported with it, so the list is the same in every process that builds the
+  pipeline, and the view shows the same documents everywhere. A subtree whose subclasses live in
+  several modules is viewed through the collection's model, with the entities named in the
+  pipeline. Entities are flat names, so neither a prefix of the type attribute nor a `$nin` of the
+  entities outside the subtree (whose other branches may live in modules a process does not import
+  either) would describe the subtree without the classes, and ignoring the scope when comparing
+  would leave the view with the documents of whichever process created it.
 * **Created by `ensure_indexes()`**, not by a sibling `ensure_collections()`: it is the deployment
   step that already creates missing collections with their options (pre- and post-images), its
   `plan_indexes()`, `verify_indexes()` and `bsonic ensure-indexes` already report and refuse what

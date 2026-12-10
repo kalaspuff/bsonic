@@ -155,9 +155,22 @@ class Lending(bsonic.PydanticModel, collection="lendings"):
     witness: Annotated[bsonic.Ref[Person] | None, bsonic.OnDelete("nullify")] = None
 
 
+class Receipt(bsonic.Model, collection="receipts"):
+    # hooks=True runs the hooks of the documents the rule reaches (ADR 0059): a bool, nothing else.
+    customer: Attr[bsonic.Ref[Customer]] = field(on_delete="cascade", hooks=True, index=True)
+    product: Attr[bsonic.Ref[Product] | None] = field(default=None, on_delete="nullify", hooks=True)
+    others: Attr[list[bsonic.Ref[Customer]]] = field(default_factory=list, on_delete="pull", hooks="yes")  # type: ignore[arg-type]
+
+
+class Guarantee(bsonic.PydanticModel, collection="guarantees"):
+    person: Annotated[bsonic.Ref[Person], bsonic.OnDelete("cascade", hooks=True)]
+
+
 async def delete_rules(client: bsonic.Client, ada: Customer, session: bsonic.Session) -> None:
     rule: bsonic.OnDeleteRule = "pull"
     assert_type(bsonic.OnDelete(rule).rule, bsonic.OnDeleteRule)
+    assert_type(bsonic.OnDelete(rule, hooks=True).hooks, bool)
+    assert_type(bsonic.schema_of(Receipt).fields["customer"].on_delete_hooks, bool)
     bsonic.OnDelete("restrict")  # type: ignore[arg-type]
     customers = client.model(Customer)
     assert_type(await ada.delete(rules=False), Customer | None)
