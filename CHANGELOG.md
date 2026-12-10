@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
 bsonic 0.6.0 lets a model say more about what it stores: a reference to one of several models
 (`Ref[A] | Ref[B]`), a union of documents that another field chooses (`chosen_by=`), views and time
 series collections declared on models, files and delete rules that follow a document's deletion
@@ -98,6 +100,13 @@ the code said. The changes that may break a caller are listed first.
     document that lacks a field the expression reads, where it stored `null`
     ([#443](https://github.com/kalaspuff/bsonic/pull/443)); `update_many()` leaves such a document as
     it is.
+  - An update of a part of one member of a union (`User.payment.last4.set("1234")`, `last4` a field of
+    `Card` alone) of a document that holds another member raises `ValidationError` (`update()`) or
+    leaves the document as it is (`update_many()`), where it stored a key that reads ignore
+    ([#457](https://github.com/kalaspuff/bsonic/pull/457)); `increment()` and `append()` of a field
+    that a document lacks (stored before the field had a default) raise `ValidationError` where the
+    amount or elements alone would break a bound of the field, and go through where they would not
+    ([#460](https://github.com/kalaspuff/bsonic/pull/460)).
   - A `PydanticModel` whose annotations name a class defined later refuses naive datetimes from its
     first instance ([#400](https://github.com/kalaspuff/bsonic/pull/400)), where it took them until a
     repository first used it.
