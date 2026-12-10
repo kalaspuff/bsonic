@@ -1112,14 +1112,18 @@ now: for an instance read from MongoDB, those whose values differ from what it r
 properties](modeling.md#stored-properties) included when their value changed; for a new
 instance, which `save()` creates, every field it holds. The fields bsonic sets on every write
 (`created_at`, `updated_at`, `version`) are left out, so an empty set means that `save()` sends
-nothing. It is the diff `save()` sends, for native and pydantic models alike. What each hook sees:
+nothing. It is the diff `save()` sends, for native and pydantic models alike. A pydantic model that
+pydantic validates on reads compares with the document as stored, so the values its validators
+changed on the read (a normalized email, a derived flag, a default filled in for a document stored
+before the field existed) are changes, which `save()` writes
+([pydantic](pydantic.md#reads-exact-or-validated)). What each hook sees:
 
 | Hook | `bsonic.changed(self)` |
 | --- | --- |
 | `before_save` | What the write will send, with the changes of the hooks that ran before |
 | `after_save` | What the write sent (every field it holds, after a `create()` or `put()`); outside the hooks, the instance matches its document, and the set is empty |
-| `before_update`, `after_update` | Empty: `update()` refuses an instance with unsaved changes, and fills it with the stored document |
-| `after_load` | Empty: the instance is as read |
+| `before_update`, `after_update` | Empty: `update()` refuses an instance with unsaved changes, and fills it with the stored document (but what a validated read's validators changed, which `update()` lets through: its result is validated again) |
+| `after_load` | Empty: the instance is as read (but what a validated read's validators changed) |
 | `before_delete`, `after_delete` | The unsaved changes, which the delete drops |
 
 <!-- check -->

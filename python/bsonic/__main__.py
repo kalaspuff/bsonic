@@ -72,7 +72,7 @@ def _parser() -> argparse.ArgumentParser:
         "guide",
         help="print the usage guide or another page of this version's documentation (for developers and AI agents)",
         description="Print a page of the documentation that ships with this version of bsonic: `bsonic guide` "
-        "(or `bsonic guide usage`) is the usage guide, `bsonic guide patterns#job-queue` one section of a guide, "
+        "(or `bsonic guide usage`) is the usage guide, `bsonic guide patterns#soft-deletes` one section of a guide, "
         "`bsonic guide --list` lists the pages.",
     )
     guide_command.add_argument(

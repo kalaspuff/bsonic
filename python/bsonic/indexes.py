@@ -73,14 +73,28 @@ _PLUGINS: Final = ("hashed", "text", "2dsphere")
 def desc(field: str) -> tuple[str, Literal[-1]]:
     """A descending index key: ``bsonic.Index("kind", bsonic.desc("rating"))``."""
     if not isinstance(field, str) or not field:
-        raise TypeError(f"desc() takes a field name, got {field!r}")
+        raise TypeError(_takes_a_name("desc", field))
     return (field, -1)
+
+
+def _takes_a_name(function: str, field: object) -> str:
+    """The message of ``bsonic.desc()`` (and the like) given something else than a field name (the error path)."""
+    from bsonic.expressions import Path, _spelled
+
+    if function == "desc" and isinstance(field, Path):
+        return (
+            f"desc() takes a field name (an index key: bsonic.desc({field._python!r})), got the path {field!r}: "
+            f"to sort by it, write {_spelled(field)}.desc()"
+        )
+    if isinstance(field, Path):
+        return f"{function}() takes a field name, got the path {field!r}: write bsonic.{function}({field._python!r})"
+    return f"{function}() takes a field name, got {field!r}"
 
 
 def hashed(field: str) -> tuple[str, Literal["hashed"]]:
     """A hashed key of an index or a shard key: ``bsonic.ShardKey(bsonic.hashed("id"))``."""
     if not isinstance(field, str) or not field:
-        raise TypeError(f"hashed() takes a field name, got {field!r}")
+        raise TypeError(_takes_a_name("hashed", field))
     return (field, "hashed")
 
 
@@ -92,7 +106,7 @@ def text(field: str) -> tuple[str, Literal["text"]]:
     one text index at most.
     """
     if not isinstance(field, str) or not field:
-        raise TypeError(f"text() takes a field name, got {field!r}")
+        raise TypeError(_takes_a_name("text", field))
     return (field, "text")
 
 
@@ -103,7 +117,7 @@ def geosphere(field: str) -> tuple[str, Literal["2dsphere"]]:
     serves ``within()`` and ``intersects()``.
     """
     if not isinstance(field, str) or not field:
-        raise TypeError(f"geosphere() takes a field name, got {field!r}")
+        raise TypeError(_takes_a_name("geosphere", field))
     return (field, "2dsphere")
 
 
