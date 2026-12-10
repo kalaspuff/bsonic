@@ -904,8 +904,8 @@ class Collection:
     async def find_one(
         self,
         filter: Filter | None = None,
-        *,
         projection: Projection | None = None,
+        *,
         sort: Sort | None = None,
         skip: int | None = None,
         hint: Hint | None = None,
@@ -994,9 +994,9 @@ class Collection:
         self,
         filter: Filter,
         update: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        projection: Projection | None = None,
         *,
         sort: Sort | None = None,
-        projection: Projection | None = None,
         upsert: bool = False,
         return_document: Literal["before", "after"] = "before",
         array_filters: Sequence[Mapping[str, Any]] | None = None,
@@ -1067,9 +1067,9 @@ class Collection:
         self,
         filter: Filter,
         replacement: Mapping[str, Any],
+        projection: Projection | None = None,
         *,
         sort: Sort | None = None,
-        projection: Projection | None = None,
         upsert: bool = False,
         return_document: Literal["before", "after"] = "before",
         hint: Hint | None = None,
@@ -1108,9 +1108,9 @@ class Collection:
     async def find_one_and_delete(
         self,
         filter: Filter,
+        projection: Projection | None = None,
         *,
         sort: Sort | None = None,
-        projection: Projection | None = None,
         hint: Hint | None = None,
         max_time: float | timedelta | None = None,
         collation: Mapping[str, Any] | None = None,
@@ -1266,8 +1266,8 @@ class Collection:
     def find(
         self,
         filter: Filter | None = None,
-        *,
         projection: Projection | None = None,
+        *,
         sort: Sort | None = None,
         skip: int | None = None,
         limit: int | None = None,
@@ -1337,13 +1337,13 @@ class Collection:
                 session=checked,
             )
 
-        return Cursor(client, start, target=self, session=checked)
+        return Cursor(client, start, target=self, session=checked, options=arguments)
 
     def find_raw_batches(
         self,
         filter: Filter | None = None,
-        *,
         projection: Projection | None = None,
+        *,
         sort: Sort | None = None,
         skip: int | None = None,
         limit: int | None = None,
@@ -1410,7 +1410,7 @@ class Collection:
                 session=checked,
             )
 
-        return RawBatchCursor(client, start, target=self, session=checked)
+        return RawBatchCursor(client, start, target=self, session=checked, options=arguments)
 
     @overload
     async def explain(

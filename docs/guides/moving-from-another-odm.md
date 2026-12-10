@@ -1278,6 +1278,7 @@ An application on PyMongo or Motor works with dicts. The same plan applies with 
 | `AsyncIOMotorClient(uri)`, `db = client.app` | `bsonic.Client(uri)`; the database is the connection string's (`/app`) or `default_database=` |
 | `await db.users.find_one({"_id": oid})` | `await User.get(client, oid)`, or `await client.collection("users").find_one({"_id": oid})` for dicts |
 | `async for doc in db.users.find(filter)` | `async for user in User.find(client, ...)`; batches are read ahead |
+| `db.users.find(filter, projection).sort("n", -1).limit(10)` | The same on `client.collection("users")` (dicts): a positional projection, and `sort()`, `skip()`, `limit()` before the first read |
 | `await db.users.insert_one(doc)` | `await User.create(client, **values)` |
 | `update_one(filter, {"$set": ...})` | `await user.save()` (what changed) or `update(...)` with actions |
 | `bulk_write([...])` | `client.batch_writer()` (a `bulkWrite` on MongoDB 8.0 and later), `batch_create()` |

@@ -8,6 +8,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **Raw collections take PyMongo's positional projection and cursor options**: `find(filter,
+  projection)`, `find_one(filter, projection)` and `find_raw_batches(filter, projection)` (and
+  `find_one_and_update(filter, update, projection)`, `find_one_and_replace(filter, replacement,
+  projection)`, `find_one_and_delete(filter, projection)`) take the projection positionally, and the
+  cursors of `find()` and `find_raw_batches()` take `sort()`, `skip()` and `limit()` until they are
+  first read (`users.find({}).sort("age", -1).limit(10)`), `RuntimeError` after. `cursor.sort()`
+  takes field names and `1` or `-1` only, so that names and directions from a request are never read
+  as operators ([#487](https://github.com/kalaspuff/bsonic/issues/487)).
+
 ### Bug fixes
 
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that
