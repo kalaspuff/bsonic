@@ -2740,7 +2740,8 @@ class Repository[M: _Persistence]:
             TypeError: The filter is not equality on the fields of a unique index of the model, or
                 a keyword names no field.
             ValueError: A field without a default has no value, a value is for a field of the
-                filter, or the filter compares a field with ``None``.
+                filter, or the filter compares a field with ``None`` or a list field with an
+                empty list (which its unique index leaves out).
             UniqueConstraintError: Another unique index refused the new document.
         """
         if self._read_only is not None:
@@ -2766,6 +2767,16 @@ class Repository[M: _Persistence]:
                     raise ValueError(
                         f"get_or_create() of {name}: the filter compares {path} with None; a unique index tells "
                         "documents apart by their values, so give one"
+                    )
+                listed = value.decode() if isinstance(value, _core.EncodedValue) else value
+                if isinstance(listed, list) and all(item is None for item in listed):
+                    # The unique index of a list holds the documents with an element (its partial filter):
+                    # it would not refuse the second of two callers that race.
+                    raise ValueError(
+                        f"get_or_create() of {name}: the filter compares {path} with a list without an element "
+                        f"(or of nulls only), which its unique index leaves out, so callers that race could each "
+                        f"create a document; give {path} an element, or look the document up with find_one() and "
+                        "create() it where a race cannot happen"
                     )
             paths: Mapping[str, Path[Any]] = type.__getattribute__(model, "__bsonic_paths__")
             actions: list[UpdateAction] = []
