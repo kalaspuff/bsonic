@@ -487,6 +487,14 @@ checkers see the instances as the query's model, and `house.owner.value` as `Own
   loads, and paths that lead back to a model before them (`Region.parent`, which would read level
   after level without end), are refused when `fetch()` is called. `bsonic.fetch_refs(orders,
   Order.customer, through=(Customer.region,))` does the same for instances read before.
+- **Every reference, at every level.** `bsonic.ref_paths(Order)` lists the paths of references of
+  the model (`refs.paths`: its fields of references, and those of the documents it embeds) and,
+  level by level, of the models they refer to (`refs.through`), leaving out the paths that
+  `fetch()` would refuse as leading back to a model before them: `Order.find(client).fetch(*refs.paths,
+  through=refs.through)` loads every reference the documents lead to, as an ODM that loaded
+  references with each read did (`depth=` limits the levels). It reads more than a read usually
+  uses: it is a step of a [port](moving-from-another-odm.md#references-that-loaded-themselves),
+  while each read moves to a `fetch()` of the paths it reads through.
 - **Filtering by the referenced document** is `join()`: `House.find(client).join(House.owner,
   Owner.name == "Ann")` finds the houses whose owner is named Ann, and loads their owners, in one
   `aggregate` ([Queries](queries.md#through-a-reference)). `join(House.owner)` without conditions

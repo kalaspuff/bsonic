@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **`bsonic.ref_paths(Model)` lists every path of references of a model, level by level**, as
+  `fetch()` takes them: `Order.find(client).fetch(*refs.paths, through=refs.through)` loads every
+  reference the documents lead to, with the paths that would lead back to a model before them left
+  out, as `fetch()` refuses them; `depth=` limits the levels. It is a step of a port from an ODM that
+  loaded every reference with each read ([#488](https://github.com/kalaspuff/bsonic/issues/488)).
+
 ### Bug fixes
 
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that

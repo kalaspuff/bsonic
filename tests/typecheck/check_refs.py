@@ -295,3 +295,13 @@ async def collections(client: bsonic.Client, shelves: list[Shelf]) -> None:
     assert_type(Shelf.aggregate(client).lookup(Shelf.about, into="about"), bsonic.Aggregation[dict[str, Any]])
     await bsonic.fetch_refs(shelves, Region.name)  # type: ignore[arg-type]
     Shelf.find(client).join(Region.name)  # type: ignore[arg-type]
+
+
+async def every_reference_path(client: bsonic.Client) -> None:
+    # bsonic.ref_paths(): the paths fetch() takes, for a port that loads every reference.
+    refs = bsonic.ref_paths(Order)
+    assert_type(refs, bsonic.RefPaths)
+    assert_type(refs.paths, tuple[bsonic.Path[Any], ...])
+    assert_type(await Order.find(client).fetch(*refs.paths, through=refs.through).all(), list[Order])
+    assert_type(bsonic.ref_paths(Order, depth=2).through, tuple[bsonic.Path[Any], ...])
+    bsonic.ref_paths(Order, depth="all")  # type: ignore[arg-type]
