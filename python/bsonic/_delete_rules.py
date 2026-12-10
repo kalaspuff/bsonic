@@ -342,6 +342,8 @@ class Rule:
         many: The field holds several references (a list, tuple or set), or several file ids.
         bucket: For ``"files"``: the logical name of the files' GridFS bucket.
         hooks: The rule runs the hooks of the documents it deletes or changes (``hooks=True``, ADR 0059).
+        read_names: For ``"files"``: the field's old keys (``read_names=``), where a document
+            written before a rename holds the file ids (as reads take them).
     """
 
     holder: weakref.ref[type]
@@ -352,6 +354,7 @@ class Rule:
     many: bool
     bucket: str | None = None
     hooks: bool = False
+    read_names: tuple[str, ...] = ()
 
     def related(self, model: type) -> list[type]:
         """The models the field refers to whose documents may be of ``model`` (bases or subclasses of it).
@@ -455,6 +458,7 @@ def _find() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
                 (weakref.ref(holder),),
                 many,
                 declared.info.owns_files,
+                read_names=tuple(declared.info.read_names),
             )
             by_root.setdefault(collection_root(holder), []).append(rule)
     return weakref.WeakKeyDictionary({root: tuple(rules) for root, rules in by_root.items()})
@@ -651,6 +655,24 @@ def _listed(rules: Sequence[Rule]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
+def _entities(rule: Rule) -> frozenset[str | None] | None:
+    """The entities (type attribute values) of the documents whose files a rule of files deletes.
+
+    ``None`` for every document of the collection: the rule of the class that declares it (whose
+    subclasses keep it). A class without an entity of its own stores its documents without the
+    type attribute: ``None`` among the entities stands for them.
+    """
+    from bsonic._schema import subclasses
+    from bsonic.indexes import collection_root
+
+    holder = rule.holder()
+    if holder is None or collection_root(holder) is holder:
+        return None
+    return frozenset(
+        type.__getattribute__(klass, "__bsonic_options__").entity for klass in (holder, *subclasses(holder))
+    )
+
+
 def files_only(rules: Sequence[Rule]) -> bool:
     """Whether ``rules`` are all fields that own files: a delete applies them without a transaction."""
     return all(rule.action == "files" for rule in rules)
@@ -826,6 +848,7 @@ class Applying:
         self._confirmed: dict[type, set[bytes]] = {}
         #: The rules of fields that own files, by the model whose documents are read.
         self._owners: dict[type, tuple[Rule, ...]] = {}
+        self._scopes: dict[type, tuple[str, tuple[frozenset[str | None] | None, ...]]] = {}
         #: The hooks of the documents that rules with ``hooks=True`` reach (ADR 0059): which the
         #: delete skips (``skip_hooks()``), whether their ``before_*`` hooks run (not when a plan
         #: again of what a delete without a transaction deleted follows one that ran them), and the
@@ -1269,12 +1292,33 @@ class Applying:
             self._owners[model] = found
         return found
 
+    def _scope(self, model: type) -> tuple[str, tuple[frozenset[str | None] | None, ...]]:
+        """The type attribute of ``model``'s collection, and the entities each rule of :meth:`owned` applies to.
+
+        ``None``: every document of the collection (a rule of the class that declares it). A
+        subclass's field owns the files of its own documents only: another subclass may store
+        the ids of files it does not own under the same name.
+        """
+        from bsonic.indexes import collection_root
+
+        found = self._scopes.get(model)
+        if found is None:
+            attribute = type.__getattribute__(collection_root(model), "__bsonic_options__").type_attribute or "_type"
+            found = (attribute, tuple(_entities(rule) for rule in self.owned(model)))
+            self._scopes[model] = found
+        return found
+
     def projection(self, model: type) -> dict[str, int] | None:
-        """What a read of the documents of ``model`` that the delete deletes reads: their ids, and their files'."""
+        """What a read of the documents of ``model`` that the delete deletes reads: their ids, and their files'.
+
+        With the type attribute when a subclass's field owns files, which its documents' alone do.
+        """
         owned = self.owned(model)
         if not owned:
             return None
-        return {"_id": 1, **{rule.stored: 1 for rule in owned}}
+        attribute, scopes = self._scope(model)
+        tagged = {attribute: 1} if any(scope is not None for scope in scopes) else {}
+        return {"_id": 1, **{key: 1 for rule in owned for key in (rule.stored, *rule.read_names)}, **tagged}
 
     async def read_ids(self, query: Query[Any], *, confirmed: bool) -> list[Any]:
         """The ids of the documents ``query`` finds (as ``Query.ids()`` reads them), noting their files.
@@ -1323,12 +1367,20 @@ class Applying:
         root = collection_root(model)
         files = self._files.setdefault(root, {})
         marked = self._confirmed.setdefault(root, set()) if confirmed else None
+        attribute, scopes = self._scope(model)
         for data in documents:
             document = _core.RawDocument(data)
             key = _core.encode({"_id": document["_id"]})
             found = files.setdefault(key, [])
-            for rule in owned:
-                value = document.get(rule.stored)
+            entity = document.get(attribute) if any(scope is not None for scope in scopes) else None
+            for rule, scope in zip(owned, scopes, strict=True):
+                if scope is not None and entity not in scope:
+                    continue  # a document of another class of the collection, which does not own them
+                # Where reads take the field from: its key, else the first old name the document has.
+                name = rule.stored
+                if name not in document:
+                    name = next((old for old in rule.read_names if old in document), name)
+                value = document.get(name)
                 for item in value if isinstance(value, list) else (value,):
                     if item is not None:
                         found.append((rule, item))

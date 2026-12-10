@@ -413,3 +413,28 @@ async def test_a_cancellation_of_a_delete_many_without_a_transaction_reports_its
             await client.model(Album).delete_many(Album.name == "a", atomic=False)
         left = sorted((event.fields["bucket"], event.fields["files"]) for event in events)
         assert left == [("uof_audio", 1), ("uof_covers", 1)]  # the album's, and its cascade's never deleted
+
+
+class Renamed(bsonic.Model, collection="uof_renamed"):
+    """A field of file ids renamed: documents written before store them under the old name."""
+
+    file_id: Attr[bsonic.ObjectId | None] = field(default=None, owns_files="uof_scans", read_names=("file",))
+    previews: Attr[list[bsonic.ObjectId]] = field(default_factory=list, owns_files="uof_scans", read_names=("thumbs",))
+
+
+@pytest.mark.parametrize("how", ["instance", "by_id", "delete_many", "not_atomic"])
+async def test_the_files_of_a_document_stored_under_an_old_name_are_deleted(how: str) -> None:
+    async with memory_client() as client:
+        scans = client.gridfs("uof_scans")
+        file_id, preview = await scans.upload("a.png", b"png"), await scans.upload("b.png", b"png")
+        renamed = client.model(Renamed)
+        await renamed.collection.insert_one({"file": file_id, "thumbs": [preview]})
+        (old,) = await renamed.find().all()
+        assert (old.file_id, old.previews) == (file_id, [preview])  # as reads take it
+        if how == "instance":
+            await old.delete()
+        elif how == "by_id":
+            assert await renamed.delete(old.id, returning=False)
+        else:
+            assert await renamed.delete_many(Renamed.id == old.id, atomic=how != "not_atomic") == 1
+        assert [file async for file in scans.find()] == []
