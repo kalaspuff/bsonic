@@ -665,6 +665,26 @@ class Watched(bsonic.Model, collection="watched"):
     recent: Attr[bsonic.Ref[Recent] | None] = field(default=None)
 
 
+def test_an_aggregation_compares_the_meta_field_of_the_documents_it_looked_up_with_its_documents_sorted(
+    client: bsonic.Client,
+) -> None:
+    looked_up = client.model(Located).aggregate().lookup(Located.measured, into="m")
+    pipeline = looked_up.match(Measured.probe == PROBE).match(Located.probe == PROBE).to_pipeline()
+    assert keys(pipeline[-2]["$match"]["m.p"]["$eq"]) == SORTED
+    assert keys(pipeline[-1]["$match"]["probe"]["$eq"])[0] == ("site", "roof")  # Located's own: as declared
+    by_paths = client.model(Located).aggregate().lookup(Measured, local=Located.id, foreign=Measured.spot, into="n")
+    pipeline = by_paths.match(Measured.probe.spots.contains(Spot(z=1, B=2))).to_pipeline()
+    assert keys(pipeline[-1]["$match"]["n.p.spots"]["$eq"]) == [("B", 2), ("z", 1)]
+    pipeline = (
+        client.model(Located)
+        .aggregate()
+        .lookup(Located.measured, into="probe")
+        .match(Measured.probe == PROBE)
+        .to_pipeline()
+    )
+    assert keys(pipeline[-1]["$match"]["probe.p"]["$eq"]) == SORTED
+
+
 def test_a_view_of_a_time_series_collection_compares_the_meta_field_with_its_documents_sorted(
     client: bsonic.Client,
 ) -> None:

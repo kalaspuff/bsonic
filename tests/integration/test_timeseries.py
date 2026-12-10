@@ -263,6 +263,22 @@ async def test_a_view_of_a_time_series_collection_compares_the_meta_field_as_mon
     assert len(await view.aggregate().match(Probed.probe == roof).all()) == 1
 
 
+class Flagged(bsonic.Model, collection="flagged"):
+    sample: Attr[bsonic.Ref[Sample]]
+
+
+async def test_an_aggregation_compares_the_meta_field_of_what_it_looked_up_as_mongodb_stores_it(
+    models: bsonic.Client,
+) -> None:
+    await models.ensure_indexes(Sample, Flagged)
+    roof = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)])
+    sample = await models.model(Sample).create(Sample(at=START, probe=roof))
+    await models.model(Flagged).create(Flagged(sample=bsonic.Ref(sample)))
+    looked_up = models.model(Flagged).aggregate().lookup(Flagged.sample, into="found")
+    assert len(await looked_up.match(Sample.probe == roof).all()) == 1
+    assert len(await looked_up.match(Sample.probe.spots.contains(Spot(z=1, B=2))).all()) == 1
+
+
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(
     models: bsonic.Client,
 ) -> None:

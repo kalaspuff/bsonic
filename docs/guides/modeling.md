@@ -1811,7 +1811,8 @@ await readings.delete(latest, returning=False)  # deleteOne
   declares them in. bsonic sorts the documents it compares the meta field with the same way
   (`Reading.sensor == Sensor(...)`, `!=`, `is_in()`, `not_in()`, a list's `contains()`, a
   `Reading.sensor.location == Location(...)` of a document inside it; in queries, `update_many()`,
-  `delete_many()`, `distinct()`, aggregations' `match()` and joins), and those that its updates
+  `delete_many()`, `distinct()`, aggregations' `match()`, of the documents `lookup()` added too,
+  and joins), and those that its updates
   set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
   agree. A view of a time series collection (`view_on=Reading`) reads the documents as the
   collection stores them, so its field of the meta field's stored name is compared the same way.
