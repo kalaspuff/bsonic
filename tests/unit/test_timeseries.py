@@ -11,6 +11,9 @@ import pytest
 import bsonic
 import bsonic.testing
 from bsonic import Attr, field
+from bsonic._core import EncodedValue
+from bsonic._joins import compile_join
+from bsonic.expressions import compile_filter, compile_update
 
 URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
 
@@ -487,3 +490,125 @@ async def test_models_of_one_collection_must_declare_the_same_time_series_option
                 await client.plan_indexes(*models)
         report = await client.plan_indexes(Minutely, Same)
         assert report.created_collections == (bsonic.CollectionEntry("lab.samples", "timeseries"),)
+
+
+# ---- the meta field's documents, sorted as MongoDB stores them (#412) ------------------------------
+
+
+class Spot(bsonic.Document):
+    z: Attr[int]
+    B: Attr[int]
+
+
+class Probe(bsonic.Document):
+    site: Attr[str]
+    name: Attr[str]
+    spots: Attr[list[Spot]] = field(default_factory=list)
+    labels: Attr[dict[str, Spot]] = field(default_factory=dict)
+
+
+class Measured(bsonic.Model, collection="measured", timeseries=bsonic.TimeSeries("at", meta_field="probe")):
+    at: Attr[datetime]
+    probe: Attr[Probe] = field(stored_name="p")
+    spot: Attr[Spot | None] = field(default=None)
+
+
+class Located(bsonic.Model, collection="located"):
+    """A model of a plain collection, whose documents keep the order their class declares."""
+
+    probe: Attr[Probe]
+    measured: Attr[bsonic.Ref[Measured] | None] = field(default=None)
+
+
+def keys(value: Any) -> Any:
+    """The keys of every document in a decoded value, in order (the values of other types as they are)."""
+    if isinstance(value, EncodedValue):
+        value = value.decode()
+    if isinstance(value, dict):
+        return [(key, keys(part)) for key, part in value.items()]
+    if isinstance(value, list):
+        return [keys(part) for part in value]
+    return value
+
+
+PROBE = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)], labels={"y": Spot(z=3, B=4)})
+SORTED = [
+    ("labels", [("y", [("B", 4), ("z", 3)])]),
+    ("name", "a"),
+    ("site", "roof"),
+    ("spots", [[("B", 2), ("z", 1)]]),
+]
+
+
+def test_conditions_on_the_meta_field_compare_its_documents_with_their_fields_sorted() -> None:
+    filters = [
+        (compile_filter(Measured.probe == PROBE, Measured), "p", "$eq"),
+        (compile_filter(Measured.probe != PROBE, Measured), "p", "$ne"),
+        (compile_filter((Measured.probe == PROBE) | (Measured.at > START), Measured)["$or"][0], "p", "$eq"),
+        (compile_filter(~(Measured.probe == PROBE), Measured)["p"], "$not", "$eq"),
+        (
+            compile_filter(~((Measured.probe == PROBE) & (Measured.at > START)), Measured)["$nor"][0]["$and"][0],
+            "p",
+            "$eq",
+        ),
+    ]
+    for compiled, key, operator in filters:
+        assert keys(compiled[key][operator]) == SORTED
+    (listed,) = compile_filter(Measured.probe.is_in([PROBE]), Measured)["p"]["$in"]
+    assert keys(listed) == SORTED
+    compiled = compile_filter(Measured.probe.labels["y"] == Spot(z=3, B=4), Measured)
+    assert keys(compiled["p.labels.y"]["$eq"]) == [("B", 4), ("z", 3)]
+    compiled = compile_filter(Measured.probe.spots.contains(Spot(z=1, B=2)), Measured)
+    assert keys(compiled["p.spots"]["$eq"]) == [("B", 2), ("z", 1)]
+    # Another field of the model (a measurement), and the meta field of a plain model, keep their order.
+    assert keys(compile_filter(Measured.spot == Spot(z=1, B=2), Measured)["spot"]["$eq"]) == [("z", 1), ("B", 2)]
+    assert keys(compile_filter(Located.probe == PROBE, Located)["probe"]["$eq"])[0] == ("site", "roof")
+
+
+def update(compiled: Any) -> dict[str, dict[str, Any]]:
+    assert isinstance(compiled.update, dict)
+    return compiled.update
+
+
+def test_updates_of_the_meta_field_set_its_documents_with_their_fields_sorted() -> None:
+    compiled = compile_update([Measured.probe.set(PROBE)], Measured)
+    assert keys(update(compiled)["$set"]["p"]) == SORTED
+    compiled = compile_update([Measured.probe.spots.push(Spot(z=1, B=2))], Measured)
+    assert keys(update(compiled)["$push"]["p.spots"]) == [("$each", [[("B", 2), ("z", 1)]])]
+    compiled = compile_update(
+        [Measured.probe.spots.where(lambda spot: spot == Spot(z=1, B=2)).set(Spot(z=5, B=6))], Measured
+    )
+    (value,) = update(compiled)["$set"].values()
+    assert keys(value) == [("B", 6), ("z", 5)]
+    assert [keys(part) for array_filter in compiled.array_filters for part in array_filter.values()] == [
+        [("$eq", [("B", 2), ("z", 1)])]
+    ]
+    compiled = compile_update([Located.probe.set(PROBE)], Located)
+    assert keys(update(compiled)["$set"]["probe"])[0] == ("site", "roof")
+
+
+def test_an_aggregation_and_a_join_compare_the_meta_field_with_its_documents_sorted(client: bsonic.Client) -> None:
+    pipeline = client.model(Measured).aggregate().match(Measured.probe == PROBE).to_pipeline()
+    assert keys(pipeline[0]["$match"]["p"]["$eq"]) == SORTED
+    query = client.model(Located).find().join(Located.measured, Measured.probe == PROBE)
+    (join,) = query._joins
+    compiled = compile_join(join)
+    assert compiled is not None
+    assert keys(compiled["p"]["$eq"]) == SORTED
+
+
+async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(
+    client: bsonic.Client,
+) -> None:
+    measured = client.model(Measured)
+    for condition, key in (
+        (Measured.probe == PROBE, "p"),
+        (Measured.probe.is_in([Probe(site="roof", name="a")]), "p"),
+        (Measured.probe.spots.contains_all([Spot(z=1, B=2)]), "p.spots"),
+        (Measured.probe.spots.elem_match((Spot.z == 1) | (Spot.B == 2)), "p.spots"),
+        ((Measured.probe.name == "b") | (Measured.probe.spots == [Spot(z=1, B=2)]), "p.spots"),
+    ):
+        with pytest.raises(
+            TypeError, match=rf"update_many\(\): .* compares '{re.escape(key)}' with documents in a list"
+        ):
+            await measured.update_many(condition, Measured.probe.name.set("b"))

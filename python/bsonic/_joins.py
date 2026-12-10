@@ -33,6 +33,8 @@ from bsonic.expressions import (
     _unwrap,
     and_,
     searches,
+    sort_meta,
+    sorted_meta,
 )
 
 if TYPE_CHECKING:
@@ -354,8 +356,13 @@ def compile_join(join: Join) -> dict[str, Any] | None:
     """The conditions of a join, as the filter of one of the documents it looked up (``None``: none)."""
     if not join.conditions:
         return None
-    assert join.target is not None
-    return _compile(and_(*join.conditions), _Context(join.target))
+    target = join.target
+    assert target is not None
+    compiled = _compile(and_(*join.conditions), _Context(target))
+    if target.__bsonic_options__.timeseries is None:
+        return compiled
+    meta = sorted_meta(target)  # documents as a time series collection stores its meta field (#412)
+    return sort_meta(compiled, meta) if meta is not None else compiled
 
 
 def check_conditions(target: type, conditions: Sequence[object], shown: str) -> tuple[Condition, ...]:

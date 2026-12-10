@@ -110,8 +110,26 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   writes a server refuses on one (with the server's codes), so that a test on the in-memory MongoDB
   fails where the server would; it creates the index of the meta and time fields that MongoDB
   creates. As a server does, an insert stores the embedded documents of the meta field with their
-  fields sorted by name (bytewise, at every level). It does not bucket documents (the absence of a
-  unique `_id` is not modelled), nor expire them.
+  fields sorted by name (bytewise, at every level), and it refuses an update whose filter compares
+  with a document inside a list (below). It does not bucket documents (the absence of a unique
+  `_id` is not modelled), nor expire them.
+* **The meta field's documents, sorted as they are stored** (issue #412). MongoDB 7.0-9.0 store the
+  embedded documents of the meta field with their fields sorted by name, byte by byte, at every
+  level, when a document is inserted, while an `updateMany` that `$set`s the meta field stores the
+  order given. bsonic sorts the documents of its own conditions on the meta field or on what it
+  holds (queries, filters of updates and deletes, an aggregation's `match()` on the model's
+  documents, a join's conditions on a time series target) and of the values its updates set there,
+  so that its writes always store the sorted order and its equalities find what was inserted. Only
+  bsonic's encoded values are sorted: `raw_filter()` and `raw_update()` go as given. The cost falls
+  on time series models alone (one check of the model's options when a filter or an update is
+  compiled). Documents that other tools wrote in another order are not found by an equality with
+  the whole document; refusing those equalities instead would have refused the common case,
+  which sorting makes work. MongoDB also refuses (72, as if the filter read another field than the
+  meta field) an update whose filter compares with a value that holds a document inside an array:
+  `$in` or `$nin` of documents, `$eq` of a list of documents or of a document holding one, an
+  `$elemMatch` of `$or` (a `$all` of `$elemMatch` conditions is taken; deletes and reads take all of
+  them): `update_many()` refuses such a filter before any request, and the in-memory MongoDB as the
+  server does.
 
 ## Consequences
 

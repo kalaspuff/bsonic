@@ -1717,10 +1717,23 @@ await readings.delete(latest, returning=False)  # deleteOne
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.
-- MongoDB, and the in-memory MongoDB, store the embedded documents of the meta field with their
-  fields sorted by name, whatever order the model declares them in: a condition on the whole
-  embedded document (`Reading.sensor == Sensor(...)`) matches only where the model declares its
-  fields in that order, so compare its fields one by one (`Reading.sensor.name == "t1"`).
+- **The meta field's documents are stored with their fields sorted.** MongoDB, and the in-memory
+  MongoDB, store the embedded documents of the meta field with their fields sorted by name (byte
+  by byte, at every level, in lists too) when a document is inserted, whatever order the model
+  declares them in. bsonic sorts the documents it compares the meta field with the same way
+  (`Reading.sensor == Sensor(...)`, `!=`, `is_in()`, `not_in()`, a list's `contains()`, a
+  `Reading.sensor.location == Location(...)` of a document inside it; in queries, `update_many()`,
+  `delete_many()`, `distinct()`, aggregations' `match()` and joins), and those that its updates
+  set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
+  agree. An update that another tool sent (`$set` of the meta field) stores the order it was given,
+  which a condition on the whole document then does not find: compare its fields one by one
+  (`Reading.sensor.name == "t1"`), which match whatever the order, or set the field again with
+  bsonic. Raw filters and updates (`bsonic.raw_filter()`, `raw_update()`) are sent as they are.
+- **`update_many()` takes no filter that compares the meta field with documents in a list**:
+  `is_in()` or `not_in()` of documents, `==` of a list of documents or of a document that holds
+  one, an `elem_match()` of `|`. MongoDB refuses such an update (72) as if it read another field,
+  so bsonic raises `TypeError` before any request; compare the documents' fields instead.
+  `delete_many()` and reads take these filters.
 
 ## Codecs
 
