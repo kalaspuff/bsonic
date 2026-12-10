@@ -291,9 +291,10 @@ asyncio.run(main())
   a JSON form (an `arbitrary_types_allowed` class) is refused: store it with a codec.
 - **A recursive type alias** (`type Tree = int | list[Tree] | None`) is stored as pydantic dumps it
   to JSON, the whole value: a datetime in it is stored as its text, so declare a field of its own
-  for a date you query. `bsonic.JsonValue` is stored as it is given. A native model refuses a
-  recursive alias, saying what to declare instead (`Attr[bsonic.JsonValue]`, or a `bsonic.Document`
-  with a field that holds a list of its own class).
+  for a date you query. `bsonic.JsonValue` and `pydantic.JsonValue` are stored as they are given.
+  A native model refuses a recursive alias, saying what to declare instead
+  (`Attr[bsonic.JsonValue]`, or a `bsonic.Document` with a field that holds a list of its own
+  class).
 - **Types with a codec of their own** (`__bsonic_codec__` on the class, or
   `bsonic.register_codec(cls, codec)`: [codecs of types](modeling.md#codecs-of-types)) are stored
   by it in every field that holds them, at any depth, without `bsonic.UseCodec(...)`, and before

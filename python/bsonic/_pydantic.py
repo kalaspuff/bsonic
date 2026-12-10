@@ -1275,6 +1275,19 @@ def _field_validation(model: type[BaseModel], name: str) -> Callable[[Any], Any]
     return SchemaValidator(schema, node.get("config")).validate_python
 
 
+def _chooser_validation(model: type, name: str) -> Callable[[Any], Any] | None:
+    """The validation of the field that chooses a union's member (``bsonic.ChosenBy``), or ``None``.
+
+    Each key of the mapping goes through it when the class is created (``chosen_union``).
+    """
+    if not issubclass(model, BaseModel) or not model.__pydantic_complete__:
+        return None
+    try:
+        return _field_validation(model, name)
+    except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+        return None
+
+
 def _without_info_validators(node: Any) -> Any:
     """A copy of a core schema without the validators that take a ``ValidationInfo``.
 
@@ -1585,7 +1598,9 @@ def build_schema(cls: type) -> Schema:
         fallback.secret = False
         chosen: Chosen | None = None
         if info.chosen_by is not None:
-            spec, chosen = chosen_union(annotation, where, info, specs, pydantic=True)
+            spec, chosen = chosen_union(
+                annotation, where, info, specs, pydantic=True, validate=_chooser_validation(cls, info.chosen_by[0])
+            )
         else:
             spec = resolve_type(annotation, where, info, fallback=fallback)
         if fallback.secret:

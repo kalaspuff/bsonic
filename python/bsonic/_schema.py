@@ -14,6 +14,7 @@ exactly (docs/design/api.md section 3.4).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as _dt
 import enum
@@ -943,18 +944,27 @@ class Chosen:
 
 
 def chosen_union(
-    annotation: Any, where: str, info: FieldInfo, earlier: Sequence[FieldSpec], *, pydantic: bool
+    annotation: Any,
+    where: str,
+    info: FieldInfo,
+    earlier: Sequence[FieldSpec],
+    *,
+    pydantic: bool,
+    validate: Callable[[Any], Any] | None = None,
 ) -> tuple[TypeSpec, Chosen]:
     """The type of a union of documents whose member a field declared before it chooses (``chosen_by=``).
 
     The field that chooses is a ``Literal`` or an enum, whose values all choose a member, or an
     ``int`` or a ``str``, whose values are then the mapping's keys: a stored value outside them is
-    a document that does not fit, and a write of one is refused.
+    a document that does not fit, and a write of one is refused. Each key goes through the whole
+    validation of the field that chooses (``validate``; a native field's check, with its bounds,
+    constraints and validators, when not given), which must take it as it is: a value it refuses
+    or changes never chooses its member.
 
     Raises:
         TypeError: The field is not such a union, the field that chooses is not declared before it
-            as a ``Literal``, an enum, an ``int`` or a ``str``, or the members its values name do not
-            match the union's.
+            as a ``Literal``, an enum, an ``int`` or a ``str``, its validation refuses or changes a
+            key, or the members its values name do not match the union's.
     """
     assert info.chosen_by is not None
     sibling_name, given = info.chosen_by
@@ -985,6 +995,8 @@ def chosen_union(
             f"{where}: {spelled} names {sibling_name!r}, which is not a field declared before it: declare the field "
             "whose value chooses the member first"
         )
+    if validate is None and not pydantic:
+        validate = sibling.check  # its type, bounds, constraints and validators
     base = sibling.type
     open_type = base.kind in ("int", "str")  # its values: the mapping's keys
     if base.form not in ("literal", "enum") and not open_type:
@@ -1011,6 +1023,7 @@ def chosen_union(
                 f"{where}: {spelled} gives {member.__name__} for {value!r}, which is not a member of {name}"
             )
         tag = checked.value if isinstance(checked, enum.Enum) else checked
+        _refuse_unchosen_key(where, spelled, sibling_name, value, tag, validate)
         if tag in by_tag and by_tag[tag] is not member:
             raise TypeError(f"{where}: {spelled} gives two members for {value!r}")
         by_tag[tag] = member
@@ -1050,6 +1063,40 @@ def chosen_union(
     )
     values = {tag: stored[tag] for tag in by_tag}
     return (_optional_spec(spec) if nullable else spec), Chosen(sibling, by_tag, values)
+
+
+def _refuse_unchosen_key(
+    where: str, spelled: str, sibling_name: str, value: Any, tag: Any, validate: Callable[[Any], Any] | None
+) -> None:
+    """Refuses a key of ``chosen_by=`` that the validation of the field that chooses refuses or changes.
+
+    Such a key never chooses its member: no value of the field is ever it (#520).
+    """
+    if validate is None:
+        return
+    try:
+        validated = validate(value)
+    except (ValueError, Invalid) as error:  # (pydantic's ValidationError is a ValueError)
+        raise TypeError(
+            f"{where}: {spelled} gives a member for {value!r}, which {sibling_name} refuses: {_reason(error)}"
+        ) from None
+    found = validated.value if isinstance(validated, enum.Enum) else validated
+    if type(found) is not type(tag) or found != tag:
+        raise TypeError(
+            f"{where}: {spelled} gives a member for {value!r}, which {sibling_name} changes to {found!r}: give the "
+            f"member for {found!r}"
+        )
+
+
+def _reason(error: ValueError | Invalid) -> str:
+    """What a check's error says: its messages (an ``Invalid``'s or a pydantic ``ValidationError``'s)."""
+    if isinstance(error, Invalid):
+        return "; ".join(message for _, message in error.problems)
+    errors = getattr(error, "errors", None)
+    if callable(errors):  # pydantic's ValidationError
+        with contextlib.suppress(Exception):
+            return "; ".join(str(problem["msg"]) for problem in errors(include_url=False))
+    return str(error)
 
 
 def _inferred_discriminator(classes: list[type], where: str) -> str | None:
@@ -1535,6 +1582,11 @@ def _names_itself(alias: typing.TypeAliasType) -> bool:
     return False
 
 
+#: The modules whose ``JsonValue`` type alias a field stores as any JSON value: bsonic's, and
+#: pydantic's, whose union tells its members apart with a ``Discriminator`` of its own (#521).
+_JSON_VALUE_MODULES: Final = frozenset({"bsonic.types", "pydantic.types"})
+
+
 def resolve_type(
     annotation: Any,
     where: str,
@@ -1559,7 +1611,7 @@ def resolve_type(
     original = annotation  # what the fallback stores (with its Annotated metadata)
     while True:
         if isinstance(annotation, typing.TypeAliasType):
-            if annotation.__name__ == "JsonValue" and annotation.__module__ == "bsonic.types":
+            if annotation.__name__ == "JsonValue" and annotation.__module__ in _JSON_VALUE_MODULES:
                 return ANY
             if _names_itself(annotation):
                 if fallback is not None:  # stored as pydantic dumps it, recursion and all
