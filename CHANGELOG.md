@@ -8,40 +8,102 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
-**Upgrading from 0.5.** Check these (details below, under "Changes in behaviour"):
+bsonic 0.6.0 lets a model say more about what it stores: a reference to one of several models
+(`Ref[A] | Ref[B]`), a union of documents that another field chooses (`chosen_by=`), views and time
+series collections declared on models, files and delete rules that follow a document's deletion
+(`owns_files=`, `hooks=True`), and typed sums over an array's elements. The in-memory MongoDB now
+answers change streams, time series collections and views as the servers do, so tests of them need no
+server. Building a query is up to twice as quick, and two review passes
+over what 0.5.0 and this release add fixed the cases where a write, an upsert or a query did not do what
+the code said. The changes that may break a caller are listed first.
+
+**Upgrading from 0.5.0.** Check these (details below, under "Changes in behaviour" and "Bug fixes"):
 
 - **A condition on a field that a subclass declares finds that subclass's documents only** when
-  the query is of its polymorphic base: `Pet.find(Dog.toy == x)` no longer matches a `Cat` that
-  stores a `toy` of its own, nor do updates, deletes, counts, `join(Dog.toy, ...)` and aggregation
-  matches through `Pet`. To match the stored field whatever the entity, use `bsonic.F("toy")`.
-- **A pydantic field that defaults to `None` declares `None` in its type**: `n: int = None`,
-  `tags: list[str] = None` or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic
-  model it embeds) is refused when the class is created; write `int | None` (or give the field
-  pydantic's `validate_default=True` and a validator that turns `None` into a value).
-- **An upsert by filter whose action a guard checks needs a unique index of its equalities**:
+  the query is of its polymorphic base
+  ([#453](https://github.com/kalaspuff/bsonic/pull/453)): `Pet.find(Dog.toy == x)` no longer matches
+  a `Cat` that stores a `toy` of its own, nor do updates, deletes, counts, `join(Dog.toy, ...)` and
+  aggregation matches through `Pet`. To match the stored field whatever the entity, use
+  `bsonic.F("toy")`.
+- **A pydantic field that defaults to `None` declares `None` in its type**
+  ([#360](https://github.com/kalaspuff/bsonic/pull/360)): `n: int = None`, `tags: list[str] = None`
+  or `due: datetime = None` on a `bsonic.PydanticModel` (or a pydantic model it embeds) is refused
+  when the class is created; write `int | None` (or give the field pydantic's `validate_default=True`
+  and a validator that turns `None` into a value).
+- **An upsert with an action on a key of a dict with `max_length=` is refused, by id too**
+  ([#456](https://github.com/kalaspuff/bsonic/pull/456)):
+  `update(id, Doc.labels["c"].set(3), upsert=True)` raises `ValueError`, as MongoDB refuses the
+  guard that counts the dict's keys in an upsert's filter: create the document first and update it
+  without `upsert=True`. So is such an action on a dict that an array holds
+  (`Doc.shelves[0].labels["c"]`, `each()`, `where()`), when it is built.
+- **An upsert by filter whose action a guard checks needs a unique index of its equalities**
+  ([#419](https://github.com/kalaspuff/bsonic/pull/419),
+  [#442](https://github.com/kalaspuff/bsonic/pull/442)):
   `update_many(User.email == e, User.visits.increment(), upsert=True)` with `visits` bounded by
   `le=` (or an `append()` under `max_length=`, or any action on a key of a dict field,
-  `User.counts["de"].increment()`, which needs the dict) is refused unless a unique index holds
-  `email`;
-  declare `field(unique=True)` (and run `ensure_indexes()`), or create the document first with
-  `get_or_create()` and update it without `upsert=True`. Any upsert that `pull()`s, `discard()`s or
-  pops a required field that nothing else sets, or `append()`s fewer elements than its
-  `min_length=`, is refused too: the document it inserted could not be read, or broke the bound.
-- **`get_or_create()` by an empty list of a unique list field is refused**:
-  `get_or_create(Bundle.skus == [], ...)` raises `ValueError`; give the field an element, or look
-  the document up with `find_one()` and `create()` it where callers cannot race.
+  `User.counts["de"].increment()`, which needs the dict) is refused with `ValueError` unless a unique
+  index holds `email`; declare `field(unique=True)` (and run `ensure_indexes()`), or create the
+  document first with `get_or_create()` and update it without `upsert=True`. An equality with `None`
+  of an optional unique field (or with `[]` of a list) does not count: its index leaves those
+  documents out. Any upsert that `pull()`s, `discard()`s or pops a required field that nothing else
+  sets, or `append()`s fewer elements than its `min_length=`, or sets a key of a dict under
+  `min_length=` ([#444](https://github.com/kalaspuff/bsonic/pull/444)), is refused too: the document
+  it inserted could not be read, or broke the bound.
+- **`get_or_create()` by an empty list of a unique list field is refused**
+  ([#451](https://github.com/kalaspuff/bsonic/pull/451)): `get_or_create(Bundle.skus == [], ...)`
+  raises `ValueError`; give the field an element, or look the document up with `find_one()` and
+  `create()` it where callers cannot race.
+- **Calls that 0.5.0 took raise now when the class, query or update is built**, with a message that
+  says what to write instead:
+  - `expr.year()`, `month()`, `day()` and the other date parts and `expr.date_diff()` with
+    `timezone=` of a `date` field raise `TypeError`
+    ([#359](https://github.com/kalaspuff/bsonic/pull/359)): leave out `timezone=`, or store a
+    `datetime`.
+  - `bsonic.text_search()` under `|` beside a condition that no index answers (a comparison of two
+    fields or of a computed value, `!=` of an expression, an array's size, `~` of an `|` of several
+    conditions) raises `TypeError` ([#362](https://github.com/kalaspuff/bsonic/pull/362),
+    [#397](https://github.com/kalaspuff/bsonic/pull/397)); MongoDB refused it when it was sent.
+  - `sort(bsonic.text_score())` and `project(..., score=bsonic.text_score())` after `group()` raise
+    `TypeError` ([#365](https://github.com/kalaspuff/bsonic/pull/365)): project the score into a field
+    before `group()`.
+  - A native `bsonic.Document` or `Attr[...]` inside a pydantic model raises `TypeError` instead of
+    pydantic's `PydanticSchemaGenerationError` ([#377](https://github.com/kalaspuff/bsonic/pull/377)).
+  - An update action on a part of a member of a union told apart by a function
+    (`Discriminator(function)`), and an action that stores a member that the function would read back
+    as another, raise `TypeError` or `ValidationError` ([#392](https://github.com/kalaspuff/bsonic/pull/392),
+    [#382](https://github.com/kalaspuff/bsonic/pull/382)): set the member whole, or change the
+    instance and `save()` it.
+
+  And these change what a call does or says at another moment:
+  - A write of an instance (`create()`, `put()`, `save()`) that a union's discriminator function would
+    read back as another member raises `ValidationError` when it is made
+    ([#363](https://github.com/kalaspuff/bsonic/pull/363)).
+  - With `Client(unsaved_refs=...)`, only a `create()`, `put()` or `save()` of a referenced instance
+    counts as saving it ([#366](https://github.com/kalaspuff/bsonic/pull/366)): a `delete()` of it no
+    longer lets the holder's write through, and the write is refused as it is when nothing saved it.
+  - `update()` of a computed value (`Model.x.set(expression)`) raises `ValidationError` for a stored
+    document that lacks a field the expression reads, where it stored `null`
+    ([#443](https://github.com/kalaspuff/bsonic/pull/443)); `update_many()` leaves such a document as
+    it is.
+  - A `PydanticModel` whose annotations name a class defined later refuses naive datetimes from its
+    first instance ([#400](https://github.com/kalaspuff/bsonic/pull/400)), where it took them until a
+    repository first used it.
+  - The in-memory MongoDB answers `writeConcern` on commands that do not write with `CommandError`
+    72 when the command is sent, as servers do ([#432](https://github.com/kalaspuff/bsonic/pull/432)):
+    leave `writeConcern` out of reads.
 
 ### Features
 
-- **A reference to one of several models** (#156): `target: Attr[bsonic.Ref[Post] |
+- **A reference to one of several models** ([#385](https://github.com/kalaspuff/bsonic/pull/385), [#156](https://github.com/kalaspuff/bsonic/issues/156)): `target: Attr[bsonic.Ref[Post] |
   bsonic.Ref[Photo]]` (pydantic: `bsonic.Ref[Post] | bsonic.Ref[Photo]`), alone, optional or in
   lists, stores `{"model": "Post", "id": ...}` and reads back the `Ref` of its model. Conditions and
   updates compare the model and the id at once, `Comment.target.refers_to(Photo)` filters by model,
   `fetch()`, `fetch_refs()` and `Query.fetch()` read one query per model, delete rules apply to
   every model of the union, and `schema_of()` shows the kind `"refs"` with its `models`. An id alone
   is refused, since it does not say which model
-  ([ADR 0056](docs/adr/0056-a-reference-to-one-of-several-models.md)).
-- **Joins, lookups and GraphQL unions of a reference to one of several models** (#387):
+  ([ADR 0056](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0056-a-reference-to-one-of-several-models.md)).
+
+- **Joins, lookups and GraphQL unions of a reference to one of several models** ([#429](https://github.com/kalaspuff/bsonic/pull/429), [#387](https://github.com/kalaspuff/bsonic/issues/387)):
   `Comment.find(client).join(Comment.target, Photo.url == url)` and an aggregation's
   `lookup(Comment.target, into="target")` look up each model of the union with a `$lookup` of its
   own and keep what a reference names by its model and its id together; a join's conditions are on
@@ -50,8 +112,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   of the types, read through the request's loaders. A plain pydantic model that a model embeds
   holds such a union when its annotation carries the new `bsonic.RefUnion()` mark
   (`Annotated[Ref[Post] | Ref[Photo], bsonic.RefUnion()]`), which validates and dumps it as one
-  value ([ADR 0060](docs/adr/0060-joins-of-a-union-of-references.md)).
-- **A union of documents whose member another field chooses**: `content: Attr[Grid | Stack] =
+  value ([ADR 0060](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0060-joins-of-a-union-of-references.md)).
+
+- **A union of documents whose member another field chooses** ([#383](https://github.com/kalaspuff/bsonic/pull/383)): `content: Attr[Grid | Stack] =
   field(chosen_by=("layout", {"grid": Grid, "stack": Stack}))` (pydantic: `Annotated[Grid | Stack,
   bsonic.ChosenBy("layout", {...})]`) reads a stored document as the member that the `layout`
   field of the same document names, wherever it is stored, with nothing more stored. The field is
@@ -61,28 +124,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (checked) or one alone, guarded by the stored field. pydantic validation builds the chosen member
   from a dict of input. `schema_of()` shows it as `FieldSchema.chosen_by`
   ([#325](https://github.com/kalaspuff/bsonic/issues/325)).
-- **Files that documents own** (#287): `file_id: Attr[bsonic.ObjectId] =
-  field(owns_files="attachments")` (pydantic: `Annotated[..., bsonic.OwnsFiles("attachments")]`),
-  on a field of GridFS file ids (`ObjectId`, `str`, `int` or `uuid.UUID`, optional or in a list),
-  has every delete of the model layer delete the files of the documents it deletes, once the delete
-  is applied: `delete()`, `delete_many()`, `find_one_and_delete()`, `tx.delete()`, and the cascades
-  of delete rules that reach such documents, which read the file ids with the ids they read anyway.
-  The files go after the transaction commits (an abort keeps them), and a model whose only rules are
-  its files deletes without a transaction. A file that cannot be deleted then is left behind and
-  reported with a `gridfs.files_left` event; `rules=False` leaves the files
-  ([ADR 0058](docs/adr/0058-files-that-documents-own.md)).
-- **Delete rules that run the hooks of the documents they reach** (#287):
-  `field(on_delete="cascade", hooks=True)` (pydantic: `bsonic.OnDelete("cascade", hooks=True)`)
-  runs the `before_delete` and `after_delete` hooks of the documents a cascade deletes, and with
-  `"nullify"` or `"pull"` the `before_update` and `after_update` hooks of the documents the rule
-  changes, the model's and the client's. The rule reads those documents whole, in the delete's
-  transaction; `before_*` hooks run before the rule writes anything of theirs (one that raises
-  aborts the delete), `after_*` hooks once the delete applied (after bsonic's transaction commits),
-  for the documents deleted only. `without_hooks()` and `rules=False` skip them, `schema_of()`
-  shows `FieldSchema.on_delete_hooks`, and `hooks=True` with `"deny"` or without a rule is refused
-  when the class is created
-  ([ADR 0059](docs/adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md)).
-- **Views declared on models, created by `ensure_indexes()`**: `class ActiveProduct(bsonic.Model,
+
+- **Views declared on models, created by `ensure_indexes()`** ([#376](https://github.com/kalaspuff/bsonic/pull/376)): `class ActiveProduct(bsonic.Model,
   collection="active_products", view_on=Product, pipeline=lambda products:
   products.match(Product.active == True))` declares a view, whose pipeline is built with the
   source's typed aggregation (or given as `bsonic.raw_pipeline([...])`). `ensure_indexes()`,
@@ -93,9 +136,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   model reads like any model, and its writes and change streams are refused with a `TypeError`
   before any request, naming the model to write through; indexes, shard keys and delete rules on
   it are refused when the class is created. The in-memory MongoDB answers views as a server does
-  ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
+  ([ADR 0053](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
   [#155](https://github.com/kalaspuff/bsonic/issues/155)).
-- **Time series collections declared on models, created by `ensure_indexes()`**: `class
+
+- **Time series collections declared on models, created by `ensure_indexes()`** ([#379](https://github.com/kalaspuff/bsonic/pull/379)): `class
   Reading(bsonic.Model, collection="readings", timeseries=bsonic.TimeSeries("taken_at",
   meta_field="sensor", granularity="minutes", expire_after=timedelta(days=30)))` declares one.
   `ensure_indexes()` creates it before its indexes (a first insert would create a plain
@@ -109,9 +153,33 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   and so are, when the class is created, unique, text and TTL indexes, `version()`,
   `updated_at()`, a shard key and delete rules other than `"deny"`. The in-memory MongoDB stores
   one as a plain collection with its options and refuses what MongoDB refuses, with its codes
-  ([ADR 0053](docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
+  ([ADR 0053](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0053-time-series-collections-and-views-declared-on-models.md),
   [#155](https://github.com/kalaspuff/bsonic/issues/155)).
-- **Change streams on the in-memory MongoDB**: `watch()` on a client of
+
+- **Files that documents own** ([#425](https://github.com/kalaspuff/bsonic/pull/425), [#287](https://github.com/kalaspuff/bsonic/issues/287)): `file_id: Attr[bsonic.ObjectId] =
+  field(owns_files="attachments")` (pydantic: `Annotated[..., bsonic.OwnsFiles("attachments")]`),
+  on a field of GridFS file ids (`ObjectId`, `str`, `int` or `uuid.UUID`, optional or in a list),
+  has every delete of the model layer delete the files of the documents it deletes, once the delete
+  is applied: `delete()`, `delete_many()`, `find_one_and_delete()`, `tx.delete()`, and the cascades
+  of delete rules that reach such documents, which read the file ids with the ids they read anyway.
+  The files go after the transaction commits (an abort keeps them), and a model whose only rules are
+  its files deletes without a transaction. A file that cannot be deleted then is left behind and
+  reported with a `gridfs.files_left` event; `rules=False` leaves the files
+  ([ADR 0058](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0058-files-that-documents-own.md)).
+
+- **Delete rules that run the hooks of the documents they reach** ([#426](https://github.com/kalaspuff/bsonic/pull/426), [#287](https://github.com/kalaspuff/bsonic/issues/287)):
+  `field(on_delete="cascade", hooks=True)` (pydantic: `bsonic.OnDelete("cascade", hooks=True)`)
+  runs the `before_delete` and `after_delete` hooks of the documents a cascade deletes, and with
+  `"nullify"` or `"pull"` the `before_update` and `after_update` hooks of the documents the rule
+  changes, the model's and the client's. The rule reads those documents whole, in the delete's
+  transaction; `before_*` hooks run before the rule writes anything of theirs (one that raises
+  aborts the delete), `after_*` hooks once the delete applied (after bsonic's transaction commits),
+  for the documents deleted only. `without_hooks()` and `rules=False` skip them, `schema_of()`
+  shows `FieldSchema.on_delete_hooks`, and `hooks=True` with `"deny"` or without a rule is refused
+  when the class is created
+  ([ADR 0059](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md)).
+
+- **Change streams on the in-memory MongoDB** ([#420](https://github.com/kalaspuff/bsonic/pull/420), [#421](https://github.com/kalaspuff/bsonic/pull/421)): `watch()` on a client of
   `bsonic.testing.memory_client()` (a collection's, a database's, the client's, and a model's) works
   as on a replica set of 7.0 or 8.0, so tests of change streams need no server. The store records
   what its writes change from its first stream on (the most recent 64 MiB; an older resume point
@@ -123,25 +191,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `collMod`s of collections, views and time series collections, with `collectionUUID`. Resume
   tokens are its own, and another store's is read as a server reads another deployment's (280 at
   the first event after its cluster time; a batch's resumes from that time). Differential cases compare its events with those of 7.0 and 8.0 replica sets
-  ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
-- **The in-memory MongoDB computes `$objectToArray`**, which it refused by name: a document
-  becomes an array of `{k, v}` documents, one for each field in order, `null` and missing give
-  `null`, and what is not a document fails with the server's error (40390, and 5153215 where
-  MongoDB 8.0 runs a `$group` in its slot-based engine), in pipelines and `$expr` filters alike.
-  Differential cases check it against MongoDB 7.0 and 8.0.
-- **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
-  (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
-  Strawberry type written by hand and the function that builds it from the document, read through
-  the request's loaders as pydantic targets are (one query per model for the request). The refusal
-  of a native target without a function says so ([#370](https://github.com/kalaspuff/bsonic/issues/370)).
-- **`field(discriminator=function)` on native models**: a union of embedded documents stored
+  ([ADR 0057](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
+
+- **`field(discriminator=function)` on native models** ([#367](https://github.com/kalaspuff/bsonic/pull/367)): a union of embedded documents stored
   without a tag field is told apart by a function that returns the class of a stored document,
   given it as a dict of its stored names and values, as pydantic models do with
   `Discriminator(function)`. Nothing is stored to tell the members apart; a document the function
   gives no member of fails to read, and a write refuses an instance that would read back as another
   member, naming the field ([#325](https://github.com/kalaspuff/bsonic/issues/325)).
 
-- **`expr.sum_of()`: typed sums over the elements of an array**: `Order.total.set(expr.sum_of(Order.lines,
+- **`expr.sum_of()`: typed sums over the elements of an array** ([#380](https://github.com/kalaspuff/bsonic/pull/380)): `Order.total.set(expr.sum_of(Order.lines,
   Line.qty * Line.unit_price) + Order.fee)` has MongoDB compute an order's total from its lines
   (`$sum` of a `$map`), which needed a raw pipeline. The value reads each element's fields, by the
   element class's paths or a function's element (`lambda line: ...`), its constants are
@@ -150,12 +209,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   goes in `set()` (whose field bounds are guards), comparisons, `project()`, `group()` and the
   accumulators, and the in-memory MongoDB runs it. Building an expression also no longer compiles its
   operands for error messages it does not raise: a `set()` of the sum of two fields builds in about
-  two thirds of the time ([#369](https://github.com/kalaspuff/bsonic/issues/369), [ADR 0054](docs/adr/0054-sums-over-the-elements-of-arrays.md)).
+  two thirds of the time ([#369](https://github.com/kalaspuff/bsonic/issues/369), [ADR 0054](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0054-sums-over-the-elements-of-arrays.md)).
+
+- **`bsonic.strawberry` `refs=` takes native targets** ([#381](https://github.com/kalaspuff/bsonic/pull/381)): a reference to a native model
+  (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
+  Strawberry type written by hand and the function that builds it from the document, read through
+  the request's loaders as pydantic targets are (one query per model for the request). The refusal
+  of a native target without a function says so ([#370](https://github.com/kalaspuff/bsonic/issues/370)).
+
+- **The in-memory MongoDB computes `$objectToArray`** ([#455](https://github.com/kalaspuff/bsonic/pull/455)), which it refused by name: a document
+  becomes an array of `{k, v}` documents, one for each field in order, `null` and missing give
+  `null`, and what is not a document fails with the server's error (40390, and 5153215 where
+  MongoDB 8.0 runs a `$group` in its slot-based engine), in pipelines and `$expr` filters alike.
+  Differential cases check it against MongoDB 7.0 and 8.0.
 
 ### Changes in behaviour
 
 - **A condition on a subclass's own field, through a query of its polymorphic base, is scoped to
-  that subclass's entities** ([#436](https://github.com/kalaspuff/bsonic/issues/436)). Two
+  that subclass's entities** ([#453](https://github.com/kalaspuff/bsonic/pull/453), [#436](https://github.com/kalaspuff/bsonic/issues/436)). Two
   subclasses may store fields of the same name and different types (`Dog.toy: Ref[Ball]`,
   `Cat.toy: Ref[Mouse]`); `Pet.find(Dog.toy == Ref(Ball, 1))` compiled to `{"toy": 1}` and found
   the cat whose mouse 1 it is, `update()` and `delete()` through that query changed it, and
@@ -166,21 +237,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   whose toy is another. Fields the base declares, the subclass's own queries, `F()` paths and
   models without subclasses compile as before; aggregation `lookup()`s of such a field keep what
   they find for that subclass's documents only
-  ([ADR 0061](docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
+  ([ADR 0061](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
 
-- **`get_or_create()` refuses an equality of a unique list field with an empty list** (#446). The
+- **`get_or_create()` refuses an equality of a unique list field with an empty list** ([#451](https://github.com/kalaspuff/bsonic/pull/451), [#446](https://github.com/kalaspuff/bsonic/issues/446)). The
   unique index of a list field holds only the documents with an element, so it never refused the
   second of two callers that raced with `get_or_create(Bundle.skus == [])`, and each created a
   document. It now raises `ValueError` before anything is sent, as a comparison with `None` does.
 
 - **An upsert no longer inserts a second document beside one that a guard skips, nor one that
-  the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter
+  the model refuses**
+  ([#419](https://github.com/kalaspuff/bsonic/pull/419), [#442](https://github.com/kalaspuff/bsonic/pull/442)).
+  An action whose bound or `max_length=` bsonic checks in the update's filter
   (`increment()` of a field with `le=`, `decrement()` with `ge=`, `append()` with `max_length=`,
   an action on a key of a dict field, which needs the dict) made `update_many()` and `find_one_and_update()` with `upsert=True` miss a document that the
   filter found and the check skipped, and insert another beside it, with the amount of the
   increment as its value even where that broke the bound (`visits=-1`). Such an upsert is now refused with `ValueError` before
   anything is sent, unless the filter's equalities hold the fields of a unique index, whose index
-  refuses the second document (`UniqueConstraintError`); an update by id already raised
+  refuses the second document (`UniqueConstraintError`; an equality with `None` of an optional
+  unique field, or with `[]` of a list, does not count, as the index leaves those documents out); an update by id already raised
   `ValidationError`. What any upsert inserts from its actions is checked against the field too:
   `increment(1)` of a field with `ge=3` is refused, as it would insert 1; so is `append(["z"])` of a
   field with `min_length=2`, which would insert one element; and `pull()`, `discard()` or a pop of
@@ -210,8 +284,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   where MongoDB 7.0 to 9.0 fail with `CommandError` 72, "Command does not support writeConcern", so
   a test passed on the in-memory MongoDB and the same code failed on a server. It is refused as a
   server refuses it; `create`, `collMod`, `drop` and `dropDatabase` still take one
-  ([#422](https://github.com/kalaspuff/bsonic/issues/422)).
-- **The in-memory MongoDB undoes the collections an aborted transaction created**: a write in a
+  ([#432](https://github.com/kalaspuff/bsonic/pull/432), [#422](https://github.com/kalaspuff/bsonic/issues/422)).
+- **The in-memory MongoDB undoes the collections an aborted transaction created** ([#421](https://github.com/kalaspuff/bsonic/pull/421)): a write in a
   transaction that created its collection left the collection behind when the transaction
   aborted, listed by `list_collection_names()`. It is now gone with the transaction, as on a
   server, and the next write creates it again (with a new UUID, and a `create` event for streams
@@ -223,20 +297,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   naming the field: embed a pydantic model (`class Line(pydantic.BaseModel)`) with fields of plain
   types (`qty: int`), refer to a native `bsonic.Model` with `bsonic.Ref[...]`, or declare the model
   that holds it a native one throughout. A model with `arbitrary_types_allowed=True` still holds
-  native documents as they are ([#372](https://github.com/kalaspuff/bsonic/issues/372)).
+  native documents as they are ([#377](https://github.com/kalaspuff/bsonic/pull/377), [#372](https://github.com/kalaspuff/bsonic/issues/372)).
 - **`bsonic.strawberry` says what to do with a native model**: `refs={"customer": CustomerType}`
   whose target is a native `bsonic.Model` advised `@bsonic.strawberry.type(model=Customer)`, which
   refuses native models, so the two messages sent the reader in a circle. Both now say that
   `bsonic.strawberry` takes `PydanticModel`s, and give the two ways on: declare the target a
   `PydanticModel`, or keep the reference a `strawberry.Private` field and resolve it with
-  `ref_loader(convert)` ([#368](https://github.com/kalaspuff/bsonic/issues/368)).
+  `ref_loader(convert)` ([#374](https://github.com/kalaspuff/bsonic/pull/374), [#368](https://github.com/kalaspuff/bsonic/issues/368)).
 
 - **`text_score()` after `group()` is refused when the aggregation is built**: `sort(bsonic.text_score())`
   and `project(Hit, score=bsonic.text_score())` checked only that the aggregation started with a text
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
   projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
   project the score into a field before it and group by or accumulate that field ([#365](https://github.com/kalaspuff/bsonic/pull/365)).
-- **A recursive type alias on a model field no longer raises `RecursionError`** (#431): a
+- **A recursive type alias on a model field no longer raises `RecursionError`** ([#433](https://github.com/kalaspuff/bsonic/pull/433), [#431](https://github.com/kalaspuff/bsonic/issues/431)): a
   `PydanticModel` field of `type Tree = int | list[Tree] | None` is stored as pydantic dumps it to
   JSON, and a native model's `Attr[Tree]` is refused with a `TypeError` that names the field and says
   what to declare instead (`Attr[bsonic.JsonValue]`, or a `bsonic.Document` that holds a list of
@@ -246,7 +320,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   below it, often under `from __future__ import annotations`), the fields that named the later
   class took naive datetimes until a repository first used the model, since bsonic declared them
   `AwareDatetime` only then. They are now declared when pydantic completes the class: on its first
-  instance, `model_rebuild()`, its JSON schema, or a `TypeAdapter` or FastAPI body that holds it.
+  instance, `model_rebuild()`, its JSON schema, or a `TypeAdapter` or FastAPI body that holds it ([#400](https://github.com/kalaspuff/bsonic/pull/400)).
 - **A `PydanticModel` that refers to its own model dumps its references as JSON**: `parent:
   bsonic.Ref[Folder] | None` in `Folder` had bsonic build the class again from within its own
   build, until Python's recursion limit, and one of the class's references then had no schema for
@@ -261,13 +335,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   union of other values stored alike (`int | timedelta`) names no discriminator. Where a native
   model's annotation holds pydantic's `Discriminator`, which native models do not read, it says to
   move it to `field(discriminator=...)` or to declare the model a `PydanticModel`
-  ([#371](https://github.com/kalaspuff/bsonic/issues/371)).
+  ([#378](https://github.com/kalaspuff/bsonic/pull/378), [#371](https://github.com/kalaspuff/bsonic/issues/371)).
 - **A computed update leaves alone a document without a field it reads**: an expression of `set()`
   reads a field's stored key, so a document stored before a field with a default was declared (or one
   holding it under an old name, `read_names=`) computed with null and stored it: `Late.total.set(Late.price
   + Late.bonus)` stored `total: null` in a float field, and every later read of the document failed.
   `update()` of such a document now raises `ValidationError`, saying to write the field first or give
-  the expression a default with `if_null()`, and `update_many()` leaves it as it is.
+  the expression a default with `if_null()`, and `update_many()` leaves it as it is ([#443](https://github.com/kalaspuff/bsonic/pull/443)).
 - **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
   fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
   transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each
@@ -275,10 +349,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   "save it first (in the same transaction when they must change together), or both in
   `client.transaction()` or a batch", which count the writes they hold in any order; the `Client`
   docstring, the configuration reference and the guide say the same
-  ([#349](https://github.com/kalaspuff/bsonic/issues/349)).
+  ([#361](https://github.com/kalaspuff/bsonic/pull/361), [#349](https://github.com/kalaspuff/bsonic/issues/349)).
 - **Type checkers take `fetch_refs()` of a frozenset of references, and of an optional set or
   tuple of them**: pyright, mypy and pyrefly refused `bsonic.fetch_refs(items, Shelf.books)` for such
-  fields, which run as the others do.
+  fields, which run as the others do ([#435](https://github.com/kalaspuff/bsonic/pull/435)).
+- **Actions on the keys of a dict keep its `max_length=`**: `Doc.labels["c"].set(3)` (or
+  `increment()`, `max()`, `append()`, ... of a key) on a document whose `labels` already held
+  `max_length` keys stored one more, past the bound that instances are validated against. Such an action
+  now carries a guard in the update's filter that the dict holds the key already or has room for it
+  (`$expr` with `$size` of `$objectToArray`): an update by id that it refuses raises
+  `ValidationError` (`Doc.labels: would have more keys than max_length=2`), and an update by filter
+  leaves the document alone. An action on a key of a dict with `max_length=` that an array holds
+  (`Doc.shelves[0].labels["c"]`, `each()`, `where()`) is refused when it is built, as `$expr` cannot
+  count that dict, and so is an upsert with such an action (`ValueError`, by id too), as MongoDB
+  refuses `$expr` in an upsert's filter: create the document first. An upsert with an `append()` to
+  a list of embedded documents with `max_length=`, whose room is counted by `$expr` too and which
+  the server failed with that error, is refused the same way. What an upsert inserts from
+  actions on a dict's keys, a dict of those keys only, is checked against `max_length=` too, as
+  against `min_length=` ([#456](https://github.com/kalaspuff/bsonic/pull/456), [#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **An index's partial filter of a set of values is the same in every process**: `partial_filter=
   Stock.kind.is_in({"a", "b"})` kept the set's order, which changes from one Python process to the
   next, so the index's name and its filter differed between processes, and `ensure_indexes()` in
@@ -286,7 +374,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   different name"). `is_in()`, `not_in()`, `contains_any()`, `contains_all()` and `==` of a set now
   sort the set's values, and an index that exists with the values of its `$in` in another order is
   adopted. A `partial_filter={...}` holding a `bsonic.Int64` that fits in 32 bits (which the
-  server lists back as an int) no longer differs from the index it created.
+  server lists back as an int) no longer differs from the index it created ([#401](https://github.com/kalaspuff/bsonic/pull/401)).
 - **`unsaved_refs` counts only a write that stores the referenced instance**: in a
   `client.transaction()` or a batch, any write of the referenced instance counted it as saved, so
   a `delete()` of it let the holder's write through though nothing stored its changes (an
@@ -295,11 +383,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `Client` docstring said the option checks every write of an instance; it checks those that
   store one (`create()`, `put()`, `save()`), and says so, as do the configuration reference and the
   guide: `update()` writes its actions' values, not the instance, and is not checked
-  ([#350](https://github.com/kalaspuff/bsonic/issues/350)).
+  ([#366](https://github.com/kalaspuff/bsonic/pull/366), [#350](https://github.com/kalaspuff/bsonic/issues/350)).
 - **An upsert no longer inserts a dict of fewer keys than its `min_length=`**: with `labels =
   field(min_length=2)`, `update(id, Doc.labels["de"].set(1), upsert=True)` (or `increment()`/`max()` of a
   key, or an upsert by a unique key through `update_many()`/`find_one_and_update()`) inserted
-  `labels={"de": 1}`; such an upsert is now refused with a `ValueError` before anything is sent.
+  `labels={"de": 1}`; such an upsert is now refused with a `ValueError` before anything is sent ([#444](https://github.com/kalaspuff/bsonic/pull/444)).
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
   `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
   field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of
@@ -313,7 +401,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   indexes. A comparison of two fields or of a computed value (`bsonic.expr`), `!=` of an expression, an
   array's size, and `~` of an `|` of several conditions or of such a comparison, which no index
   answers, now raise `TypeError` when the query is built; the queries guide says which
-  conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362)).
+  conditions an index must answer, which depends on the collection's indexes ([#362](https://github.com/kalaspuff/bsonic/pull/362), [#397](https://github.com/kalaspuff/bsonic/pull/397)).
 - **A write checks a union told apart by a function against what it stores**: with
   `Discriminator(function)`, bsonic stored a member without asking the function how it would read
   the document back, so an instance whose document the function reads as another member (or as
@@ -326,8 +414,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `max()`, and the constants a pipeline `set()` stores: a branch of `expr.cond()`, the default of
   `if_null()`), and so do an upsert's defaults and the stored properties an update computes. Conditions are not checked, so a filter still
   finds the documents stored in a form to repair (`Sheet.body == Sparse()`), and `pull()` removes
-  them. Models without a function discriminator do no more work
-  ([#353](https://github.com/kalaspuff/bsonic/issues/353), [#364](https://github.com/kalaspuff/bsonic/issues/364)).
+  them. Update actions on a part of a member of such a union (`Sheet.body.columns.set(3)`,
+  `remove()`, `increment()`, `push()` into it, through lists, dicts and `each()` too) are refused with
+  a `TypeError` when they are built, since the function reads the whole document and the change could
+  make it read as another member or none: set the member whole, or change the instance and `save()`
+  it ([#392](https://github.com/kalaspuff/bsonic/pull/392)). Models without a function discriminator
+  do no more work ([#363](https://github.com/kalaspuff/bsonic/pull/363),
+  [#382](https://github.com/kalaspuff/bsonic/pull/382), [#353](https://github.com/kalaspuff/bsonic/issues/353), [#364](https://github.com/kalaspuff/bsonic/issues/364)).
 
 ### Performance
 
