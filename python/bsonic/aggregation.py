@@ -1265,14 +1265,14 @@ class Aggregation[R]:
         into: LiteralString,
     ) -> Aggregation[dict[str, Any]]: ...
     @overload
-    def lookup[R: Ref[Any]](
+    def lookup[F: Ref[Any]](
         self,
         reference: _RefPath
-        | Path[R | None]
-        | Path[list[R] | None]
-        | Path[tuple[R, ...] | None]
-        | Path[set[R] | None]
-        | Path[frozenset[R] | None],
+        | Path[F | None]
+        | Path[list[F] | None]
+        | Path[tuple[F, ...] | None]
+        | Path[set[F] | None]
+        | Path[frozenset[F] | None],
         /,
         *,
         into: LiteralString,
