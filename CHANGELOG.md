@@ -8,6 +8,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **Refusal hints no longer name a path or method that would misread**: the refusal of a sibling
+  model's path named the path of their abstract base as "a path of both" even when one of them
+  declares the field again under another stored name or type, where the base's path matches
+  nothing in its documents or writes a value they cannot read; it is named only where both store
+  the field as the base does. The hints of other ODMs' spellings name what bsonic spells for the
+  path's type: `contains_any()` for membership in a list (`tags.in_`), and nothing where the
+  method would refuse the field (`starts_with()` of a number, `contains_all()` of a str).
+
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:
