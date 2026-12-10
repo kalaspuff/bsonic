@@ -280,6 +280,8 @@ class Client:
         # The client's lifecycle hooks (`hook`), which every repository of the client shares.
         self._hooks = _ClientHooks()
         self._core_client: CoreClient | None = None
+        #: The collections (full names) that a delete's rules found to exist: what they reach is not asked again.
+        self._rule_collections: set[str] = set()
         self._connect_lock = LoopLocal(asyncio.Lock)
         # Event loops of several threads may use the client at once (on free-threaded Python, in
         # parallel): this lock orders what they change together, and is never held across an await.

@@ -1090,6 +1090,22 @@ names the document's id) (an instance's `delete()` applies them when a later wri
 applied, [Repositories](repositories.md)). Development servers are best run
 as a single-node replica set ([Deployment](deployment.md)), where deletes behave as in production.
 
+**A rule whose collection does not exist yet is skipped.** The rules are those of every model class
+the process declares, so a delete may reach a model that was never written to nor given
+`ensure_indexes()`: its collection does not exist, and it holds no document that a rule could
+change. On a sharded cluster MongoDB aborts a transaction that touches such a collection
+(`TransientTransactionError`, code 13388: the shards do not know its sharding status yet), once for
+each one, and the transaction bsonic opened ran again, with the `before_*` hooks of `hooks=True`
+rules in each attempt. So a delete asks `listCollections` (one command for each database, in the
+transaction after its first command, so that a collection absent then was absent from the snapshot
+it reads) about the collections its rules reach and leaves the rules of those that do not exist out.
+A collection found to exist is not asked about again by that client, so a process that deletes
+pays for the question once, and a delete whose rules all reach existing collections sends nothing
+more; a collection another process creates meanwhile is found by the next delete. A client that
+may not list collections gets the rules as before. In a transaction of the application's the rules
+of every model apply, since it may have sent nothing yet, and MongoDB (or `run_transaction()`) runs
+the application's function again where it must.
+
 **The rules follow the class they refer to.** `Ref[Author]` applies its rule to the deletes of
 `Author` and its subclasses. Another model of the same collection that is not one of them
 (`class AuthorName(bsonic.Model, collection="authors")`, a narrower view of the same documents)

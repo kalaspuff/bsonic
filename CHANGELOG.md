@@ -8,6 +8,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that
+  does not exist (`TransientTransactionError`, 13388, "sharding status of collection ... is not
+  currently known"), which bsonic's transaction answered by running again, once for each such
+  collection (the model of a rule never written to, or given `ensure_indexes()`), and the `before_*`
+  hooks of `hooks=True` rules ran in each attempt. A delete now asks `listCollections` once about
+  the collections its rules reach that the client has not found to exist, and leaves the rules of
+  those that do not exist out
+  ([#440](https://github.com/kalaspuff/bsonic/issues/440), [ADR 0059](docs/adr/0059-hooks-of-the-documents-a-delete-rule-reaches.md)).
+
 ## [0.6.0] - 2026-12-10
 
 bsonic 0.6.0 lets a model say more about what it stores: a reference to one of several models

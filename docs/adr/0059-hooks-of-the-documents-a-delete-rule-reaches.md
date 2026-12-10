@@ -37,7 +37,8 @@ should not pay for.
   documents they reach. In the transaction bsonic opens, planning follows the delete of the
   document the call names (in the transaction): its rules' hooks run inside the transaction, before
   the rules' writes and before the commit, and again in each attempt when MongoDB has the
-  transaction run again (each attempt reads anew). Without a transaction (`atomic=False`) and in a
+  transaction run again (each attempt reads anew; see "A rule whose collection does not exist" below for
+  the attempts a sharded cluster used to add). Without a transaction (`atomic=False`) and in a
   transaction of the application's, planning comes before anything is written. Hooks run once per
   document and delete, though several references lead to it.
 * **How a hook aborts.** A `before_*` hook that raises stops the delete with its own error: the
@@ -66,6 +67,43 @@ should not pay for.
   its update. The modeling guide says so, with the transaction's time limit. The writes stay by
   filter, narrowed to the ids read, so that a document that starts to refer after the read (without
   a transaction) is not deleted or changed without its hooks.
+
+## Amendment: a rule whose collection does not exist is skipped
+
+A sharded cluster aborts a transaction that touches a collection that does not exist yet
+(`TransientTransactionError`, code 13388, "sharding status of collection ... is not currently known
+and needs to be recovered": the first `find`, `find_one`, `delete_many` or `update_many` of the
+transaction that reaches it, reported by mongos). A delete applies the rules of every model class
+of the process, so one that reaches several models whose collections do not exist ran its
+transaction again once for each, and ran the `before_*` hooks of its `hooks=True` rules in each
+attempt (issue 440). Replica sets and the in-memory MongoDB take such a collection as empty.
+
+* **Decision: skip the rule, asked with `listCollections`** (the other fix of the issue, having
+  `ensure_indexes()` create the collections a model's rules write to, was left out). A collection
+  that does not exist holds no document a rule could delete, change or find referring, so skipping
+  it does what the rule would. `Applying.plan()` asks one `listCollections` for each database, with
+  `nameOnly` and a filter of the names, about the collections of the rules it plans that this
+  client has not found to exist, and plans the rules of the others. It asks after the transaction's
+  first command: bsonic's transaction has deleted the document the call names (or read the ids of
+  `delete_many()`) by then, so its snapshot is taken, and a collection that does not exist now did
+  not exist in it (a collection created since holds only documents the snapshot does not see,
+  which the rule's filter would not have seen either). Created by another process at the same
+  moment, it is found by the next delete: a delete that skipped it is as a delete that ran just
+  before the creation. Creating collections from `ensure_indexes()` has no such window, but
+  leaves an application that never calls it (or calls it for the referenced model only) with the
+  aborts, and creates collections of models the call never named.
+* **Cost.** A collection found to exist is remembered by the `Client`, so a delete whose rules
+  reach existing collections sends nothing more once the process has seen each of them (a set
+  lookup for each rule); the first delete asks once for each database. A collection that does not
+  exist is asked about again by each delete that reaches it, which costs one command, less than
+  the rule's own commands that it saves. A client that may not list collections (the command is
+  refused) applies the rules as before, and a collection dropped after it was found is a rule on
+  a missing collection again.
+* **In the application's transaction** (`ahead`: planning before the delete, which may be the
+  transaction's first command) nothing is skipped: the snapshot may not be taken yet, so a
+  collection created between the question and the first command could hold documents the rule
+  would miss. MongoDB aborts the transaction where it must, and `run_transaction()` runs its
+  function again.
 
 ## Consequences
 
