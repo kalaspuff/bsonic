@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: pip-audit of every locked package (extras and development groups too)
         run: |
           uv export --locked --format requirements-txt --all-extras --all-groups --no-emit-project -q > "$RUNNER_TEMP/requirements.txt"
