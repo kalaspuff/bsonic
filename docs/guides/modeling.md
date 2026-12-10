@@ -1159,7 +1159,10 @@ assert unindexed == ["Launch"]
   a session's), before it commits, as the delete's own hooks do; in `client.transaction()`, after
   it committed, with the hooks of its other writes. Without a transaction, a cascade keeps a
   document that changed since it was read (it no longer refers to what is deleted): its
-  `after_delete` hooks do not run.
+  `after_delete` hooks do not run, nor the `after_update` hooks of the documents that refer to it
+  alone (a `"nullify"` or `"pull"` leaves them as they were). A document that `delete_many()` named
+  but kept (it no longer meets the filter) and that a cascade then deletes runs its `before_delete`
+  hooks before that cascade, and its `after_delete` hooks after it.
 - **How a hook stops the delete.** A `before_*` hook that raises stops it, and its error is raised
   as it is: the transaction is aborted, or, without one, nothing was written yet. A hook may run
   for a delete that does not happen after all (a `"deny"` that holds, a later hook that raises, a
