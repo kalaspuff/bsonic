@@ -51,6 +51,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   path's type: `contains_any()` for membership in a list (`tags.in_`), and nothing where the
   method would refuse the field (`starts_with()` of a number, `contains_all()` of a str).
 
+- **The in-memory MongoDB lists a collection that a transaction creates once it commits**:
+  `listCollections` and `list_collection_names()` outside an open transaction listed the
+  collections it had created (by a write, or an explicit `create`), which a server lists only once
+  the transaction commits, and an explicit `create` in a transaction stayed when it aborted. Both
+  are as on MongoDB 7.0-9.0 now ([#504](https://github.com/kalaspuff/bsonic/issues/504)).
+
 - **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
   in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
   union with a discriminator) was left out, though `fetch()` takes such paths, so a port that
