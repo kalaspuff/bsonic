@@ -8,6 +8,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **Refusals point code moved from other ODMs at bsonic's spellings**: a field of the target read or
+  set through a `Ref` (`order.customer.name`) raises an `AttributeError` that names
+  `ref.value.name` and the fetch it needs ([#480](https://github.com/kalaspuff/bsonic/issues/480));
+  a list field compared with an element (`==`, `!=`) or a few (`is_in()`, `not_in()`) names
+  `contains()` and `contains_any()` ([#481](https://github.com/kalaspuff/bsonic/issues/481)); a dict
+  given where a condition goes names typed conditions and `bsonic.raw_filter()`, and a path given
+  alone says to compare it ([#482](https://github.com/kalaspuff/bsonic/issues/482)); other ODMs'
+  names of conditions on a path (`in_`, `nin`, `not_in_`, `match`, `startswith`, `ilike`, `gte`,
+  ...) name bsonic's before the closest-name guess, and `bsonic.desc()` (and `hashed()`, `text()`,
+  `geosphere()`) given a path names the field and, for a sort, `path.desc()`
+  ([#483](https://github.com/kalaspuff/bsonic/issues/483)). The checks run on the error paths only.
+
 ### Bug fixes
 
 - **`save()` writes what a validated read's validators changed**: a `bsonic.PydanticModel` that
