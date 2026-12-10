@@ -894,6 +894,9 @@ def _holds_ref_union(spec: Any, seen: frozenset[type]) -> bool:
     from bsonic.models import schema_of
 
     def in_kind(kind: Any) -> bool:
+        # (A plain union lists its members' kinds: ("union", name, [kinds]).)
+        if isinstance(kind, list):
+            return any(in_kind(part) for part in kind)
         return isinstance(kind, tuple) and (kind[:1] == ("refs",) or any(in_kind(part) for part in kind))
 
     if in_kind(spec.kind):

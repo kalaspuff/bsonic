@@ -353,6 +353,19 @@ def test_a_meta_field_that_holds_a_union_of_references_is_refused() -> None:
             at: Attr[datetime]
             source: Attr[Source]
 
+    # Also as a member of a plain union, and in a plain union's embedded document.
+    with pytest.raises(TypeError, match=rf"Mixed\.on: .*{message}"):
+
+        class Mixed(bsonic.Model, collection="mixed", timeseries=bsonic.TimeSeries("at", meta_field="on")):
+            at: Attr[datetime]
+            on: Attr[list[bsonic.Ref[Post] | bsonic.Ref[Photo]] | str] = field(default="")
+
+    with pytest.raises(TypeError, match=rf"Either\.source: .*{message}"):
+
+        class Either(bsonic.Model, collection="either", timeseries=bsonic.TimeSeries("at", meta_field="source")):
+            at: Attr[datetime]
+            source: Attr[Source | str] = field(default="")
+
     # A reference to one model is stored as its id, and a union beside the meta field is stored as given.
     class Seen(bsonic.Model, collection="seen", timeseries=bsonic.TimeSeries("at", meta_field="post")):
         at: Attr[datetime]
