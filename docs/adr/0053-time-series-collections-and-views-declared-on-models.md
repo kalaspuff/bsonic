@@ -109,8 +109,9 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   them as a server does, and checks `create` and `collMod` as a server checks them; it refuses the
   writes a server refuses on one (with the server's codes), so that a test on the in-memory MongoDB
   fails where the server would; it creates the index of the meta and time fields that MongoDB
-  creates. It does not bucket documents (field order and the absence of a unique `_id` are not
-  modelled), nor expire them.
+  creates. As a server does, an insert stores the embedded documents of the meta field with their
+  fields sorted by name (bytewise, at every level). It does not bucket documents (the absence of a
+  unique `_id` is not modelled), nor expire them.
 
 ## Consequences
 

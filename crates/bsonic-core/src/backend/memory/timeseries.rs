@@ -4,7 +4,9 @@
 //! The in-memory MongoDB stores a time series collection as a plain collection that keeps its
 //! options: it does not bucket documents (their fields keep their order, and a second document
 //! with an `_id` is stored, as MongoDB stores it), nor expire them (`expireAfterSeconds` is kept
-//! and listed). What MongoDB checks, it checks:
+//! and listed). An insert stores the embedded documents of the meta field with their fields sorted
+//! by name, as MongoDB stores a bucket's meta field, so that conditions on it match as they do on a
+//! server. What MongoDB checks, it checks:
 //!
 //! * `create` refuses what MongoDB refuses of the options (40414, 40415, 2, 72, and the range
 //!   of `bucketMaxSpanSeconds`, 51024 on 7.0 and 2 on 8.0), creates the index of the meta and
@@ -22,7 +24,7 @@
 //!   field but ascending and descending ones and of measurement fields but those and `2dsphere`
 //!   (67), and TTL indexes but those of the time field filtered on the meta field alone (72).
 
-use bson::{RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
+use bson::{RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, rawdoc};
 
 use super::oplog::Change;
 use super::state::{Collection, State};
@@ -404,6 +406,49 @@ pub(super) fn check_insert(series: &TimeSeries, document: &RawDocument) -> Optio
             None,
             format!("'{}' must be present and contain a valid BSON UTC datetime value", series.time_field),
         )),
+    }
+}
+
+/// `document` as a time series collection stores it, when that differs: the embedded documents of
+/// its meta field (in arrays too, at any depth) with their fields sorted by name, byte by byte, as
+/// MongoDB stores the meta field of a bucket (7.0-9.0). Updates store what they set as it is.
+pub(super) fn stored(series: &TimeSeries, document: &RawDocument) -> Option<RawDocumentBuf> {
+    let meta = series.meta_field.as_deref()?;
+    let value = document.get(meta).ok().flatten()?;
+    if !matches!(value, RawBsonRef::Document(_) | RawBsonRef::Array(_)) {
+        return None;
+    }
+    let mut stored = RawDocumentBuf::new();
+    for (key, value) in document.iter().flatten() {
+        if key.as_str() == meta {
+            stored.append(key, sorted(value));
+        } else {
+            stored.append(key, RawBson::from(value));
+        }
+    }
+    Some(stored)
+}
+
+/// `value` with the fields of each document in it sorted by name, byte by byte.
+fn sorted(value: RawBsonRef<'_>) -> RawBson {
+    match value {
+        RawBsonRef::Document(document) => {
+            let mut fields: Vec<_> = document.iter().flatten().collect();
+            fields.sort_by(|(a, _), (b, _)| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
+            let mut sorted_document = RawDocumentBuf::new();
+            for (key, value) in fields {
+                sorted_document.append(key, sorted(value));
+            }
+            RawBson::Document(sorted_document)
+        }
+        RawBsonRef::Array(array) => {
+            let mut sorted_array = RawArrayBuf::new();
+            for value in array.into_iter().flatten() {
+                sorted_array.push(sorted(value));
+            }
+            RawBson::Array(sorted_array)
+        }
+        other => RawBson::from(other),
     }
 }
 
