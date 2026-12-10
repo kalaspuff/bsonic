@@ -393,7 +393,7 @@ def test_class_keywords_are_the_native_models() -> None:
 
     options = Account.__bsonic_options__  # pyright: ignore[reportAttributeAccessIssue]
     assert (options.collection, options.undeclared, options.validate_reads) == ("accounts", "forbid", True)
-    with pytest.raises(TypeError, match="a subclass keeps its base's collection"):
+    with pytest.raises(TypeError, match=r"abstract base \(class Shared\(bsonic\.PydanticModel, abstract=True\)\)"):
 
         class Other(Account, collection="others"):
             pass

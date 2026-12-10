@@ -10,6 +10,33 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Refusals point code moved from other ODMs at bsonic's spellings**: a field of the target read or
+  set through a `Ref` (`order.customer.name`) raises an `AttributeError` that names
+  `ref.value.name` and the fetch it needs ([#480](https://github.com/kalaspuff/bsonic/issues/480));
+  a list field compared with an element (`==`, `!=`) or a few (`is_in()`, `not_in()`) names
+  `contains()` and `contains_any()` ([#481](https://github.com/kalaspuff/bsonic/issues/481)); a dict
+  given where a condition goes names typed conditions and `bsonic.raw_filter()`, and a path given
+  alone says to compare it ([#482](https://github.com/kalaspuff/bsonic/issues/482)); other ODMs'
+  names of conditions on a path (`in_`, `nin`, `not_in_`, `match`, `startswith`, `ilike`, `gte`,
+  ...) name bsonic's before the closest-name guess, and `bsonic.desc()` (and `hashed()`, `text()`,
+  `geosphere()`) given a path names the field and, for a sort, `path.desc()`
+  ([#483](https://github.com/kalaspuff/bsonic/issues/483)). The checks run on the error paths only.
+
+- **The refusal of a subclass that names another collection fits the model it is on**: a
+  `bsonic.PydanticModel` is shown `class Shared(bsonic.PydanticModel, abstract=True)`, and the
+  message cites `bsonic guide modeling#the-same-shape-in-two-collections`, which an installed bsonic
+  prints, rather than paths of the repository. After the split, a query of one model given the
+  other's path names the path of their abstract base, which is a path of both
+  ([#484](https://github.com/kalaspuff/bsonic/issues/484)).
+
+- **`Session.start_transaction()` works as `async with session.start_transaction():`**, as
+  PyMongo's does: it returns a `bsonic.SessionTransaction`, which starts the transaction when it is
+  awaited (as before) or entered, commits it when the block ends and aborts it when the block raises
+  (`async with await session.start_transaction():`, PyMongo's async form, works too). A failed commit
+  is not retried. Its options are checked when it is called, and one that is neither awaited nor
+  entered warns when it is garbage collected, as a coroutine never awaited did
+  ([#486](https://github.com/kalaspuff/bsonic/issues/486)).
+
 - **Raw collections take PyMongo's positional projection and cursor options**: `find(filter,
   projection)`, `find_one(filter, projection)` and `find_raw_batches(filter, projection)` (and
   `find_one_and_update(filter, update, projection)`, `find_one_and_replace(filter, replacement,
@@ -20,6 +47,29 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   as operators ([#487](https://github.com/kalaspuff/bsonic/issues/487)).
 
 ### Bug fixes
+
+- **`save()` writes what a validated read's validators changed**: a `bsonic.PydanticModel` that
+  pydantic validates on reads (or a model that embeds one) compared its saves with the document
+  decoded and validated again, so a value its validators normalized, derived or filled in on the
+  read was never a change, and the stored document stayed stale for ever (only `put()` wrote it).
+  Saves now compare with the document as stored: `bsonic.changed()` lists those fields and
+  `save()` writes them. An application notices the first `save()` of each such document writing
+  them (with a new `version`), `changed()` listing them in `after_load`, `before_update` and
+  `after_update` hooks, and `unsaved_refs=` reporting a fetched reference whose validators changed
+  it; `update()` still lets them through, and exact models are unchanged
+  ([#477](https://github.com/kalaspuff/bsonic/issues/477), [ADR 0062](docs/adr/0062-what-a-validated-read-changes-is-saved.md)).
+
+- **A field stored by a codec refuses `None` when its type does not allow it**: a field declared
+  without `| None` (`sku: Sku`) whose type's own pydantic schema, or whose codec's `validate()`,
+  takes `None` let `None` through, and the write handed it to the codec's `encode()`, which failed
+  with whatever it raised (`'NoneType' object has no attribute 'value'`). The constructor and
+  assignments now refuse it (pydantic's `ValidationError` on a `bsonic.PydanticModel`,
+  `bsonic.ValidationError` on a native model), and so do writes and update actions, at any depth,
+  with a message that names the field and the type to declare (`LineItem.sku: got None, which Sku
+  does not allow: declare Sku | None to store None as null`). A field with a validator of its own
+  that runs before its type's (`@field_validator(mode="before")`) may still turn `None` into a value;
+  a `None` it leaves is refused by the write. Fields of `Any` or `object` still
+  hand `None` to their codec ([#478](https://github.com/kalaspuff/bsonic/issues/478)).
 
 - **A delete whose rules reach a collection that does not exist yet no longer runs its transaction again on a sharded cluster**: a sharded cluster aborts a transaction that touches a collection that
   does not exist (`TransientTransactionError`, 13388, "sharding status of collection ... is not

@@ -230,6 +230,52 @@ def test_the_value_of_a_reference_nothing_fetched_is_refused_without_io() -> Non
     assert not isinstance(caught.value, AttributeError)  # not read as a missing attribute by getattr()
 
 
+def test_a_field_of_the_target_read_through_a_reference_says_to_read_it_through_its_value() -> None:
+    ref = Ref(Customer, ObjectId())
+    guide = r"\(bsonic guide moving-from-another-odm#references-that-loaded-themselves\)"
+    with pytest.raises(AttributeError) as caught:
+        _ = ref.name  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    assert re.fullmatch(
+        r"Ref\[Customer\] has no attribute 'name': name is a field of Customer, and a reference holds only its id "
+        r"\(ref\.id\): read ref\.value\.name once the reference is fetched \(fetch\(\) on the query that reads it, "
+        rf"or await ref\.fetch\(\)\) {guide}",
+        str(caught.value),
+    )
+    assert caught.value.name == "name"
+    assert caught.value.obj is ref
+    with pytest.raises(AttributeError, match=r"save is an attribute of Customer, .*: read ref\.value\.save once"):
+        _ = ref.save  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(AttributeError, match=r"name is a field of Customer, .*: set ref\.value\.name once"):
+        ref.name = "Ada"  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(AttributeError, match=r"name is a field of Customer, .*: delete ref\.value\.name once"):
+        del ref.name  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    # Names the target does not have keep the plain message, and a reference stays immutable.
+    with pytest.raises(AttributeError, match=r"^'bsonic\.Ref' object has no attribute 'nmae'$"):
+        _ = ref.nmae  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(AttributeError, match=r"^'bsonic\.Ref' object has no attribute '_name'$"):
+        _ = ref._name  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    assert not hasattr(ref, "__dataclass_fields__")
+    with pytest.raises(
+        AttributeError, match=r"^'bsonic\.Ref' object has no attribute 'nmae', and a reference is immutable$"
+    ):
+        ref.nmae = 1  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(AttributeError, match=r"^attribute 'id' of 'bsonic\.Ref' objects is not writable$"):
+        ref.id = ObjectId()  # type: ignore[misc]  # pyright: ignore[reportAttributeAccessIssue]
+    # Fetched: the value holds it; a fetch that found nothing says so.
+    customer = Customer(name="Ada")
+    with pytest.raises(AttributeError, match=r"its id and what its fetch found: read ref\.value\.name$"):
+        _ = Ref(customer).name  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    missing = Ref(Customer, ObjectId())
+    missing._set_value(None)
+    with pytest.raises(
+        AttributeError, match=r"its fetch found no document of Customer with that id \(ref\.value is None\)$"
+    ):
+        _ = missing.name  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+    # A field that the subclass a fetch found declares, of a reference to its polymorphic base.
+    with pytest.raises(AttributeError, match=r"^Ref\[Payment\] has no attribute .last4.: last4 is a field of Card, "):
+        _ = Refund(payment=Card(amount=3, last4="4242")).payment.last4  # type: ignore[arg-type,attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+
+
 def test_a_reference_to_a_subclass_of_a_polymorphic_model_becomes_one_to_the_field_model() -> None:
     card = Card(amount=3, last4="4242")
     refund = Refund(payment=card)  # type: ignore[arg-type]

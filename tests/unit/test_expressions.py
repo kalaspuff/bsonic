@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
+import pydantic
 import pytest
 
 import bsonic
@@ -88,6 +89,12 @@ class Shop(bsonic.Model, collection="shops"):
 
 class Grid(bsonic.Model, collection="grids"):
     rows: Attr[list[list[int] | None]] = field(default_factory=list)
+
+
+class Article(bsonic.PydanticModel, collection="articles"):
+    name: str = ""
+    age: int = 0
+    labels: list[str] = pydantic.Field(default_factory=list)
 
 
 def where(condition: bsonic.Condition) -> dict[str, Any]:
@@ -475,6 +482,29 @@ def test_conditions_combine() -> None:
         _ = a and b
     with pytest.raises(TypeError, match="expected a bsonic condition, got bool"):
         _ = a & True
+    with pytest.raises(TypeError, match=r"expected a bsonic condition, got int$"):
+        _ = a & 3  # pyright: ignore[reportOperatorIssue]
+    with pytest.raises(
+        TypeError, match=r"^expected a bsonic condition, got the path User\.age: compare it \(User\.age == value\)$"
+    ):
+        bsonic.and_(a, User.age)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+
+
+def test_a_dict_given_as_a_condition_points_at_typed_conditions_and_raw_filter() -> None:
+    message = (
+        'expected a bsonic condition, got a dict filter: write it as typed conditions (Customer.name == "Ada"; '
+        'bsonic.attr(Customer.name) == "Ada" on pydantic models), or wrap a filter of constants in '
+        "bsonic.raw_filter({...}); a value from a request never goes in a raw filter (bsonic guide "
+        "moving-from-another-odm#raw-dict-filters-become-typed-conditions)"
+    )
+    for build in (
+        lambda: bsonic.and_(User.age > 1, {"total": {"$gt": 0}}),  # type: ignore[arg-type]
+        lambda: (User.age > 1) | {"total": 1},  # pyright: ignore[reportOperatorIssue]
+        lambda: compile_filter({"name": "Ada"}, User),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(TypeError) as caught:
+            build()
+        assert str(caught.value) == message
 
 
 def test_repr_shows_the_filter() -> None:
@@ -647,6 +677,79 @@ def test_nested_paths() -> None:
         _ = User.address.citty
     with pytest.raises(AttributeError, match="is int \\| None, which has no fields; did you mean exists\\(\\)"):
         _ = User.age.exist
+
+
+def test_other_odms_spellings_of_conditions_name_bsonics() -> None:
+    cases = {
+        "in_": "bsonic's is_in() matches one of the values: User.email.is_in([...])",
+        "nin": "bsonic's not_in() matches none of the values: User.email.not_in([...])",
+        "not_in_": "bsonic's not_in() matches none of the values: User.email.not_in([...])",
+        "match": "bsonic's regex() matches a pattern: User.email.regex(pattern)",
+        "startswith": "bsonic's starts_with() matches a prefix: User.email.starts_with(text, ignore_case=...)",
+        "iendswith": "bsonic's ends_with() matches a suffix: User.email.ends_with(text, ignore_case=...)",
+        "ilike": "bsonic's contains_text() matches a text inside: User.email.contains_text(text, ignore_case=...)",
+        "gte": "bsonic's conditions are comparisons: User.email == value (!=, <, <=, >, >=)",
+        "is_": "User.email == None matches null and missing (User.email != None the others)",
+        "inc": "bsonic's increment() is that update action: User.email.increment(amount)",
+    }
+    for name, hint in cases.items():
+        with pytest.raises(AttributeError) as caught:
+            getattr(User.email, name)
+        assert str(caught.value) == f"User.email is str, which has no fields; {hint}"
+    with pytest.raises(AttributeError) as caught:
+        _ = User.address.in_
+    assert str(caught.value) == (
+        "Address has no field 'in_' (User.address.in_); bsonic's is_in() matches one of the values: "
+        "User.address.is_in([...])"
+    )
+    with pytest.raises(AttributeError) as caught:
+        _ = bsonic.attr(Article.name).in_  # pyright: ignore[reportAttributeAccessIssue]
+    assert str(caught.value).endswith("matches one of the values: bsonic.attr(Article.name).is_in([...])")
+
+
+def test_a_list_compared_with_its_elements_points_at_contains() -> None:
+    expected = "User.tags: expected list[str], got str"
+    for build, hint in (
+        (lambda: User.tags == "a", "to match documents whose User.tags holds it, use User.tags.contains(value)"),
+        (
+            lambda: User.tags != "a",
+            "to match documents whose User.tags does not hold it, use ~User.tags.contains(value)",
+        ),
+        (
+            lambda: User.tags.is_in(["a", "b"]),  # pyrefly: ignore[no-matching-overload]
+            "to match documents whose User.tags holds one of them, use User.tags.contains_any(values) (every one of "
+            "them: contains_all(values))",
+        ),
+        (
+            lambda: User.tags.not_in(["a", None]),  # pyrefly: ignore[no-matching-overload]
+            "to match documents whose User.tags holds none of them, use ~User.tags.contains_any(values)",
+        ),
+    ):
+        with pytest.raises(ValidationError) as caught:
+            build()
+        assert str(caught.value) == f"{expected}; {hint}"
+        assert [error.path for error in caught.value.errors] == ["tags"]
+    with pytest.raises(ValidationError) as caught:
+        _ = User.roles == "admin"  # a set: its elements too
+    assert str(caught.value).endswith("whose User.roles holds it, use User.roles.contains(value)")
+    with pytest.raises(ValidationError) as caught:
+        _ = User.roles != "admin"
+    assert str(caught.value).endswith("whose User.roles does not hold it, use ~User.roles.contains(value)")
+    with pytest.raises(ValidationError) as caught:
+        _ = bsonic.attr(Article.labels) == "featured"
+    assert str(caught.value) == (
+        "Article.labels: expected list[str], got str; to match documents whose Article.labels holds it, use "
+        "bsonic.attr(Article.labels).contains(value)"
+    )
+    # What is not an element keeps the plain refusal.
+    for build in (
+        lambda: User.tags == 3,
+        lambda: User.tags.is_in(["a", 3]),  # pyrefly: ignore[no-matching-overload]
+        lambda: User.email == ["a"],
+    ):
+        with pytest.raises(ValidationError) as caught:
+            build()
+        assert "contains" not in str(caught.value)
     with pytest.raises(ValueError, match="keys must not start with"):
         _ = User.labels["$where"]
     with pytest.raises(ValueError, match="keys must not contain"):
@@ -670,9 +773,60 @@ def test_paths_are_not_values() -> None:
 def test_relative_paths_belong_inside_elem_match() -> None:
     with pytest.raises(TypeError, match="relative to Line documents: use it inside elem_match"):
         (Line.sku == "x").to_filter()
-    with pytest.raises(TypeError, match="is a path of Post, not of User"):
+    with pytest.raises(TypeError, match=r"is a path of Post, not of User$"):
         compile_filter(Post.title == "x", User)
     assert plain(compile_filter(User.email == "x", User)) == {"email": {"$eq": "x"}}
+
+
+def test_a_path_of_a_sibling_model_names_the_path_of_their_abstract_base() -> None:
+    class Shared(bsonic.Model, abstract=True):
+        title: Attr[str]
+
+    class Current(Shared, collection="current"):
+        note: Attr[str] = field(default="")
+
+    class Archived(Shared, collection="archived"):
+        pass
+
+    class PShared(bsonic.PydanticModel, abstract=True):
+        title: str
+
+    class PCurrent(PShared, collection="p_current"):
+        pass
+
+    class PArchived(PShared, collection="p_archived"):
+        pass
+
+    with pytest.raises(TypeError) as caught:
+        compile_filter(Current.title == "x", Archived)
+    assert str(caught.value) == (
+        "Current.title is a path of Current, not of Archived; the path of their abstract base, Shared.title, is a "
+        "path of both"
+    )
+    with pytest.raises(TypeError) as caught:
+        compile_filter(bsonic.attr(PCurrent.title) == "x", PArchived)
+    assert str(caught.value) == (
+        "PCurrent.title is a path of PCurrent, not of PArchived; the path of their abstract base, "
+        "bsonic.attr(PShared.title), is a path of both"
+    )
+    assert plain(compile_filter(Shared.title == "x", Archived)) == {"title": {"$eq": "x"}}
+    with pytest.raises(TypeError, match=r"^Current\.note is a path of Current, not of Archived$"):  # the base has none
+        compile_filter(Current.note == "x", Archived)
+    # A sort names the base's path too, without the advice about references (which another model's path gets).
+    client = bsonic.Client("mongodb://127.0.0.1:1/app")
+    with pytest.raises(TypeError) as caught:
+        Archived.find(client).sort(Current.title)
+    assert str(caught.value) == (
+        "Current.title is a path of Current, not of Archived; the path of their abstract base, Shared.title, is a "
+        "path of both"
+    )
+    with pytest.raises(TypeError, match=r"not of Archived: a query orders \(and pages\) by the fields of Archived"):
+        Archived.find(client).sort(Current.note)
+    # The refused key decides: an unrelated model's path first gets the advice, whatever follows it.
+    with pytest.raises(TypeError, match=r"^Post\.title is a path of Post, not of Archived: a query orders"):
+        Archived.find(client).sort(Post.title, Current.title)
+    with pytest.raises(TypeError, match=r"Shared\.title, is a path of both$"):
+        Archived.find(client).sort(Current.title, Post.title)
 
 
 def test_free_paths() -> None:

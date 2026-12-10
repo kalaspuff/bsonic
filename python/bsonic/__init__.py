@@ -243,7 +243,7 @@ from bsonic.results import (
     UpdateResult,
 )
 from bsonic.schema import FieldSchema, IndexSchema, ModelSchema, ShardKeySchema, TypeSchema, schema_of
-from bsonic.session import Session, TransactionReadConcern
+from bsonic.session import Session, SessionTransaction, TransactionReadConcern
 from bsonic.telemetry import Collector, Telemetry, collect
 from bsonic.transactions import Transaction
 from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectId, Regex, Timestamp
@@ -384,6 +384,7 @@ __all__ = [
     "ServerSelectionError",
     "ServerVersion",
     "Session",
+    "SessionTransaction",
     "ShardKey",
     "ShardKeySchema",
     "ShutdownError",

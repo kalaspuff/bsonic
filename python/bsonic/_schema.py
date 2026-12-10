@@ -1101,11 +1101,14 @@ def _discriminator_of(cls: type, name: str, where: str) -> tuple[str, Any] | Non
     return declared.info.stored_name or name, value
 
 
-def _codec_spec(codec: Codec[Any], where: str, cls: type | None = None) -> TypeSpec:
+def _codec_spec(codec: Codec[Any], where: str, cls: type | None = None, *, shown: str | None = None) -> TypeSpec:
     """The spec of values stored by ``codec``: a field's own, or the codec of the class ``cls`` (its type's).
 
-    The plan's kind holds ``cls`` last, which :func:`kind_classes` finds (a registration of a
-    codec for a class that a model holds already is refused).
+    The plan's kind holds ``cls`` fifth, which :func:`kind_classes` finds (a registration of a
+    codec for a class that a model holds already is refused). ``shown`` is the annotation of a type
+    that does not allow ``None`` (all but ``Any`` and ``object``): ``None`` never reaches the
+    codec then, even when its ``validate()`` (or the type's own pydantic schema) takes it, as the
+    encoder refuses it too (the kind's last item).
     """
     for method in ("validate", "encode", "decode"):
         if not callable(getattr(codec, method, None)):
@@ -1113,14 +1116,33 @@ def _codec_spec(codec: Codec[Any], where: str, cls: type | None = None) -> TypeS
     describe = getattr(codec, "describe", None)
     name = describe() if callable(describe) else type(codec).__name__
 
-    def check(value: Any) -> Any:
-        return codec.validate(value)
+    if shown is None:
+
+        def check(value: Any) -> Any:
+            return codec.validate(value)
+
+    else:
+        refusal = none_refused(shown)
+
+        def check(value: Any) -> Any:
+            if value is None:
+                raise ValueError(refusal)
+            return codec.validate(value)
 
     # The numbers that epoch milliseconds are stored and read as: pages sort on them, and an optional
     # unique field's index leaves out the documents without one.
     bson = _EPOCH_MILLIS_BSON if isinstance(codec, EpochMillisCodec) else _ALL_BSON
     accepts: Callable[[Any], bool] = (lambda _: False) if cls is None else (lambda value: isinstance(value, cls))
-    return TypeSpec(name, ("codec", name, "any", codec, cls), check, accepts, bson)
+    return TypeSpec(name, ("codec", name, "any", codec, cls, shown), check, accepts, bson)
+
+
+#: Why ``None`` is refused for a type stored by a codec that does not allow it (pydantic's template).
+NONE_REFUSED: Final = "got None, which {type} does not allow: declare {type} | None to store None as null"
+
+
+def none_refused(shown: str) -> str:
+    """Why ``None`` is refused for a type stored by a codec that does not allow it (``shown``: the type)."""
+    return NONE_REFUSED.format(type=shown)
 
 
 def _type_codec_spec(annotation: type, where: str) -> TypeSpec | None:
@@ -1129,7 +1151,7 @@ def _type_codec_spec(annotation: type, where: str) -> TypeSpec | None:
         codec = type_codec(annotation)
     except TypeError as error:
         raise TypeError(f"{where}: {error}") from None
-    return None if codec is None else _codec_spec(codec, where, annotation)
+    return None if codec is None else _codec_spec(codec, where, annotation, shown=_annotation_text(annotation))
 
 
 def kind_classes(cls: type, seen: set[type]) -> Iterator[tuple[type, str, type]]:
@@ -1575,7 +1597,8 @@ def resolve_type(
                 inner = _union_spec(resolved, where, pydantic=fallback is not None)
         return _optional_spec(inner) if nullable else inner
     if codec is not None:
-        return _codec_spec(codec, where)
+        shown = None if annotation is Any or annotation is object else _annotation_text(annotation)
+        return _codec_spec(codec, where, shown=shown)
     if discriminator is not None and origin not in (list, set, frozenset, tuple, dict):
         example = "Card | Invoice" if fallback is not None else "Attr[Card | Invoice]"
         raise TypeError(f"{where}: discriminator= is for a union of documents ({example}, or in a list or dict)")
