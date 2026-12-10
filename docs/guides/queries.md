@@ -585,7 +585,8 @@ when the action is built, before any I/O:
   value (`Level.level == 5` with `Level.level.increment()` under `ge=5`): every document the filter
   finds has the field, so the guard skips none. What an upsert inserts from an action is checked against the field
   too: an increment's amount (`increment(1)` of a field with `ge=3` would insert 1), the elements
-  that `append()` adds under `min_length=`, and a required field that only `pull()`, `discard()`
+  that `append()` adds under `min_length=` (and the keys that actions on a dict's keys give it),
+  and a required field that only `pull()`, `discard()`
   or a pop names (the insert would have none).
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
@@ -643,6 +644,16 @@ await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
   `ValidationError`, and `update_many()` leaves those documents as they are. A field with
   validators or a `pattern=` (or pydantic constraints) refuses an expression, since bsonic never
   sees the value to check; so does a field with a codec.
+* **Fields read as reads take them.** An expression reads a field's stored key, where a document
+  stored before the field was declared has none (reads give the field's default) or has it under
+  an old name (`read_names=`): it would compute with null. So a field that it reads whose default
+  is not `None` (`Item.qty`, `default=0`), or that has old names, adds a guard that the document
+  holds its key: an `update()` of a document without it raises `ValidationError` (write the field
+  first), and `update_many()` leaves those documents as they are. A field under an embedded
+  document that has a default (`home = field(default_factory=Address)`) takes a guard that the
+  document holds that one, whose default reads give the field a value. Lists and dicts take none:
+  `sum_of()` and `size()` count nothing of a missing array; nor does a field that `if_null()` gives
+  a default (`Item.qty.if_null(0)`), unless it has old names, whose value the default would hide.
 * **Only `set()` and `remove()` join it.** A pipeline takes no update operators: an increment,
   `append()` or `raw_update()` beside a `set()` of an expression is refused (write the increment as
   `Item.qty.set(Item.qty + 1)`), as are positions and paths through arrays, which a stage reads
