@@ -1164,7 +1164,10 @@ assert unindexed == ["Launch"]
   a session's), before it commits, as the delete's own hooks do; in `client.transaction()`, after
   it committed, with the hooks of its other writes. Without a transaction, a cascade keeps a
   document that changed since it was read (it no longer refers to what is deleted): its
-  `after_delete` hooks do not run.
+  `after_delete` hooks do not run, nor the `after_update` hooks of the documents that refer to it
+  alone (a `"nullify"` or `"pull"` leaves them as they were). A document that `delete_many()` named
+  but kept (it no longer meets the filter) and that a cascade then deletes runs its `before_delete`
+  hooks before that cascade, and its `after_delete` hooks after it.
 - **How a hook stops the delete.** A `before_*` hook that raises stops it, and its error is raised
   as it is: the transaction is aborted, or, without one, nothing was written yet. A hook may run
   for a delete that does not happen after all (a `"deny"` that holds, a later hook that raises, a
@@ -1223,8 +1226,11 @@ writes outside the model layer (a collection's `delete_many()`, a TTL index).
 
 **After the delete is applied.** The files go once the delete commits: in the transaction that
 bsonic opens for delete rules, as it commits; in a transaction of the application's, as the
-application commits it (an abort, or a commit whose outcome stays unknown, deletes none); without
-one, after the delete. A delete reads the file ids of the documents it deletes with them, not more:
+application commits it (an abort deletes none); without one, after the delete. A commit whose
+outcome stays unknown deletes none either, and since the delete may have been applied, a
+`gridfs.files_left` event reports the files (when `run_transaction()` gives up or is cancelled while
+it commits; after a `commit_transaction()` that raised such an error, when the next transaction
+starts or the session ends without a commit again). A delete reads the file ids of the documents it deletes with them, not more:
 `delete()` asks `findAndModify` for the document (with `returning=False`, for the fields of the
 files alone), `delete_many()` reads them with the ids it reads anyway, and a cascade reads them with
 the ids of the documents it deletes (a projection, not whole documents), under an old key of
@@ -1238,6 +1244,16 @@ in the bucket with no document that names them, which a cleanup can find; a docu
 a file that is gone. The delete then returns as applied, and a `gridfs.files_left` event (a
 warning, [Observability](observability.md)) names the model, the bucket and how many files were
 left, never their ids. A file that is gone already is no error.
+
+**One case goes without an event.** A delete of one document without a transaction (`delete()` and
+`find_one_and_delete()` of a model whose only rules are its files, or with `atomic=False`) learns
+the ids of its files from the document that the delete returns. When its outcome is unknown
+(`WriteOutcomeUnknownError`) or it is cancelled once sent, that document never arrived: bsonic
+does not know which files it owned, and can neither delete them nor say how many were left. If
+the delete was applied, its files stay in the bucket with no event, for a cleanup to find,
+unless the instance is deleted again: its next `delete()` finds the earlier one applied, and
+deletes the files of the document as it was read. `delete_many()` reads the ids before its delete, and deletes or reports the files of what it may
+have deleted.
 
 **What may declare it.** A model's own field (an abstract base may declare it for its models), of
 file ids stored as they are: refused when the class is created are the option on a field of other
