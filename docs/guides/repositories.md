@@ -883,7 +883,8 @@ upsert=True)` does: the filter's equalities, the actions and the defaults of the
 (`$setOnInsert`) make it, and a required field that nothing gives is refused, as are a filter or
 an action that would make only part of a field (`ValueError`). So is an action that a guard
 checks in the filter (a bound of an increment, the room of an `append()` under `max_length=`,
-the dict that holds a key it sets, `User.labels["de"]`) unless the filter's equalities hold the fields of a unique index, which refuses the second
+the dict that holds a key it sets, `User.labels["de"]`, an action that reads a field with
+`read_names=`, whose document may hold it under an old key) unless the filter's equalities hold the fields of a unique index, which refuses the second
 document that the upsert would insert beside one the guard skips (an equality with `None`, or
 `[]`, holds no field of the unique index of an optional or list field, which leaves such
 documents out)

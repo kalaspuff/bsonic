@@ -1298,7 +1298,14 @@ Stored documents outlive the code that wrote them. bsonic reads them as follows:
   key reads it from the first old one it has (`name: Attr[str] = field(stored_name="n",
   read_names=("full_name",))`), and `save()` moves it to the new key. Conditions, sorts and
   indexes see only the new key, until each document is saved again: `find(User.name == "Ada")`
-  misses a document still stored under `full_name`, though a read decodes it.
+  misses a document still stored under `full_name`, though a read decodes it. An update action
+  that reads the stored value (`increment()`, `append()`, `max()`, ...) would change the new key
+  alone, so its guard leaves out a document that holds the field under an old key only (an update
+  of one raises `ValidationError`: `set()` the field, or `save()` the document first); `set()`
+  writes the new key, and `remove()` removes the old keys too. Elements that `each()` or
+  `where()` update take no such guard, since no filter names them: one that holds the field under
+  an old key only gets the action on the new key, as before. `save()` the documents first, or
+  update one element (`[0]`), whose guard leaves such a document out.
 * **A field added later** reads as its default, and a required one makes the read fail.
 * **Anything else** goes through an upgrade, a classmethod marked `@bsonic.upgrade`. It runs only
   for documents that fail to read, gets the document as a `dict` and returns it fixed:
@@ -1862,7 +1869,10 @@ await readings.delete(latest, returning=False)  # deleteOne
   (`Reading.sensor.if_null(default) == Sensor(...)`, `expr.cond(Reading.sensor == Sensor(...), ...)`,
   in conditions and in an aggregation's `group()` and `project()`), and those that its updates
   set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
-  agree. A view of a time series collection (`view_on=Reading`) reads the documents as the
+  agree. Another field's documents keep the order their class declares, so a comparison of the
+  meta field's documents with another field's (`Reading.sensor == Reading.spare` of a second
+  `Sensor` field, or an `if_null()` or a `cond()` that gives one or the other) is refused when it
+  is built: compare their fields one by one (`Reading.sensor.name == Reading.spare.name`). A view of a time series collection (`view_on=Reading`) reads the documents as the
   collection stores them, so its field of the meta field's stored name is compared the same way.
   A meta field that holds a reference to one of several models (`Ref[A] | Ref[B]`, stored, read
   and joined as `{"model": name, "id": id}` in that order) is refused when the class is created,

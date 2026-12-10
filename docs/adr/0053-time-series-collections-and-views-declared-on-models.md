@@ -136,7 +136,10 @@ What MongoDB does was measured on 7.0.48, 8.0.38 and 9.0.8, standalone and repli
   series collection, on its field of the meta field's stored name), of the constants that its
   expressions compare with a value that may be the meta field's or give in its place (`$literal`s
   beside a path of it, an `$ifNull` or a `$cond` of one; issue #450), and of the values its updates
-  set there, so that its writes always store the sorted order and its equalities find what was inserted. Only
+  set there, so that its writes always store the sorted order and its equalities find what was inserted.
+  A comparison of the meta field's documents with another field's, which keeps the order its class
+  declares and which nothing can sort, is refused when it is built (issue #466): its fields compare
+  one by one. Only
   bsonic's encoded values are sorted: `raw_filter()` and `raw_update()` go as given. The cost falls
   on time series models and views alone (one check of the model's options when a filter or an update is
   compiled). Documents that other tools wrote in another order are not found by an equality with
