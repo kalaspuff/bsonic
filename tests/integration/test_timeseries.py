@@ -241,6 +241,28 @@ async def test_conditions_and_updates_of_the_meta_field_compare_documents_as_mon
     assert await repository.find().count() == 0
 
 
+class Probed(
+    bsonic.Model, collection="probed_view", view_on=Sample, pipeline=lambda samples: samples.match(Sample.value >= 0)
+):
+    """A view of a time series collection, which reads its meta field as the collection stores it."""
+
+    at: Attr[datetime]
+    probe: Attr[Probe]
+    value: Attr[float] = field(default=0.0)
+
+
+async def test_a_view_of_a_time_series_collection_compares_the_meta_field_as_mongodb_stores_it(
+    models: bsonic.Client,
+) -> None:
+    await models.ensure_indexes(Sample, Probed)
+    roof = Probe(site="roof", name="a", spots=[Spot(z=1, B=2)])
+    await models.model(Sample).create(Sample(at=START, probe=roof))
+    view = models.model(Probed)
+    assert await view.find(Probed.probe == roof).count() == 1
+    assert await view.find(Probed.probe.spots.contains(Spot(z=1, B=2))).count() == 1
+    assert len(await view.aggregate().match(Probed.probe == roof).all()) == 1
+
+
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(
     models: bsonic.Client,
 ) -> None:

@@ -636,6 +636,54 @@ def test_an_aggregation_and_a_join_compare_the_meta_field_with_its_documents_sor
     assert keys(compiled["p"]["$eq"]) == SORTED
 
 
+class Recent(
+    bsonic.Model,
+    collection="recent",
+    view_on=Measured,
+    pipeline=lambda measured: measured.match(Measured.at > START),
+):
+    """A view of a time series collection: it reads the meta field as the collection stores it."""
+
+    at: Attr[datetime]
+    probe: Attr[Probe] = field(stored_name="p")
+    spot: Attr[Spot | None] = field(default=None)
+
+
+class Latest(bsonic.Model, collection="latest", view_on=Recent):
+    """A view of that view."""
+
+    probe: Attr[Probe] = field(stored_name="p")
+
+
+class Renamed(bsonic.Model, collection="renamed", view_on=Measured):
+    """A view whose model names no field as the meta field is stored: none of its fields is sorted."""
+
+    probe: Attr[Probe]
+
+
+class Watched(bsonic.Model, collection="watched"):
+    recent: Attr[bsonic.Ref[Recent] | None] = field(default=None)
+
+
+def test_a_view_of_a_time_series_collection_compares_the_meta_field_with_its_documents_sorted(
+    client: bsonic.Client,
+) -> None:
+    assert keys(compile_filter(Recent.probe == PROBE, Recent)["p"]["$eq"]) == SORTED
+    assert keys(compile_filter(Recent.probe.spots.contains(Spot(z=1, B=2)), Recent)["p.spots"]["$eq"]) == [
+        ("B", 2),
+        ("z", 1),
+    ]
+    assert keys(compile_filter(Latest.probe == PROBE, Latest)["p"]["$eq"]) == SORTED
+    assert keys(compile_filter(Recent.spot == Spot(z=1, B=2), Recent)["spot"]["$eq"]) == [("z", 1), ("B", 2)]
+    assert keys(compile_filter(Renamed.probe == PROBE, Renamed)["probe"]["$eq"])[0] == ("site", "roof")
+    pipeline = client.model(Recent).aggregate().match(Recent.probe == PROBE).to_pipeline()
+    assert keys(pipeline[0]["$match"]["p"]["$eq"]) == SORTED
+    (join,) = client.model(Watched).find().join(Watched.recent, Recent.probe == PROBE)._joins
+    compiled = compile_join(join)
+    assert compiled is not None
+    assert keys(compiled["p"]["$eq"]) == SORTED
+
+
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(
     client: bsonic.Client,
 ) -> None:
