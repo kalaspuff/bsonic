@@ -335,6 +335,13 @@ errors are the server's, checked against 7.0 and 8.0 replica sets
 ([ADR 0057](../adr/0057-change-streams-in-the-in-memory-mongodb.md)). What differs:
 
 - Resume tokens are its own: a token of a server means nothing to it, nor one of it to a server.
+  A token of another store is read as a server reads another deployment's, by its cluster time: an
+  event's fails with `ChangeStreamFatalError` (280) at the first event after that time, a batch's
+  resumes from that time on.
+- The `txnNumber` of transactions' events counts the session's transactions only, where a server's
+  driver also spends a number on each retryable write; expired documents that
+  `testing.purge_expired()` deletes each get a cluster time of their own, where a server's TTL
+  monitor may delete a batch at one.
 - It keeps what the writes changed from the first stream opened on the store on, the most recent
   64 MiB of it: an older resume point, or a cluster time from before the first stream, fails with
   `ChangeStreamHistoryLost` (286), as on a server whose oplog rolled over. `reset()` of the store
