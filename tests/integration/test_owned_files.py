@@ -49,11 +49,30 @@ class Video(Media, entity="video"):
     clip: Attr[uuid.UUID] = field(owns_files="of_clips")
 
 
+class Playlist(bsonic.Model, collection="of_playlists"):
+    name: Attr[str] = field(default="")
+
+
+class Track(bsonic.Model, collection="of_tracks"):
+    playlist: Attr[Ref[Playlist] | None] = field(default=None, on_delete="cascade", index=True)
+    title: Attr[str] = field(default="")
+
+
+class Recording(Track, entity="recording"):
+    sound: Attr[bsonic.ObjectId] = field(owns_files="of_sounds")
+
+
+class Sample(Track, entity="sample"):
+    """Names a file of the bucket that a Recording owns, under the same name: a delete of it keeps the file."""
+
+    sound: Attr[bsonic.ObjectId]
+
+
 class Scan(bsonic.PydanticModel, collection="of_scans"):
     pages: Annotated[list[bsonic.ObjectId], bsonic.OwnsFiles("of_scans")] = []  # noqa: RUF012 (pydantic copies it)
 
 
-MODELS = (Avatar, Folder, Attachment, Note, Lock, Media, Scan)
+MODELS = (Avatar, Folder, Attachment, Note, Lock, Media, Playlist, Track, Scan)
 
 
 @pytest.fixture
@@ -69,7 +88,7 @@ async def ready(models: bsonic.Client) -> bsonic.Client:
         collection = models.model(model).collection
         await collection.database.command({"create": collection.name})
     await models.ensure_indexes(*MODELS)
-    for bucket in ("of_images", "of_attachments", "of_notes", "of_clips", "of_scans"):
+    for bucket in ("of_images", "of_attachments", "of_notes", "of_clips", "of_sounds", "of_scans"):
         await models.gridfs(bucket, id_type=object).ensure_indexes()
     return models
 
@@ -382,6 +401,36 @@ async def test_the_files_of_a_polymorphic_models_entities_are_deleted_through_it
     await ready.model(Media).create(Media(title="plain"))
     assert await ready.model(Media).delete_many(Media.title.is_in(["intro", "plain"])) == 2
     assert await stored(clips) == []
+
+
+@pytest.mark.parametrize("how", ["delete_many", "by_id", "query", "find_one_and_delete", "cascade", "not_atomic"])
+async def test_a_delete_through_the_base_deletes_the_files_of_the_subclass_that_owns_them_only(
+    ready: bsonic.Client, how: str, topology: str
+) -> None:
+    if how == "cascade" and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    sounds = ready.gridfs("of_sounds")
+    sound = await sounds.upload("sound.wav", b"wav")
+    playlist = await ready.model(Playlist).create(Playlist(name="mix"))
+    await ready.model(Recording).create(Recording(title="take", sound=sound))
+    sample = await ready.model(Sample).create(Sample(title="loop", sound=sound, playlist=Ref(playlist)))
+    tracks = ready.model(Track)
+    if how == "delete_many":
+        assert await tracks.delete_many(Track.title == "loop") == 1
+    elif how == "by_id":
+        assert await tracks.delete(sample.id, returning=False) is True
+    elif how == "query":
+        assert await tracks.find(Track.title == "loop").delete() == 1
+    elif how == "find_one_and_delete":
+        assert await tracks.find_one_and_delete(Track.title == "loop") is not None
+    elif how == "cascade":
+        await playlist.delete()
+    else:
+        assert await tracks.delete_many(Track.title == "loop", atomic=False) == 1
+    assert await tracks.find(Track.title == "loop").count() == 0
+    assert await stored(sounds) == ["sound.wav"]  # the Recording's, which a Sample only names
+    assert await tracks.delete_many(Track.title == "take") == 1
+    assert await stored(sounds) == []
 
 
 async def test_pydantic_models_delete_the_files_they_own(ready: bsonic.Client) -> None:

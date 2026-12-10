@@ -1237,8 +1237,10 @@ left, never their ids. A file that is gone already is no error.
 file ids stored as they are: refused when the class is created are the option on a field of other
 values, on a field with a [codec](#codecs), on an embedded document, on a [view](#views) or a
 [time series](#time-series-collections) model, and a subclass that changes the bucket of a field
-of its base. A delete through a base of entities that store file ids of different buckets under
-one name raises `TypeError`. [ADR 0058](../adr/0058-files-that-documents-own.md) has the reasons.
+of its base. A subclass's field owns the files of that subclass's documents only: a delete through
+the base of a document of another subclass that stores ids under the same name deletes none. A
+delete through a base of entities that store file ids of different buckets under one name raises
+`TypeError`. [ADR 0058](../adr/0058-files-that-documents-own.md) has the reasons.
 
 ## Enums and literals
 
