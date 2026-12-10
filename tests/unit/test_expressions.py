@@ -707,6 +707,32 @@ def test_other_odms_spellings_of_conditions_name_bsonics() -> None:
     assert str(caught.value).endswith("matches one of the values: bsonic.attr(Article.name).is_in([...])")
 
 
+def test_other_odms_spellings_are_named_as_bsonic_spells_them_for_the_paths_type() -> None:
+    with pytest.raises(AttributeError) as caught:
+        _ = User.tags.in_
+    assert str(caught.value) == (
+        "User.tags is list[str], which has no fields; bsonic's contains_any() matches arrays that hold one of "
+        "the values: User.tags.contains_any([...])"
+    )
+    with pytest.raises(AttributeError) as caught:
+        _ = User.tags.nin
+    assert str(caught.value).endswith("; ~User.tags.contains_any([...]) matches arrays that hold none of the values")
+    for name in ("startswith", "match", "ilike"):  # str methods: refused for numbers and lists
+        for path in (User.age, User.tags):
+            with pytest.raises(AttributeError) as caught:
+                getattr(path, name)
+            assert str(caught.value).endswith("which has no fields")
+    with pytest.raises(AttributeError) as caught:
+        _ = User.email.all  # contains_all() is for arrays
+    assert str(caught.value) == "User.email is str, which has no fields"
+    with pytest.raises(AttributeError) as caught:
+        _ = User.tags.all
+    assert str(caught.value).endswith("User.tags.contains_all([...])")
+    with pytest.raises(AttributeError) as caught:
+        _ = User.age.in_
+    assert str(caught.value).endswith("User.age.is_in([...])")
+
+
 def test_a_list_compared_with_its_elements_points_at_contains() -> None:
     expected = "User.tags: expected list[str], got str"
     for build, hint in (
@@ -827,6 +853,39 @@ def test_a_path_of_a_sibling_model_names_the_path_of_their_abstract_base() -> No
         Archived.find(client).sort(Post.title, Current.title)
     with pytest.raises(TypeError, match=r"Shared\.title, is a path of both$"):
         Archived.find(client).sort(Current.title, Post.title)
+
+
+def test_the_path_of_an_abstract_base_is_named_only_where_both_store_the_field_as_it_does() -> None:
+    class Base(bsonic.Model, abstract=True):
+        title: Attr[str] = field(default="")
+        rank: Attr[str] = field(default="")
+        body: Attr[str] = field(default="")
+
+        @bsonic.stored
+        def slug(self) -> str:
+            return self.title.lower()
+
+    class Live(Base, collection="hint_live"):
+        pass
+
+    class Old(Base, collection="hint_old"):
+        title: Attr[str] = field(default="", stored_name="t")  # stored under another name
+        rank: Attr[int] = field(default=0)  # pyrefly: ignore[bad-override]  # (of another type)
+
+    # The base's path compiles to the base's stored name and checks the base's type: it would match
+    # nothing in Old (title), or write a value its documents cannot read (rank).
+    for path, value in ((Live.title, "x"), (Live.rank, "high")):
+        with pytest.raises(TypeError) as caught:
+            compile_filter(path == value, Old)
+        assert str(caught.value) == f"{path!r} is a path of Live, not of Old"
+    with pytest.raises(TypeError, match=r"Base\.body, is a path of both$"):  # declared alike: named
+        compile_filter(Live.body == "x", Old)
+    with pytest.raises(TypeError, match=r"Base\.slug, is a path of both$"):  # a stored property too
+        compile_filter(Live.slug == "x", Old)
+    # A sort gets what a path of a field the base lacks gets: what the query orders by.
+    client = bsonic.Client("mongodb://127.0.0.1:1/app")
+    with pytest.raises(TypeError, match=r"^Live\.title is a path of Live, not of Old: a query orders \(and pages\)"):
+        Old.find(client).sort(Live.title)
 
 
 def test_free_paths() -> None:

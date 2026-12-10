@@ -301,8 +301,10 @@ class Query[M: _Persistence]:
                 and not (issubclass(key.path._model, model) or issubclass(model, key.path._model))
             ]
             # The keys are checked in order, so the first of `others` is the one refused. A path of a
-            # sibling model (an abstract base of both declares it): the error names the base's path,
-            # which this query orders by.
+            # sibling model whose field an abstract base of both declares as both store it: the error
+            # names the base's path, which this query orders by. Any other path (also a sibling's
+            # field that the base lacks, or that one of them declares again differently) gets the
+            # advice, which starts with what the query orders by.
             if others and not _shared(others[0], model):
                 raise TypeError(
                     f"{error}: a query orders (and pages) by the fields of {model.__name__}; to order by the fields "

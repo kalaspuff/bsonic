@@ -229,6 +229,9 @@ or of a `Ref[...]` is a GraphQL `ID` (an `ObjectId` is not a type GraphQL knows,
 fails when the schema is built on a `Ref`, whose type argument is a model). A reference is its
 target's id here, as it is in JSON; the object it points to is a resolver, below. So `ID` fields,
 lists and optional ones of them need no annotation, and `from_pydantic()` fills them with the ids.
+A `datetime` field is a GraphQL `DateTime` too: a `PydanticModel` declares its plain `datetime`
+fields pydantic's `AwareDatetime` (naive values are refused), which Strawberry alone does not know,
+and an input's `to_pydantic()` still refuses a naive one.
 
 <!-- check -->
 ```python
@@ -287,6 +290,12 @@ for (checked with Strawberry 0.345 on a model that has all of them):
   model as `str`. A `strawberry.auto` field of a `Literal`, written in the model or behind a
   `type Status = Literal[...]` alias, alone or in an optional or a list, is refused by
   `bsonic.strawberry.type()` and `input()` when the class is declared, with this advice.
+- **Types GraphQL has no scalar of**: a `timedelta`, `bytes`, `set[...]`, `dict[...]`, `Any` or
+  `bsonic.JsonValue` field as `strawberry.auto` fails when the schema is built (`Unexpected type`).
+  Declare such a field yourself: `tags: list[str]` for a set, `strawberry.scalars.JSON` for a dict,
+  `Any` or `JsonValue`; a `timedelta` or `bytes` field as `strawberry.Private[...]`, with a resolver
+  that gives the client what it reads (seconds, base64 text). Or give the schema a scalar of the
+  type (`strawberry.Schema(..., scalar_overrides=...)`).
 - **A union of tagged embedded models** is a GraphQL union of their types, each made with
   `strawberry.experimental.pydantic.type` like the model's own, and a list of embedded models is
   `strawberry.auto` once its type is declared:
