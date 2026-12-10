@@ -2864,6 +2864,7 @@ class Repository[M: _Persistence]:
             return
         model = self.model_class
         values: dict[str, Any] | None = None
+        left_out: list[str] = []  # the keys whose equality the unique index leaves out (None, [])
         for index in model_indexes(model):
             if (
                 index.unique
@@ -2874,15 +2875,23 @@ class Repository[M: _Persistence]:
                 if index.types:
                     if values is None:
                         values = _equal_values(document, only=False) or {}
-                    if not all(_indexed(values.get(key)) for key in index.types):
+                    missing = [key for key in index.types if not _indexed(values.get(key))]
+                    if missing:
+                        left_out.extend(key for key in missing if key not in left_out)
                         continue
                 return
         error = guards[0][1]
+        held = (
+            f" (an equality of {', '.join(left_out)} with None or an empty list does not count: the unique index "
+            "holds only the documents with a value, so it would not refuse that insert)"
+            if left_out
+            else ""
+        )
         raise ValueError(
             f"{method}(upsert=True) of {model.__name__}: {error.path}: {error.message}, which the update checks in its "
             "filter: a document that the filter finds and the check skips would not match, and the upsert would "
             "insert another beside it; filter with equalities on the fields of a unique index "
-            f"({self._unique_choices()}), whose index refuses that insert, or create the document first "
+            f"({self._unique_choices()}), whose index refuses that insert{held}, or create the document first "
             "(get_or_create()) and update it without upsert=True"
         )
 

@@ -766,8 +766,14 @@ async def test_upserts_by_a_unique_key_that_its_index_leaves_out_refuse_guards()
         await client.ensure_indexes(Visitor)
         visitors = client.model(Visitor)
         await Visitor.create(client, visits=2)
-        for filter, name in ((Visitor.email == None, "update_many"), (Visitor.tags == [], "find_one_and_update")):  # noqa: E711
-            refused = rf"{name}\(upsert=True\) of Visitor: visits: would be above its bound le=2, which the update"
+        for filter, name, key in (
+            (Visitor.email == None, "update_many", "email"),  # noqa: E711
+            (Visitor.tags == [], "find_one_and_update", "tags"),
+        ):
+            refused = (
+                rf"{name}\(upsert=True\) of Visitor: visits: would be above its bound le=2, which the update.*"
+                rf"\(an equality of {key} with None or an empty list does not count: the unique index holds only"
+            )
             with pytest.raises(ValueError, match=refused):
                 await getattr(visitors, name)(filter, Visitor.visits.increment(), upsert=True)
         assert [visitor.visits for visitor in await Visitor.find(client).all()] == [2]
