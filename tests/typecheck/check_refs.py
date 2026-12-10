@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Annotated, Any, assert_type
 
 import bsonic
@@ -305,3 +306,36 @@ async def every_reference_path(client: bsonic.Client) -> None:
     assert_type(await Order.find(client).fetch(*refs.paths, through=refs.through).all(), list[Order])
     assert_type(bsonic.ref_paths(Order, depth=2).through, tuple[bsonic.Path[Any], ...])
     bsonic.ref_paths(Order, depth="all")  # type: ignore[arg-type]
+
+
+# ---- a reference to an instance of a subclass: Ref is covariant (#510) -----------------------------
+
+
+class Item(bsonic.Model, collection="items"):
+    name: Attr[str]
+
+
+class Book(Item, entity="book"):
+    pages: Attr[int] = field(default=0)
+
+
+class Remark(bsonic.PydanticModel, collection="remarks"):
+    about: bsonic.Ref[Item] | bsonic.Ref[Customer]
+    item: bsonic.Ref[Item]
+
+
+def _first_item(refs: Sequence[bsonic.Ref[Item]]) -> Item | None:
+    return refs[0].value
+
+
+async def subclasses(client: bsonic.Client, book: Book, item: Item, books: list[bsonic.Ref[Book]]) -> None:
+    # A Ref[Book] is a Ref[Item], also where a union of references is expected.
+    about: bsonic.Ref[Item] | bsonic.Ref[Customer] = bsonic.Ref(book)
+    assert_type(about.id, Any)
+    remark = await Remark.create(client, about=bsonic.Ref(book), item=bsonic.Ref(book))
+    assert_type(remark.about, bsonic.Ref[Item] | bsonic.Ref[Customer])
+    assert_type(_first_item(books), Item | None)
+    Remark(about=bsonic.Ref(book), item=books[0])
+    # Not the other way round: a Ref[Item] may refer to any item.
+    narrow: bsonic.Ref[Book] = bsonic.Ref(item)  # type: ignore[arg-type]
+    assert_type(narrow, bsonic.Ref[Book])
