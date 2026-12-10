@@ -816,6 +816,9 @@ async def test_upserts_refuse_a_dict_of_fewer_keys_than_its_min_length() -> None
             await tagged.update(
                 ObjectId(), Tagged.labels["de"].increment(), condition=Tagged.labels["de"] == 3, upsert=True
             )
+        # So does a filter's key alone, whatever the actions set beside it.
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update_many(Tagged.labels["de"] == 3, Tagged.key.set("x"), upsert=True)
         await tagged.update_many(
             (Tagged.key == "i") & (Tagged.labels["de"] == 3), Tagged.labels["en"].set(1), upsert=True
         )

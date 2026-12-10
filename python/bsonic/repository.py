@@ -4465,6 +4465,12 @@ def _check_inserted(
                 base = _unwrap(spec.type)
                 if base is not None and base.form == "dict":
                     keys.setdefault(top, set(keyed.get(top, ()))).add(rest.partition(".")[0])
+    # A dict the filter's keys alone give (the actions name none of its keys, nor set it whole).
+    whole = {key for operator, fields in update.items() if operator not in _REMOVING for key in fields}
+    for top, given_keys in keyed.items():
+        spec = schema.by_stored.get(top)
+        if top not in keys and top not in whole and spec is not None and spec.info.min_length:
+            keys[top] = set(given_keys)
     for top, made in keys.items():
         spec = schema.by_stored[top]
         least = spec.info.min_length
