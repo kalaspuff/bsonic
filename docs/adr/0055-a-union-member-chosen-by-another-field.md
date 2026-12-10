@@ -77,3 +77,19 @@ migration, and bsonic keeps the pair consistent on every write path it can check
 rest. Code that reads a union value alone (`distinct()`, change stream updates) gets less than a
 typed value. A union chosen by a field of a parent of its holder, or inside a list, is not
 supported; a function discriminator or a tag field still covers them.
+
+## Amendment: an `int` or a `str` field chooses too
+
+Documents that carry a schema version as an integer, with an embedded document whose shape that
+version decides, declared the version a `Literal[1, 2]` to use `chosen_by=`: every new version then
+edits the annotation as well as the mapping, and `bsonic.strawberry` showed the field as an enum
+rather than an `Int` (issue 485). The field that chooses may now be an `int` or a `str` (not
+optional, constraints such as `ge=1` allowed), whose values that choose are the mapping's keys, of
+the field's type exactly (`True` is not an `int` key, nor an enum member a `str` one). Its other
+values choose no member: a stored document that holds one fails to read with
+`DocumentDecodeError`, as an unknown tag does, a write of an instance with one is refused by the
+encoder's check of the pair, and an update that sets the field alone to one is refused when it is
+built, as is a pair whose values disagree. `Chosen.values` keeps the values of each tag, which the
+messages, the guards of update actions and `schema_of()` read, where they read the `Literal`'s or
+the enum's kind before. A default of the field outside the keys is refused when the class is
+created, and a stored whole double chooses as the `int` it holds, since the field reads it as one.
