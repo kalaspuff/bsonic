@@ -1869,7 +1869,10 @@ await readings.delete(latest, returning=False)  # deleteOne
   (`Reading.sensor.if_null(default) == Sensor(...)`, `expr.cond(Reading.sensor == Sensor(...), ...)`,
   in conditions and in an aggregation's `group()` and `project()`), and those that its updates
   set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
-  agree. A view of a time series collection (`view_on=Reading`) reads the documents as the
+  agree. Another field's documents keep the order their class declares, so a comparison of the
+  meta field's documents with another field's (`Reading.sensor == Reading.spare` of a second
+  `Sensor` field, or an `if_null()` or a `cond()` that gives one or the other) is refused when it
+  is built: compare their fields one by one (`Reading.sensor.name == Reading.spare.name`). A view of a time series collection (`view_on=Reading`) reads the documents as the
   collection stores them, so its field of the meta field's stored name is compared the same way.
   A meta field that holds a reference to one of several models (`Ref[A] | Ref[B]`, stored, read
   and joined as `{"model": name, "id": id}` in that order) is refused when the class is created,
