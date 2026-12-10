@@ -206,7 +206,12 @@ fn server_step(client: &Client, database: &Database, step: &Step) -> Option<(i32
     match step {
         Step::Command(command) => {
             let mut command = command.clone();
-            if !matches!(command.keys().next().map(String::as_str), Some("create" | "collMod" | "createIndexes")) {
+            // Not on a command that does not write: a server refuses a write concern there (72).
+            let reads = ["listCollections", "listIndexes", "count", "distinct"];
+            let name = command.keys().next().map(String::as_str);
+            if !matches!(name, Some("create" | "collMod" | "createIndexes"))
+                && !name.is_some_and(|name| reads.contains(&name))
+            {
                 command.insert("writeConcern", doc! {"w": "majority"});
             }
             match server_command(database, command) {

@@ -162,6 +162,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **The in-memory MongoDB refuses a write concern on a command that does not write**:
+  `database.command({"listCollections": 1, "writeConcern": {"w": "majority"}})` (and `count`,
+  `distinct`, `listIndexes`, `listDatabases`, `dbStats`, `ping`, `hello`, `buildInfo`) was answered,
+  where MongoDB 7.0 to 9.0 fail with `CommandError` 72, "Command does not support writeConcern", so
+  a test passed on the in-memory MongoDB and the same code failed on a server. It is refused as a
+  server refuses it; `create`, `collMod`, `drop` and `dropDatabase` still take one
+  ([#422](https://github.com/kalaspuff/bsonic/issues/422)).
 - **The in-memory MongoDB undoes the collections an aborted transaction created**: a write in a
   transaction that created its collection left the collection behind when the transaction
   aborted, listed by `list_collection_names()`. It is now gone with the transaction, as on a
