@@ -638,6 +638,17 @@ class Query[M: _Persistence]:
         *paths: _RefPath | Path[Ref[A] | Ref[B] | Ref[C] | None] | Path[list[Ref[A] | Ref[B] | Ref[C]] | None],
         through: Sequence[_RefPath] = (),
     ) -> Self: ...
+    @overload
+    def fetch[R: Ref[Any]](
+        self,
+        *paths: _RefPath
+        | Path[R | None]
+        | Path[list[R] | None]
+        | Path[tuple[R, ...] | None]
+        | Path[set[R] | None]
+        | Path[frozenset[R] | None],
+        through: Sequence[_RefPath] = (),
+    ) -> Self: ...
     def fetch(self, *paths: _RefPath | Path[Any], through: Sequence[_RefPath] = ()) -> Self:
         """The query loading the references at these paths with each read: ``ref.value`` is then the document.
 
@@ -712,6 +723,18 @@ class Query[M: _Persistence]:
     def join[A, B, C](
         self,
         path: _RefPath | Path[Ref[A] | Ref[B] | Ref[C] | None] | Path[list[Ref[A] | Ref[B] | Ref[C]] | None],
+        /,
+        *conditions: Condition | bool,
+    ) -> Self: ...
+    @overload
+    def join[R: Ref[Any]](
+        self,
+        path: _RefPath
+        | Path[R | None]
+        | Path[list[R] | None]
+        | Path[tuple[R, ...] | None]
+        | Path[set[R] | None]
+        | Path[frozenset[R] | None],
         /,
         *conditions: Condition | bool,
     ) -> Self: ...

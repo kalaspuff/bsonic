@@ -1264,6 +1264,19 @@ class Aggregation[R]:
         *,
         into: LiteralString,
     ) -> Aggregation[dict[str, Any]]: ...
+    @overload
+    def lookup[R: Ref[Any]](
+        self,
+        reference: _RefPath
+        | Path[R | None]
+        | Path[list[R] | None]
+        | Path[tuple[R, ...] | None]
+        | Path[set[R] | None]
+        | Path[frozenset[R] | None],
+        /,
+        *,
+        into: LiteralString,
+    ) -> Aggregation[dict[str, Any]]: ...
     def lookup(
         self,
         model: type[_Persistence] | _RefPath | Path[Any],
