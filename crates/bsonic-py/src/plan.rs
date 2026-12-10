@@ -343,7 +343,12 @@ impl Kind {
             "codec" => {
                 let name: String = item(1)?.extract()?;
                 let refuses_none = if tuple.len() > 5 { item(5)?.extract::<Option<String>>()? } else { None };
-                Self::Codec(Box::new(Codec { inner: Kind::parse(&item(2)?)?, codec: item(3)?.unbind(), name, refuses_none }))
+                Self::Codec(Box::new(Codec {
+                    inner: Kind::parse(&item(2)?)?,
+                    codec: item(3)?.unbind(),
+                    name,
+                    refuses_none,
+                }))
             }
             "ref" => {
                 let name: String = item(1)?.extract()?;

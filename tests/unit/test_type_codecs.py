@@ -1005,7 +1005,7 @@ def test_a_pydantic_codec_field_refuses_none_where_the_instance_is_built() -> No
 async def test_a_write_refuses_none_in_a_codec_field_whose_type_takes_no_none() -> None:
     # An instance built without validation, and an element of a list (the type's): the write
     # refuses None before the codec's encode() sees it.
-    built = Line.model_construct(due=None)
+    built = Line.model_construct(due=None)  # type: ignore[arg-type]
     with pytest.raises(InvalidDocumentError, match=rf"Line\.due: {_REFUSED}"):
         built.to_document()
     listed = Line(due=Moment("a"), later=[Moment("b"), None])  # type: ignore[list-item]

@@ -87,6 +87,7 @@ from bsonic._schema import (
     _ALL_BSON,
     _BUILD_LOCK,
     _TAG_TYPES,
+    NONE_REFUSED,
     Chosen,
     Declared,
     FieldSpec,
@@ -106,7 +107,6 @@ from bsonic._schema import (
     chosen_union,
     epoch_millis,
     finish,
-    none_refused,
     omits_none,
     raise_invalid,
     refuse_none_default,
@@ -567,20 +567,19 @@ def _drop_default_id(cls: type[BaseModel]) -> None:
 
 
 def _refuses_none(cls: type) -> dict[str, str]:
-    """The fields of a model that refuse ``None`` (by name: the type shown), its schema built if it is not yet."""
-    refused = type.__getattribute__(cls, "__dict__").get("__bsonic_refuses_none__")
-    if refused is None:
-        with contextlib.suppress(NameError):  # an annotation that names a class not defined yet
-            schema_of(cls)
-        refused = type.__getattribute__(cls, "__dict__").get("__bsonic_refuses_none__", {})
-    return refused
+    """The fields of a model that refuse ``None`` (by name: the type shown), once its schema is built.
+
+    A class whose schema is not built yet (an annotation that names a class defined later) refuses
+    none: its writes refuse it.
+    """
+    return type.__getattribute__(cls, "__dict__").get("__bsonic_refuses_none__") or {}
 
 
 def _none_refused(cls: type, name: str, shown: str) -> PydanticValidationError:
     """The pydantic error of ``None`` in a field whose codec's type does not allow it."""
     return PydanticValidationError.from_exception_data(
         cls.__name__,
-        [{"type": PydanticCustomError("none_refused", none_refused(shown)), "loc": (name,), "input": None}],
+        [{"type": PydanticCustomError("none_refused", NONE_REFUSED, {"type": shown}), "loc": (name,), "input": None}],
     )
 
 
@@ -1837,11 +1836,6 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                     "#model-validators) for more details.",
                     stacklevel=2,
                 )
-            refused = _refuses_none(type(self))  # (a codec's type whose own schema takes None)
-            if refused:
-                for name, shown in refused.items():
-                    if self.__dict__.get(name, 0) is None:
-                        raise _none_refused(type(self), name, shown)
 
         # pydantic's mark of its own `__init__`: `model_validate()` and nested models skip it.
         __init__.__pydantic_base_init__ = True
@@ -1899,7 +1893,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                 key = keys.get(name, name)
                 if (key in data and data[key] is None) or (name != key and name in data and data[name] is None):
                     raise PydanticCustomError(
-                        "none_refused", "{field}: " + none_refused("{type}"), {"field": name, "type": shown}
+                        "none_refused", "{field}: " + NONE_REFUSED, {"field": name, "type": shown}
                     )
         return data
 

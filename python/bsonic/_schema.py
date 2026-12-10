@@ -1136,9 +1136,13 @@ def _codec_spec(codec: Codec[Any], where: str, cls: type | None = None, *, shown
     return TypeSpec(name, ("codec", name, "any", codec, cls, shown), check, accepts, bson)
 
 
+#: Why ``None`` is refused for a type stored by a codec that does not allow it (pydantic's template).
+NONE_REFUSED: Final = "got None, which {type} does not allow: declare {type} | None to store None as null"
+
+
 def none_refused(shown: str) -> str:
     """Why ``None`` is refused for a type stored by a codec that does not allow it (``shown``: the type)."""
-    return f"got None, which {shown} does not allow: declare {shown} | None to store None as null"
+    return NONE_REFUSED.format(type=shown)
 
 
 def _type_codec_spec(annotation: type, where: str) -> TypeSpec | None:
