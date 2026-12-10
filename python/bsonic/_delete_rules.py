@@ -1089,7 +1089,8 @@ class Applying:
 
         The documents it changes are read whole, and their ``before_update`` hooks run now; their
         ``after_update`` hooks run once the delete applied (:meth:`run_after`), on the documents
-        read again after the rule's update (in the transaction, when there is one).
+        read again once every write of the rules was sent (in the transaction, when there is one):
+        see :meth:`_read_updated`.
         """
         from bsonic.expressions import and_
         from bsonic.indexes import collection_root
