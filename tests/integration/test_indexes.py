@@ -518,6 +518,26 @@ async def test_callers_that_race_create_one_document(models: bsonic.Client) -> N
     assert isinstance(found[0][0], Card)
 
 
+class Bundle(bsonic.Model, collection="bundles"):
+    """A unique list field: its index holds the documents with an element only."""
+
+    skus: Attr[list[str]] = field(default_factory=list, unique=True)
+    note: Attr[str] = field(default="")
+
+
+async def test_get_or_create_by_an_empty_list_of_a_unique_field_is_refused(models: bsonic.Client) -> None:
+    # The unique index of a list leaves out a document without an element (its partial filter), so it
+    # would not stop callers that race from each creating one: they did, eight documents.
+    await models.ensure_indexes(Bundle)
+    bundles = models.model(Bundle)
+    with pytest.raises(ValueError, match=r"get_or_create\(\) of Bundle: the filter compares skus with an empty list"):
+        await bundles.get_or_create(Bundle.skus == [], note="n")
+    assert await bundles.find().count() == 0
+    made, created = await bundles.get_or_create(Bundle.skus == ["a"], note="n")
+    assert created
+    assert made.skus == ["a"]
+
+
 async def test_get_or_create_raises_unique_constraint_error_for_another_index(models: bsonic.Client) -> None:
     await models.ensure_indexes(Member)
     members = models.model(Member)
