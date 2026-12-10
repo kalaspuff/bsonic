@@ -3056,7 +3056,8 @@ class _Context:
                 self.seen.add(owner)
             model = self.model
             if model is not None and not (issubclass(owner, model) or issubclass(model, owner)):
-                raise TypeError(f"{path!r} is a path of {owner.__name__}, not of {model.__name__}")
+                hint = _shared(path, model)
+                raise TypeError(f"{path!r} is a path of {owner.__name__}, not of {model.__name__}{hint}")
             return
         if root == _ABSOLUTE:
             names = " | ".join(cls.__name__ for cls in self.documents) or "the element"
@@ -3067,6 +3068,26 @@ class _Context:
         if not any(issubclass(owner, cls) or issubclass(cls, owner) for cls in self.documents):
             names = " | ".join(cls.__name__ for cls in self.documents) or "values"
             raise TypeError(f"{path!r} is not a field of the array's elements ({names})")
+
+
+def _shared(path: Path[Any], model: type) -> str:
+    """The hint of a path of a model given to a query of another: the path of an abstract base of both."""
+    owner = path._model
+    assert owner is not None
+    name = re.match(r"[^.\[]*", path._python)
+    field = name.group() if name is not None else path._python
+    for base in owner.__mro__[1:]:
+        options = type.__getattribute__(base, "__dict__").get("__bsonic_options__")
+        if options is None or not options.abstract or not issubclass(model, base):
+            continue
+        infos = type.__getattribute__(base, "__dict__").get("__bsonic_infos__") or {}
+        if field not in infos:
+            continue
+        written = f"{base.__name__}.{path._python}"
+        if is_pydantic(base):
+            written = f"bsonic.attr({base.__name__}.{field}){path._python[len(field) :]}"
+        return f"; the path of their abstract base, {written}, is a path of both"
+    return ""
 
 
 def _compile(condition: Condition, context: _Context) -> dict[str, Any]:
