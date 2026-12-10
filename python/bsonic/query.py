@@ -686,8 +686,7 @@ class Query[M: _Persistence]:
 
         Two fields of references to one of several models (``Ref[Post] | Ref[Photo]``) that name
         different models go in calls of their own for pyright, which solves the models once per
-        call: ``.fetch(Note.about).fetch(Note.filed)``. Unions of four models or more are typed
-        by their references, their documents ``Any``.
+        call: ``.fetch(Note.about).fetch(Note.filed)``.
 
         Raises:
             TypeError: A path is not a field of references of the model, or names elements
