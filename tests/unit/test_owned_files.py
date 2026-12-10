@@ -374,3 +374,42 @@ async def test_a_cancellation_after_a_commit_reports_the_files_of_every_delete_l
             await client.run_transaction(work)
         assert await client.model(Scanned).find().count() == 0  # committed
         assert [event.fields["files"] for event in events] == [1, 1]  # the first's, then the one never run
+
+
+class Album(bsonic.Model, collection="uof_albums"):
+    name: Attr[str] = field(default="")
+    cover: Attr[bsonic.ObjectId] = field(owns_files="uof_covers")
+
+
+class Track(bsonic.Model, collection="uof_tracks"):
+    album: Attr[Ref[Album]] = field(on_delete="cascade", index=True)
+    audio: Attr[bsonic.ObjectId] = field(owns_files="uof_audio")
+
+
+async def test_a_cancellation_of_a_delete_many_without_a_transaction_reports_its_cascades_files_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bsonic.gridfs import GridFSBucket
+    from bsonic.repository import Repository
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers, audio = client.gridfs("uof_covers"), client.gridfs("uof_audio")
+        album = await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        await client.model(Track).create(Track(album=Ref(album), audio=await audio.upload("a.ogg", b"ogg")))
+        send = Repository._send_delete_many
+
+        async def fewer(self: Repository[Any], *args: Any, **kwargs: Any) -> int:
+            count = await send(self, *args, **kwargs)
+            # As if one album had changed and been kept: its rules are planned again for those gone.
+            return count - 1 if self.model_class is Album else count
+
+        async def cancelled(self: GridFSBucket[Any], ids: Any) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(Repository, "_send_delete_many", fewer)
+        monkeypatch.setattr(GridFSBucket, "_delete_ids", cancelled)
+        with capture_events(client, "gridfs.*") as events, pytest.raises(asyncio.CancelledError):
+            await client.model(Album).delete_many(Album.name == "a", atomic=False)
+        left = sorted((event.fields["bucket"], event.fields["files"]) for event in events)
+        assert left == [("uof_audio", 1), ("uof_covers", 1)]  # the album's, and its cascade's never deleted
