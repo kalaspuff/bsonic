@@ -430,6 +430,10 @@ repository an instance is bound to.
   (the repository's, a query's, a transaction's) plans them by reading what they reach and sends
   their writes through the repositories of the models that hold the references, in a transaction
   with the delete; batches refuse them ([ADR 0038](adr/0038-delete-rules-of-references.md)).
+  Fields that own GridFS files (`owns_files=`) are rules of their own model: a delete reads the
+  ids of the files with those of the documents it deletes, and deletes the files once the delete
+  is applied, after the commit of its transaction (`Session._on_commit`), reporting a failure
+  with an event rather than raising ([ADR 0058](adr/0058-files-that-documents-own.md)).
 * **Batches and transactions** (`batch.py`, `transactions.py`) take the same prepared writes
   (`_Prepared`: the request and what its answer means) and send many in one `bulk_write`: a
   batch outside any session, each write with its outcome; a transaction in its session, where

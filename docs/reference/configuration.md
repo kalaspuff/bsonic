@@ -192,6 +192,16 @@ The shard key of a model, a class attribute of the class that declares its colle
 | --- | --- | --- |
 | `keys` | required | Positional: the fields in order, names (ranged) or `bsonic.hashed("f")`, at most one hashed |
 
+## `bsonic.OwnsFiles(...)`
+
+The marker of a pydantic model's field of GridFS file ids whose documents own the files,
+`Annotated[list[ObjectId], bsonic.OwnsFiles("attachments")]`; a `bsonic.Model` says
+`field(owns_files="attachments")` ([Files that documents own](../guides/modeling.md#files-that-documents-own)).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `bucket` | required | The logical name of the files' bucket (`client.gridfs(name)`'s, in the model's database): every delete of the model layer, the cascades of delete rules included, deletes the files of the documents it deletes once it is applied |
+
 ## `Client.ensure_indexes(...)`
 
 | Parameter | Default | Description |

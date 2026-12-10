@@ -153,6 +153,8 @@ class FieldSchema:
             (``field(chosen_by=...)``): that field's name and the member of each of its values.
         on_delete: What a delete of a referenced document does to this field's documents (``"ignore"``
             unless declared).
+        owns_files: The GridFS bucket (its logical name) of the files whose ids the field holds,
+            which a delete of the document deletes (``field(owns_files=...)``); ``None`` otherwise.
         store_none: ``False`` when a ``None`` leaves the key out of the stored document (``store_none=False``
             of the field or its class; only a field that can be ``None`` does).
         description: Its documentation.
@@ -189,6 +191,7 @@ class FieldSchema:
     discriminator: str | None = None
     chosen_by: tuple[str, Mapping[Any, type]] | None = None
     on_delete: OnDeleteRule = "ignore"
+    owns_files: str | None = None
     store_none: bool = True
     description: str | None = None
     reference: type | None = None
@@ -485,6 +488,7 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
         discriminator=info.discriminator if isinstance(info.discriminator, str) else None,
         chosen_by=_chosen_by(spec),
         on_delete=info.on_delete,
+        owns_files=info.owns_files,
         store_none=not spec.omit_none,
         description=info.description,
         reference=_reference(type_schema),
@@ -604,6 +608,8 @@ def _field_line(spec: FieldSchema) -> str:
         extras.append("store_none=False")
     if spec.on_delete != "ignore":
         extras.append(f"on_delete={spec.on_delete!r}")
+    if spec.owns_files is not None:
+        extras.append(f"owns_files={spec.owns_files!r}")
     if spec.type.codec is not None:
         extras.append(f"codec={type(spec.type.codec).__name__}")
     if spec.chosen_by is not None:

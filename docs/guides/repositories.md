@@ -611,7 +611,10 @@ it runs in one, else its own, which a standalone server refuses (`UnsupportedTop
 `delete(..., rules=False)` deletes without them, and `atomic=False` applies them without a
 transaction. `max_cascade=` bounds how many documents the cascades of one delete delete (10,000 by
 default, `None` for no bound): a delete whose cascades would delete more raises `ReferencedError`
-and deletes nothing. A model that no rule refers to deletes with its one command.
+and deletes nothing. A model that no rule refers to deletes with its one command. A model with
+fields that [own GridFS files](modeling.md#files-that-documents-own) (`field(owns_files=...)`)
+deletes the files of the documents a delete deletes once it is applied, without a transaction of
+its own when no other rule applies; `rules=False` leaves them.
 
 `delete(..., returning=False)` sends `deleteOne` rather than `findOneAndDelete`, for a caller that
 only wants the document gone: no document comes back to decode, and it returns `True`, or `False`
@@ -1169,7 +1172,8 @@ They run where the model's own hooks run, after them: around the writes of insta
 (`after_load`). Writes by id or filter run none, nor do the documents that a delete rule deletes or
 changes: an audit log sees `await doc.delete()` and `docs.delete(doc)`, never `docs.delete(doc_id)`,
 so the code that deletes reads the instance first (`await (await docs.get_or_raise(doc_id)).delete()`)
-and, before a cascade, the ids of the documents it will delete. A `before_*` hook that raises aborts the write
+and, before a cascade, the ids of the documents it will delete. (The GridFS files the documents of a
+cascade name need no hook: [`owns_files=`](modeling.md#files-that-documents-own) deletes them.) A `before_*` hook that raises aborts the write
 (in a batch or a transaction, before anything is sent), and an `after_*` one raises after the
 other `after_*` hooks ran, the model's and the client's. Hooks
 of one point run in the order they were registered. Every repository of the client runs them,

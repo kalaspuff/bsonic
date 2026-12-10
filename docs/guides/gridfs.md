@@ -229,14 +229,11 @@ avatar = await Avatar.create(client, user_id=user_id, file_id=file_id)
 image = await avatars.read(avatar.file_id)
 ```
 
-Deleting the document does not delete the file, and nothing deletes files implicitly: delete the
-file where the document is deleted (`await avatars.delete(avatar.file_id)` after
-`await avatar.delete()`). Delete the document first: a file without a document is garbage a
-cleanup can find, a document whose file is gone is a broken link. An `after_delete` hook does it
-only for deletes of instances: a delete by id or by filter runs no hooks, and neither do the
-documents that a [delete rule](modeling.md#delete-rules) deletes. When a cascade deletes the
-documents (the attachments of a folder), read the ids of their files first, then delete the
-folder, then the files:
+Deleting such a document does not delete its file. When the document owns the file (no other
+document names it), say so with `field(owns_files="bucket")` (in a pydantic model,
+`Annotated[..., bsonic.OwnsFiles("bucket")]`): every delete of the model layer deletes the files
+the documents it deletes name, once it is applied, and so do the cascades of
+[delete rules](modeling.md#delete-rules) that reach them (the attachments of a folder):
 
 <!-- check -->
 ```python
@@ -246,25 +243,32 @@ class Folder(bsonic.Model, collection="folders"):
 
 class Attachment(bsonic.Model, collection="attachments"):
     folder: Attr[bsonic.Ref[Folder]] = bsonic.field(on_delete="cascade", index=True)
-    file_id: Attr[bsonic.ObjectId]
+    file_id: Attr[bsonic.ObjectId] = bsonic.field(owns_files="attachments")
 
 
-async def delete_folder(folder: Folder) -> None:
-    attachments = client.gridfs("attachments")
-    file_ids = await Attachment.find(client, Attachment.folder == folder).distinct(Attachment.file_id)
-    await folder.delete()  # the cascade deletes the attachments by filter: no hook of theirs runs
-    for file_id in file_ids:  # then their files
-        await attachments.delete(file_id)
-
-
+attachments = client.gridfs("attachments")
 folder = await Folder.create(client, name="Q4")
-report_id = await client.gridfs("attachments").upload("report.pdf", data)
+report_id = await attachments.upload("report.pdf", data)
 await Attachment.create(client, folder=bsonic.Ref(folder), file_id=report_id)
-await delete_folder(folder)
+await folder.delete()  # the folder, then its attachments (a cascade), then their files
+assert [file async for file in attachments.find()] == []
 ```
 
-An attachment added to the folder between the read and the delete leaves its file behind, as
-garbage for a cleanup to find.
+The field holds the ids of files of that bucket (`client.gridfs("attachments")`, in the model's
+database): one id, an optional one, or a list of them, of the bucket's id type. The files go after
+the delete commits, a thousand per command; a cascade reads the ids of the files with those of
+the documents it deletes. A delete that is refused or rolled back deletes none, and neither does
+`rules=False`, a change of the field (`save()` of a new file id leaves the old file: delete it
+there) or a write outside the model layer. The files are not in the delete's transaction: a
+process that stops after the commit, or a failure to delete them then, leaves them in the bucket
+with no document that names them, as garbage for a cleanup to find, and a `gridfs.files_left`
+event says how many were left (never their ids). A document never names a file that is gone.
+[Files that documents own](modeling.md#files-that-documents-own) has the details.
+
+Without `owns_files=`, delete the file where the document is deleted
+(`await avatars.delete(avatar.file_id)` after `await avatar.delete()`). Delete the document first:
+a file without a document is garbage a cleanup can find, a document whose file is gone is a broken
+link.
 
 ## Cancelled and failed uploads
 

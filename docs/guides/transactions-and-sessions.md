@@ -103,7 +103,9 @@ its writes: one read per collection), and its `after_*` hooks run. Writes regist
 errors still apply.
 
 **Delete rules.** The [delete rules](modeling.md#delete-rules) of the references to what
-`tx.delete()` and `tx.delete_many()` delete apply in the transaction, once its last write was sent
+`tx.delete()` and `tx.delete_many()` delete apply in the transaction (the GridFS files that the
+deleted documents [own](modeling.md#files-that-documents-own) are deleted once it commits, after
+their ids are read with the delete's), once its last write was sent
 (a `tx.delete_many()` that rules apply to reads the ids it deletes just before it is sent): what
 they cascade to is deleted, references are set to `None` or pulled, and then each `"deny"` rule
 looks for a document that still refers to what was deleted. So a transaction that deletes an

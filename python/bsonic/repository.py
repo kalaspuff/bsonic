@@ -483,13 +483,17 @@ def _forget(instance: Any) -> None:
         object.__setattr__(instance, "_bsonic_unresolved", None)
 
 
-async def _remove(collection: Collection, filter: dict[str, Any], returning: bool) -> bytes | bool | None:
+async def _remove(
+    collection: Collection, filter: dict[str, Any], returning: bool, projection: dict[str, Any] | None = None
+) -> bytes | bool | None:
     """Deletes the document ``filter`` matches: its bytes (``findAndModify``), or ``True`` (``deleteOne``).
 
-    ``None`` or ``False``: it matched nothing (gone, or its version or condition does not hold).
+    ``projection`` (without ``returning``): the fields of it to return, by ``findAndModify`` (the
+    ids of the files it owns, ADR 0058). ``None`` or ``False``: it matched nothing (gone, or its
+    version or condition does not hold).
     """
-    if returning:
-        return await collection._find_and_modify_raw(filter)
+    if returning or projection is not None:
+        return await collection._find_and_modify_raw(filter, projection=None if returning else projection)
     return (await collection.delete_one(filter)).deleted_count > 0
 
 
@@ -3036,6 +3040,9 @@ class Repository[M: _Persistence]:
             return
         deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
         applying = _rules.Applying(self.client, self.session, "delete", cls)
+        raw = _get(instance, "_bsonic_raw")
+        if raw is not None and raw is not MISSING and applying.owned(cls):
+            applying.own(cls, [bytes(raw)])  # the files of the document as it was read
         try:
             await applying.plan(cls, [_get(instance, self._id_name)])
         except Exception as error:
@@ -3044,7 +3051,10 @@ class Repository[M: _Persistence]:
                 "remain); apply them by hand, or delete with atomic=True on a replica set"
             )
             raise
-        await _rules._write_after(applying, deleted)
+        try:
+            await _rules._write_after(applying, deleted)
+        finally:
+            await applying.delete_files()
 
     def _plan_delete(
         self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str

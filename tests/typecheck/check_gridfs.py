@@ -6,7 +6,7 @@ import io
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import datetime
-from typing import Any, assert_type
+from typing import Annotated, Any, assert_type
 
 import bsonic
 from bsonic import GridFSBucket, GridFSCursor, GridFSDownload, GridFSFile, GridFSUpload
@@ -127,3 +127,27 @@ def errors(missing: bsonic.GridFSFileNotFoundError, corrupt: bsonic.GridFSCorrup
     assert_type(corrupt.id, Any)
     not_found: bsonic.DocumentNotFoundError = missing
     del not_found
+
+
+# ---- files that documents own (field(owns_files=...), ADR 0058) -------------------------------
+
+
+class Attachment(bsonic.Model, collection="attachments"):
+    file_id: bsonic.Attr[bsonic.ObjectId] = bsonic.field(owns_files="attachments")
+    pages: bsonic.Attr[list[str]] = bsonic.field(default_factory=list, owns_files="pages")
+    # A bucket's logical name: type checkers refuse another value.
+    other: bsonic.Attr[bsonic.ObjectId | None] = bsonic.field(default=None, owns_files=1)  # type: ignore[arg-type]
+
+
+class Scan(bsonic.PydanticModel, collection="scans"):
+    pages: Annotated[list[bsonic.ObjectId], bsonic.OwnsFiles("scans")] = []  # noqa: RUF012 (pydantic copies it)
+
+
+def owned(attachment: Attachment, scan: Scan, event: bsonic.Event) -> None:
+    assert_type(attachment.file_id, bsonic.ObjectId)
+    assert_type(scan.pages, list[bsonic.ObjectId])
+    assert_type(bsonic.OwnsFiles("scans").bucket, str)
+    assert_type(bsonic.schema_of(Attachment).fields["file_id"].owns_files, str | None)
+    bsonic.OwnsFiles(None)  # type: ignore[arg-type]
+    left: bsonic.EventKind = bsonic.EventKind.GRIDFS_FILES_LEFT
+    assert event.kind != left
