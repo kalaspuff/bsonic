@@ -789,6 +789,7 @@ class Shelf(bsonic.Model, collection="shelves"):
     key: Attr[str] = field(unique=True)
     most: Attr[dict[str, int]] = field(default_factory=dict, max_length=1)
     least: Attr[dict[str, int]] = field(default_factory=lambda: {"a": 1, "b": 2}, min_length=2)
+    lines: Attr[list[Address]] = field(default_factory=list, max_length=3)
 
 
 async def test_upserts_count_the_keys_that_an_insert_gets_from_key_actions(client: bsonic.Client) -> None:
@@ -815,6 +816,15 @@ async def test_upserts_count_the_keys_that_an_insert_gets_from_key_actions(clien
         await shelves.update_many(Shelf.key == "a", Shelf.most["x"].max(1), upsert=True)
     with pytest.raises(ValueError, match=rf"^find_one_and_update\(upsert=True\) of Shelf: {refused}"):
         await shelves.find_one_and_update(Shelf.key == "a", Shelf.most["x"].increment(), upsert=True)
+    # So is the room of a list of embedded documents with max_length= for what append() adds.
+    refused = r"lines: would have more elements than max_length=3, which the update checks in its filter with \$expr"
+    append = Shelf.lines.append([Address(street="Main", city="Oslo")])
+    with pytest.raises(ValueError, match=rf"^update\(upsert=True\) of Shelf: {refused}"):
+        await shelves.update(ObjectId(), Shelf.key.set_on_insert("a"), append, upsert=True)
+    with pytest.raises(ValueError, match=rf"^update_many\(upsert=True\) of Shelf: {refused}"):
+        await shelves.update_many(Shelf.key == "a", append, upsert=True)
+    with pytest.raises(ValueError, match=rf"^find_one_and_update\(upsert=True\) of Shelf: {refused}"):
+        await shelves.find_one_and_update(Shelf.key == "a", append, upsert=True)
 
 
 class Job(bsonic.Model, collection="jobs"):

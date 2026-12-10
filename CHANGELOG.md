@@ -255,7 +255,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   leaves the document alone. An action on a key of a dict with `max_length=` that an array holds
   (`Doc.shelves[0].labels["c"]`, `each()`, `where()`) is refused when it is built, as `$expr` cannot
   count that dict, and so is an upsert with such an action (`ValueError`, by id too), as MongoDB
-  refuses `$expr` in an upsert's filter: create the document first. What an upsert inserts from
+  refuses `$expr` in an upsert's filter: create the document first. An upsert with an `append()` to
+  a list of embedded documents with `max_length=`, whose room is counted by `$expr` too and which
+  the server failed with that error, is refused the same way. What an upsert inserts from
   actions on a dict's keys, a dict of those keys only, is checked against `min_length=` and
   `max_length=` too ([#446](https://github.com/kalaspuff/bsonic/issues/446)).
 - **An index's partial filter of a set of values is the same in every process**: `partial_filter=

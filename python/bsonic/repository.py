@@ -2268,8 +2268,11 @@ class Repository[M: _Persistence]:
             DocumentDecodeError: The update was applied, and the document it returned does not
                 fit the model (it ran no rules); the message says so: do not send it again.
             ValueError: The instance has unsaved changes (``save()`` or ``refresh()`` it first), an
-                upsert would leave a required field without a value, there is no action, or
-                MongoDB 7.0 would refuse the write without the shard key.
+                upsert would leave a required field without a value or has an action whose guard
+                is counted with ``$expr``, which MongoDB refuses in an upsert's filter (a key of a
+                dict with ``max_length=``, an ``append()`` to a list of embedded documents with
+                ``max_length=``), there is no action, or MongoDB 7.0 would refuse the write
+                without the shard key.
         """
         with self.client._model_span(self.model_class, "update"):
             planned = self._plan_update(target, actions, condition, upsert, shard_key, "update")
@@ -3217,8 +3220,10 @@ class Repository[M: _Persistence]:
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key; or an upsert's action has a bound or
                 ``max_length=`` (or the dict that holds a key it changes) checked in the filter
-                and no unique index holds the filter's equalities, or its insert would store what
-                a field refuses or leave a required field out.
+                and no unique index holds the filter's equalities, or one counted with ``$expr``,
+                which MongoDB refuses in an upsert's filter (a key of a dict with ``max_length=``,
+                an ``append()`` to a list of embedded documents with ``max_length=``), or its insert
+                would store what a field refuses or leave a required field out.
         """
         if self._read_only is not None:
             self._refuse_write("find_one_and_update")
@@ -3341,9 +3346,12 @@ class Repository[M: _Persistence]:
                 changes part of a field that an insert would create with that part only, or an
                 action's bound or ``max_length=`` (or the dict that holds a key it changes) is
                 checked in the filter and no unique index holds the filter's equalities (a
-                document that the check skips would get another beside it), or the insert would
-                store what a field refuses (an increment's amount, too few elements for
-                ``min_length=``) or leave a required field out (``pull()``).
+                document that the check skips would get another beside it), or is counted with
+                ``$expr``, which MongoDB refuses in an upsert's filter (a key of a dict with
+                ``max_length=``, an ``append()`` to a list of embedded documents with
+                ``max_length=``), or the insert would store what a field refuses (an increment's
+                amount, too few elements or keys for ``min_length=``) or leave a required field
+                out (``pull()``).
             TypeError: An upsert takes a ``raw_pipeline()``.
         """
         write = self._plan_update_many(filter, actions, upsert, "update_many")

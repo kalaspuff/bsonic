@@ -399,6 +399,7 @@ class Rack(bsonic.Model, collection="racks"):
     counts: Attr[dict[str, int]] = field(default_factory=dict, max_length=2)
     lists: Attr[dict[str, list[int]]] = field(default_factory=dict, max_length=1)
     bin: Attr[Bin] = field(default_factory=Bin)
+    bins: Attr[list[Bin]] = field(default_factory=list, max_length=3)
 
 
 async def test_key_actions_keep_the_max_length_of_a_dict(models: bsonic.Client) -> None:
@@ -452,7 +453,15 @@ async def test_upserts_of_a_key_of_a_dict_with_max_length_are_refused(models: bs
     with pytest.raises(ValueError, match=rf"update\(upsert=True\) of Rack: {refused}"):
         async with models.batch_writer() as batch:
             batch.update(Rack(name="new"), Rack.counts["a"].set(1), upsert=True)
+    # So is an append() to a list of embedded documents with max_length=, whose room $expr counts.
+    with pytest.raises(ValueError, match=r"update\(upsert=True\) of Rack: bins: would have more elements .* \$expr"):
+        await racks.update(ObjectId(), Rack.name.set_on_insert("new"), Rack.bins.append([Bin()]), upsert=True)
     assert await racks.find(Rack.name == "new").count() == 0
+    # What MongoDB answers such an upsert (as it answered these before they were refused).
+    with pytest.raises((bsonic.WriteError, bsonic.CommandError), match=r"\$expr is not allowed in the query predicate"):
+        await racks.collection.update_one(
+            {"$expr": {"$lt": [{"$size": {"$objectToArray": "$counts"}}, 2]}}, {"$set": {"counts.a": 1}}, upsert=True
+        )
     # Whether the document exists or not (MongoDB refuses the filter either way); without upsert it works.
     created = await racks.create(Rack(name="new"))
     with pytest.raises(ValueError, match=r"bin\.counts: would have more keys"):
