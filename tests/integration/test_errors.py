@@ -14,7 +14,13 @@ import re
 import pytest
 
 import bsonic
-from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over, cancel_once_held
+from tests.integration.conftest import (
+    FailPoints,
+    cancel_once_answered,
+    cancel_once_handed_over,
+    cancel_once_held,
+    cancelled_event,
+)
 
 
 async def test_command_errors_keep_the_servers_code(collection: bsonic.Collection, fail_points: FailPoints) -> None:
@@ -305,7 +311,7 @@ async def test_a_cancelled_write_that_was_sent_finishes_and_reports_its_outcome(
         collection = client[database.name]["items"]
         async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=400):
             await cancel_once_held(collection.insert_one({"_id": 1}), fail_points)
-            event = await asyncio.wait_for(reported.get(), 10)
+            event = await cancelled_event(reported)
         assert event.fields["outcome"] == "applied"
         assert (event.fields["operation"], event.fields["database"]) == ("insert_one", database.name)
         assert event.level == "warning"
