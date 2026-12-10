@@ -60,6 +60,9 @@ async def test_find_one_with_sort_skip_and_projection(collection: bsonic.Collect
     named = await collection.find_one({"n": 1}, projection=["name"])
     assert named is not None
     assert set(named) == {"_id", "name"}
+    # As PyMongo's: the projection is the second positional argument.
+    assert await collection.find_one({"n": 7}, {"_id": 0, "n": 1}) == {"n": 7}
+    assert [set(document) for document in await collection.find({"n": 7}, ["name"]).to_list()] == [{"_id", "name"}]
     # No fields listed: only `_id` (not the whole documents, as an empty mapping would mean).
     assert [set(document) for document in await collection.find({"n": {"$lt": 2}}, projection=[]).to_list()] == [
         {"_id"},
@@ -131,6 +134,11 @@ async def test_find_one_and_update_returns_the_document_before_or_after(collecti
         {"state": {"$eq": "queued"}}, {"$inc": {"n": 10}}, return_document="after", projection={"n": 1}
     )
     assert after == {"_id": 1, "n": 11}
+    # As PyMongo's: the projection is the third positional argument (the second of find_one_and_delete()).
+    positional = await collection.find_one_and_update({"_id": {"$eq": 1}}, {"$inc": {"n": 1}}, {"state": 1})
+    assert positional == {"_id": 1, "state": "queued"}
+    replaced = await collection.find_one_and_replace({"_id": {"$eq": 1}}, {"state": "done"}, {"n": 1})
+    assert replaced == {"_id": 1, "n": 12}
     assert await collection.find_one_and_update({"state": {"$eq": "gone"}}, {"$set": {"n": 0}}) is None
     upserted = await collection.find_one_and_update(
         {"_id": {"$eq": 3}}, {"$set": {"state": "new"}}, upsert=True, return_document="after"
@@ -163,6 +171,7 @@ async def test_find_one_and_replace_and_find_one_and_delete(collection: bsonic.C
     assert deleted == {"_id": 1, "n": 5}
     assert await collection.find_one_and_delete({"_id": {"$eq": 1}}) is None
     assert await collection.count_documents({}) == 1
+    assert await collection.find_one_and_delete({"_id": {"$eq": 2}}, {"_id": 1}) == {"_id": 2}  # positional
 
 
 async def test_delete_one_and_delete_many(collection: bsonic.Collection) -> None:

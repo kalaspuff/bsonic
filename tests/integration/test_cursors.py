@@ -60,6 +60,45 @@ async def test_skip_limit_and_sort(hundred: bsonic.Collection) -> None:
     assert len(everything) == 100
 
 
+async def test_cursors_of_find_take_sort_skip_and_limit_until_they_are_read(hundred: bsonic.Collection) -> None:
+    # As PyMongo's: what the query asks for, chained after find(), before the first read.
+    found = await hundred.find({"n": {"$lt": 50}}).sort("n", -1).skip(5).limit(3).to_list()
+    assert [document["n"] for document in found] == [44, 43, 42]
+    ordered = hundred.find({"n": {"$lt": 4}}, ["n"]).sort([("n", -1)]).sort({"n": 1})  # the last order replaces
+    assert await ordered.to_list() == [{"_id": 0, "n": 0}, {"_id": 1, "n": 1}, {"_id": 2, "n": 2}, {"_id": 3, "n": 3}]
+    assert [document["n"] for document in await hundred.find({}, sort={"n": 1}).limit(2).to_list()] == [0, 1]
+    batches = [batch async for batch in hundred.find_raw_batches({}).sort("n", -1).limit(2)]
+    assert [document["n"] for batch in batches for document in batch.decode()] == [99, 98]
+
+    cursor = hundred.find({}).sort("n")
+    assert (await anext(cursor))["n"] == 0
+    with pytest.raises(RuntimeError, match=r"limit\(\) sets what the query asks for, which was sent when the cursor"):
+        cursor.limit(1)
+    await cursor.close()
+    with pytest.raises(TypeError, match=r"limit\(\) is for the cursors of find\(\).*a \$limit stage"):
+        hundred.aggregate([]).limit(1)
+
+
+async def test_cursor_sort_takes_field_names_and_directions_only(hundred: bsonic.Collection) -> None:
+    # A name or a direction from a request is never read as an operator: find(sort=...) takes those.
+    cursor = hundred.find({})
+    with pytest.raises(ValueError, match=r"sort\(\) takes 1 \(ascending\) or -1 \(descending\) for 'n'"):
+        cursor.sort("n", {"$meta": "textScore"})  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match=r"sort\(\) takes 1 \(ascending\) or -1"):
+        cursor.sort("n", True)
+    with pytest.raises(ValueError, match=r"sort\(\) takes field names, got '\$natural'"):
+        cursor.sort("$natural", 1)
+    with pytest.raises(TypeError, match=r"sort\(\) takes \(field, direction\) pairs"):
+        cursor.sort(["n", 1])  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError, match=r"a list or mapping has its own"):
+        cursor.sort([("n", 1)], -1)
+    with pytest.raises(ValueError, match="limit must be from 0"):
+        cursor.limit(-1)
+    with pytest.raises(TypeError, match="skip must be an int"):
+        cursor.skip("2")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+    assert len(await cursor.to_list()) == 100  # what was refused changed nothing
+
+
 async def test_closing_a_cursor_stops_it(hundred: bsonic.Collection) -> None:
     async with hundred.find({}, batch_size=10) as cursor:
         assert (await anext(cursor))["n"] == 0

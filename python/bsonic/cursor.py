@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self, override
 
 from bsonic._core import RawBatch, RawDocument
@@ -39,6 +39,127 @@ _LOST = (
 )
 
 
+type _CursorSort = str | Mapping[str, int] | Sequence[tuple[str, int]]
+
+
+def _sort_keys(key_or_list: _CursorSort, direction: int | None) -> dict[str, int]:
+    """The order of ``cursor.sort()``: field names and ``1`` or ``-1``, as PyMongo's cursors take them.
+
+    Stricter than ``find(sort=...)``: a key is a field name (never ``$``-prefixed) and a direction
+    ``1`` or ``-1`` (never ``{"$meta": ...}``), so that names and directions from a request are
+    never read as operators.
+    """
+    if isinstance(key_or_list, str):
+        pairs: list[tuple[Any, Any]] = [(key_or_list, 1 if direction is None else direction)]
+    elif direction is not None:
+        raise TypeError("sort(key, direction) takes a direction with a field name; a list or mapping has its own")
+    elif isinstance(key_or_list, Mapping):
+        pairs = list(key_or_list.items())
+    elif isinstance(key_or_list, (bytes, bytearray)) or not isinstance(key_or_list, Sequence):
+        raise TypeError(
+            "sort() takes a field name and a direction (sort('total', -1)), or (field, direction) pairs, got "
+            f"{type(key_or_list).__name__}"
+        )
+    else:
+        pairs = []
+        for pair in key_or_list:
+            if not isinstance(pair, tuple) or len(pair) != 2:  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise TypeError(f"sort() takes (field, direction) pairs, got {pair!r}")
+            pairs.append(pair)
+    keys: dict[str, int] = {}
+    for key, way in pairs:
+        if not isinstance(key, str) or not key:
+            raise TypeError(f"sort() takes field names, got {key!r}")
+        if key.startswith("$"):
+            raise ValueError(
+                f"sort() takes field names, got {key!r}: pass sort= to find() for what MongoDB reads otherwise "
+                "($natural)"
+            )
+        if isinstance(way, bool) or way not in (1, -1):
+            raise ValueError(
+                f"sort() takes 1 (ascending) or -1 (descending) for {key!r}, got {way!r}: pass sort= to find() for "
+                'a text score ({"$meta": "textScore"})'
+            )
+        keys[key] = int(way)
+    if not keys:
+        raise ValueError("sort() needs at least one field")
+    return keys
+
+
+class _Options:
+    """``sort()``, ``limit()`` and ``skip()`` of the cursors of ``find()``: what the query asks for, before it is sent.
+
+    The cursor's ``_options`` are the arguments of its query (``None``: the cursor of another
+    command, an aggregation's), which its ``_start`` sends when the cursor is first read.
+    """
+
+    __slots__ = ()
+
+    _options: dict[str, Any] | None
+    _closed: bool
+    _start: Any
+    _lock: asyncio.Lock
+
+    def _started(self) -> bool:
+        """Whether the query was sent, or is being sent (a read holds the lock until it answers)."""
+        return self._start is None or self._lock.locked()
+
+    def _settable(self, what: str) -> dict[str, Any]:
+        options = self._options
+        if options is None:
+            raise TypeError(
+                f"{what}() is for the cursors of find(); this cursor's command is not a find (an aggregation "
+                f"takes a ${what} stage in its pipeline)"
+            )
+        if self._started() or self._closed:
+            raise RuntimeError(
+                f"{what}() sets what the query asks for, which was sent when the cursor was first read: call it "
+                f"before reading, or pass {what}= to find()"
+            )
+        return options
+
+    def sort(self, key_or_list: _CursorSort, direction: int | None = None) -> Self:
+        """The order of the documents, as ``find(sort=...)`` gives it, replacing any order given: before reading.
+
+        As PyMongo's: ``sort("total", -1)``, ``sort("name")`` (ascending), or pairs in order of
+        priority (``sort([("total", -1), ("name", 1)])``). Keys are field names and directions
+        ``1`` or ``-1``; ``find(sort=...)`` takes MongoDB's other sort keys (a text score,
+        ``$natural``).
+
+        Raises:
+            TypeError: The cursor is not a ``find()``'s, or an argument of the wrong type.
+            ValueError: A key that is not a field name, or a direction other than ``1`` and ``-1``.
+            RuntimeError: The cursor has been read (the query was sent).
+        """
+        options = self._settable("sort")
+        options["sort"] = _sort_keys(key_or_list, direction)
+        return self  # pyright: ignore[reportReturnType]
+
+    def limit(self, limit: int) -> Self:
+        """The most documents to return (``0``: no limit), as ``find(limit=...)``: before reading.
+
+        Raises:
+            TypeError: The cursor is not a ``find()``'s, or ``limit`` is not an ``int``.
+            ValueError: A negative ``limit``.
+            RuntimeError: The cursor has been read (the query was sent).
+        """
+        options = self._settable("limit")
+        options["limit"] = count(limit, "limit", minimum=0, maximum=2**63 - 1)
+        return self  # pyright: ignore[reportReturnType]
+
+    def skip(self, skip: int) -> Self:
+        """Documents to skip first, as ``find(skip=...)``: before reading.
+
+        Raises:
+            TypeError: The cursor is not a ``find()``'s, or ``skip`` is not an ``int``.
+            ValueError: A negative ``skip``.
+            RuntimeError: The cursor has been read (the query was sent).
+        """
+        options = self._settable("skip")
+        options["skip"] = count(skip, "skip", minimum=0, maximum=2**63 - 1)
+        return self  # pyright: ignore[reportReturnType]
+
+
 async def _next_batch[T](
     fetch: InFlight[T], client: Client, target: Collection | None, core: CoreCursor[T], session: Session | None
 ) -> T:
@@ -59,7 +180,7 @@ async def _next_batch[T](
         raise
 
 
-class Cursor:
+class Cursor(_Options):
     """The documents a query finds, fetched from the server in batches as you read them.
 
     Nothing is sent until the first document is read. Iterate with ``async for``, take them all
@@ -76,9 +197,23 @@ class Cursor:
             async for user in cursor:
                 if user["name"] > "M":
                     break
+
+    The cursor of :meth:`Collection.find() <bsonic.Collection.find>` takes what the query asks
+    for until it is first read, as PyMongo's does: ``users.find({}).sort("age", -1).skip(20).limit(10)``.
     """
 
-    __slots__ = ("_buffer", "_client", "_closed", "_core", "_fetch", "_lock", "_session", "_start", "_target")
+    __slots__ = (
+        "_buffer",
+        "_client",
+        "_closed",
+        "_core",
+        "_fetch",
+        "_lock",
+        "_options",
+        "_session",
+        "_start",
+        "_target",
+    )
 
     def __init__(
         self,
@@ -87,8 +222,11 @@ class Cursor:
         *,
         target: Collection | None = None,
         session: Session | None = None,
+        options: dict[str, Any] | None = None,
     ) -> None:
         self._client = client
+        # The arguments of a find() that `start` sends (``sort()``, ``limit()``, ``skip()`` set them).
+        self._options = options
         # What each further batch (``get_more``) is recorded against.
         self._target = target
         self._session = session
@@ -215,7 +353,7 @@ class Cursor:
         await self.close()
 
 
-class RawBatchCursor:
+class RawBatchCursor(_Options):
     """The batches a query finds as the server sent them: BSON documents, not decoded.
 
     Each batch is a :class:`~bsonic.RawBatch`. Nothing is sent until the first batch is read.
@@ -230,7 +368,7 @@ class RawBatchCursor:
     or at once with :meth:`close` or ``async with``.
     """
 
-    __slots__ = ("_client", "_closed", "_core", "_fetch", "_lock", "_session", "_start", "_target")
+    __slots__ = ("_client", "_closed", "_core", "_fetch", "_lock", "_options", "_session", "_start", "_target")
 
     def __init__(
         self,
@@ -239,8 +377,10 @@ class RawBatchCursor:
         *,
         target: Collection | None = None,
         session: Session | None = None,
+        options: dict[str, Any] | None = None,
     ) -> None:
         self._client = client
+        self._options = options
         self._target = target
         self._session = session
         self._start: Start[RawBatch] | None = start
