@@ -72,6 +72,7 @@ from bsonic.expressions import (
     SortKey,
     UpdateAction,
     _condition,
+    _subclass_scope,
     _unwrap,
     compile_filter,
     compile_sort,
@@ -4182,12 +4183,12 @@ def _refuse_subclass_fields(actions: Sequence[UpdateAction | RawPipeline], cls: 
         if owner is cls or owner is None or not path._stored or not issubclass(owner, cls):
             continue
         top = path._stored[0]
-        field = schema_of(owner).by_stored.get(top) if isinstance(top, str) else None
-        if field is None:
-            continue
-        declaring = declaring_class(owner, field.name)
-        if declaring is not cls and issubclass(declaring, cls):
-            name = declaring.__name__
+        # Where a condition on the field is scoped to the entities of the class that declares it
+        # (ADR 0061): classes without entities store no type attribute, and their repositories
+        # write the same documents.
+        if _subclass_scope(cls, owner, top) is not None:
+            field = schema_of(owner).by_stored[typing.cast("str", top)]
+            name = declaring_class(owner, field.name).__name__
             raise ValueError(
                 f"{method}() of {cls.__name__}: {path!r} is a field that {name} declares, and the update would write "
                 f"it on every {cls.__name__} it finds, whose other classes may store a field of that name of their "
