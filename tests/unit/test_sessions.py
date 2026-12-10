@@ -372,6 +372,30 @@ async def test_a_transaction_block_is_entered_once() -> None:
             pass
     assert session.in_transaction
     assert native.calls == ["start", "commit", "start", "commit", "start"]
+    await session.abort_transaction()
+    # Nor one that run_transaction() started, nor does a handle whose start failed.
+    stale = await session.start_transaction()
+    await session.commit_transaction()
+    failed = session.start_transaction()
+    start = native.start_transaction
+
+    async def refused(**options: Any) -> None:
+        raise failure(errors.CommandError)
+
+    native.start_transaction = refused  # type: ignore[method-assign]
+    with pytest.raises(errors.CommandError):
+        await failed
+    native.start_transaction = start  # type: ignore[method-assign]
+
+    async def enters(session: bsonic.Session) -> None:
+        for handle in (stale, failed):
+            with pytest.raises(RuntimeError, match=r"this transaction (has ended|was started already)"):
+                async with handle:
+                    pass
+        assert session.in_transaction
+
+    await session.run_transaction(enters)
+    assert native.calls[-2:] == ["start", "commit"]
 
 
 async def test_a_transaction_block_closed_with_its_coroutine_aborts_without_waiting() -> None:

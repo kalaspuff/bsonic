@@ -140,7 +140,8 @@ class Session:
         self._snapshot = snapshot
         self._native: CoreSession | None = None
         self._ended = False
-        # How many transactions it started: which one a SessionTransaction started.
+        # How many transactions it started (run_transaction()'s attempts too): which one a
+        # SessionTransaction started.
         self._transactions = 0
         # A cursor's batch that a cancelled read left in flight: it holds the session until it
         # comes, and the next operation waits for it (a session runs one operation at a time).
@@ -569,6 +570,7 @@ class Session:
             attempt += 1
             native = await self._core_session(self._client)
             await self._client._run(native.start_transaction(**options))
+            self._transactions += 1
             self._drop_after_commit()  # (an earlier attempt's: aborted)
             span = self._begin_span()
             if span is not None:
