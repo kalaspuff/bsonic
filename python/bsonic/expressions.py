@@ -2853,11 +2853,22 @@ def compile_searched(condition: Condition, model: type | None = None) -> tuple[d
     checked = _condition(condition)
     text, near = searches((checked,))
     compiled = _compile(checked, _Context(model))
-    if model is not None and model.__bsonic_options__.timeseries is not None:  # (~10 ns: other models pay no more)
+    if model is not None and (  # (inlined sorts_meta(): ~20 ns, which other models pay)
+        (options := model.__bsonic_options__).timeseries is not None or options.view_on is not None
+    ):
         meta = sorted_meta(model)
         if meta is not None:
             compiled = sort_meta(compiled, meta)
     return compiled, text, near
+
+
+def sorts_meta(model: type) -> bool:
+    """Whether ``model`` may read a time series collection's meta field: a time series model's, or a view's.
+
+    A quick check before :func:`sorted_meta`, which tells.
+    """
+    options = model.__bsonic_options__
+    return options.timeseries is not None or options.view_on is not None
 
 
 def sorted_meta(model: type | None) -> str | None:
@@ -2865,17 +2876,26 @@ def sorted_meta(model: type | None) -> str | None:
 
     MongoDB stores the embedded documents of that field with their fields sorted (ADR 0053), so
     the documents that conditions compare it with and that updates set it to are sorted too
-    (:func:`sort_meta`).
+    (:func:`sort_meta`). A view of a time series collection (or of such a view) reads the
+    documents as the collection stores them: its field of the meta field's stored name is sorted
+    alike, and none of its fields when it has none of that name.
     """
     if model is None:
         return None
     options = getattr(model, "__bsonic_options__", None)
+    source = model
+    while options is not None and options.view_on is not None:
+        source = options.view_on
+        options = type.__getattribute__(source, "__bsonic_options__")
     timeseries = options.timeseries if options is not None else None
     if timeseries is None or timeseries.meta_field is None:
         return None
     from bsonic.indexes import collection_root, timeseries_fields
 
-    return timeseries_fields(collection_root(model))[1]
+    meta = timeseries_fields(collection_root(source))[1]
+    if source is not model and all(spec.stored != meta for spec in schema_of(model).fields.values()):
+        return None
+    return meta
 
 
 def sort_meta(compiled: dict[str, Any], meta: str) -> dict[str, Any]:

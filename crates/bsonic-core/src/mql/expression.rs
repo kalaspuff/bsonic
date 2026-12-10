@@ -2021,6 +2021,11 @@ fn array_elem_at(name: &str, array: &Option<Bson>, index: &Option<Bson>) -> Resu
     Ok(Some(items[position as usize].clone()))
 }
 
+/// The fields of a document as `$objectToArray` gives them: `{k: name, v: value}`, in order.
+fn object_to_array(fields: Document) -> Bson {
+    Bson::Array(fields.into_iter().map(|(name, value)| Bson::Document(bson::doc! {"k": name, "v": value})).collect())
+}
+
 /// `Value::coerceToString`, as `$toLower` and `$toUpper` take their argument.
 /// The fields of a document as `$objectToArray` gives them: `{k: name, v: value}`, in order.
 fn object_to_array(fields: Document) -> Bson {

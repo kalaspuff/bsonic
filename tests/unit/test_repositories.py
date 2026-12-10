@@ -784,6 +784,25 @@ async def test_upserts_by_a_unique_key_that_its_index_leaves_out_refuse_guards()
                 await visitors.update_many(filter, Visitor.visits.increment(), upsert=True)
 
 
+class Holder(bsonic.Model, collection="holders"):
+    items: Attr[list[Any]] = field(default_factory=list, unique=True)
+    visits: Attr[int] = field(default=0, le=2)
+
+
+async def test_upserts_by_a_list_that_its_unique_index_holds_take_guards() -> None:
+    # The unique index of a list of Any holds the documents with a first element (items.0), even a
+    # null: an equality with [None] has its index refuse the document an upsert would add.
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Holder)
+        holders = client.model(Holder)
+        await Holder.create(client, items=[None], visits=2)
+        with pytest.raises(bsonic.UniqueConstraintError):
+            await holders.update_many(Holder.items == [None], Holder.visits.increment(), upsert=True)
+        with pytest.raises(ValueError, match=r"an equality of items with None or an empty list does not count"):
+            await holders.update_many(Holder.items == [], Holder.visits.increment(), upsert=True)
+        assert [holder.items for holder in await Holder.find(client).all()] == [[None]]
+
+
 class Bag(bsonic.Model, collection="bags"):
     key: Attr[str] = field(default="")
     pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)

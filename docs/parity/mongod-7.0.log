@@ -2589,7 +2589,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 8 }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 34, a: 0.1 }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 40, a: Long(-1) } ]
+answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 6, a: "1" }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 33, a: Decimal128('0.1') }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -10820,6 +10820,97 @@ event: { _id: { _data: "…" }, operationType: "invalidate", clusterTime: Timest
 event: { resumed: "After(1)" }
 event: { batch: Long(1) }
 event: { _id: { _data: "…" }, operationType: "invalidate", clusterTime: Timestamp(2, 0), wallTime: Date(0) }
+
+### stream/resumeAfter an event token of another deployment
+setup: { create: "c" }
+watch: collection [ { $changeStream: {} } ]
+step: { insert: "c", documents: [ { _id: 1 }, { _id: 2 }, { _id: 3 } ] }
+then: Moved { index: 0, seconds: 0, increments: 1, start_after: false }
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(1, 0), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), wallTime: Date(0), fullDocument: { _id: 2 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 2 } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(3, 0), wallTime: Date(0), fullDocument: { _id: 3 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 3 } }
+event: { resumed: "Moved { index: 0, seconds: 0, increments: 1, start_after: false }" }
+event: error 280: PlanExecutor error during aggregation :: caused by :: cannot resume stream; the resume token was not found. {_data: "…"}
+
+### stream/startAfter an event token of another deployment
+setup: { create: "c" }
+watch: collection [ { $changeStream: {} } ]
+step: { insert: "c", documents: [ { _id: 1 }, { _id: 2 }, { _id: 3 } ] }
+then: Moved { index: 1, seconds: 0, increments: -1, start_after: true }
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(1, 0), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), wallTime: Date(0), fullDocument: { _id: 2 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 2 } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(3, 0), wallTime: Date(0), fullDocument: { _id: 3 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 3 } }
+event: { resumed: "Moved { index: 1, seconds: 0, increments: -1, start_after: true }" }
+event: error 280: PlanExecutor error during aggregation :: caused by :: cannot resume stream; the resume token was not found. {_data: "…"}
+
+### stream/resumeAfter an event token of another deployment later than every event
+setup: { create: "c" }
+watch: collection [ { $changeStream: {} } ]
+step: { insert: "c", documents: [ { _id: 1 }, { _id: 2 } ] }
+then: Moved { index: 1, seconds: 100000, increments: 0, start_after: false }
+event: { batch: Long(2) }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(1, 0), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(2, 0), wallTime: Date(0), fullDocument: { _id: 2 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 2 } }
+event: { resumed: "Moved { index: 1, seconds: 100000, increments: 0, start_after: false }" }
+
+### stream/startAfter a database stream's invalidate on a collection
+setup: { create: "c" }
+watch: database [ { $changeStream: {} } ]
+step: { insert: "c", documents: [ { _id: 1 } ] }
+step: { dropDatabase: 1 }
+step: { create: "c" }
+then: StartAfter(3)
+event: { batch: Long(4) }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(1, 0), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" } }
+event: { _id: { _data: "…" }, operationType: "dropDatabase", clusterTime: Timestamp(3, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream" } }
+event: { _id: { _data: "…" }, operationType: "invalidate", clusterTime: Timestamp(3, 0), wallTime: Date(0) }
+event: { resumed: "StartAfter(3)" }
+event: error 260: Attempted to resume a single-collection stream, but the resume token does not include a UUID
+
+### stream/startAfter a collection stream's invalidate on its database
+setup: { create: "c" }
+watch: collection [ { $changeStream: {} } ]
+step: { insert: "c", documents: [ { _id: 1 } ] }
+step: { drop: "c" }
+step: { insert: "d", documents: [ { _id: 2 } ] }
+then: StartAfter(2)
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(1, 0), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" } }
+event: { _id: { _data: "…" }, operationType: "invalidate", clusterTime: Timestamp(2, 0), wallTime: Date(0) }
+event: { resumed: "StartAfter(2)" }
+event: error 280: PlanExecutor error during aggregation :: caused by :: cannot resume stream; the resume token was not found. {_data: "…"}
+
+### stream/startAfter a collection stream's invalidate on the deployment
+setup: { create: "c" }
+watch: collection [ { $changeStream: {} } ]
+step: { insert: "c", documents: [ { _id: 1 } ] }
+step: { drop: "c" }
+step: { insert: "d", documents: [ { _id: 2 } ] }
+then: StartAfter(2)
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(1, 0), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" } }
+event: { _id: { _data: "…" }, operationType: "invalidate", clusterTime: Timestamp(2, 0), wallTime: Date(0) }
+event: { resumed: "StartAfter(2)" }
+event: error 280: PlanExecutor error during aggregation :: caused by :: cannot resume stream; the resume token was not found. {_data: "…"}
+
+### stream/startAfter a collection stream's invalidate on another collection
+setup: { create: "c" }
+watch: collection [ { $changeStream: {} } ]
+step: { insert: "c", documents: [ { _id: 1 } ] }
+step: { drop: "c" }
+step: { insert: "d", documents: [ { _id: 2 } ] }
+then: StartAfter(2)
+event: { batch: Long(3) }
+event: { _id: { _data: "…" }, operationType: "insert", clusterTime: Timestamp(1, 0), wallTime: Date(0), fullDocument: { _id: 1 }, ns: { db: "bsonic_mql_stream", coll: "c" }, documentKey: { _id: 1 } }
+event: { _id: { _data: "…" }, operationType: "drop", clusterTime: Timestamp(2, 0), wallTime: Date(0), ns: { db: "bsonic_mql_stream", coll: "c" } }
+event: { _id: { _data: "…" }, operationType: "invalidate", clusterTime: Timestamp(2, 0), wallTime: Date(0) }
+event: { resumed: "StartAfter(2)" }
+event: error 280: PlanExecutor error during aggregation :: caused by :: cannot resume stream; the resume token was not found. {_data: "…"}
 
 ### stream/a resume token without _data
 setup: { create: "c" }
