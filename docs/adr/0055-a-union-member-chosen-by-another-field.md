@@ -91,4 +91,5 @@ values choose no member: a stored document that holds one fails to read with
 encoder's check of the pair, and an update that sets the field alone to one is refused when it is
 built, as is a pair whose values disagree. `Chosen.values` keeps the values of each tag, which the
 messages, the guards of update actions and `schema_of()` read, where they read the `Literal`'s or
-the enum's kind before.
+the enum's kind before. A default of the field outside the keys is refused when the class is
+created, and a stored whole double chooses as the `int` it holds, since the field reads it as one.

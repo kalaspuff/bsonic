@@ -218,11 +218,19 @@ pub struct Top<'a, 'py> {
 }
 
 /// The value of `field` (the one that chooses the member of a union) in `doc`: under its key or
-/// an old name, else its default's tag.
+/// an old name, else its default's tag. A whole double in an `int` field is the int it holds, as
+/// the field reads it (other writers store integers as doubles).
 fn sibling_of(doc: &[u8], field: &crate::plan::Field, default: Option<&Tag>) -> Decoded<Sibling> {
     for key in std::iter::once(&field.key).chain(&field.read_names) {
         if let Some(element) = reader::find(doc, key)? {
-            return Ok(Sibling::Found(Tag::read(element.tag, element.value)));
+            let mut tag = Tag::read(element.tag, element.value);
+            if tag.is_none() && element.tag == reader::DOUBLE && matches!(field.kind, Kind::Int) {
+                let number = reader::f64_le(element.value);
+                if number.fract() == 0.0 && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&number) {
+                    tag = Some(Tag::Int(number as i64));
+                }
+            }
+            return Ok(Sibling::Found(tag));
         }
     }
     Ok(default.map_or(Sibling::Missing, |tag| Sibling::Found(Some(tag.clone()))))

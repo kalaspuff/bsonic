@@ -722,7 +722,8 @@ stays what it stores (a new version adds a key and a member, and `bsonic.strawbe
 field as an `Int`). Its other values choose no member: a stored document that holds one fails to
 read with `DocumentDecodeError`, as an unknown tag does, and a write of an instance or an update
 that sets one is refused with a `ValidationError` or a `ValueError` that gives the values that
-choose.
+choose. A default of the field is one of the keys, or the class is refused when it is created; a
+stored whole double (`2.0`, as some writers store integers) chooses as the int it holds.
 
 <!-- check: alone -->
 ```python

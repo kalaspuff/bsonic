@@ -3301,7 +3301,7 @@ def pinned_values(condition: Condition) -> dict[str, Any]:
                 continue
         else:
             tag = _plain(equal)
-            stored = cast("dict[Any, Any]", field.type.kind[3])  # {tag: value}, of an enum's or a literal's kind
+            stored = field.chooses[0].values  # {tag: value}: as the field's type holds the value
             equal = stored.get(tag, tag)
         found[field.stored] = equal
     return found
@@ -4292,6 +4292,15 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
                 f"{sibling.name} with it"
             )
         member = chosen.member(given)
+        if member is None:  # an int or a str that chooses (a Literal's or an enum's values all do)
+            if lenient:
+                built[index] = UpdateAction(action.operator, path, value.picked)
+                continue
+            choosing = " or ".join(repr(value) for value in chosen.values.values())
+            raise ValueError(
+                f"{path!r}.set() of a dict, and {sibling.name} is set to {given!r}, which chooses no member of "
+                f"{field.type.name}: set {sibling.name} to {choosing}"
+            )
         validate = getattr(member, "model_validate", None)  # dicts are pydantic's: native members refuse them
         assert validate is not None
         try:

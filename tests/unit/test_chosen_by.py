@@ -980,3 +980,59 @@ def test_schema_of_an_int_that_chooses() -> None:
         {1: ShippingV1, 2: ShippingV2},
     )
     assert bsonic.schema_of(Shipment).fields["box"].chosen_by == ("kind", {"parcel": Columns, "pallet": Rows})
+
+
+async def test_an_upserts_filter_on_an_int_that_chooses_gives_the_insert_its_value() -> None:
+    async with memory_client() as client:
+        versioned = client.model(Versioned)
+        key = bsonic.ObjectId()
+        await versioned.update_many(
+            (Versioned.id == key) & (Versioned.version == 1), Versioned.content.set_on_insert(Grid(size=2)), upsert=True
+        )
+        stored = await client.collection("chosen_versioned").find_one({"_id": key})
+        assert stored == {"_id": key, "version": 1, "content": {"size": 2}}
+        with pytest.raises(
+            ValueError, match=r"gives version 1, which chooses Grid: set content to a Grid, or put version == 2"
+        ):
+            await versioned.update_many(
+                (Versioned.id == bsonic.ObjectId()) & (Versioned.version == 1),
+                Versioned.content.set_on_insert(Stack()),
+                upsert=True,
+            )
+
+
+async def test_a_stored_whole_double_chooses_as_the_int_it_holds() -> None:
+    async with memory_client() as client:
+        await client.collection("chosen_versioned").insert_one(
+            {"_id": (key := bsonic.ObjectId()), "version": 2.0, "content": {"size": 3}}
+        )
+        read = await client.model(Versioned).get_or_raise(key)
+        assert (read.version, type(read.content)) == (2, Stack)
+        await client.collection("chosen_versioned").replace_one({"_id": key}, {"version": 1.5, "content": {"size": 3}})
+        with pytest.raises(bsonic.DocumentDecodeError):
+            await client.model(Versioned).get(key)
+
+
+async def test_a_dict_set_with_an_int_that_chooses_no_member_is_refused() -> None:
+    async with memory_client() as client:
+        shipment = await Shipment.create(client, address=ShippingV1(street="Old Rd"))
+        with pytest.raises(
+            ValueError, match=r"schema_version is set to 3, which chooses no member of .*: set schema_version to 1 or 2"
+        ):
+            await client.model(Shipment).update(
+                shipment, A(Shipment.schema_version).set(3), A(Shipment.address).set(_input(street="x"))
+            )
+
+
+def test_a_default_that_chooses_no_member_is_refused_when_the_class_is_created() -> None:
+    with pytest.raises(TypeError, match=r"gives no member for 3, the default of version: .* among 1, 2"):
+
+        class Unchosen(bsonic.Model, collection="x"):
+            version: Attr[int] = field(default=3)
+            content: Attr[Grid | Stack] = field(chosen_by=("version", {1: Grid, 2: Stack}))
+
+    with pytest.raises(TypeError, match=r"gives no member for 'crate', the default of kind"):
+
+        class Crated(bsonic.PydanticModel, collection="x"):
+            kind: str = "crate"
+            box: Annotated[Columns | Rows, bsonic.ChosenBy("kind", {"parcel": Columns, "pallet": Rows})] = Columns()

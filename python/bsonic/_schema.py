@@ -1026,6 +1026,13 @@ def chosen_union(
             f"{where}: no value of {sibling_name} chooses {', '.join(unchosen)}, a member of {name}: give it a value, "
             "or leave it out of the union"
         )
+    if open_type and len(sibling.missing) == 2 and sibling.missing[0] == "value":
+        default = sibling.missing[-1]  # (a factory's values are checked as they are made)
+        if type(default) is not exact or default not in by_tag:
+            raise TypeError(
+                f"{where}: {spelled} gives no member for {default!r}, the default of {sibling_name}: give its member, "
+                f"or a default among {', '.join(repr(value) for value in by_tag)}"
+            )
     accepted = tuple(members)
 
     def check(value: Any) -> Any:
