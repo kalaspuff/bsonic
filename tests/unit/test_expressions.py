@@ -855,6 +855,12 @@ def test_guards_keep_a_part_of_one_member_of_a_union_in_documents_that_hold_it()
             "whole, to an Invoice",
         )
     ]
+    # In a computed update too: before the guards of the fields its expression reads, and its own.
+    assert [(condition, field) for condition, field, _ in guards(User.payment.last4.set(User.name))] == [
+        ({"$or": [absent, {"payment.kind": {"$in": ["card"]}}]}, "payment.last4"),
+        ({"n": {"$exists": True}}, "name"),
+        ({"payment": {"$type": "object"}}, "payment.last4"),
+    ]
     assert [condition for condition, _, _ in guards(Wallet.payments[2].last4.set("1"))][:1] == [
         {"$or": [{"payments.2": {"$not": {"$type": "object"}}}, {"payments.2.kind": {"$in": ["card"]}}]}
     ]
