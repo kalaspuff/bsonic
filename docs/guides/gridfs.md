@@ -262,7 +262,7 @@ the documents it deletes. A delete that is refused or rolled back deletes none, 
 there) or a write outside the model layer. The files are not in the delete's transaction: a
 process that stops after the commit, or a failure to delete them then, leaves them in the bucket
 with no document that names them, as garbage for a cleanup to find, and a `gridfs.files_left`
-event says how many were left (never their ids). A document never names a file that is gone.
+event says how many were left (never their ids), as it does when the commit's outcome stays unknown. A document never names a file that is gone.
 [Files that documents own](modeling.md#files-that-documents-own) has the details.
 
 Without `owns_files=`, delete the file where the document is deleted

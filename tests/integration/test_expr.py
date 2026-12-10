@@ -429,6 +429,38 @@ async def test_set_guards_the_bounds_of_the_field(stocks: bsonic.Client) -> None
     assert {item.sku: item.qty for item in await Stock.find(stocks).all()} == {"a": 4, "b": 30}
 
 
+class Late(bsonic.Model, collection="late_stocks"):
+    price: Attr[float]
+    bonus: Attr[float] = field(default=2.0)  # declared after documents were stored
+    total: Attr[float] = field(default=0.0)
+    points: Attr[int | None] = field(default=None, read_names=("pts",))
+
+
+async def test_set_leaves_out_documents_without_a_field_it_reads(models: bsonic.Client) -> None:
+    # A document without bonus reads 2.0, and the expression would read null and store a null
+    # total, which every read would then refuse: the guard leaves it alone.
+    repository = models.model(Late)
+    old, renamed = bsonic.ObjectId(), bsonic.ObjectId()
+    await repository.collection.insert_many(
+        [{"_id": old, "price": 3.0}, {"_id": renamed, "price": 1.0, "bonus": 1.0, "pts": 7}]
+    )
+    with pytest.raises(bsonic.ValidationError, match=r"bonus: a document without it reads its default"):
+        await repository.update(old, Late.total.set(Late.price + Late.bonus))
+    result = await repository.update_many(Late.price > 0, Late.total.set(Late.price + Late.bonus))
+    assert result.modified_count == 1  # the document that has bonus
+    with pytest.raises(bsonic.ValidationError, match=r"points: a document without it \(or holds it under an old"):
+        await repository.update(renamed, Late.points.set(Late.points.if_null(0) + 1))
+    assert {late.id: (late.total, late.points) for late in await Late.find(models).all()} == {
+        old: (0.0, None),
+        renamed: (2.0, 7),
+    }
+    updated = await repository.update(old, Late.bonus.set(1.0))
+    assert updated is not None
+    updated = await repository.update(old, Late.total.set(Late.price + Late.bonus))
+    assert updated is not None
+    assert updated.total == 4.0
+
+
 async def test_writes_by_filter_set_computed_values(stocks: bsonic.Client) -> None:
     repository = stocks.model(Stock)
     result = await repository.update_many(Stock.qty >= 1, Stock.total.set(Stock.price * Stock.qty))

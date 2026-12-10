@@ -36,7 +36,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, LiteralString, Self, cast, overload, override
 
 from bsonic import _core
-from bsonic._joins import found_kept
+from bsonic._joins import found_by_entities, found_kept
 from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_keys, plan_of, raise_invalid, schema_of
 from bsonic._utils import count as _count
 from bsonic._utils import seconds, slot_copier
@@ -66,6 +66,7 @@ from bsonic.expressions import (
     searches,
     sort_meta,
     sorted_meta,
+    sorts_meta,
 )
 from bsonic.indexes import (
     SIMPLE_COLLATION,
@@ -430,6 +431,8 @@ class _Shape(_Context):
             return super().operand(path, what)  # refused: the element of an elem_match()
         if path._positional():
             raise TypeError(f"{what}: {path!r} names elements for updates (each(), where()), not a value")
+        if self.scopes is not None:
+            self.note_scope(path)
         return _expression_path(path, self, what)
 
     @override
@@ -973,10 +976,17 @@ class Aggregation[R]:
                 raise TypeError(refused)
         context = self._context()
         compiled = _compile(condition, context)
-        if self._repository._timeseries is not None and self._shape is self._repository.model_class:
+        repository = self._repository
+        if (
+            repository._timeseries is not None or repository._read_only is not None
+        ) and self._shape is repository.model_class:
             meta = sorted_meta(self._shape)  # documents as the collection stores its meta field (#412)
             if meta is not None:
                 compiled = sort_meta(compiled, meta)
+        for model, into in self._joined:
+            # The documents lookup() put in ``into`` are as their collection stores them too.
+            if into is not None and sorts_meta(model) and (meta := sorted_meta(model)) is not None:
+                compiled = sort_meta(compiled, f"{into}.{meta}")
         if self._preserved:
             _refuse_failing(condition, context, "match()")
         return cast("Self", self._then({"$match": compiled}, _searched=self._searched or text))
@@ -1361,6 +1371,9 @@ class Aggregation[R]:
                 building.append(model)
             only = found_kept(name, scope=scope)
             aggregation = aggregation._then({"$set": {name: only}})
+        entities = self._context().scope(local)
+        if entities is not None:  # a subclass's own field: the documents of its entities only (ADR 0061)
+            aggregation = aggregation._then(found_by_entities(name, entities))
         return self._looked_up(aggregation, (model,), name)
 
     def _lookup_union(self, path: Path[Any], targets: tuple[type, ...], into: str) -> Aggregation[dict[str, Any]]:
@@ -1405,6 +1418,9 @@ class Aggregation[R]:
             aggregation = aggregation._then({"$set": {part: kept}})
         aggregation = aggregation._then({"$set": {name: {"$concatArrays": [f"${part}" for part in parts]}}})
         aggregation = aggregation._then({"$unset": scratch})
+        entities = self._context().scope(path)
+        if entities is not None:  # a subclass's own field: the documents of its entities only (ADR 0061)
+            aggregation = aggregation._then(found_by_entities(name, entities))
         return self._looked_up(aggregation, targets, name)
 
     def _looked_up(

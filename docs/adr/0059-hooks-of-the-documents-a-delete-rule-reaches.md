@@ -51,7 +51,10 @@ should not pay for.
   transaction, before its commit, as the delete's own `after_delete` hooks do; in
   `client.transaction()`, after its commit, with the other writes' hooks. Without a transaction,
   only for the documents a cascade was found to have deleted: the read that tells which documents
-  a cascade kept (ADR 0038) decides. One that raises does not keep the others from running; the
+  a cascade kept (ADR 0038) decides; a `"nullify"` or `"pull"` sent for fewer ids then (those of
+  the documents deleted) runs the hooks of the documents that refer to one of those only. A
+  document that `delete_many(atomic=False)` named but kept, which a cascade of the plan of what it
+  deleted then deletes, runs its `before_delete` hooks there (the first plan left them to the call). One that raises does not keep the others from running; the
   first error is raised after all of them, and the delete stays applied. When the deleted
   document's own `after_delete` hook raises, the rules' hooks still run, and the raised error gets
   a note when one of theirs raises too.

@@ -752,6 +752,57 @@ async def test_upserts_by_a_unique_key_take_guards_whose_insert_the_index_refuse
         assert [(quota.key, quota.used) for quota in await Quota.find(client).all()] == [("a", 2)]
 
 
+class Visitor(bsonic.Model, collection="visitors"):
+    email: Attr[str | None] = field(default=None, unique=True)
+    tags: Attr[list[str]] = field(default_factory=list, unique=True)
+    visits: Attr[int] = field(default=0, le=2)
+
+
+async def test_upserts_by_a_unique_key_that_its_index_leaves_out_refuse_guards() -> None:
+    # The unique index of an optional field holds the documents with a value only (its partial
+    # filter is on the value's type), and that of a list those with an element: an equality with
+    # None, or with an empty list, gives a new document that the index does not refuse.
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Visitor)
+        visitors = client.model(Visitor)
+        await Visitor.create(client, visits=2)
+        for filter, name, key in (
+            (Visitor.email == None, "update_many", "email"),  # noqa: E711
+            (Visitor.tags == [], "find_one_and_update", "tags"),
+        ):
+            refused = (
+                rf"{name}\(upsert=True\) of Visitor: visits: would be above its bound le=2, which the update.*"
+                rf"\(an equality of {key} with None or an empty list does not count: the unique index holds only"
+            )
+            with pytest.raises(ValueError, match=refused):
+                await getattr(visitors, name)(filter, Visitor.visits.increment(), upsert=True)
+        assert [visitor.visits for visitor in await Visitor.find(client).all()] == [2]
+        # With a value, the index refuses the second document.
+        await Visitor.create(client, email="ada@example.com", tags=["a"], visits=2)
+        for filter in (Visitor.email == "ada@example.com", Visitor.tags == ["a"]):
+            with pytest.raises(bsonic.UniqueConstraintError):
+                await visitors.update_many(filter, Visitor.visits.increment(), upsert=True)
+
+
+class Holder(bsonic.Model, collection="holders"):
+    items: Attr[list[Any]] = field(default_factory=list, unique=True)
+    visits: Attr[int] = field(default=0, le=2)
+
+
+async def test_upserts_by_a_list_that_its_unique_index_holds_take_guards() -> None:
+    # The unique index of a list of Any holds the documents with a first element (items.0), even a
+    # null: an equality with [None] has its index refuse the document an upsert would add.
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Holder)
+        holders = client.model(Holder)
+        await Holder.create(client, items=[None], visits=2)
+        with pytest.raises(bsonic.UniqueConstraintError):
+            await holders.update_many(Holder.items == [None], Holder.visits.increment(), upsert=True)
+        with pytest.raises(ValueError, match=r"an equality of items with None or an empty list does not count"):
+            await holders.update_many(Holder.items == [], Holder.visits.increment(), upsert=True)
+        assert [holder.items for holder in await Holder.find(client).all()] == [[None]]
+
+
 class Bag(bsonic.Model, collection="bags"):
     key: Attr[str] = field(default="")
     pair: Attr[list[str]] = field(default_factory=lambda: ["a", "b"], min_length=2)
@@ -783,6 +834,50 @@ async def test_upserts_refuse_inserts_that_the_model_cannot_read_or_refuses(clie
     ):
         with pytest.raises(ValueError, match=r"upsert of Bag: an insert would store 1 element of pair, .*min_length=2"):
             await bags.find_one_and_update(Bag.key == "a", action, *required, upsert=True)
+
+
+class Tagged(bsonic.Model, collection="tagged"):
+    key: Attr[str] = field(default="", unique=True)
+    labels: Attr[dict[str, int]] = field(default_factory=lambda: {"a": 1, "b": 2}, min_length=2)
+
+
+async def test_upserts_refuse_a_dict_of_fewer_keys_than_its_min_length() -> None:
+    # A new document's dict holds only the keys that the actions give it: one, under min_length=2.
+    async with bsonic.testing.memory_client() as client:
+        await client.ensure_indexes(Tagged)
+        tagged = client.model(Tagged)
+        refused = r"upsert of Tagged: an insert would store 1 key of labels, which takes at least min_length=2"
+        for action in (Tagged.labels["de"].set(1), Tagged.labels["de"].increment(), Tagged.labels["de"].max(3)):
+            with pytest.raises(ValueError, match=refused):
+                await tagged.update(ObjectId(), action, upsert=True)
+            with pytest.raises(ValueError, match=refused):
+                await tagged.update_many(Tagged.key == "k", action, upsert=True)
+            with pytest.raises(ValueError, match=refused):
+                await tagged.find_one_and_update(Tagged.key == "k", action, upsert=True)
+        assert await Tagged.find(client).count() == 0
+        # Two keys, or the dict from the filter, are enough.
+        await tagged.update_many(Tagged.key == "k", Tagged.labels["de"].set(1), Tagged.labels["en"].set(2), upsert=True)
+        await tagged.update_many(
+            (Tagged.key == "j") & (Tagged.labels == {"a": 1, "b": 2}), Tagged.labels["de"].set(1), upsert=True
+        )
+        # A filter's equality of one key gives that key alone: with the action's, one key is too few.
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update_many(Tagged.labels["de"] == 3, Tagged.labels["de"].increment(), upsert=True)
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update(
+                ObjectId(), Tagged.labels["de"].increment(), condition=Tagged.labels["de"] == 3, upsert=True
+            )
+        # So does a filter's key alone, whatever the actions set beside it.
+        with pytest.raises(ValueError, match=refused):
+            await tagged.update_many(Tagged.labels["de"] == 3, Tagged.key.set("x"), upsert=True)
+        await tagged.update_many(
+            (Tagged.key == "i") & (Tagged.labels["de"] == 3), Tagged.labels["en"].set(1), upsert=True
+        )
+        assert {doc.key: doc.labels for doc in await Tagged.find(client).all()} == {
+            "k": {"de": 1, "en": 2},
+            "j": {"a": 1, "b": 2, "de": 1},
+            "i": {"de": 3, "en": 1},
+        }
 
 
 class Job(bsonic.Model, collection="jobs"):

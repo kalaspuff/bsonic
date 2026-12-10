@@ -542,6 +542,44 @@ async def test_get_or_create_refuses_filters_that_could_create_two_documents(cli
         await client.model(Visa).get_or_create(Visa.amount == 1)
 
 
+class Basket(bsonic.Model, collection="baskets"):
+    """Unique list fields, whose indexes' partial filters differ by the type of their elements."""
+
+    skus: Attr[list[str | None]] = field(default_factory=list, unique=True)
+    items: Attr[list[Any]] = field(default_factory=list, unique=True)
+    anything: Attr[Any] = field(default=0, unique=True)
+    rows: Attr[list[list[int]]] = field(default_factory=list, unique=True)
+    owner: Attr[str] = field(default="")
+    codes: Attr[list[str]] = field(default_factory=list)
+
+    by_owner_codes = bsonic.Index("owner", "codes", unique=True)
+
+
+async def test_get_or_create_refuses_lists_that_the_unique_index_leaves_out(client: bsonic.Client) -> None:
+    baskets = client.model(Basket)
+    refused = [
+        (Basket.skus == [], "skus"),
+        (Basket.skus == [None], "skus"),  # $type string: an element of nulls only is not a string
+        (Basket.items == [], "items"),  # items.0 exists
+        ((Basket.owner == "a") & (Basket.codes == []), "codes"),
+    ]
+    for condition, path in refused:
+        with pytest.raises(ValueError, match=re.escape(f"the filter compares {path} with an empty list")):
+            await baskets.get_or_create(condition)
+    # What the index holds: get_or_create() takes it (checked without I/O through the index's types).
+    from bsonic.repository import _held
+
+    types = {path: index.types.get(path) for index in model_indexes(Basket) for path, _ in index.keys}
+    assert _held(types["items"], [None])  # items.0 exists
+    assert _held(types["anything"], [])  # $type names array
+    assert _held(types["rows"], [])  # $type array: an array of arrays
+    assert _held(types["skus"], ["a", None])
+    assert types["owner"] is None  # every document has an owner: the index holds them all
+    assert _held(types["owner"], "")
+    assert not _held(types["skus"], [])
+    assert not _held(types["items"], [])
+
+
 async def test_calls_by_id_take_the_shard_key_as_keywords(client: bsonic.Client) -> None:
     orders = client.model(Order)
     with pytest.raises(TypeError, match=re.escape("get() of Order takes the fields of its shard key as keywords")):

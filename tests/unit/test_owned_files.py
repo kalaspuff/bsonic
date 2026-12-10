@@ -10,6 +10,7 @@ from typing import Annotated, Any
 import pytest
 
 import bsonic
+import bsonic.testing
 from bsonic import Attr, Ref, field
 from bsonic._delete_rules import Applying, describe, rules_for
 from bsonic.testing import memory_client
@@ -214,6 +215,24 @@ async def test_a_delete_many_stopped_part_way_deletes_or_reports_the_files_of_wh
             assert len([file async for file in scans.find()]) == 500
 
 
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_a_delete_whose_answer_was_lost_deletes_the_files_once_found_applied(atomic: bool) -> None:
+    async with memory_client() as client:
+        scans = client.gridfs("uof_scans")
+        scanned = await client.model(Scanned).create(Scanned(name="x", file_id=await scans.upload("a.png", b"png")))
+        # The delete is applied and its answer lost (every retry's too): the files, which go after
+        # it, were not deleted.
+        bsonic.testing.inject_fault(client, commands="findAndModify", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await scanned.delete(atomic=atomic)
+        bsonic.testing.clear_faults(client)
+        assert await client.model(Scanned).get(scanned.id) is None
+        assert len([file async for file in scans.find()]) == 1
+        # The instance's next delete finds it applied, and deletes its files then.
+        assert await scanned.delete(atomic=atomic) is None
+        assert [file async for file in scans.find()] == []
+
+
 async def test_a_delete_by_id_not_returning_checks_the_shard_key_as_its_find_and_modify_needs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -413,3 +432,162 @@ async def test_a_cancellation_of_a_delete_many_without_a_transaction_reports_its
             await client.model(Album).delete_many(Album.name == "a", atomic=False)
         left = sorted((event.fields["bucket"], event.fields["files"]) for event in events)
         assert left == [("uof_audio", 1), ("uof_covers", 1)]  # the album's, and its cascade's never deleted
+
+
+#: The label of a commit whose outcome is unknown; MaxTimeMSExpired (50) with it ends the retries of a commit.
+UNKNOWN_COMMIT = "UnknownTransactionCommitResult"
+TRANSIENT = "TransientTransactionError"
+
+
+async def test_a_commit_whose_outcome_stays_unknown_reports_the_files_left() -> None:
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers = client.gridfs("uof_covers")
+        album = await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        # The commit is applied and its answer lost (the driver's retry's too), then a commit again
+        # ends without saying: the delete is applied, and nothing deleted its files.
+        bsonic.testing.inject_fault(client, commands="commitTransaction", lose_response=True, times=2)
+        bsonic.testing.inject_fault(client, commands="commitTransaction", error=50, labels=[UNKNOWN_COMMIT])
+        with capture_events(client, "gridfs.*") as events, pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await album.delete()
+        assert await client.model(Album).find().count() == 0
+        assert len([file async for file in covers.find()]) == 1
+        (left,) = events
+        assert left.kind == "gridfs.files_left"
+        assert left.fields == {
+            "model": "Album",
+            "database": "test",
+            "bucket": "uof_covers",
+            "files": 1,
+            "error": "WriteOutcomeUnknownError",
+        }
+        assert "may have been applied (the outcome of its transaction's commit is unknown)" in left.message
+
+
+async def test_a_cancelled_commit_reports_the_files_left() -> None:
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers = client.gridfs("uof_covers")
+        await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        bsonic.testing.inject_fault(client, commands="commitTransaction", latency=0.5)
+        with capture_events(client, "gridfs.*") as events:
+            deleting = asyncio.ensure_future(client.model(Album).delete_many(Album.name == "a"))
+            await asyncio.sleep(0.2)  # the commit is sent, and waits
+            deleting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await deleting
+        assert [(event.fields["files"], event.fields["error"]) for event in events] == [(1, "cancelled")]
+        assert "the outcome of its transaction's commit is unknown" in events[0].message
+
+
+async def test_a_commit_of_the_applications_whose_outcome_stays_unknown_reports_the_files_left() -> None:
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers = client.gridfs("uof_covers")
+        album = await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        with capture_events(client, "gridfs.*") as events:
+            async with client.start_session() as session:
+                await session.start_transaction()
+                await session.model(Album).delete(album.id)
+                bsonic.testing.inject_fault(client, commands="commitTransaction", error=50, labels=[UNKNOWN_COMMIT])
+                with pytest.raises(bsonic.BsonicError) as raised:
+                    await session.commit_transaction()
+                assert UNKNOWN_COMMIT in raised.value.labels
+                assert events == []  # a commit again may still apply it, and delete the files
+            # The session ended without one.
+        assert [(event.fields["files"], event.fields["error"]) for event in events] == [
+            (1, type(raised.value).__name__)
+        ]
+        assert "the outcome of its transaction's commit is unknown" in events[0].message
+
+
+async def test_a_commit_again_after_an_unknown_outcome_deletes_the_files() -> None:
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers = client.gridfs("uof_covers")
+        album = await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        with capture_events(client, "gridfs.*") as events:
+            async with client.start_session() as session:
+                await session.start_transaction()
+                await session.model(Album).delete(album.id)
+                bsonic.testing.inject_fault(client, commands="commitTransaction", error=50, labels=[UNKNOWN_COMMIT])
+                with pytest.raises(bsonic.BsonicError):
+                    await session.commit_transaction()
+                await session.commit_transaction()  # applied now
+                await session.start_transaction()  # (what the commit ran is not reported when the next one starts)
+                await session.abort_transaction()
+        assert events == []
+        assert await client.model(Album).find().count() == 0
+        assert [file async for file in covers.find()] == []
+
+
+async def test_a_cancellation_after_mongodb_aborted_the_commit_reports_no_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bsonic.session
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers = client.gridfs("uof_covers")
+        await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        # MongoDB aborts the commit (NoSuchTransaction): nothing was applied, and the cancellation
+        # comes while run_transaction() waits to run the transaction again.
+        bsonic.testing.inject_fault(client, commands="commitTransaction", error=251, labels=[TRANSIENT])
+        monkeypatch.setattr(bsonic.session, "_backoff", lambda attempt: 5.0)
+        with capture_events(client, "gridfs.*") as events:
+            deleting = asyncio.ensure_future(client.model(Album).delete_many(Album.name == "a"))
+            await asyncio.sleep(0.2)
+            deleting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await deleting
+        assert events == []
+        assert await client.model(Album).find().count() == 1
+
+
+async def test_a_commit_again_that_mongodb_aborts_settles_an_unknown_outcome() -> None:
+    from bsonic.testing import capture_events
+
+    async with memory_client() as client:
+        covers = client.gridfs("uof_covers")
+        album = await client.model(Album).create(Album(name="a", cover=await covers.upload("a.png", b"png")))
+        with capture_events(client, "gridfs.*") as events:
+            async with client.start_session() as session:
+                await session.start_transaction()
+                await session.model(Album).delete(album.id)
+                bsonic.testing.inject_fault(client, commands="commitTransaction", error=50, labels=[UNKNOWN_COMMIT])
+                with pytest.raises(bsonic.BsonicError):
+                    await session.commit_transaction()
+                bsonic.testing.inject_fault(client, commands="commitTransaction", error=251, labels=[TRANSIENT])
+                with pytest.raises(bsonic.BsonicError) as raised:
+                    await session.commit_transaction()
+                assert TRANSIENT in raised.value.labels  # aborted: nothing was applied
+        assert events == []
+
+
+class Renamed(bsonic.Model, collection="uof_renamed"):
+    """A field of file ids renamed: documents written before store them under the old name."""
+
+    file_id: Attr[bsonic.ObjectId | None] = field(default=None, owns_files="uof_scans", read_names=("file",))
+    previews: Attr[list[bsonic.ObjectId]] = field(default_factory=list, owns_files="uof_scans", read_names=("thumbs",))
+
+
+@pytest.mark.parametrize("how", ["instance", "by_id", "delete_many", "not_atomic"])
+async def test_the_files_of_a_document_stored_under_an_old_name_are_deleted(how: str) -> None:
+    async with memory_client() as client:
+        scans = client.gridfs("uof_scans")
+        file_id, preview = await scans.upload("a.png", b"png"), await scans.upload("b.png", b"png")
+        renamed = client.model(Renamed)
+        await renamed.collection.insert_one({"file": file_id, "thumbs": [preview]})
+        (old,) = await renamed.find().all()
+        assert (old.file_id, old.previews) == (file_id, [preview])  # as reads take it
+        if how == "instance":
+            await old.delete()
+        elif how == "by_id":
+            assert await renamed.delete(old.id, returning=False)
+        else:
+            assert await renamed.delete_many(Renamed.id == old.id, atomic=how != "not_atomic") == 1
+        assert [file async for file in scans.find()] == []
