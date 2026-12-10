@@ -1753,10 +1753,7 @@ impl Backend for MemoryBackend {
     async fn list_collection_names(&self, database: &str) -> Result<Vec<String>> {
         let command = Command::read("listCollections", None, Retry::Read);
         self.run(command, None, |state, _| {
-            Step::Done(Ok(commands::listed(state.databases.get(database), true)
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect()))
+            Step::Done(Ok(commands::listed(state, database, true).into_iter().map(|(name, _)| name).collect()))
         })
         .await
     }

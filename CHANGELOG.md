@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **The in-memory MongoDB lists a collection that a transaction creates once it commits**:
+  `listCollections` and `list_collection_names()` outside an open transaction listed the
+  collections it had created (by a write, or an explicit `create`), which a server lists only once
+  the transaction commits, and an explicit `create` in a transaction stayed when it aborted. Both
+  are as on MongoDB 7.0-9.0 now ([#504](https://github.com/kalaspuff/bsonic/issues/504)).
+
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:

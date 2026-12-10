@@ -275,6 +275,12 @@ impl Collection {
         Collection { indexes: Vec::new(), timeseries: Some(series), ..Collection::new() }
     }
 
+    /// Whether it holds what outlives the transaction that created it: a committed document,
+    /// or an index besides `_id_` (an abort of that transaction leaves such a collection).
+    fn outlives_its_transaction(&self) -> bool {
+        self.indexes.len() > 1 || self.records.values().any(|record| !record.versions.is_empty())
+    }
+
     /// The UUID its change events carry: none for a view or a time series collection, which
     /// MongoDB keeps as a view of a collection of buckets.
     pub(super) fn logged_uuid(&self) -> Option<Uuid> {
@@ -525,6 +531,41 @@ impl State {
         database.collections.insert(namespace.collection.clone(), collection);
     }
 
+    /// Adds `collection` as `namespace` (which does not exist), made by `writer`: in its
+    /// transaction if it runs in one, which an abort undoes and listings outside it leave out
+    /// until it commits ([`Self::uncommitted`]).
+    pub(super) fn create_collection(&mut self, namespace: &Namespace, collection: Collection, writer: Writer) {
+        let Some(transaction) = writer.transaction() else {
+            self.insert_collection(namespace, collection);
+            return;
+        };
+        self.log_creation(namespace, &collection, writer);
+        if let Some(transaction) = self.transactions.get_mut(&transaction) {
+            transaction.created.push((namespace.clone(), collection.uuid));
+        }
+        self.databases
+            .entry(namespace.database.clone())
+            .or_default()
+            .collections
+            .insert(namespace.collection.clone(), collection);
+    }
+
+    /// The collections of `database` that open transactions created and have not committed,
+    /// which a server lists only once they commit (`listCollections` outside them).
+    pub(super) fn uncommitted(&self, database: &str) -> BTreeSet<&str> {
+        let Some(collections) = self.databases.get(database) else { return BTreeSet::new() };
+        self.transactions
+            .values()
+            .filter(|transaction| transaction.aborted.is_none())
+            .flat_map(|transaction| &transaction.created)
+            .filter(|(namespace, _)| namespace.database == database)
+            .filter_map(|(namespace, uuid)| {
+                let (name, collection) = collections.collections.get_key_value(&namespace.collection)?;
+                (collection.uuid == *uuid && !collection.outlives_its_transaction()).then_some(name.as_str())
+            })
+            .collect()
+    }
+
     /// The collection, created (with the index of `_id`) when it does not exist.
     pub(super) fn collection_mut(&mut self, namespace: &Namespace) -> &mut Collection {
         // A creation is recorded only while the oplog records: until then, one lookup.
@@ -590,16 +631,7 @@ impl State {
             Writer::Direct => None,
         };
         if (transaction.is_some() || self.oplog.recording()) && self.collection(namespace).is_none() {
-            let collection = Collection::new();
-            self.log_creation(namespace, &collection, writer);
-            if let Some(transaction) = transaction.and_then(|id| self.transactions.get_mut(&id)) {
-                transaction.created.push((namespace.clone(), collection.uuid));
-            }
-            self.databases
-                .entry(namespace.database.clone())
-                .or_default()
-                .collections
-                .insert(namespace.collection.clone(), collection);
+            self.create_collection(namespace, Collection::new(), writer);
         }
         let time = self.clock + 1;
         let oldest = self.snapshots.keys().next().copied();
