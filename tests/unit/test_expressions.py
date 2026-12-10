@@ -926,6 +926,9 @@ def test_actions_that_read_a_field_with_old_names_need_its_key_or_none_of_them()
     # remove() takes the old keys too: reads would give their value rather than the default.
     assert compile_update([Tally.points.remove()], Tally).update == {"$unset": {"p": "", "pts": "", "score": ""}}
     assert compile_update([Tally.moved.count.remove()], Tally).update == {"$unset": {"moved.count": "", "moved.n": ""}}
+    # So does a remove() beside an expression, which makes the update a pipeline.
+    pipeline: Any = compile_update([Tally.points.remove(), Tally.moved.count.set(Tally.moved.count + 1)], Tally).update
+    assert pipeline[-1] == {"$unset": ["p", "pts", "score"]}
 
 
 def test_guards_keep_embedded_documents_whole() -> None:

@@ -4138,9 +4138,8 @@ def compile_update(
         if field is not None and field.info.read_names and not lenient:
             if action.operator == "$unset":
                 # Reads would take the value of an old key: it goes too.
-                parent = key.rpartition(".")[0]
-                for old in field.info.read_names:
-                    update["$unset"].setdefault(f"{parent}.{old}" if parent else old, "")
+                for old in _old_keys(path, key, field):
+                    update["$unset"].setdefault(old, "")
             elif action.operator in _READING and not path._positional():
                 guards.append(_old_names_guard(path, field))
     if not update:
@@ -4177,23 +4176,23 @@ def _old_names_guard(path: Path[Any], field: FieldSpec) -> tuple[Condition, Fiel
     operator would change the field's key alone, as if the document had no value: an increment
     would store the amount and lose the value read.
     """
-    parent = path._stored[:-1]
-    prefix = path._python.rpartition(".")[0]
     current = Path._make(path._model, path._root, path._python, path._stored, field, field.type, path._array)
-    condition: Condition = current.exists()
-    absent: Condition | None = None
-    for old in field.info.read_names:
-        stored = Path._make(
-            path._model, path._root, f"{prefix}.{old}" if prefix else old, (*parent, old), None, None, path._array
-        )
-        absent = stored.not_exists() if absent is None else absent & stored.not_exists()
-    assert absent is not None
     names = ", ".join(field.info.read_names)
-    return condition | absent, FieldError(
+    return _old_names_held(path, field, current.exists()), FieldError(
         path._python,
         f"the document holds it under an old name ({names}), which the update would not read: set() the field, or "
         "save() the document read (which moves it to its key) first",
     )
+
+
+def _old_keys(path: Path[Any], key: str, field: FieldSpec | None = _UNRESOLVED) -> list[str]:
+    """The stored keys of the old names (``read_names``) of the field at ``key``, the stored key of ``path``."""
+    if field is _UNRESOLVED:
+        field = path._field_spec()
+    if field is None or not field.info.read_names:
+        return []
+    parent = key.rpartition(".")[0]
+    return [f"{parent}.{old}" if parent else old for old in field.info.read_names]
 
 
 #: The values of update actions that :func:`compile_update` completes with the other actions.
@@ -4649,6 +4648,8 @@ def _compile_pipeline(actions: Sequence[UpdateAction], model: type | None, lenie
         value = action._value
         if action.operator == "$unset":
             unsets.append(key)
+            if not lenient:
+                unsets.extend(_old_keys(path, key))  # (reads would take the value of an old key: it goes too)
         elif type(value) is _Computed:
             operand: Any = value.value
             sets[key] = context.operand(operand, "set()") if isinstance(operand, Path) else operand._compile(context)

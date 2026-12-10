@@ -272,6 +272,13 @@ async def test_updates_of_a_field_read_under_an_old_name(models: bsonic.Client) 
     assert tally is not None
     assert (tally.points, tally.tags) == (9, [])
     assert await stored(models, Tally, oid) == {"_id": oid, "pts": 7, "points": 9}
+    # So does a remove() beside an expression, which makes the update a pipeline.
+    other = ObjectId()
+    await tallies.collection.insert_one({"_id": other, "points": 1, "labels": ["a"]})
+    tally = await tallies.update(other, Tally.tags.remove(), Tally.points.set(Tally.points + 1))
+    assert tally is not None
+    assert (tally.points, tally.tags) == (2, [])
+    assert await stored(models, Tally, other) == {"_id": other, "points": 2}
 
 
 class Versioned(bsonic.Model, collection="versioned"):
