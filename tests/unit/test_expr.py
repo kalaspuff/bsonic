@@ -11,7 +11,7 @@ from typing import Any, Literal
 import pytest
 
 import bsonic
-from bsonic import Attr, Expression, F, ValidationError, expr, field
+from bsonic import Attr, Expression, F, UpdateAction, ValidationError, expr, field
 from bsonic.expressions import _plain, compile_update
 
 
@@ -687,6 +687,25 @@ def test_set_of_an_expression_leaves_out_documents_without_a_field_it_reads() ->
         {"total": {"$exists": True}},
         {"bonus": {"$exists": True}},
     ]
+
+
+def test_set_of_an_expression_guards_a_field_it_reads_the_same_way_each_time() -> None:
+    # The guard of a field that expressions read is worked out once (kept on its path): each update
+    # still gets it, and its error names the field that update sets.
+    def lacking(action: UpdateAction) -> list[tuple[dict[str, Any], str]]:
+        return [(condition.to_filter(), error.message) for condition, error in compile_update([action], Late).guards]
+
+    first = lacking(Late.total.set(Late.qty + Late.bonus))
+    assert first == lacking(Late.total.set(Late.qty + Late.bonus))
+    other = lacking(Late.qty.set(Late.bonus * 2))
+    assert [condition for condition, _ in first] == [condition for condition, _ in other]
+    assert [condition for condition, _ in first] == [{"bonus": {"$exists": True}}]
+    assert "and Late.total.set() would compute with null" in first[0][1]
+    assert "and Late.qty.set() would compute with null" in other[0][1]
+    assert lacking(Late.total.set(Late.qty + Late.bonus)) == first  # (after the other field's)
+    # if_null() still leaves out the guard of a field it gives a default, though the path has one kept.
+    assert lacking(Late.total.set(Late.qty + Late.bonus.if_null(2))) == []
+    assert lacking(Late.total.set(Late.bonus + Late.bonus.if_null(2))) == first  # (read without it too)
 
 
 def test_set_of_an_expression_stores_none_as_set_of_none_does() -> None:
