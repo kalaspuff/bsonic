@@ -26,7 +26,7 @@ fields, computed updates and groups), GeoJSON values and the geospatial and text
 ``ensure_indexes()``, files that documents own (``owns_files=``), delete rules that run hooks
 (``hooks=True``) and a change stream on the in-memory MongoDB; a seventh what 0.7.0 adds:
 ``async with session.start_transaction()``, a raw collection's positional projection and cursor
-``sort()``, ``skip()`` and ``limit()``, an ``int`` field that chooses a union's member
+``sort()``, ``skip()`` and ``limit()``, ``bsonic.ref_paths()``, an ``int`` field that chooses a union's member
 (``chosen_by=``), a codec field that refuses ``None``, and (where pydantic is installed, which the
 release's smoke environments leave out) ``save()`` writing what a validated read's validators
 changed; and that ``bsonic guide`` prints a shipped guide.
@@ -626,6 +626,14 @@ async def added_in_0_7_0() -> None:
         assert "declare Sku | None" in str(refused), refused
         line = await Line.create(client, sku=Sku("A-1"))
         assert (await Line.get_or_raise(client, line.id)).sku.value == "A-1"
+        # ref_paths() lists the paths of references of a model, as fetch() takes them.
+        account = await Account.create(client, id="acc-1")
+        await Holding.create(client, account=bsonic.Ref(account))
+        refs = bsonic.ref_paths(Holding)
+        assert refs.paths == (Holding.account,), refs
+        loaded = await Holding.find(client).fetch(*refs.paths, through=refs.through).one()
+        assert loaded.account.value == account, loaded
+        assert bsonic.ref_paths(Account).paths == (), "a model without references has no paths"
         # An int field chooses the member of a union, and keeps its type: a version outside the keys is refused.
         shipping = await Shipping.create(client, schema_version=2, content=Stack(size=4))
         read = await Shipping.get_or_raise(client, shipping.id)
