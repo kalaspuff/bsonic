@@ -740,8 +740,27 @@ pub fn cases() -> Vec<Case> {
             ("lookahead-never-obeyed-keeps-its-group-number", doc! {"s": regex("^(?=(b)){0}(a)\\2", "")}),
             ("repeated-lookbehind", doc! {"s": regex("b(?<=b)+$", "")}),
             ("repeated-named-group", doc! {"s": regex("^(?<n>a)+$", "")}),
+            ("lookbehind-of-alternatives-of-different-lengths", doc! {"s": regex("(?<=a|bc)b", "")}),
+            ("lookbehind-of-a-reference", doc! {"s": regex("(a)(?<=\\1)b", "")}),
         ],
     ));
+    // PCRE2 refuses a lookbehind that is not of a fixed length (51091); fancy-regex takes variable
+    // lengths with its `variable-lookbehinds` feature, which bsonic builds it without.
+    for (name, pattern) in [
+        ("repeat", "(?<=a+)b"),
+        ("optional", "(?<=ab?)b"),
+        ("bounded-repeat", "(?<=a{1,2})b"),
+        ("negative-class-repeat", "(?<!\\w*)b"),
+    ] {
+        cases.push(
+            find(
+                format!("filter/regex-syntax/lookbehind-of-a-{name}-is-not-fixed-length"),
+                &[doc! {"_id": 1, "s": "ab"}],
+                doc! {"s": regex(pattern, "")},
+            )
+            .refused(),
+        );
+    }
     cases.push(
         find(
             "filter/regex-syntax/groups-nest-250-deep",

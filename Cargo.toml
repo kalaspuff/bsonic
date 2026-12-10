@@ -17,7 +17,7 @@ async-trait = "0.1"
 # The `bson` crate the driver uses (bson 3, selected by the driver's `bson-3` feature).
 bson = { version = "3.1", default-features = false, features = ["compat-3-0-0", "serde"] }
 # Regular expressions of the in-memory query engine (PCRE syntax: lookaround, backreferences).
-fancy-regex = "0.21"
+fancy-regex = { version = "0.21", default-features = false, features = ["std", "unicode", "perf"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 # The official MongoDB driver: connection strings, SRV, TLS (rustls with ring), authentication,
