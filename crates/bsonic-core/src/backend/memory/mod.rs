@@ -2860,6 +2860,42 @@ mod tests {
         assert_eq!(state.scan(&namespace, Reader::Latest).len(), 1);
     }
 
+    /// `listCollections` leaves out a collection an open transaction created until it commits,
+    /// unless it holds what an abort would leave (a document another writer committed, an index
+    /// besides `_id_`): it lists, during the transaction, what an abort keeps (#504).
+    #[test]
+    fn a_collection_an_open_transaction_created_is_listed_as_its_abort_would_leave_it() {
+        let listed = |state: &State| -> Vec<String> {
+            commands::listed(state, "test", true).into_iter().map(|(name, _)| name).collect()
+        };
+        let options = mql::Options::new(mql::Version::V8_0);
+        for other in ["nothing", "a committed document", "an index"] {
+            let mut state = State::default();
+            let namespace = Namespace::new("test", "n");
+            let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+            let writer = Writer::Transaction { id: transaction, snapshot };
+            state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 1})), writer).expect("an insert");
+            match other {
+                "a committed document" => {
+                    let document = Arc::new(bson::rawdoc! {"_id": 2});
+                    state.write(&namespace, None, Some(document), Writer::Direct).expect("an insert");
+                }
+                "an index" => {
+                    let spec = crate::backend::IndexSpec { keys: bson::rawdoc! {"key": 1}, ..Default::default() };
+                    let index = Index::new(&spec, &options).expect("an index");
+                    state.collection_mut(&namespace).add_index(index).expect("added");
+                }
+                _ => {}
+            }
+            let during = listed(&state);
+            state.abort(transaction, state::Aborted::Replaced);
+            let after = listed(&state);
+            assert_eq!(during, after, "with {other}");
+            let expected: &[&str] = if other == "nothing" { &[] } else { &["n"] };
+            assert_eq!(after, expected, "with {other}");
+        }
+    }
+
     /// A transaction that began before the oplog recorded writes reports each of its writes at its
     /// commit, in order, as a server does: those it wrote before the oplog started (two changes of
     /// one document are two events, not one of its last version) and after.
