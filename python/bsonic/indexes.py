@@ -830,7 +830,8 @@ def _check_timeseries(
                 (attribute,) = scope
                 read: list[str] = []
                 _filter_fields(index.partial_filter or {}, read)
-                if all(_under(path, meta) for path in read if path != attribute):
+                own = [path for path in read if path != attribute]
+                if meta is not None and own and all(_under(path, meta) for path in own):
                     model = covered.__name__
                     raise TypeError(
                         f"{ttl}, and {model}'s indexes cover its documents alone through a partial filter on "

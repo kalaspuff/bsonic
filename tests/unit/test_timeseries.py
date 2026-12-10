@@ -270,6 +270,15 @@ def test_a_ttl_index_of_a_subclass_is_refused_for_its_entity_scope() -> None:
         class Indoor(Reading, entity="indoor"):
             expiry = bsonic.Index("taken_at", expire_after=60, partial_filter={"sensor": "a"})
 
+    # Where its own filter is refused on the root too (empty, or reading a measurement field), the
+    # general message says what the filter needs.
+    general = r"Outdoor\.expiry: .* reads the meta field alone on one \(72\): declare it on taken_at with a partial"
+    for partial in ({}, {"celsius": 1.0}, {"sensor": "a", "celsius": 1.0}):
+        with pytest.raises(TypeError, match=general):
+
+            class Outdoor(Reading, entity="outdoor"):
+                expiry = bsonic.Index("taken_at", expire_after=60, partial_filter=partial or None)
+
 
 def test_hashed_keys_of_the_meta_field_and_2dsphere_keys_of_measurement_fields_are_taken() -> None:
     model = declare(
