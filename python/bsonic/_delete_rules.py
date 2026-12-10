@@ -34,7 +34,13 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
 from bsonic._core import Ref
-from bsonic.errors import ReferencedError, UnsupportedTopologyError, WriteConcernError, WriteOutcomeUnknownError
+from bsonic.errors import (
+    BsonicError,
+    ReferencedError,
+    UnsupportedTopologyError,
+    WriteConcernError,
+    WriteOutcomeUnknownError,
+)
 from bsonic.events import EventKind
 
 if TYPE_CHECKING:
@@ -829,6 +835,8 @@ class Applying:
         self.transaction = session is not None and session.in_transaction
         #: The ``"deny"`` rules are checked before anything is written (see the class's docstring).
         self.ahead = ahead or not self.transaction
+        #: The plan comes before the application's transaction sent anything (see :meth:`_absent`).
+        self._application = ahead and self.transaction
         #: What the delete deletes, by the class that declares the collection: each id by its
         #: encoded form (the cycle check), with its value.
         self.deleted: dict[type, dict[bytes, Any]] = {}
@@ -930,13 +938,62 @@ class Applying:
             for deleted, deleted_ids in level:
                 if not deleted_ids:
                     continue
-                for rule in rules_for(deleted):
-                    holder = rule.holder()
-                    # (The files of the documents are read with their ids: see owned().)
-                    if holder is not None and rule.action != "files":
+                # (The files of the documents are read with their ids: see owned().)
+                reached = [
+                    (rule, holder)
+                    for rule in rules_for(deleted)
+                    if (holder := rule.holder()) is not None and rule.action != "files"
+                ]
+                absent = await self._absent([holder for _, holder in reached])
+                for rule, holder in reached:
+                    if holder not in absent:
                         await self._plan_rule(rule, holder, deleted, deleted_ids, depth, following)
+                    elif rule.action == "cascade":
+                        self._check_cascade(
+                            holder, rule
+                        )  # (a misconfigured cascade is refused whether or not it reaches documents)
             level = following
             depth += 1
+
+    async def _absent(self, holders: Sequence[type]) -> set[type]:
+        """The models among ``holders`` whose collections do not exist: their rules reach no document.
+
+        A sharded cluster aborts a transaction that touches a collection that does not exist yet
+        (``TransientTransactionError``: its shards do not know its sharding status), once for each
+        such collection, and bsonic's transaction then plans and runs the hooks again each time
+        (ADR 0059). One ``listCollections`` for each database, of the collections not found to
+        exist before (those are remembered by the client), settles it. Asked after the
+        transaction sent its first command, so that a collection absent now was absent from the
+        snapshot it reads: skipping its rule is what the rule would have done. In the
+        application's transaction, which may have sent nothing yet, nothing is skipped.
+        """
+        if self._application or not holders:
+            return set()
+        found = self.client._rule_collections
+        asking: dict[str, tuple[Any, dict[str, list[type]]]] = {}  # by database: its handle, the models by name
+        for holder in dict.fromkeys(holders):
+            collection = self.client.model(holder).collection
+            if collection.full_name not in found:
+                database = collection.database
+                asking.setdefault(database.name, (database, {}))[1].setdefault(collection.name, []).append(holder)
+        absent: set[type] = set()
+        for database, names in asking.values():
+            try:
+                reply = await database.command(
+                    {"listCollections": 1, "filter": {"name": {"$in": list(names)}}, "nameOnly": True}
+                )
+            except BsonicError:  # (it may not list collections: its rules apply as they did)
+                reply = {"cursor": {"firstBatch": [{"name": name} for name in names]}}
+            cursor = reply.get("cursor") or {}
+            listed = {entry["name"] for entry in cursor.get("firstBatch") or []}
+            if cursor.get("id"):  # never seen (servers answer it in one batch): apply the rules
+                listed = set(names)
+            for name, models in names.items():
+                if name in listed:
+                    found.add(f"{database.name}.{name}")
+                else:
+                    absent.update(models)
+        return absent
 
     async def _plan_rule(
         self,
