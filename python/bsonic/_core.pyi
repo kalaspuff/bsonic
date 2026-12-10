@@ -847,6 +847,7 @@ def decode_model(
     partial: bool = False,
     bind: Sequence[tuple[str, Any]] | None = None,
     target: object | None = None,
+    construct: bool = False,
 ) -> Any: ...
 def decode_models(
     plan: DocumentPlan,

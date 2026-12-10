@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -530,3 +531,150 @@ async def test_a_recursive_type_alias_is_written_read_and_queried(models: bsonic
     grove.tree = [[[0]]]
     await grove.save()
     assert (await models.model(Grove).get_or_raise(grove.id)).tree == [[[0]]]
+
+
+# ---- what a validated read changes (#477) -------------------------------------------------------
+
+
+class Coupon(bsonic.PydanticModel, collection="pydantic_coupons"):
+    """A flag that a validator derives from another field, so that reads change it."""
+
+    code: str = Field(frozen=True)
+    uses_left: int = 0
+    exhausted: bool = False
+    expires_in: int | None = Field(None, validate_default=True)
+    version: Annotated[str | None, bsonic.Version()] = None
+
+    @field_validator("code")
+    @classmethod
+    def upper(cls, value: str) -> str:
+        return value.upper()
+
+    @field_validator("exhausted")
+    @classmethod
+    def derived(cls, value: bool, info: ValidationInfo) -> bool:
+        return info.data.get("uses_left", 0) <= 0
+
+    @field_validator("expires_in")
+    @classmethod
+    def thirty(cls, value: int | None) -> int:
+        return 30 if value is None else value
+
+    @bsonic.stored
+    def active(self) -> bool:
+        return not self.exhausted
+
+
+class Street(BaseModel):
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def title(cls, value: str) -> str:
+        return value.title()
+
+
+class Parcel(bsonic.PydanticModel, collection="pydantic_parcels"):
+    """Exact itself: what an embedded model's validator changes on reads is saved too."""
+
+    weight: int
+    streets: list[Street] = Field(default_factory=list)
+
+
+async def test_save_writes_what_a_validated_read_changed(models: bsonic.Client) -> None:
+    coupons = models.model(Coupon)
+    stale = {"_id": ObjectId(), "code": "a1", "uses_left": 0, "exhausted": False, "active": True}  # no expires_in
+    await coupons.collection.insert_one(stale)
+    coupon = await coupons.get_or_raise(stale["_id"])
+    assert (coupon.code, coupon.exhausted, coupon.expires_in) == ("A1", True, 30)
+    assert bsonic.changed(coupon) == {"code", "exhausted", "expires_in", "active"}
+    assert await coupons.find(Coupon.exhausted == True).count() == 0  # noqa: E712
+    coupon.exhausted = True  # the same value again
+    assert bsonic.changed(coupon) == {"code", "exhausted", "expires_in", "active"}
+    await coupon.save()  # the frozen code is written as the validator made it, as an upgrade's
+    document = await stored(models, Coupon, stale["_id"])
+    assert {key: document[key] for key in ("code", "exhausted", "expires_in", "active")} == {
+        "code": "A1",
+        "exhausted": True,
+        "expires_in": 30,
+        "active": False,
+    }
+    assert document["version"] == coupon.version is not None
+    assert bsonic.changed(coupon) == frozenset()
+    assert await coupons.find(Coupon.exhausted == True).count() == 1  # noqa: E712
+    again = await coupons.get_or_raise(stale["_id"])
+    assert bsonic.changed(again) == frozenset()
+    assert await again.save() is again  # nothing to send
+
+
+async def test_an_update_of_an_instance_that_a_validated_read_changed_is_not_refused(
+    models: bsonic.Client,
+) -> None:
+    coupons = models.model(Coupon)
+    await coupons.collection.insert_one({"_id": (id := ObjectId()), "code": "b2", "uses_left": 1, "exhausted": True})
+    coupon = await coupons.get_or_raise(id)
+    assert bsonic.changed(coupon) == {"code", "exhausted", "expires_in", "active"}
+    await coupon.update(bsonic.attr(Coupon.uses_left).set(0))  # the refresh validates the stored document again
+    assert (coupon.uses_left, coupon.exhausted) == (0, True)
+    assert (await stored(models, Coupon, id))["exhausted"] is True  # updated, by the update's own write
+
+
+async def test_save_writes_what_the_validators_of_embedded_models_changed_on_read(models: bsonic.Client) -> None:
+    parcels = models.model(Parcel)
+    await parcels.collection.insert_one({"_id": (id := ObjectId()), "weight": 2, "streets": [{"name": "main st"}]})
+    parcel = await parcels.get_or_raise(id)
+    assert parcel.streets == [Street(name="Main St")]
+    assert bsonic.changed(parcel) == {"streets"}
+    await parcel.save()
+    assert (await stored(models, Parcel, id))["streets"] == [{"name": "Main St"}]
+
+
+class Site(bsonic.PydanticModel, collection="pydantic_sites"):
+    """Validated, with a value stored as pydantic dumps it, which validated reads leave to pydantic."""
+
+    url: HttpUrl
+    title: str = ""
+
+    @field_validator("title")
+    @classmethod
+    def strip(cls, value: str) -> str:
+        return value.strip()
+
+
+async def test_a_validated_read_of_a_value_stored_in_its_json_form_is_no_change(models: bsonic.Client) -> None:
+    sites = models.model(Site)
+    await sites.collection.insert_one({"_id": (id := ObjectId()), "url": "https://bsonic.dev/", "title": " B "})
+    with warnings.catch_warnings(record=True) as caught:  # pydantic warns when it dumps a value not of the type
+        warnings.simplefilter("always")
+        site = await sites.get_or_raise(id)
+        assert bsonic.changed(site) == {"title"}
+        await site.save()
+    assert [str(warning.message) for warning in caught] == []
+    assert await stored(models, Site, id) == {"_id": id, "url": "https://bsonic.dev/", "title": "B"}
+
+
+class Link(bsonic.PydanticModel, collection="pydantic_links"):
+    """A validator that makes a legacy stored value readable (a URL stored without its scheme)."""
+
+    url: HttpUrl
+    clicks: int = 0
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def scheme(cls, value: object) -> object:
+        return f"https://{value}" if isinstance(value, str) and "://" not in value else value
+
+
+async def test_a_document_that_only_its_validators_make_readable_compares_with_the_instance_as_read(
+    models: bsonic.Client,
+) -> None:
+    links = models.model(Link)
+    await links.collection.insert_one({"_id": (id := ObjectId()), "url": "example.com", "clicks": 1})
+    link = await links.get_or_raise(id)
+    assert str(link.url) == "https://example.com/"
+    assert bsonic.changed(link) == frozenset()  # as before: the stored value does not decode without them
+    link.clicks = 2
+    assert bsonic.changed(link) == {"clicks"}
+    await link.save()
+    await link.update(bsonic.attr(Link.clicks).set(3))
+    assert await stored(models, Link, id) == {"_id": id, "url": "example.com", "clicks": 3}

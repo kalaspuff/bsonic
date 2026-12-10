@@ -175,6 +175,7 @@ def resolve_options(
     *,
     is_model: bool,
     library: bool = False,
+    base: str = "bsonic.Model",
     abstract: bool = False,
     collection: str | None = None,
     database: str | None = None,
@@ -192,6 +193,8 @@ def resolve_options(
 ) -> ModelOptions:
     """A class's options: its class keywords, checked, with what its bases declare (``inherited``).
 
+    ``base`` is the class that models of its kind derive from (``bsonic.PydanticModel``), for messages.
+
     Raises:
         TypeError: A keyword out of place, or a value that it does not take.
     """
@@ -208,9 +211,8 @@ def resolve_options(
             raise TypeError(
                 f"{where}: a subclass keeps its base's collection ({base_collection!r}): its documents are the "
                 "base's, told apart by entity=. For the same fields in another collection (drafts, an archive), "
-                "declare them on an abstract base (class Shared(bsonic.Model, abstract=True)) and derive each "
-                "collection's model from it (docs/guides/modeling.md#the-same-shape-in-two-collections, "
-                "docs/adr/0041-a-subclass-keeps-its-bases-collection.md)"
+                f"declare them on an abstract base (class Shared({base}, abstract=True)) and derive each "
+                "collection's model from it (bsonic guide modeling#the-same-shape-in-two-collections)"
             )
     if database is not None:
         _check_name(database, "database", where)

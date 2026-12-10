@@ -949,6 +949,10 @@ class _JsonForm:
     def encode(self, value: Any) -> Any:
         return self._adapter.dump_python(value, mode="json")
 
+    def __bsonic_construct__(self, value: Any) -> Any:
+        """The value of a document decoded without validation (``decode_model(..., construct=True)``)."""
+        return self.validate(value)
+
 
 class _SecretForm:
     """Stores a ``SecretStr`` or ``SecretBytes`` as its value (which its JSON form masks)."""
@@ -1882,6 +1886,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             cls.__name__,
             [type.__getattribute__(base, "__bsonic_options__") for base in bases],
             is_model=True,
+            base="bsonic.PydanticModel",
             abstract=abstract,
             collection=collection,
             database=database,

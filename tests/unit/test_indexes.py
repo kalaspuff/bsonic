@@ -133,6 +133,32 @@ def test_index_and_shard_key_refuse_what_mongodb_would(make: Any, error: type[Ex
         make()
 
 
+def test_key_helpers_given_a_path_name_the_field_and_desc_the_paths_own_sort() -> None:
+    class Ranked(bsonic.PydanticModel, collection="ranked"):
+        age: int = 0
+
+    cases = [
+        (
+            lambda: bsonic.desc(bsonic.attr(Ranked.age)),  # type: ignore[arg-type]
+            "desc() takes a field name (an index key: bsonic.desc('age')), got the path Ranked.age: to sort by it, "
+            "write bsonic.attr(Ranked.age).desc()",
+        ),
+        (
+            lambda: bsonic.desc(Place.reviews.author),  # type: ignore[arg-type]
+            "desc() takes a field name (an index key: bsonic.desc('reviews.author')), got the path "
+            "Place.reviews.author: to sort by it, write Place.reviews.author.desc()",
+        ),
+        (
+            lambda: bsonic.hashed(Order.number),  # type: ignore[arg-type]
+            "hashed() takes a field name, got the path Order.number: write bsonic.hashed('number')",
+        ),
+    ]
+    for make, message in cases:
+        with pytest.raises(TypeError) as caught:
+            make()
+        assert str(caught.value) == message
+
+
 # ---- names and partial filters -------------------------------------------------------------------
 
 
