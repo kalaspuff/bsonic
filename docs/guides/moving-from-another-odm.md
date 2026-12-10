@@ -81,6 +81,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | A subclass of a model that names its own collection (the same fields in a second collection) | An abstract base with the shared part, and a model of each collection deriving from it; `class Draft(Article, collection=...)` is refused ([below](#a-subclass-with-its-own-collection)) |
 | `Field(alias=...)` that is also the stored key (`fullName`) | `field(stored_name=...)`, `bsonic.StoredName("fullName")`, and `read_names=` for the keys before a rename. bsonic stores a field under its name, **never its alias**: an aliased model that keeps its aliases writes `full_name`, and cannot read documents that hold `fullName` (`full_name: a required field is missing`) ([aliases](pydantic.md#field-names-aliases-and-stored-names)) |
 | pydantic validators, constraints | The same ones on `bsonic.PydanticModel`; `field(min_length=..., validators=...)` on native models |
+| `validate_default=True` on every model (set by the old ODM's base class), so validators fill fields from their `None` defaults | pydantic's own default, `validate_default=False`: such validators stop running on construction, with no error. Keep them running with `model_config = ConfigDict(validate_default=True)` on an abstract base of your models ([below](#validators-that-fill-a-field-from-its-default)) |
 | `pre_save`, `post_save`, `pre_delete`... | `@bsonic.before_save`, `after_save`, `before_update`, `after_update`, `before_delete`, `after_delete` |
 | A field kept in step with others by a pre-save hook, to query it | `@computed_field` with `@bsonic.stored` (`@bsonic.stored` on native models): computed and stored by every write ([below](#computed-values-and-what-changed)) |
 | The ODM's set of modified fields (`is_dirty`, `__fields_set__` compared by hand) | `bsonic.changed(instance)`: the fields `save()` would write, in hooks too ([below](#computed-values-and-what-changed)) |
@@ -437,6 +438,59 @@ and bsonic refuses that class when it is created, since it would hand `None` to 
 `due: Moment` without a default refuses `None` where the instance is built, assigned or written. The same
 goes for pydantic types without a codec, such as `website: HttpUrl = None` or `password: SecretStr =
 None`, which pydantic accepts as they are: declare `HttpUrl | None`.
+
+### Validators that fill a field from its default
+
+Some pydantic-based ODMs set `validate_default=True` on every model, and applications come to rely
+on it: a field validator fills a field from its `None` default (an expiry computed from a creation
+time, a slug from a title, a code made up when none is given). `bsonic.PydanticModel` follows
+pydantic, whose default is `validate_default=False`: pydantic does not validate a default, so such
+a validator no longer runs when the field is left out, and the field stays `None` and is stored as
+`null`, with no error anywhere. To tell whether the old library validated defaults, read its base
+model's configuration (`OldModel.model_config.get("validate_default")`), or construct one of its
+models without such a field and see whether the validator filled it.
+
+To keep the old behaviour, make an abstract base that turns it on, as the old library's base class
+did, and derive the models that rely on it from it:
+
+<!-- check: alone -->
+```python
+from datetime import UTC, datetime, timedelta
+
+from pydantic import ConfigDict, ValidationInfo, field_validator
+
+import bsonic
+
+
+class Base(bsonic.PydanticModel, abstract=True):
+    model_config = ConfigDict(validate_default=True)
+
+
+class Invitation(Base, collection="invitations"):
+    sent_at: datetime
+    expires_at: datetime | None = None
+
+    @field_validator("expires_at")
+    @classmethod
+    def a_week_after(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
+        if value is None and "sent_at" in info.data:
+            return info.data["sent_at"] + timedelta(days=7)
+        return value
+
+
+sent = datetime(2026, 12, 1, tzinfo=UTC)
+invitation = await Invitation.create(client, sent_at=sent)
+assert invitation.expires_at == sent + timedelta(days=7)  # None without validate_default=True
+stored = await client.collection("invitations").find_one({"_id": invitation.id})
+assert stored is not None and stored["expires_at"] == sent + timedelta(days=7)
+```
+
+`validate_default=True` (on the base, or on one field: `Field(None, validate_default=True)`) makes
+the models *validated* on reads ([pydantic models](pydantic.md#reads-exact-or-validated)): pydantic
+validates every document a read returns, which [costs](performance.md#what-a-call-costs-the-client)
+about 1.3 µs more per document, and the validators fill the fields of documents stored before they
+existed, which `save()` then writes. A model without such validators pays that and gains nothing:
+derive only the models that need it from the base, or turn it on for the fields that need it.
 
 ### Computed values and what changed
 
