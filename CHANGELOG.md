@@ -57,6 +57,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the transaction commits, and an explicit `create` in a transaction stayed when it aborted. Both
   are as on MongoDB 7.0-9.0 now ([#504](https://github.com/kalaspuff/bsonic/issues/504)).
 
+### Documentation
+
+- **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
+  `bsonic guide usage` defines `get_client` and the `Db` alias at module level, which FastAPI
+  resolves in a module with `from __future__ import annotations` (inside `create_app` every route
+  answered 422, [#509](https://github.com/kalaspuff/bsonic/issues/509)); the filter grammar's
+  converters return `object`, since mypy types a comparison with an `Any` operand as `Any` and
+  `--strict` refused returning it ([#511](https://github.com/kalaspuff/bsonic/issues/511)); a
+  model's own `delete()` passes `returning=` to `super().delete()` explicitly, which pyright's
+  strict mode needs to type the result ([#512](https://github.com/kalaspuff/bsonic/issues/512));
+  and the pydantic guide shows a type of your own with a codec (its stored form) and a pydantic
+  schema (its JSON form, which `arbitrary_types_allowed=True` does not give)
+  ([#515](https://github.com/kalaspuff/bsonic/issues/515)). The checked blocks marked `strict`
+  are type-checked with `mypy --strict` too, as well as pyright's strict mode.
+
 - **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
   in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
   union with a discriminator) was left out, though `fetch()` takes such paths, so a port that

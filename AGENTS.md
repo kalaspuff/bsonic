@@ -248,8 +248,10 @@ after a colon: `<!-- check: alone -->` (a module of its own, where names would c
 page's other blocks), `script` (a complete program), `raises TypeError` (the statement the
 `# TypeError: ...` comment names raises it; add `# type: ignore[code]` where type checkers refuse it
 too), `types` (type-checked, never run: a change stream loop), `server` (needs what the in-memory
-MongoDB refuses: run by CI's replica set jobs with `check_guides.py --server`) and `strict` (with
-`script` or `alone`: pyright's strict mode, for code that strict projects copy, such as codecs). A setup too long for a page that is printed as it is (`bsonic guide usage`) goes in
+MongoDB refuses: run by CI's replica set jobs with `check_guides.py --server`), `strict` (with
+`script` or `alone`: pyright's strict mode and `mypy --strict`, for code that strict projects copy,
+such as codecs and recipes) and `continues` (the block joins the program of the last `alone` block
+before it: a demonstration of a recipe checked on its own). A setup too long for a page that is printed as it is (`bsonic guide usage`) goes in
 `scripts/guide_setups/` as `<!-- check-setup-file: PATH -->`. Leave a block
 unmarked only when it needs what the checks cannot have (FastAPI, an OpenTelemetry exporter, the
 application's own modules), and say so in the pull request. The README stays short, honest about
