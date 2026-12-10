@@ -1020,17 +1020,18 @@ class Applying:
         """
         from bsonic.errors import DocumentDecodeError
 
-        policy = repository._on_decode_error
-        if callable(policy):  # a function may repair a document: what it leaves out is refused
-            repair = policy
+        # A function of the model's may repair a document; what it leaves out, or any document under
+        # "raise" or "skip", is refused, with the document's id as reads say it (and no advice to skip).
+        given = repository._on_decode_error
+        repair = given if callable(given) else None
 
-            def policy(error: DocumentDecodeError) -> Any:
-                repaired = repair(error)
-                if repaired is None:
-                    raise repository._located(error, policy=False)  # (with the document's id, as reads say)
-                return repaired
+        def policy(error: DocumentDecodeError) -> Any:
+            repaired = repair(error) if repair is not None else None
+            if repaired is None:
+                raise repository._located(error, policy=False)
+            return repaired
 
-        query = stored(repository, condition).on_decode_error(policy if callable(policy) else "raise")
+        query = stored(repository, condition).on_decode_error(policy)
         if not self.transaction:
             query = query.read_preference("primary")  # what is stored now
         try:

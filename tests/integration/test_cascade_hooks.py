@@ -517,6 +517,7 @@ async def test_a_cascade_with_hooks_refuses_a_document_that_does_not_fit_though_
     with pytest.raises(bsonic.DocumentDecodeError) as raised:
         await board.delete(atomic=atomic)
     assert "a delete rule with hooks=True reads the Tag documents" in "\n".join(raised.value.__notes__)
+    assert "on_decode_error" not in (raised.value.message or "")  # (a rule cannot be told to skip)
     assert await ready.model(Board).get(board.id) is not None  # nothing was deleted
     assert await tags.collection.count_documents({}) == 2
     assert await tags.find().count() == 2
