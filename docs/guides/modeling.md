@@ -1780,7 +1780,7 @@ await readings.delete(latest, returning=False)  # deleteOne
 | `TimeSeries(...)` | What it sets |
 | --- | --- |
 | `time_field` | The field of each document's time: a required `datetime` field (MongoDB refuses a document without one) |
-| `meta_field=` | The field that tells the series apart; any field but the id, the time field and a reference to one of several models (`Ref[A] | Ref[B]`), an embedded document as often as not |
+| `meta_field=` | The field that tells the series apart; any field but the id, the time field and a reference to one of several models (`Ref[A] \| Ref[B]`), an embedded document as often as not |
 | `granularity=` | `"seconds"` (MongoDB's default), `"minutes"` or `"hours"`: how far apart a series' documents usually are |
 | `bucket_max_span=` | The longest time a bucket holds (whole seconds or a `timedelta`, at most a year), in place of a granularity |
 | `expire_after=` | Delete documents this long after their time (whole seconds or a `timedelta`) |
