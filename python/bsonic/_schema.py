@@ -1812,12 +1812,13 @@ def _pydantic_takes_none(annotation: Any) -> bool:
     raises but a validation error, is taken to take ``None`` (never refused before pydantic sees it).
     """
     try:
-        from pydantic import TypeAdapter
+        from pydantic import ConfigDict, TypeAdapter
         from pydantic import ValidationError as PydanticValidationError
     except ImportError:  # (a native model: nothing binds it)
         return True
     try:
-        TypeAdapter(annotation).validate_python(None)
+        # (An arbitrary class is checked by isinstance(), which refuses None.)
+        TypeAdapter(annotation, config=ConfigDict(arbitrary_types_allowed=True)).validate_python(None)
     except PydanticValidationError:
         return False
     except Exception:  # noqa: BLE001  # (RecursionError, a schema it cannot build)

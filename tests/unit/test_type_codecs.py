@@ -897,6 +897,12 @@ def test_a_pydantic_codec_field_whose_default_is_none_must_allow_none() -> None:
             model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
             due: Annotated[Millis, bsonic.UseCodec(TextCodec())] = None  # type: ignore[assignment]
 
+    with pytest.raises(TypeError, match=r"Late3\.due: the default is None, but the field does not allow None"):
+
+        class Late3(bsonic.PydanticModel, collection="type_codec_late"):  # a generic alias of an arbitrary class
+            model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+            due: Annotated[Same[Millis], bsonic.UseCodec(TextCodec())] = None  # type: ignore[assignment]
+
     class Fine(bsonic.PydanticModel, collection="type_codec_late"):
         model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
         due: Moment | None = None
@@ -1121,6 +1127,7 @@ class Loose(bsonic.PydanticModel, collection="type_codec_loose"):
 
 
 type Tree[T] = T | list[Tree[T]]
+type Same[T] = T
 type Boxed[U] = U | int
 type Nested[T] = Boxed[T | str]
 type Growing[T] = T | Growing[list[T]]  # pyrefly: ignore[invalid-type-alias]
