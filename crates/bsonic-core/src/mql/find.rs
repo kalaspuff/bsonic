@@ -66,6 +66,17 @@ enum Order {
 impl Find {
     /// Parses a find, with the server's errors in the server's order.
     pub fn parse(spec: FindSpec<'_>, options: &Options) -> Result<Find> {
+        Find::parse_with(spec, options, Policy::Find)
+    }
+
+    /// Parses a find of a view, which MongoDB runs as an aggregation of the view's source: its
+    /// projection is a `$project` stage, which takes none of find's operators (`$elemMatch`,
+    /// `$slice` of a count, positional `a.$`).
+    pub fn parse_of_view(spec: FindSpec<'_>, options: &Options) -> Result<Find> {
+        Find::parse_with(spec, options, Policy::Project)
+    }
+
+    fn parse_with(spec: FindSpec<'_>, options: &Options, policy: Policy) -> Result<Find> {
         // One time for the filter and the projection, which their optimizer folds as `$$NOW`.
         let timed;
         let options = match options.constants.now {
@@ -93,7 +104,11 @@ impl Find {
             spec.projection.is_some_and(|projection| projection.iter().any(|(key, _)| key.ends_with(".$")));
         let filter = Filter::parse_query(filter_document, options, !positional)?;
         let mut projection = match spec.projection {
-            Some(projection) if !projection.is_empty() => Some(Projection::parse(projection, Policy::Find, options)?),
+            Some(projection) if !projection.is_empty() => Some(match policy {
+                Policy::Find => Projection::parse(projection, policy, options)?,
+                Policy::Project => Projection::parse(projection, policy, options)
+                    .map_err(|error| crate::mql::projection::context(error, "Invalid $project"))?,
+            }),
             _ => None,
         };
         let order = match (natural, spec.sort) {
