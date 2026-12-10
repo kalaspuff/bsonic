@@ -14,6 +14,7 @@ import bsonic.testing
 from bsonic import Attr, Ref, field
 from bsonic._delete_rules import Applying, describe, rules_for
 from bsonic.testing import memory_client
+from tests.waiting import fault_taken
 
 
 class Photo(bsonic.Model, collection="uof_photos"):
@@ -474,7 +475,7 @@ async def test_a_cancelled_commit_reports_the_files_left() -> None:
         bsonic.testing.inject_fault(client, commands="commitTransaction", latency=0.5)
         with capture_events(client, "gridfs.*") as events:
             deleting = asyncio.ensure_future(client.model(Album).delete_many(Album.name == "a"))
-            await asyncio.sleep(0.2)  # the commit is sent, and waits
+            await fault_taken(client)  # the commit is sent, and waits
             deleting.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await deleting
@@ -538,9 +539,12 @@ async def test_a_cancellation_after_mongodb_aborted_the_commit_reports_no_files(
         # comes while run_transaction() waits to run the transaction again.
         bsonic.testing.inject_fault(client, commands="commitTransaction", error=251, labels=[TRANSIENT])
         monkeypatch.setattr(bsonic.session, "_backoff", lambda attempt: 5.0)
+        retrying = asyncio.Event()
+        client.on("transaction.retry", lambda event: retrying.set())
         with capture_events(client, "gridfs.*") as events:
             deleting = asyncio.ensure_future(client.model(Album).delete_many(Album.name == "a"))
-            await asyncio.sleep(0.2)
+            async with asyncio.timeout(30):
+                await retrying.wait()  # the commit was aborted, and the transaction waits to run again
             deleting.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await deleting
