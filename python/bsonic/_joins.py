@@ -37,6 +37,7 @@ from bsonic.expressions import (
     searches,
     sort_meta,
     sorted_meta,
+    sorts_meta,
 )
 
 if TYPE_CHECKING:
@@ -347,7 +348,7 @@ def compile_join(join: Join) -> dict[str, Any] | None:
     target = join.target
     assert target is not None
     compiled = _compile(and_(*join.conditions), _Context(target))
-    if target.__bsonic_options__.timeseries is None:
+    if not sorts_meta(target):
         return compiled
     meta = sorted_meta(target)  # documents as a time series collection stores its meta field (#412)
     return sort_meta(compiled, meta) if meta is not None else compiled
