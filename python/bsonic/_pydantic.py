@@ -1423,15 +1423,18 @@ def _marks(where: str, annotation: Any) -> bool:
         raise TypeError(f"{where}: {error}") from None
 
 
-def _holds_mark(annotation: Any) -> bool:
+def _holds_mark(annotation: Any, expanding: frozenset[Any] = frozenset()) -> bool:
     """Whether ``annotation`` has a :class:`~bsonic.RefUnion` mark, at any level."""
     while isinstance(annotation, typing.TypeAliasType):
+        if annotation in expanding:  # an alias that names itself (bsonic.JsonValue): looked into already
+            return False
+        expanding = expanding | {annotation}
         annotation = annotation.__value__
     if typing.get_origin(annotation) is Annotated and any(
         isinstance(item, RefUnion) for item in annotation.__metadata__
     ):
         return True
-    return any(_holds_mark(argument) for argument in typing.get_args(annotation))
+    return any(_holds_mark(argument, expanding) for argument in typing.get_args(annotation))
 
 
 def _kind_holds(kind: Any, form: str) -> bool:

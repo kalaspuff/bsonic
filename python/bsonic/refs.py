@@ -299,7 +299,7 @@ def _same(value: Any) -> Any:
 _CONTAINER_MODULES: Final = ("builtins", "collections", "collections.abc")
 
 
-def ref_union(annotation: Any) -> Any:
+def ref_union(annotation: Any, *, _expanding: frozenset[Any] = frozenset()) -> Any:
     """``annotation`` with each union of references in it marked :class:`RefUnion`.
 
     In ``| None``, ``Annotated`` (its metadata kept, after the mark), and the generic classes of
@@ -307,7 +307,9 @@ def ref_union(annotation: Any) -> Any:
     ``Sequence``, ``Mapping``, ``Iterable``, ...) too; other annotations are returned as they are.
     """
     if isinstance(annotation, typing.TypeAliasType):  # type Target = Ref[A] | Ref[B]
-        expanded = ref_union(annotation.__value__)
+        if annotation in _expanding:  # an alias that names itself (bsonic.JsonValue): as it is
+            return annotation
+        expanded = ref_union(annotation.__value__, _expanding=_expanding | {annotation})
         return annotation if expanded is annotation.__value__ else expanded
     origin = typing.get_origin(annotation)
     arguments = typing.get_args(annotation)
@@ -328,11 +330,11 @@ def ref_union(annotation: Any) -> Any:
         metadata = annotation.__metadata__
         if any(isinstance(item, RefUnion) for item in metadata):
             return annotation  # marked already
-        inner = ref_union(arguments[0])
+        inner = ref_union(arguments[0], _expanding=_expanding)
         if inner is arguments[0]:
             return annotation
         return typing.Annotated[(inner, *metadata)]  # pyrefly: ignore[invalid-annotation]
-    changed = tuple(ref_union(argument) for argument in arguments)
+    changed = tuple(ref_union(argument, _expanding=_expanding) for argument in arguments)
     if all(new is old for new, old in zip(changed, arguments, strict=True)):
         return annotation
     if origin is typing.Union or origin is types.UnionType:

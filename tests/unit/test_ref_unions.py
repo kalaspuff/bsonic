@@ -635,3 +635,18 @@ def test_ref_union_marks_only_a_union_of_references(annotation: object) -> None:
 
         class Wrong(pydantic.BaseModel):
             on: Annotated[annotation, bsonic.RefUnion()]  # type: ignore[valid-type]
+
+
+class EmbeddedJson(pydantic.BaseModel):
+    value: bsonic.JsonValue = None
+
+
+def test_an_alias_that_names_itself_is_left_as_it_is() -> None:
+    # bsonic.JsonValue is a type statement that names itself: looking for unions of references
+    # in it must not expand it for ever.
+    class Holder(bsonic.PydanticModel, collection="union_json_holders"):
+        value: bsonic.JsonValue = None
+        inner: EmbeddedJson = pydantic.Field(default_factory=EmbeddedJson)
+
+    held = Holder(value={"a": [1, None]}, inner=EmbeddedJson(value=["x", {"b": 2}]))
+    assert Holder.from_document(held.to_document()) == held
