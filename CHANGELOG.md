@@ -187,6 +187,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   search, but `$group` makes documents without the score, after which MongoDB sorts by nothing and
   projects no score (so `Hit.score` failed the read). They now raise `TypeError` after `group()`:
   project the score into a field before it and group by or accumulate that field ([#365](https://github.com/kalaspuff/bsonic/pull/365)).
+- **A `PydanticModel` whose annotations name a class defined later refuses naive datetimes from its
+  first instance**: in such a class (`stop: tuple[datetime, Stop] | None` with `Stop` declared
+  below it, often under `from __future__ import annotations`), the fields that named the later
+  class took naive datetimes until a repository first used the model, since bsonic declared them
+  `AwareDatetime` only then. They are now declared when pydantic completes the class: on its first
+  instance, `model_rebuild()`, its JSON schema, or a `TypeAdapter` or FastAPI body that holds it.
+- **A `PydanticModel` that refers to its own model dumps its references as JSON**: `parent:
+  bsonic.Ref[Folder] | None` in `Folder` had bsonic build the class again from within its own
+  build, until Python's recursion limit, and one of the class's references then had no schema for
+  its id: `model_dump_json()` failed with "Unable to serialize unknown type: <class
+  'bsonic.ObjectId'>". The build of the reference's schema now reads the class's fields as pydantic
+  has resolved them.
 - **A union of documents that reads cannot tell apart names both forms of the discriminator**: the
   refusal said only "give documents a discriminator (`field(discriminator=...)`)". It now names a
   `Literal` field that each member declares (`field(discriminator="kind")`, pydantic's
@@ -252,6 +264,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Performance
 
+- **`batch_create()` spends less of the client's CPU**: the creates of models without
+  `before_save` hooks are prepared in one pass, without a coroutine for each instance (those with
+  hooks as before). 1,000 instances take 6.1 ms of client CPU rather than 6.6 ms, and pydantic
+  models 8.0 ms rather than 8.9 ms, building them included (`scripts/benchmark.py`, `--profile dist`
+  wheel, MongoDB 9.0) ([#139](https://github.com/kalaspuff/bsonic/issues/139)).
 - **Queries and aggregations are quicker to build**: each call of a query's or an aggregation's
   builders (`filter()`, `sort()`, `limit()`, `fetch()`, `match()`, `lookup()`, ...) copied it slot
   by slot through `getattr()`, about 1.9 µs a call with their 21 to 24 slots, and a query walked its

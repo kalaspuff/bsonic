@@ -571,6 +571,24 @@ def test_the_json_schema_of_a_reference_is_the_target_id() -> None:
     assert serialization["person"] == {"title": "Person", "type": "string"}
 
 
+class Folder(bsonic.PydanticModel, collection="folders"):
+    name: str = ""
+    parent: Ref[Folder] | None = None
+    children: list[Ref[Folder]] = pydantic.Field(default_factory=list)
+
+
+def test_a_pydantic_model_that_refers_to_its_own_model_dumps_the_ids_as_json() -> None:
+    # Its references' schemas name the class while pydantic builds it, which must not build it again.
+    root = Folder(name="root")
+    child = Folder(name="child", parent=root, children=[root])
+    dumped = json.loads(child.model_dump_json())
+    assert dumped["parent"] == str(root.id)
+    assert dumped["children"] == [str(root.id)]
+    assert Folder.model_validate_json(child.model_dump_json()).parent == Ref(root)
+    properties = Folder.model_json_schema()["properties"]
+    assert properties["parent"]["anyOf"][0] == {"pattern": "^[0-9a-fA-F]{24}$", "type": "string"}
+
+
 async def test_pydantic_references_read_and_fetch(client: bsonic.Client) -> None:
     ada = await Person.create(client, name="Ada")
     loan = await Loan.create(client, person=ada)
