@@ -36,7 +36,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, LiteralString, Self, cast, overload, override
 
 from bsonic import _core
-from bsonic._joins import found_kept
+from bsonic._joins import found_by_entities, found_kept
 from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_keys, plan_of, raise_invalid, schema_of
 from bsonic._utils import count as _count
 from bsonic._utils import seconds, slot_copier
@@ -431,6 +431,8 @@ class _Shape(_Context):
             return super().operand(path, what)  # refused: the element of an elem_match()
         if path._positional():
             raise TypeError(f"{what}: {path!r} names elements for updates (each(), where()), not a value")
+        if self.scopes is not None:
+            self.note_scope(path)
         return _expression_path(path, self, what)
 
     @override
@@ -1377,6 +1379,9 @@ class Aggregation[R]:
                 building.append(model)
             only = found_kept(name, scope=scope)
             aggregation = aggregation._then({"$set": {name: only}})
+        entities = self._context().scope(local)
+        if entities is not None:  # a subclass's own field: the documents of its entities only (ADR 0061)
+            aggregation = aggregation._then(found_by_entities(name, entities))
         return self._looked_up(aggregation, (model,), name)
 
     def _lookup_union(self, path: Path[Any], targets: tuple[type, ...], into: str) -> Aggregation[dict[str, Any]]:
@@ -1421,6 +1426,9 @@ class Aggregation[R]:
             aggregation = aggregation._then({"$set": {part: kept}})
         aggregation = aggregation._then({"$set": {name: {"$concatArrays": [f"${part}" for part in parts]}}})
         aggregation = aggregation._then({"$unset": scratch})
+        entities = self._context().scope(path)
+        if entities is not None:  # a subclass's own field: the documents of its entities only (ADR 0061)
+            aggregation = aggregation._then(found_by_entities(name, entities))
         return self._looked_up(aggregation, targets, name)
 
     def _looked_up(
