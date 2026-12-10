@@ -1313,14 +1313,16 @@ fn unknown_commit_result(error: &Error) -> bool {
 }
 
 /// Applies an update to a stored document: the updated document, with the delta the oplog
-/// records of it when it records writes (none for a change it records as a replacement).
+/// records of it when it records writes, or when `writer` is a transaction, which keeps its
+/// changes for its commit (none for a change it records as a replacement).
 fn apply_update(
     state: &mut State,
     update: &mql::update::Update,
     document: &RawDocument,
+    writer: Writer,
 ) -> mql::Result<Option<(bson::Document, Option<RawDocumentBuf>)>> {
     let document = Doc::Raw(document).to_document();
-    if !state.oplog.recording() {
+    if writer == Writer::Direct && !state.oplog.recording() {
         return Ok(update.apply(&document, &mut state.update_clock)?.map(|updated| (updated, None)));
     }
     Ok(update.apply_logged(&document, &mut state.update_clock)?.map(|(updated, logged)| match logged {
@@ -1485,7 +1487,7 @@ impl MemoryBackend {
             if progress.done.contains(&record) {
                 continue;
             }
-            let updated = match apply_update(state, update, &document) {
+            let updated = match apply_update(state, update, &document, writer) {
                 Ok(updated) => updated,
                 Err(error) => return Step::Done(Err(as_write_error(engine_error(error), None))),
             };
@@ -2400,7 +2402,7 @@ impl Backend for MemoryBackend {
                 };
                 match found.into_iter().next() {
                     Some((record, document)) => {
-                        let updated = match apply_update(state, update, &document) {
+                        let updated = match apply_update(state, update, &document, writer) {
                             Ok(updated) => updated,
                             Err(error) => return Step::Done(Err(engine_error(find_and_modify_error(error)))),
                         };
@@ -2815,7 +2817,7 @@ mod tests {
 
     /// An abort undoes the collections the transaction's writes created, as on a server: the next
     /// write creates the collection again, with a new UUID, and records its creation. The database
-    /// goes with its last collection.
+    /// stays without collections, as on a server, until it is dropped.
     #[test]
     fn an_aborted_transaction_undoes_the_collections_it_created() {
         let mut state = State::default();
@@ -2826,7 +2828,7 @@ mod tests {
         let created = state.collection(&namespace).expect("created in the transaction").uuid;
         state.abort(transaction, state::Aborted::Replaced);
         assert!(state.collection(&namespace).is_none());
-        assert!(!state.databases.contains_key("test"));
+        assert!(state.databases.get("test").is_some_and(|database| database.collections.is_empty()));
 
         state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
         state.write(&namespace, None, Some(Arc::new(bson::rawdoc! {"_id": 2})), Writer::Direct).expect("an insert");
@@ -2861,15 +2863,18 @@ mod tests {
         assert_eq!(state.scan(&namespace, Reader::Latest).len(), 1);
     }
 
-    /// A transaction that began before the oplog recorded writes reports each document it changed
-    /// once, at its commit: those it wrote before the oplog started and after.
+    /// A transaction that began before the oplog recorded writes reports each of its writes at its
+    /// commit, in order, as a server does: those it wrote before the oplog started (two changes of
+    /// one document are two events, not one of its last version) and after.
     #[test]
-    fn a_transaction_older_than_the_oplog_reports_each_change_once() {
+    fn a_transaction_older_than_the_oplog_reports_each_of_its_writes() {
         let (mut state, namespace) = collection_of(2);
         let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
         let writer = Writer::Transaction { id: transaction, snapshot };
         let before = Arc::new(bson::rawdoc! {"_id": 10});
-        state.write(&namespace, None, Some(before), writer).expect("an insert before the oplog");
+        let record = state.write(&namespace, None, Some(before), writer).expect("an insert before the oplog");
+        let replaced = Arc::new(bson::rawdoc! {"_id": 10, "key": 5});
+        state.write(&namespace, Some(record), Some(replaced), writer).expect("a change before the oplog");
         state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
         let after = Arc::new(bson::rawdoc! {"_id": 11});
         state.write(&namespace, None, Some(after), writer).expect("an insert after it started");
@@ -2879,12 +2884,28 @@ mod tests {
         let changes: Vec<String> = (state.oplog.first()..state.oplog.next())
             .filter_map(|seq| state.oplog.get(seq))
             .map(|entry| match &entry.change {
-                oplog::Change::Insert { document } => format!("insert {:?}", document.get_i32("_id")),
-                oplog::Change::Replace { key, .. } => format!("replace {key:?}"),
+                oplog::Change::Insert { document } => format!("insert {}", document.get_i32("_id").expect("an id")),
+                oplog::Change::Replace { .. } => "replace".to_owned(),
                 other => format!("{other:?}"),
             })
             .collect();
-        assert_eq!(changes.len(), 3, "{changes:?}");
+        assert_eq!(changes, ["insert 10", "replace", "insert 11", "replace"], "{changes:?}");
+    }
+
+    /// A transaction that the deployment aborts lets go of the changes it kept for the oplog,
+    /// with the documents they hold, rather than keeping them until its session ends.
+    #[test]
+    fn an_aborted_transaction_lets_go_of_its_changes() {
+        let (mut state, namespace) = collection_of(2);
+        let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
+        let writer = Writer::Transaction { id: transaction, snapshot };
+        for id in 10..20 {
+            let document = Arc::new(bson::rawdoc! {"_id": id});
+            state.write(&namespace, None, Some(document), writer).expect("an insert");
+        }
+        assert_eq!(state.transactions[&transaction].recorded(), 10);
+        state.abort(transaction, state::Aborted::Replaced);
+        assert_eq!(state.transactions[&transaction].recorded(), 0);
     }
 
     /// A transaction reads the version of its snapshot, which a later write (or another

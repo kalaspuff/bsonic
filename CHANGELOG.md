@@ -27,6 +27,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `get_or_create()` and update it without `upsert=True`. Any upsert that `pull()`s, `discard()`s or
   pops a required field that nothing else sets, or `append()`s fewer elements than its
   `min_length=`, is refused too: the document it inserted could not be read, or broke the bound.
+- **`get_or_create()` by an empty list of a unique list field is refused**:
+  `get_or_create(Bundle.skus == [], ...)` raises `ValueError`; give the field an element, or look
+  the document up with `find_one()` and `create()` it where callers cannot race.
 
 ### Features
 
@@ -118,7 +121,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `start_at_operation_time`, the stages a stream takes and the errors of those it refuses, and
   events over 16 MiB split, and with `show_expanded_events=True` the creations, indexes and
   `collMod`s of collections, views and time series collections, with `collectionUUID`. Resume
-  tokens are its own. Differential cases compare its events with those of 7.0 and 8.0 replica sets
+  tokens are its own, and another store's is read as a server reads another deployment's (280 at
+  the first event after its cluster time; a batch's resumes from that time). Differential cases compare its events with those of 7.0 and 8.0 replica sets
   ([ADR 0057](docs/adr/0057-change-streams-in-the-in-memory-mongodb.md)).
 - **`bsonic.strawberry` `refs=` takes native targets**: a reference to a native model
   (`bsonic.Model`) becomes its object type with `refs={"venue": (VenueType, VenueType.of)}`, a
@@ -158,6 +162,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   models without subclasses compile as before; aggregation `lookup()`s of such a field keep what
   they find for that subclass's documents only
   ([ADR 0061](docs/adr/0061-conditions-on-a-subclass-field-through-its-base.md)).
+
+- **`get_or_create()` refuses an equality of a unique list field with an empty list** (#446). The
+  unique index of a list field holds only the documents with an element, so it never refused the
+  second of two callers that raced with `get_or_create(Bundle.skus == [])`, and each created a
+  document. It now raises `ValueError` before anything is sent, as a comparison with `None` does.
 
 - **An upsert no longer inserts a second document beside one that a guard skips, nor one that
   the model refuses.** An action whose bound or `max_length=` bsonic checks in the update's filter
@@ -248,6 +257,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   model's annotation holds pydantic's `Discriminator`, which native models do not read, it says to
   move it to `field(discriminator=...)` or to declare the model a `PydanticModel`
   ([#371](https://github.com/kalaspuff/bsonic/issues/371)).
+- **A computed update leaves alone a document without a field it reads**: an expression of `set()`
+  reads a field's stored key, so a document stored before a field with a default was declared (or one
+  holding it under an old name, `read_names=`) computed with null and stored it: `Late.total.set(Late.price
+  + Late.bonus)` stored `total: null` in a float field, and every later read of the document failed.
+  `update()` of such a document now raises `ValidationError`, saying to write the field first or give
+  the expression a default with `if_null()`, and `update_many()` leaves it as it is.
 - **`unsaved_refs` advises what works in a session's transaction**: the refusal of a write whose
   fetched reference holds unsaved changes said "save it too (in a transaction ...)", but a session's
   transaction (`client.start_session()` + `start_transaction()`, `run_transaction()`) sends each
@@ -276,6 +291,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   store one (`create()`, `put()`, `save()`), and says so, as do the configuration reference and the
   guide: `update()` writes its actions' values, not the instance, and is not checked
   ([#350](https://github.com/kalaspuff/bsonic/issues/350)).
+- **An upsert no longer inserts a dict of fewer keys than its `min_length=`**: with `labels =
+  field(min_length=2)`, `update(id, Doc.labels["de"].set(1), upsert=True)` (or `increment()`/`max()` of a
+  key, or an upsert by a unique key through `update_many()`/`find_one_and_update()`) inserted
+  `labels={"de": 1}`; such an upsert is now refused with a `ValueError` before anything is sent.
 - **`timezone=` of a `date` is refused by the date parts and `expr.date_diff()`**: `expr.year()`,
   `month()`, `day()` and the other date parts, and `expr.date_diff()`, took `timezone=` with a `date`
   field (or an expression of one), but bsonic stores a date as midnight UTC, so a time zone west of

@@ -1796,10 +1796,10 @@ await readings.delete(latest, returning=False)  # deleteOne
 | `TimeSeries(...)` | What it sets |
 | --- | --- |
 | `time_field` | The field of each document's time: a required `datetime` field (MongoDB refuses a document without one) |
-| `meta_field=` | The field that tells the series apart; any field but the id and the time field, an embedded document as often as not |
+| `meta_field=` | The field that tells the series apart; any field but the id, the time field and a reference to one of several models (`Ref[A] \| Ref[B]`), an embedded document as often as not |
 | `granularity=` | `"seconds"` (MongoDB's default), `"minutes"` or `"hours"`: how far apart a series' documents usually are |
 | `bucket_max_span=` | The longest time a bucket holds (whole seconds or a `timedelta`, at most a year), in place of a granularity |
-| `expire_after=` | Delete documents this long after their time (whole seconds or a `timedelta`) |
+| `expire_after=` | Delete documents this long after their time (whole seconds or a `timedelta`; MongoDB takes no longer than the time since 1970) |
 
 - **MongoDB keeps the documents mostly as written**, and bsonic refuses before any request what it
   would refuse (`TypeError`, saying what to do instead): `put()`, a `save()` or `update()` of a
@@ -1831,8 +1831,10 @@ await readings.delete(latest, returning=False)  # deleteOne
   finer granularity, a shorter span or a plain collection or a view under the name raise
   `CollectionMismatchError` even with `modify=True` (copy the documents into a new collection). So
   does a model without `timeseries=` whose name holds a time series collection, before any index
-  is created on it. MongoDB creates an index of the meta and time fields itself, which reports
-  list as undeclared.
+  is created on it. MongoDB creates an index of the meta and time fields itself
+  (`sensor_1_taken_at_1`), which reports list as undeclared, or as adopted by a declared index of
+  those keys under another name, and which serves the reads of a delete rule on the meta field (no
+  lint asks for another).
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.
@@ -1842,9 +1844,15 @@ await readings.delete(latest, returning=False)  # deleteOne
   declares them in. bsonic sorts the documents it compares the meta field with the same way
   (`Reading.sensor == Sensor(...)`, `!=`, `is_in()`, `not_in()`, a list's `contains()`, a
   `Reading.sensor.location == Location(...)` of a document inside it; in queries, `update_many()`,
-  `delete_many()`, `distinct()`, aggregations' `match()` and joins), and those that its updates
+  `delete_many()`, `distinct()`, aggregations' `match()`, of the documents `lookup()` added too,
+  and joins), and those that its updates
   set it to (`Reading.sensor.set(...)`, `push()`, ...), so what bsonic writes and what it finds
-  agree. An update that another tool sent (`$set` of the meta field) stores the order it was given,
+  agree. A view of a time series collection (`view_on=Reading`) reads the documents as the
+  collection stores them, so its field of the meta field's stored name is compared the same way.
+  A meta field that holds a reference to one of several models (`Ref[A] | Ref[B]`, stored, read
+  and joined as `{"model": name, "id": id}` in that order) is refused when the class is created,
+  since its documents would not read back: hold such a reference in another field.
+  An update that another tool sent (`$set` of the meta field) stores the order it was given,
   which a condition on the whole document then does not find: compare its fields one by one
   (`Reading.sensor.name == "t1"`), which match whatever the order, or set the field again with
   bsonic. Raw filters and updates (`bsonic.raw_filter()`, `raw_update()`) are sent as they are.

@@ -138,6 +138,28 @@ async def test_the_resume_token_follows_each_change_read(items: bsonic.Collectio
 
 
 @pytest.mark.usefixtures("replicated")
+async def test_a_transaction_open_as_a_stream_starts_reports_each_of_its_writes(
+    client: bsonic.Client, items: bsonic.Collection
+) -> None:
+    # Its writes come before the stream (on the in-memory MongoDB, before the first stream of the
+    # store), its commit after: each write is an event, an update an update.
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await items.update_one({"_id": 0}, {"$set": {"a": 1}}, session=session)
+        await items.insert_one({"_id": 1}, session=session)
+        await items.update_one({"_id": 1}, {"$set": {"b": 2}}, session=session)
+        async with items.watch(max_await_time=WAIT) as stream:
+            await session.commit_transaction()
+            seen = await changes(stream, 3)
+    assert kinds(seen) == [("update", 0), ("insert", 1), ("update", 1)]
+    assert seen[0]["updateDescription"]["updatedFields"] == {"a": 1}
+    assert seen[1]["fullDocument"] == {"_id": 1}
+    assert seen[2]["updateDescription"]["updatedFields"] == {"b": 2}
+    assert len({change["clusterTime"] for change in seen}) == 1
+    assert all("lsid" in change and "txnNumber" in change for change in seen)
+
+
+@pytest.mark.usefixtures("replicated")
 async def test_database_and_deployment_streams(items: bsonic.Collection) -> None:
     database = items.database
     client = database.client
@@ -277,6 +299,34 @@ async def test_dropping_the_collection_ends_its_stream(items: bsonic.Collection)
     async with items.watch(start_after=invalidated, max_await_time=WAIT) as after:
         await items.insert_one({"_id": 5})
         assert kinds(await changes(after, 1)) == [("insert", 5)]
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_dropping_a_database_without_collections_left_ends_its_stream(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # A server keeps a database whose last collection was dropped, or whose collection a transaction
+    # created and then aborted, until the database is dropped: that drop is an event.
+    await database["items"].insert_one({"_id": 1})
+    await database["items"].drop()
+    dropping = [database]
+    aborted = client[f"{database.name}_aborted"]
+    if topology != "sharded":  # a sharded cluster creates no database in a transaction
+        async with client.start_session() as session:
+            await session.start_transaction()
+            await aborted["items"].insert_one({"_id": 1}, session=session)
+            await session.abort_transaction()
+        dropping.append(aborted)
+    try:
+        for dropped in dropping:
+            async with dropped.watch(max_await_time=WAIT) as stream:
+                await dropped.drop()
+                seen = await changes(stream, 2)
+                assert [change["operationType"] for change in seen] == ["dropDatabase", "invalidate"]
+                assert seen[0]["ns"] == {"db": dropped.name}
+                assert not stream.alive
+    finally:
+        await aborted.drop()
 
 
 @pytest.mark.usefixtures("replicated")
