@@ -68,6 +68,16 @@ class Sample(Track, entity="sample"):
     sound: Attr[bsonic.ObjectId]
 
 
+class Stem(Track):
+    """Owns files without an entity of its own: its documents are stored without the type attribute."""
+
+    stem: Attr[bsonic.ObjectId | None] = field(default=None, owns_files="of_sounds")
+
+
+class Remix(Stem, entity="remix"):
+    pass
+
+
 class Scan(bsonic.PydanticModel, collection="of_scans"):
     pages: Annotated[list[bsonic.ObjectId], bsonic.OwnsFiles("of_scans")] = []  # noqa: RUF012 (pydantic copies it)
 
@@ -430,6 +440,20 @@ async def test_a_delete_through_the_base_deletes_the_files_of_the_subclass_that_
     assert await tracks.find(Track.title == "loop").count() == 0
     assert await stored(sounds) == ["sound.wav"]  # the Recording's, which a Sample only names
     assert await tracks.delete_many(Track.title == "take") == 1
+    assert await stored(sounds) == []
+
+
+async def test_a_subclass_without_an_entity_deletes_the_files_of_its_documents_through_the_base(
+    ready: bsonic.Client,
+) -> None:
+    sounds = ready.gridfs("of_sounds")
+    plain, remixed = await sounds.upload("stem.wav", b"wav"), await sounds.upload("remix.wav", b"wav")
+    await ready.model(Stem).create(Stem(title="stem", stem=plain))
+    await ready.model(Remix).create(Remix(title="remix", stem=remixed))
+    tracks = ready.model(Track)
+    assert await tracks.delete_many(Track.title == "stem") == 1
+    assert await stored(sounds) == ["remix.wav"]
+    assert await tracks.delete_many(Track.title == "remix") == 1
     assert await stored(sounds) == []
 
 

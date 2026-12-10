@@ -655,11 +655,12 @@ def _listed(rules: Sequence[Rule]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
-def _entities(rule: Rule) -> frozenset[str] | None:
+def _entities(rule: Rule) -> frozenset[str | None] | None:
     """The entities (type attribute values) of the documents whose files a rule of files deletes.
 
     ``None`` for every document of the collection: the rule of the class that declares it (whose
-    subclasses keep it), or of a subclass whose documents cannot be told apart (no entity).
+    subclasses keep it). A class without an entity of its own stores its documents without the
+    type attribute: ``None`` among the entities stands for them.
     """
     from bsonic._schema import subclasses
     from bsonic.indexes import collection_root
@@ -667,12 +668,9 @@ def _entities(rule: Rule) -> frozenset[str] | None:
     holder = rule.holder()
     if holder is None or collection_root(holder) is holder:
         return None
-    entities = frozenset(
-        entity
-        for klass in (holder, *subclasses(holder))
-        if (entity := type.__getattribute__(klass, "__bsonic_options__").entity) is not None
+    return frozenset(
+        type.__getattribute__(klass, "__bsonic_options__").entity for klass in (holder, *subclasses(holder))
     )
-    return entities or None
 
 
 def files_only(rules: Sequence[Rule]) -> bool:
@@ -850,7 +848,7 @@ class Applying:
         self._confirmed: dict[type, set[bytes]] = {}
         #: The rules of fields that own files, by the model whose documents are read.
         self._owners: dict[type, tuple[Rule, ...]] = {}
-        self._scopes: dict[type, tuple[str, tuple[frozenset[str] | None, ...]]] = {}
+        self._scopes: dict[type, tuple[str, tuple[frozenset[str | None] | None, ...]]] = {}
         #: The hooks of the documents that rules with ``hooks=True`` reach (ADR 0059): which the
         #: delete skips (``skip_hooks()``), whether their ``before_*`` hooks run (not when a plan
         #: again of what a delete without a transaction deleted follows one that ran them), and the
@@ -1294,7 +1292,7 @@ class Applying:
             self._owners[model] = found
         return found
 
-    def _scope(self, model: type) -> tuple[str, tuple[frozenset[str] | None, ...]]:
+    def _scope(self, model: type) -> tuple[str, tuple[frozenset[str | None] | None, ...]]:
         """The type attribute of ``model``'s collection, and the entities each rule of :meth:`owned` applies to.
 
         ``None``: every document of the collection (a rule of the class that declares it). A
