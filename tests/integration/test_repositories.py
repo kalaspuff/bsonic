@@ -13,7 +13,13 @@ import pytest
 
 import bsonic
 from bsonic import Attr, F, ObjectId, field
-from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over, cancel_once_held
+from tests.integration.conftest import (
+    FailPoints,
+    cancel_once_answered,
+    cancel_once_handed_over,
+    cancel_once_held,
+    cancelled_event,
+)
 
 
 class Address(bsonic.Document):
@@ -1724,7 +1730,7 @@ async def cancelled_after_sending(
     try:
         async with fail_points.fail([command], blockConnection=True, blockTimeMS=500):
             await cancel_once_held(write(), fail_points)
-            return await asyncio.wait_for(reported.get(), 10)
+            return await cancelled_event(reported)
     finally:
         unsubscribe()
 
@@ -1758,7 +1764,7 @@ async def test_a_cancelled_write_is_settled_and_refreshed_once_the_core_finished
         await cancel_once_held(notes.create(note), fail_points)
         async with asyncio.timeout(30):
             assert await notes.create(note) is note  # found applied: not sent again
-    event = await asyncio.wait_for(reported.get(), 10)
+    event = await cancelled_event(reported)
     assert event.fields["outcome"] == "applied", "the create was sent once, and applied"
     assert note.is_loaded
     async with fail_points.fail(["findAndModify"], blockConnection=True, blockTimeMS=500):
@@ -1766,7 +1772,7 @@ async def test_a_cancelled_write_is_settled_and_refreshed_once_the_core_finished
         async with asyncio.timeout(30):
             await notes.refresh(note)
     assert note.stars == 1
-    assert (await asyncio.wait_for(reported.get(), 10)).fields["outcome"] == "applied"
+    assert (await cancelled_event(reported)).fields["outcome"] == "applied"
 
 
 @pytest.mark.parametrize("cancel", [cancel_once_answered, cancel_once_handed_over])

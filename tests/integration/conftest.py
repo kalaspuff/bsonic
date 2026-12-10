@@ -235,6 +235,18 @@ async def cancel_once_held(call: Awaitable[Any], fail_points: FailPoints, *, com
             await task
 
 
+async def cancelled_event(reported: asyncio.Queue[bsonic.Event]) -> bsonic.Event:
+    """The next ``operation.cancelled`` event of ``reported``, once the writes cancelled before have ended.
+
+    A write cancelled after it was sent finishes on the server's time, which a loaded machine
+    stretches past any fixed bound (a CI runner whose mongod stalled for ten seconds, #470): this
+    waits for the writes to end, as the core tracks them (pytest-timeout bounds the test), and
+    then for the event, which the client delivers within a second of their end.
+    """
+    await _core.cancelled_writes_ended()
+    return await asyncio.wait_for(reported.get(), 10)
+
+
 async def _cancelled(task: asyncio.Future[Any]) -> None:
     """Waits for a cancelled call, and for a write it had sent to end.
 
