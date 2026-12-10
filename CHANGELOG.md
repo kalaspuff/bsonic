@@ -23,6 +23,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **The in-memory MongoDB refuses in a transaction what servers refuse**: it created collections
+  (`create`) in a transaction whatever its read concern, where MongoDB 7.0 to 9.0 refuse `create`
+  and `createIndexes` in a transaction whose read concern is not `"local"` (`"snapshot"`, the
+  default of `run_transaction()`, `client.transaction()` and `start_transaction()`, or
+  `"majority"`) with code 72 and abort it; and it ran `drop`, `dropDatabase`, `collMod`, `count`,
+  `listCollections`, `listIndexes`, `dbStats`, `ping`, `hello` and `buildInfo` in a transaction (a
+  `drop` at once, outside it), which servers refuse (263) and the transaction goes on. Code that
+  passed its tests on the in-memory MongoDB and failed on a server now fails on both
+  ([#525](https://github.com/kalaspuff/bsonic/issues/525)).
+
 - **`client.transaction()` applies the delete rules of a collection that its own writes create**:
   since 0.7.0 a delete skips the rules of collections that do not exist, and asks
   `listCollections` outside the transaction, which does not list a collection that an earlier write
