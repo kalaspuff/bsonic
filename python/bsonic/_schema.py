@@ -1630,7 +1630,10 @@ def resolve_type(
         return ANY
     if origin is Ref or annotation is Ref:
         return _ref_spec(annotation, where)
-    primitive = _PRIMITIVES.get(annotation)
+    try:
+        primitive = _PRIMITIVES.get(annotation)
+    except TypeError:  # an annotation that holds unhashable metadata (Annotated[int, {}] in an argument)
+        primitive = None
     if primitive is not None:
         return primitive
     if annotation is type(None) or annotation is None:
@@ -1802,61 +1805,48 @@ def _bare(annotation: Any) -> Any:
             return annotation
 
 
-#: What the type parameters of generic aliases stand for (``takes_none``): each its argument, with
-#: the bindings that the argument was written in.
-type _Bound = dict[typing.TypeVar, tuple[Any, _Bound]]
-
-
 def takes_none(annotation: Any) -> bool:
-    """Whether a type takes ``None`` as one of its own values, at any depth of aliases and unions.
+    """Whether a type may take ``None`` as one of its own values: ``False`` only where it surely cannot.
 
     ``None`` in a union (``str | None``, also through an alias that a union names, as a recursive
-    ``type Json = Scalar | list[Json]`` does, or the argument of a generic alias, ``Tree[int | None]``),
-    ``Literal[None]``, an enum with a member whose value is ``None``, and ``Any`` or ``object``: the
-    types whose fields store ``None`` as null.
+    ``type Json = Scalar | list[Json]`` does), ``Literal[None]``, an enum with a member whose value is
+    ``None``, and ``Any`` or ``object`` take it. A parameterized generic alias (``Tree[int | None]``)
+    is taken to take it without binding its parameters, and so is a type too deep to settle: a field
+    of such a type is never refused ``None`` before pydantic's own validation sees it.
     """
-
-    def signature(bound: _Bound) -> tuple[Any, ...]:
-        return tuple((id(parameter), id(value), signature(inner)) for parameter, (value, inner) in bound.items())
-
-    seen: set[tuple[Any, ...]] = set()
-    pending: list[tuple[Any, _Bound]] = [(annotation, {})]
+    seen: set[int] = set()
+    pending = [annotation]
     steps = 0
-    while pending and steps < 10_000:  # (an alias that grows its arguments at each level never repeats)
+    while pending:
         steps += 1
-        current, bound = pending.pop()
-        while isinstance(current, typing.TypeVar) and current in bound:
-            current, bound = bound[current]
-        key = (id(current), signature(bound))
-        if key in seen:
+        if steps > 1_000:
+            return True  # (too deep to settle: not refused)
+        current = pending.pop()
+        if id(current) in seen:
             continue
-        seen.add(key)
+        seen.add(id(current))
         if current is None or current is type(None) or current is Any or current is object:
             return True
+        if isinstance(current, typing.TypeVar):
+            return True  # (a parameter of an alias: whatever it is given)
         if isinstance(current, typing.TypeAliasType):
-            pending.append((current.__value__, {}))
+            pending.append(current.__value__)
         elif isinstance(current, typing.NewType):
-            pending.append((current.__supertype__, bound))
+            pending.append(current.__supertype__)
         elif isinstance(current, type) and issubclass(current, enum.Enum):
             if any(member.value is None for member in current):
                 return True
         else:
             origin = typing.get_origin(current)
             arguments = typing.get_args(current)
+            if isinstance(origin, typing.TypeAliasType):
+                return True  # a generic alias, parameterized: its arguments may give None
             if origin is typing.Annotated:
-                pending.append((arguments[0], bound))
+                pending.append(arguments[0])
             elif origin is types.UnionType or origin is typing.Union:
-                pending.extend((argument, bound) for argument in arguments)
-            elif origin is typing.Literal:
-                if None in arguments:
-                    return True
-            elif isinstance(origin, typing.TypeAliasType):  # a generic alias, parameterized: Tree[int | None]
-                given: _Bound = {
-                    parameter: (argument, bound)
-                    for parameter, argument in zip(origin.__type_params__, arguments, strict=False)
-                    if isinstance(parameter, typing.TypeVar)
-                }
-                pending.append((origin.__value__, given))
+                pending.extend(arguments)
+            elif origin is typing.Literal and None in arguments:
+                return True
     return False
 
 

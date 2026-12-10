@@ -27,7 +27,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (such fields also take a default of `None`). A `BeforeValidator` (or wrap or plain) in a type alias's metadata may turn
   `None` into a value, as one in the field's own `Annotated` metadata may, and the check of input
   reads the keys pydantic reads (a field's name, when it has an alias, only with
-  `validate_by_name=True`).
+  `validate_by_name=True`)). A generic alias with unhashable metadata in its argument
+  (`Tree[Annotated[int, {}]]`) is no longer refused with a `TypeError` when the class is created.
 
 ## [0.7.0] - 2026-12-10
 

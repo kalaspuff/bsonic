@@ -1121,29 +1121,61 @@ class Loose(bsonic.PydanticModel, collection="type_codec_loose"):
 
 
 type Tree[T] = T | list[Tree[T]]
+type Boxed[U] = U | int
+type Nested[T] = Boxed[T | str]
+type Growing[T] = T | Growing[list[T]]  # pyrefly: ignore[invalid-type-alias]
+type Looped[T] = Looped[T] | int  # pyrefly: ignore[invalid-type-alias]
+
+#: Generic aliases as fields: the refusal of None must neither raise nor refuse what pydantic takes.
+GENERIC_SHAPES: list[Any] = [
+    Tree[int | None],
+    Tree[int],
+    Tree[Annotated[int, {}]],  # (unhashable metadata in an argument)
+    Nested[None],  # None through the argument of an alias inside it
+    Nested[bytes],
+    Growing[int],  # an alias that grows its arguments at each level
+    Growing[None],
+    Looped[int],
+]
+
+
+@pytest.mark.parametrize("annotation", GENERIC_SHAPES, ids=repr)
+def test_a_generic_alias_never_refuses_a_none_that_pydantic_takes(annotation: Any) -> None:
+    from bsonic._schema import takes_none
+
+    takes_none(annotation)  # (never raises)
+    try:
+        pydantic.TypeAdapter(annotation).validate_python(None)
+    except pydantic.ValidationError:
+        allowed = False
+    except RecursionError:  # pydantic cannot build it either (an alias that grows its arguments)
+        allowed = None
+    else:
+        allowed = True
+    try:
+        model = pydantic.create_model(
+            "Generic",
+            __base__=bsonic.PydanticModel,
+            __cls_kwargs__={"collection": "type_codec_generic"},
+            value=(annotation, ...),
+        )
+    except RecursionError:  # (only where pydantic cannot build the type either)
+        return
+    if allowed is None:
+        pytest.fail("pydantic built a model of a type it could not validate")
+    if allowed:
+        assert model(value=None).value is None  # pyright: ignore[reportCallIssue]
 
 
 class Grove(bsonic.PydanticModel, collection="type_codec_loose"):
-    """A generic recursive alias that takes None through its argument (or not)."""
+    """A generic recursive alias that takes None through its argument."""
 
     some: Tree[int | None] = None
-    exact: Tree[int] = 0
-
-
-type Boxed[U] = U | int
-type Nested[T] = Boxed[T | str]
 
 
 def test_a_generic_alias_takes_none_through_its_argument() -> None:
-    from bsonic._schema import takes_none
-
-    assert takes_none(Nested[None])  # bound through the argument of an alias inside it
-    assert not takes_none(Nested[bytes])
-    assert not takes_none(Tree[Annotated[int, {}]])  # (unhashable metadata in an argument)
     assert Grove(some=None).some is None
     assert Grove.model_validate({"some": [1, None]}).to_document()["some"] == [1, None]
-    with pytest.raises(pydantic.ValidationError, match=r"exact: got None, which \S*Tree\[int\] does not allow"):
-        Grove(exact=None)  # type: ignore[arg-type]
 
 
 async def test_a_recursive_alias_that_takes_none_through_a_nested_alias_takes_none() -> None:
