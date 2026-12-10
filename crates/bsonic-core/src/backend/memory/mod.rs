@@ -2825,15 +2825,18 @@ mod tests {
         assert_eq!(state.scan(&namespace, Reader::Latest).len(), 1);
     }
 
-    /// A transaction that began before the oplog recorded writes reports each document it changed
-    /// once, at its commit: those it wrote before the oplog started and after.
+    /// A transaction that began before the oplog recorded writes reports each of its writes at its
+    /// commit, in order, as a server does: those it wrote before the oplog started (two changes of
+    /// one document are two events, not one of its last version) and after.
     #[test]
-    fn a_transaction_older_than_the_oplog_reports_each_change_once() {
+    fn a_transaction_older_than_the_oplog_reports_each_of_its_writes() {
         let (mut state, namespace) = collection_of(2);
         let (transaction, snapshot) = state.begin(oplog::Txn::new([0; 16], 1));
         let writer = Writer::Transaction { id: transaction, snapshot };
         let before = Arc::new(bson::rawdoc! {"_id": 10});
-        state.write(&namespace, None, Some(before), writer).expect("an insert before the oplog");
+        let record = state.write(&namespace, None, Some(before), writer).expect("an insert before the oplog");
+        let replaced = Arc::new(bson::rawdoc! {"_id": 10, "key": 5});
+        state.write(&namespace, Some(record), Some(replaced), writer).expect("a change before the oplog");
         state.oplog.start(bson::Timestamp { time: 1, increment: 0 });
         let after = Arc::new(bson::rawdoc! {"_id": 11});
         state.write(&namespace, None, Some(after), writer).expect("an insert after it started");
@@ -2843,12 +2846,12 @@ mod tests {
         let changes: Vec<String> = (state.oplog.first()..state.oplog.next())
             .filter_map(|seq| state.oplog.get(seq))
             .map(|entry| match &entry.change {
-                oplog::Change::Insert { document } => format!("insert {:?}", document.get_i32("_id")),
-                oplog::Change::Replace { key, .. } => format!("replace {key:?}"),
+                oplog::Change::Insert { document } => format!("insert {}", document.get_i32("_id").expect("an id")),
+                oplog::Change::Replace { .. } => "replace".to_owned(),
                 other => format!("{other:?}"),
             })
             .collect();
-        assert_eq!(changes.len(), 3, "{changes:?}");
+        assert_eq!(changes, ["insert 10", "replace", "insert 11", "replace"], "{changes:?}");
     }
 
     /// A transaction reads the version of its snapshot, which a later write (or another
