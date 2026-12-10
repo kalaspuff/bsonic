@@ -937,6 +937,8 @@ class Repository[M: _Persistence]:
                 another model of the collection, of another class hierarchy, is the target of rules
                 that a delete through this one would skip.
         """
+        if self._read_only is not None:
+            return ()  # a view's documents are deleted as its source's: a rule of a union applies to its other models
         generation = _rules._generation
         at, found = self._rules
         if at is not generation:

@@ -63,7 +63,15 @@ from bsonic.expressions import (
     and_,
     searches,
 )
-from bsonic.indexes import Index, declared_index, undeclared_hint
+from bsonic.indexes import (
+    SIMPLE_COLLATION,
+    VIEW_COLLATION,
+    VIEW_TEXT_SEARCH,
+    Index,
+    declared_index,
+    undeclared_hint,
+    view_refusal,
+)
 from bsonic.query import DecodeErrorPolicy, _check_policy, _ReadAhead
 
 if TYPE_CHECKING:
@@ -946,6 +954,10 @@ class Aggregation[R]:
             )
         if text and self._hint is not None:
             raise TypeError(_TEXT_HINTED)
+        if text:
+            refused = view_refusal(self._repository.model_class, VIEW_TEXT_SEARCH)
+            if refused is not None:
+                raise TypeError(refused)
         context = self._context()
         compiled = _compile(condition, context)
         if self._preserved:
@@ -1250,7 +1262,9 @@ class Aggregation[R]:
         Raises:
             TypeError: ``model`` is not a model or a path of references, ``local=`` and
                 ``foreign=`` are missing with a model or given with a path, the model's collection
-                is in another database, or a path does not name a field of its documents.
+                is in another database, a path does not name a field of its documents, or
+                ``local=`` or ``foreign=`` is a path of references to one of several models
+                (whose stored ``{"model", "id"}`` never equals an id).
             ValueError: ``into`` is a name MongoDB would read as an operator or a path.
         """
         repository = self._repository
@@ -1276,9 +1290,12 @@ class Aggregation[R]:
                 f"lookup(): {model.__name__} is stored in the database {other.collection.database.name!r}, and "
                 f"$lookup reads collections of {repository.collection.database.name!r} only"
             )
+        from bsonic.refs import refuse_union
+
         for name, path in (("local", local), ("foreign", foreign)):
             if not isinstance(path, Path):
                 raise TypeError(f"lookup(): {name}= takes a path, got {type(path).__name__}")
+            refuse_union(path, "lookup()", name)
         name = _name(into, "lookup(into=...)")
         stage = {
             "from": other.collection.name,
@@ -1400,6 +1417,10 @@ class Aggregation[R]:
         """Language-aware string comparison for the pipeline's matches, sorts and groups (``{"locale": "sv"}``)."""
         if not isinstance(collation, Mapping):
             raise TypeError(f"collation() takes a mapping, got {type(collation).__name__}")
+        if dict(collation) != SIMPLE_COLLATION:
+            refused = view_refusal(self._repository.model_class, VIEW_COLLATION)
+            if refused is not None:
+                raise TypeError(refused)
         return cast("Self", self._replace(_collation=dict(collation)))
 
     def timeout(self, timeout: float | timedelta) -> Self:

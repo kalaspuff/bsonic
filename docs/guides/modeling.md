@@ -1633,7 +1633,11 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
   transactions too, and so does `watch()`: write through the source model, and the view shows the
   documents. A view declares no indexes, shard key or delete rules (the class is refused): its
   source's indexes answer its reads, and its queries take their hints
-  (`ActiveProduct.find().hint(Product.by_name)`).
+  (`ActiveProduct.find().hint(Product.by_name)`). A view is named apart from its source, and a
+  reference to a view's model takes no `on_delete=` (its documents are deleted as the source's):
+  both are refused when the class is created.
+- Reads of a view take no `near()`, `text_search()` or collation other than the simple one, which
+  MongoDB refuses on a view: they are refused when the query is built; query the source model.
 - `ensure_indexes()` (and the `bsonic ensure-indexes` command) creates the view where it is
   missing, and refuses one that exists with another pipeline or source, or a collection of the
   same name, with `CollectionMismatchError`; `ensure_indexes(modify=True)` changes the pipeline in
@@ -1717,18 +1721,23 @@ await readings.delete(latest, returning=False)  # deleteOne
   only, so when rules apply, `delete_many()` and `find(...).delete()` raise `TypeError` before any
   request unless they say `atomic=False` (the rules are written after the delete, and a failure
   part way leaves what was written) or `rules=False` (the documents are deleted without them).
-- **What the class may declare**: unique and text indexes are refused, and TTL indexes unless their
-  partial filter reads the meta field (`expire_after=` expires documents); so are `version()` and
+- **What the class may declare**: unique and text indexes are refused, hashed keys of the time
+  field and of measurement fields (a field of the meta field may be hashed), and TTL indexes but
+  those of the time field whose partial filter reads the meta field alone, through `$and` and
+  `$or` too (`expire_after=` expires documents); so are `version()` and
   `updated_at()`, which change on each update of one document, a shard key (sharded time series
   collections are left to the dict-level API), and delete rules other than `"deny"`, whose writes
   run in the delete's transaction.
 - **Changes**: `ensure_indexes(modify=True)` changes the expiry, a coarser granularity or a longer
-  bucket span in place (`collMod`), which raise `CollectionMismatchError` without it. MongoDB
-  changes nothing else: other time or meta fields, a finer granularity, a shorter span or a plain
-  collection or a view under the name raise `CollectionMismatchError` even with `modify=True` (copy
-  the documents into a new collection). So does a model without `timeseries=` whose name holds a
-  time series collection, before any index is created on it. MongoDB creates an index of the meta and time fields itself,
-  which reports list as undeclared.
+  bucket span in place (`collMod`), which raise `CollectionMismatchError` without it; a bucket
+  span becomes a granularity only if the granularity's span and rounding are at least as long
+  (seconds: 3600 s and 60 s, minutes: 86400 s and 3600 s, hours: 2592000 s and 86400 s; a
+  `bucket_max_span` rounds to itself). MongoDB changes nothing else: other time or meta fields, a
+  finer granularity, a shorter span or a plain collection or a view under the name raise
+  `CollectionMismatchError` even with `modify=True` (copy the documents into a new collection). So
+  does a model without `timeseries=` whose name holds a time series collection, before any index
+  is created on it. MongoDB creates an index of the meta and time fields itself, which reports
+  list as undeclared.
 - The in-memory MongoDB of `bsonic.testing` stores a time series collection as a plain collection
   that keeps its options and refuses the writes MongoDB refuses, with MongoDB's codes; it does not
   expire documents.

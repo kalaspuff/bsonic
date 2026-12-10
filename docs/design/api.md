@@ -2053,8 +2053,9 @@ schema = bsonic.schema_of(User)  # what the class declares: fields, stored names
   pre- and post-images), the views and time series collections models declare
   ([sections 3.16](#316-views) and [3.17](#317-time-series-collections)), and missing indexes. It drops nothing. A view with another source or pipeline raises
   `CollectionMismatchError` before anything is changed, and is changed in place with
-  `modify=True` (`collMod`); so does a collection under a view's name that is not a view, which
-  MongoDB cannot turn into one. It compares indexes by name, key
+  `modify=True` (`collMod`). A collection under a view's name that is not a view raises it too,
+  with or without `modify=True`: MongoDB cannot turn a collection into a view, so it is left as it
+  is (rename or drop it, or give the view another name). It compares indexes by name, key
   and options. An index that exists with other options raises `IndexConflictError` before
   anything is changed, naming the index and the option. The exceptions are the options MongoDB
   changes in place (`expireAfterSeconds` and `hidden`, through `collMod`), which `ensure_indexes`
