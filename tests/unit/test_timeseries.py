@@ -838,6 +838,13 @@ def test_a_comparison_of_the_meta_field_s_documents_with_another_field_is_refuse
     assert isinstance(Measured.probe.labels["x"].if_null(Measured.probe.spots[0]) == Spot(z=1, B=1), bsonic.Condition)
     assert isinstance(Measured.probe.site.if_null(Measured.probe.name) == Measured.probe.name, bsonic.Condition)
     assert isinstance(Measured.probe.site == Located.probe.site, bsonic.Condition)  # no documents
+    # An element's path (where(), elem_match()) is refused as before: $expr reads the document's fields.
+    for build in (
+        lambda: Measured.probe.spots.where(lambda spot: spot == Measured.spot),
+        lambda: Measured.probe.spots.elem_match(lambda spot: spot == Measured.probe.spots[0]),
+    ):
+        with pytest.raises(TypeError, match="element"):
+            build()
 
 
 async def test_an_update_whose_filter_compares_the_meta_field_with_documents_in_a_list_is_refused(

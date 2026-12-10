@@ -790,7 +790,7 @@ def _model_name(path: Path[Any]) -> str:
 def _meta_path(path: Path[Any]) -> bool:
     """Whether ``path`` reads the meta field of a time series collection (a time series model's, or a view's)."""
     model = path._model
-    return model is not None and sorts_meta(model) and sorted_meta(model) == path._stored[0]
+    return model is not None and bool(path._stored) and sorts_meta(model) and sorted_meta(model) == path._stored[0]
 
 
 def _meta_documents(value: object) -> Path[Any] | None:
@@ -812,7 +812,9 @@ def _unsorted_documents(value: object) -> Path[Any] | Expression[Any] | None:
     if_null() and cond() give their branches'.
     """
     if isinstance(value, Path):
-        return None if _meta_path(value) or not _may_hold_documents(value._type()) else value
+        if not value._stored or _meta_path(value) or not _may_hold_documents(value._type()):
+            return None  # (an element's path, of where() or elem_match(): refused where it is compiled)
+        return value
     if isinstance(value, Expression):
         branches = _branches(value)
         if not branches:
