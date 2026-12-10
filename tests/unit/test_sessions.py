@@ -302,6 +302,18 @@ async def test_start_transaction_as_a_context_manager_aborts_when_the_block_rais
             pass
     assert TRANSIENT in caught.value.labels
     assert native.calls == ["start", "commit"]
+    # An abort that fails leaves the block's error to the caller (MongoDB aborts by itself).
+    _, session, native = scripted()
+
+    async def unreachable(*, stats: object = None) -> None:
+        native.calls.append("abort")
+        raise failure(errors.NetworkError)
+
+    native.abort_transaction = unreachable  # type: ignore[method-assign]
+    with pytest.raises(LookupError, match="the block's own"):
+        async with session.start_transaction():
+            raise LookupError("the block's own")
+    assert native.calls == ["start", "abort"]
 
 
 async def test_start_transaction_as_a_context_manager_aborts_without_waiting_when_cancelled() -> None:
@@ -331,6 +343,10 @@ async def test_a_started_transaction_starts_once_and_warns_when_never_started() 
         await transaction
     async with transaction:  # entering what was awaited does not start it again
         pass
+    assert native.calls == ["start", "commit"]
+    with pytest.raises(RuntimeError, match="this transaction has ended"):  # not a block outside any transaction
+        async with transaction:
+            pass
     assert native.calls == ["start", "commit"]
     forgotten = session.start_transaction()
     with pytest.warns(RuntimeWarning, match=r"session\.start_transaction\(\) was neither awaited nor entered"):

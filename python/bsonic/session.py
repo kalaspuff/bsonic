@@ -760,6 +760,8 @@ class SessionTransaction:
     async def __aenter__(self) -> Self:
         if not self._started:
             await self._start()
+        elif not self._session.in_transaction:  # entered again after its block ended it
+            raise RuntimeError("this transaction has ended: call session.start_transaction() again for another one")
         return self
 
     async def __aexit__(
@@ -773,7 +775,11 @@ class SessionTransaction:
         elif isinstance(exc, asyncio.CancelledError):
             session._abort_in_background()  # a cancelled task must not wait
         else:
-            await session.abort_transaction()
+            # The block's error is what the caller needs to see (as in run_transaction()): MongoDB
+            # aborts the transaction by itself when the abort does not reach it.
+            native = session._native
+            assert native is not None  # (in a transaction)
+            await session._abort_quietly(native)
 
     def __del__(self) -> None:
         if not self._started:
