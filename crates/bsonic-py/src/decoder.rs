@@ -817,7 +817,15 @@ impl<'py> Decoder<'py> {
             }
             Kind::Codec(codec) => {
                 let stored = self.value(&codec.inner, tag, value, depth)?;
-                match codec.codec.bind(py).call_method1(intern!(py, "decode"), (stored,)) {
+                let found = codec.codec.bind(py);
+                // A value that a validated read leaves in its stored form for pydantic (a type
+                // stored as pydantic dumps it): built here, since nothing validates it after.
+                let method = if self.constructing && found.hasattr(intern!(py, "__bsonic_construct__"))? {
+                    intern!(py, "__bsonic_construct__")
+                } else {
+                    intern!(py, "decode")
+                };
+                match found.call_method1(method, (stored,)) {
                     Ok(decoded) => Ok(decoded),
                     Err(error)
                         if error.is_instance_of::<PyValueError>(py)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -626,3 +627,27 @@ async def test_save_writes_what_the_validators_of_embedded_models_changed_on_rea
     assert bsonic.changed(parcel) == {"streets"}
     await parcel.save()
     assert (await stored(models, Parcel, id))["streets"] == [{"name": "Main St"}]
+
+
+class Site(bsonic.PydanticModel, collection="pydantic_sites"):
+    """Validated, with a value stored as pydantic dumps it, which validated reads leave to pydantic."""
+
+    url: HttpUrl
+    title: str = ""
+
+    @field_validator("title")
+    @classmethod
+    def strip(cls, value: str) -> str:
+        return value.strip()
+
+
+async def test_a_validated_read_of_a_value_stored_in_its_json_form_is_no_change(models: bsonic.Client) -> None:
+    sites = models.model(Site)
+    await sites.collection.insert_one({"_id": (id := ObjectId()), "url": "https://bsonic.dev/", "title": " B "})
+    with warnings.catch_warnings(record=True) as caught:  # pydantic warns when it dumps a value not of the type
+        warnings.simplefilter("always")
+        site = await sites.get_or_raise(id)
+        assert bsonic.changed(site) == {"title"}
+        await site.save()
+    assert [str(warning.message) for warning in caught] == []
+    assert await stored(models, Site, id) == {"_id": id, "url": "https://bsonic.dev/", "title": "B"}
