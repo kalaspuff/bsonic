@@ -405,3 +405,94 @@ async def test_a_view_has_no_delete_rules_and_refuses_deletes_before_looking_for
     with pytest.raises(TypeError, match=r"ActiveProduct\.delete_many\(\): ActiveProduct is a view"):
         await views.find(ActiveProduct.price > 0).delete()
     assert client.model(Supplier)._delete_rules(Supplier) != ()
+
+
+# ---- views of polymorphic subclasses (issue #388) -------------------------------------------------
+
+
+def declared_elsewhere(name: str, base: type, entity: str, module: str = "plugins.extra") -> type:
+    """A subclass of ``base`` declared in another module, as a module that only some processes import declares it."""
+    namespace: dict[str, Any] = {"__annotations__": {}, "__module__": module}
+    return type(base)(name, (base,), namespace, entity=entity)
+
+
+async def test_a_view_of_a_subclass_whose_subclasses_are_in_other_modules_is_refused() -> None:
+    # The view stores the entities of Tool and of the subclasses the process imported: a process
+    # that does not import Saw would build another pipeline (and verify_indexes() would fail there).
+    class Item(bsonic.Model, collection="items"):
+        name: Attr[str]
+
+    class Tool(Item, entity="tool"):
+        pass
+
+    class Hammer(Tool, entity="hammer"):
+        pass
+
+    class ToolView(bsonic.Model, collection="tool_view", view_on=Tool):
+        name: Attr[str]
+
+    async with bsonic.testing.memory_client() as client:
+        report = await client.plan_indexes(Item, ToolView)
+        assert [entry.kind for entry in report.created_collections] == ["view"]
+        declared_elsewhere("Saw", Tool, "saw")
+        for call in (client.plan_indexes, client.ensure_indexes, client.verify_indexes):
+            with pytest.raises(
+                TypeError,
+                match=r"ToolView's pipeline reads Tool documents, which it matches by the entities of Tool and of its "
+                r"subclasses \('_type' \$in \[\.\.\.\]\), and Saw is declared in another module \(plugins\.extra\) "
+                r"than Tool \(tests\.unit\.test_views\): a process that does not import it would build another",
+            ):
+                await call(Item, ToolView)
+
+
+async def test_a_view_that_looks_up_a_subclass_whose_subclasses_are_in_other_modules_is_refused() -> None:
+    class Part(bsonic.Model, collection="parts"):
+        name: Attr[str]
+        kit: Attr[bsonic.ObjectId | None] = field(default=None)
+
+    class Gear(Part, entity="gear"):
+        pass
+
+    class Kit(bsonic.Model, collection="kits"):
+        name: Attr[str]
+
+    class KitView(
+        bsonic.Model,
+        collection="kit_view",
+        view_on=Kit,
+        pipeline=lambda kits: kits.lookup(Gear, local=Kit.id, foreign=Gear.kit, into="gears"),
+    ):
+        name: Attr[str]
+
+    class RawKitView(
+        bsonic.Model,
+        collection="raw_kit_view",
+        view_on=Part,
+        pipeline=bsonic.raw_pipeline([{"$match": {"_type": {"$in": ["gear", "cog"]}}}]),
+    ):
+        name: Attr[str]
+
+    async with bsonic.testing.memory_client() as client:
+        await client.plan_indexes(Kit, KitView)
+        declared_elsewhere("Cog", Gear, "cog")
+        with pytest.raises(TypeError, match=r"KitView's pipeline reads Gear documents, .* and Cog is declared in"):
+            await client.plan_indexes(Kit, KitView)
+        # The root model's view names the entities itself: the same in every process.
+        report = await client.plan_indexes(Part, RawKitView)
+        assert [entry.kind for entry in report.created_collections] == ["view"]
+
+
+async def test_a_subclass_without_an_entity_elsewhere_changes_no_pipeline() -> None:
+    class Unit(bsonic.Model, collection="units"):
+        name: Attr[str]
+
+    class Meter(Unit, entity="meter"):
+        pass
+
+    class MeterView(bsonic.Model, collection="meter_view", view_on=Meter):
+        name: Attr[str]
+
+    namespace: dict[str, Any] = {"__annotations__": {}, "__module__": "plugins.extra"}
+    type(Meter)("Mixed", (Meter,), namespace)  # no entity of its own: reads of it are Meter's
+    async with bsonic.testing.memory_client() as client:
+        await client.plan_indexes(Unit, MeterView)
