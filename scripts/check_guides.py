@@ -34,7 +34,10 @@ A marker takes options after a colon, separated by commas:
 * ``types``: only type-checked, never run: the block waits for events or loops without end (a
   change stream);
 * ``strict``: with ``script`` or ``alone``, the program is type-checked with pyright's strict mode
-  (``# pyright: strict``), for code that projects in strict mode copy as it is (codecs);
+  (``# pyright: strict``) and ``mypy --strict``, for code that projects in strict mode copy as it is
+  (codecs, recipes);
+* ``continues``: the block (and the setup comments right before it) joins the program of the last
+  block marked ``alone`` before it, for a demonstration of what a block of its own defines;
 * ``server``: needs what the in-memory MongoDB refuses (text search, ``near()``).
   It is left out of the run on the in-memory MongoDB, and runs with ``--server`` against
   ``BSONIC_TEST_URI``, in a database named after its page, which it drops.
@@ -77,7 +80,7 @@ PAGES = (
 PYTHON_VERSION = "3.12"
 
 MARKER = re.compile(r"^<!-- check(?:: (?P<options>[\w ,]+))? -->\s*$")
-OPTION = re.compile(r"^(?:script|alone|server|types|strict|raises [A-Z]\w+)$")
+OPTION = re.compile(r"^(?:script|alone|continues|server|types|strict|raises [A-Z]\w+)$")
 SETUP = re.compile(r"^<!-- check-setup\s*$")
 SETUP_FILE = re.compile(r"^<!-- check-setup-file: (?P<path>\S+) -->\s*$")
 FENCE = re.compile(r"^```python\s*$")
@@ -150,7 +153,7 @@ class Program:
     script: bool = False
     alone: bool = False  # a module of its own, with the setups right before its block
     server: bool = False  # the variant that holds the blocks that need a server
-    strict: bool = False  # type-checked with pyright's strict mode
+    strict: bool = False  # type-checked with pyright's strict mode and mypy --strict
 
     @property
     def name(self) -> str:
@@ -191,8 +194,14 @@ def collect(page: Path) -> list[Program]:
             if "strict" in options and "script" not in options and "alone" not in options:
                 sys.exit(f"{page.relative_to(ROOT)}:{index + 1}: the check option 'strict' needs 'script' or 'alone'")
             strict = "strict" in options
+            if "continues" in options and not (scripts and scripts[-1].alone):
+                sys.exit(f"{page.relative_to(ROOT)}:{index + 1}: 'continues' needs a block marked 'alone' before it")
             part = Part("\n".join(lines[start + 1 : end]), start + 2, "server" in options, raises, "types" in options)
-            if "script" in options:
+            if "continues" in options:
+                # The program of the last block of its own: the setup comments right before it come along.
+                module.parts = [kept for kept in module.parts if kept not in setups]
+                scripts[-1].parts.extend([*setups, part])
+            elif "script" in options:
                 # A complete program: the setup comments right before it come first.
                 code = "\n".join([*(kept.code for kept in setups), part.code])
                 module.parts = [kept for kept in module.parts if kept not in setups]
@@ -385,6 +394,11 @@ def main() -> int:
             mypy = [sys.executable, "-m", "mypy", "--python-version", PYTHON_VERSION, "--strict-equality"]
             mypy += ["--no-incremental", "--cache-dir", str(directory / ".mypy_cache")]
             jobs = [([*pyright, *names], "pyright", None), ([*mypy, *names], "mypy", None), *jobs]
+            strict = [str(path) for program, path in zip(programs, files, strict=True) if program.strict]
+            if strict:
+                # The programs that projects in strict mode copy: mypy's strict mode too (pyright's is in their header).
+                mypy_strict = [*mypy[:-2], "--strict", "--cache-dir", str(directory / ".mypy_cache_strict")]
+                jobs.insert(2, ([*mypy_strict, *strict], "mypy --strict", None))
             what = "runs on the in-memory MongoDB and passes pyright and mypy"
         # The programs, pyright and mypy are independent processes: run them side by side.
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:

@@ -8,6 +8,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Documentation
+
+- **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
+  `bsonic guide usage` defines `get_client` and the `Db` alias at module level, which FastAPI
+  resolves in a module with `from __future__ import annotations` (inside `create_app` every route
+  answered 422, [#509](https://github.com/kalaspuff/bsonic/issues/509)); the filter grammar's
+  converters return `object`, since mypy types a comparison with an `Any` operand as `Any` and
+  `--strict` refused returning it ([#511](https://github.com/kalaspuff/bsonic/issues/511)); a
+  model's own `delete()` passes `returning=` to `super().delete()` explicitly, which pyright's
+  strict mode needs to type the result ([#512](https://github.com/kalaspuff/bsonic/issues/512));
+  and the pydantic guide shows a type of your own with a codec (its stored form) and a pydantic
+  schema (its JSON form, which `arbitrary_types_allowed=True` does not give)
+  ([#515](https://github.com/kalaspuff/bsonic/issues/515)). The checked blocks marked `strict`
+  are type-checked with `mypy --strict` too, as well as pyright's strict mode.
+
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:

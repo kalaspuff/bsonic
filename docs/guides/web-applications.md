@@ -670,13 +670,26 @@ query: a value from the request never becomes an operator or a field path. Three
    would not (`.` and `*` in the request are characters, not patterns). `ignore_case=True` makes it
    case insensitive.
 
-<!-- check -->
+<!-- check-setup
+from datetime import datetime
+
+from bsonic import Attr, field
+
+
+class Article(bsonic.Model, collection="articles"):
+    title: Attr[str] = field(min_length=1)
+    author: Attr[str]
+    views: Attr[int] = field(default=0, ge=0)
+    created_at: Attr[datetime] = bsonic.created_at()
+-->
+<!-- check: alone, strict -->
 ```python
 from collections.abc import Callable
 from typing import Any
 
-# What an API client may filter on, and how a text parameter becomes the field's value.
-FILTERS: dict[str, tuple[bsonic.Path[Any], Callable[[str], Any]]] = {
+# What an API client may filter on, and how a text parameter becomes the field's value (object, not
+# Any: mypy types a comparison with an Any operand as Any, and --strict refuses returning it).
+FILTERS: dict[str, tuple[bsonic.Path[Any], Callable[[str], object]]] = {
     "title": (Article.title, str),
     "author": (Article.author, str),
     "views": (Article.views, int),
@@ -738,10 +751,11 @@ would silently get everything. Conditions given to `find()` are combined with AN
 endpoint with alternatives, `bsonic.or_(*conditions)` combines them the other way.
 
 <!-- check-setup
+bsonic.set_default_client(client)
 await Article.create(client, title="Ada's engine", author="ada", views=30)
 await Article.create(client, title="Notes on the Analytical Engine", author="bo", views=3)
 -->
-<!-- check -->
+<!-- check: continues -->
 ```python
 found = await Article.find(condition("title_contains", "ENGINE"), condition("views_gte", "10")).all()
 assert [a.author for a in found] == ["ada"]
@@ -763,9 +777,13 @@ On a `PydanticModel`, type checkers see the class attribute as the field's value
 where the native `Article` above holds `Article.views`, and `bsonic.path(Post, name, allow=...)`
 takes them the same way. A stored computed field (`@bsonic.stored`) is a path already:
 
+<!-- check-setup
+from collections.abc import Callable
+from typing import Any
+-->
 <!-- check -->
 ```python
-POST_FILTERS: dict[str, tuple[bsonic.Path[Any], Callable[[str], Any]]] = {
+POST_FILTERS: dict[str, tuple[bsonic.Path[Any], Callable[[str], object]]] = {
     "title": (bsonic.attr(Post.title), str),
     "views": (bsonic.attr(Post.views), int),
     "author_id": (bsonic.attr(Post.author_id), bsonic.ObjectId),

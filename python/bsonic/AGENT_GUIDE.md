@@ -583,9 +583,41 @@ What is on the class, what on the repository and what on an instance:
 
 A model's own `delete()` (a soft delete that sets `deleted_at` and saves) overrides the instance
 method as any method: with its two overloads (`returning: Literal[True]` gives `Self | None`,
-`Literal[False]` gives `bool`), or as `async def delete(self, client: bsonic.Client | bsonic.Session |
-None = None, /, **options: Any) -> Any` passing them on to `super().delete(client, **options)`; a
-signature without the client first or without the keywords fails type checks.
+`Literal[False]` gives `bool`), or as below, taking the client first and the other keywords as
+`**options`; a signature without the client first or without the keywords fails type checks. Pass
+`returning=` to `super().delete()` explicitly, as below: with `returning` only inside `**options`,
+pyright cannot pick an overload, and its strict mode refuses the unknown result
+(`reportUnknownVariableType`).
+
+<!-- check-setup
+from datetime import UTC, datetime
+from typing import Any, override
+
+from bsonic import Attr, field
+-->
+<!-- check: alone, strict -->
+```python
+class Note(bsonic.Model, collection="notes"):
+    text: Attr[str]
+    deleted_at: Attr[datetime | None] = field(default=None)
+
+    @override
+    async def delete(
+        self, client: bsonic.Client | bsonic.Session | None = None, /, *, soft: bool = False, **options: Any
+    ) -> Any:
+        if soft:
+            self.deleted_at = datetime.now(UTC)
+            await self.save(client)
+            return self
+        if options.pop("returning", True):
+            return await super().delete(client, returning=True, **options)
+        return await super().delete(client, returning=False, **options)
+
+
+note = await Note.create(client, text="draft")
+await note.delete(soft=True)  # kept, with deleted_at set
+assert await note.delete(returning=False)  # deleted: True
+```
 
 <!-- check-setup
 await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vip"])
@@ -1552,6 +1584,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 import bsonic
 
 
+def get_client(request: Request) -> bsonic.Client:
+    found: bsonic.Client = request.app.state.client
+    return found
+
+
+type Db = Annotated[bsonic.Client, Depends(get_client)]
+
+
 def create_app(client: bsonic.Client | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -1567,12 +1607,8 @@ def create_app(client: bsonic.Client | None = None) -> FastAPI:
     if client is not None:
         app.state.client = client  # at once: httpx's ASGITransport does not run the lifespan
 
-    def get_client(request: Request) -> bsonic.Client:
-        found: bsonic.Client = request.app.state.client
-        return found
-
     @app.get("/tasks/{task_id}")
-    async def read_task(task_id: bsonic.ObjectId, db: Annotated[bsonic.Client, Depends(get_client)]) -> Task:
+    async def read_task(task_id: bsonic.ObjectId, db: Db) -> Task:
         task = await Task.get(db, task_id)
         if task is None:
             raise HTTPException(404, "no such task")
@@ -1581,13 +1617,14 @@ def create_app(client: bsonic.Client | None = None) -> FastAPI:
     return app
 ```
 
-Write `Annotated[bsonic.Client, Depends(get_client)]` in each signature as above, or alias it with a
-module-level `type Db = Annotated[bsonic.Client, Depends(get_client)]`, which needs `get_client` at
-module level too (take the client from `request.app.state`, as above). An alias made inside
-`create_app` is refused by pyright (`Variable not allowed in type expression`), and FastAPI cannot
-resolve it either in a module with `from __future__ import annotations`: it takes `db` for a
-required query parameter, and every route answers 422 (`{"loc": ["query", "db"], "msg": "Field
-required"}`) with no error when the app starts.
+`get_client` and `Db` are at module level, and take the client from `request.app.state`, so they
+need nothing from `create_app`. Keep them there: in a module with `from __future__ import
+annotations`, FastAPI resolves a handler's annotations in the module's globals, so a dependency
+function or an alias defined inside `create_app` is not found, whether the signature says `db: Db`
+or `db: Annotated[bsonic.Client, Depends(get_client)]`. FastAPI then takes `db` for a required
+query parameter, and every route answers 422 (`{"loc": ["query", "db"], "msg": "Field required"}`)
+with no error when the app starts; pyright and mypy accept the code. (pyright also refuses an alias
+made inside a function: `Variable not allowed in type expression`.)
 
 A test builds the app around the plugin's client. `httpx.ASGITransport` does not run the
 lifespan (hence `create_app(client)` sets the client at once); the handlers then run in the test's
