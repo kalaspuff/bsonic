@@ -1261,6 +1261,15 @@ def test_the_check_of_none_reads_the_keys_that_pydantic_reads() -> None:
         ByName.model_validate({"dueAt": None})
 
 
+def test_the_check_of_none_reads_the_name_when_a_call_validates_by_name() -> None:
+    # The configuration reads only the alias, but a call may validate by name (as 0.7.0 refused it).
+    with pytest.raises(pydantic.ValidationError, match=r"due: got None, which Moment does not allow"):
+        Aliased.model_validate({"due": None}, by_name=True)
+    with pytest.raises(pydantic.ValidationError, match=r"due: got None, which Moment does not allow"):
+        Aliased.model_validate({"due": None}, by_name=True, by_alias=False)
+    assert Aliased.model_validate({"due": Moment("x")}, by_name=True).due == Moment("x")
+
+
 # ---- a dict that changes while it is encoded ---------------------------------------------------------
 
 
