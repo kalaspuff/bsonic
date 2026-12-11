@@ -28,7 +28,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   is in, or by another thread under free-threaded Python), the write raised pyo3's
   `PanicException` ("dictionary changed size during iteration"), which `except Exception` does not
   catch; it now raises `InvalidDocumentError` naming the field, as Python's own iteration of the
-  dict raises `RuntimeError`.
+  dict raises `RuntimeError`. Without the GIL, a dict is written from a copy of its items, so that
+  another thread's change is refused or not seen, never a crash.
 
 - **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base

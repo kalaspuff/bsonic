@@ -177,7 +177,7 @@ impl<'py> Encoder<'py> {
         skip: Option<&Bound<'py, PyDict>>,
         depth: usize,
     ) -> Encoded {
-        for pair in crate::codec::DictItems::new(extra) {
+        for pair in crate::codec::DictItems::new(extra, self.types) {
             let (key, value) = pair?;
             let text = key.cast::<PyString>().map_err(|_| refuse("undeclared keys must be str"))?;
             let text = text.to_str().map_err(python)?;
@@ -335,7 +335,7 @@ impl<'py> Encoder<'py> {
             Ok(())
         };
         if let Ok(dict) = value.cast::<PyDict>() {
-            for pair in crate::codec::DictItems::new(dict) {
+            for pair in crate::codec::DictItems::new(dict, self.types) {
                 let (key, item) = pair?;
                 write(self, &key, &item)?;
             }

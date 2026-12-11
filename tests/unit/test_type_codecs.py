@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import enum
+import sys
+import threading
+import time
 from datetime import timedelta
 from typing import Annotated, Any, ClassVar, override
 
@@ -1314,7 +1317,19 @@ def _swaps(values: dict[str, Any]) -> Meddler:
     return Meddler(swap)
 
 
-@pytest.mark.parametrize("change", [_adds, _removes, _swaps])
+#: Without the GIL, a dict is written from a copy of its items: keys swapped for others (the same
+#: size) and values changed as it is written are not seen.
+_WITHOUT_GIL = not getattr(sys, "_is_gil_enabled", lambda: True)()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _adds,
+        _removes,
+        pytest.param(_swaps, marks=pytest.mark.skipif(_WITHOUT_GIL, reason="written from a copy without the GIL")),
+    ],
+)
 def test_a_dict_changed_while_it_is_encoded_is_refused_not_a_panic(change: Any) -> None:
     values: dict[str, Any] = {}
     values.update(first=change(values), middle=0, last=1)
@@ -1330,9 +1345,55 @@ def test_a_dict_changed_while_it_is_encoded_is_refused_not_a_panic(change: Any) 
     held["first"] = change(held)
     with pytest.raises(InvalidDocumentError, match=r"Meddled\.by_name: the dict changed while it was encoded"):
         instance.to_document()
+    # Keys that no field declares, which the instance keeps in a dict of its own.
+    read = Meddled.from_document({"_id": bsonic.ObjectId(), "kept": 1})
+    undeclared: dict[str, Any] = object.__getattribute__(read, "_bsonic_extra")
+    undeclared.clear()
+    undeclared.update(first=change(undeclared), middle=0, last=1)
+    with pytest.raises(InvalidDocumentError, match=r"Meddled: the dict changed while it was encoded"):
+        read.to_document()
 
 
+@pytest.mark.skipif(_WITHOUT_GIL, reason="written from a copy without the GIL")
 def test_a_dict_whose_values_change_while_it_is_encoded_is_written_as_it_is_then() -> None:
     values: dict[str, Any] = {}
     values.update(first=Meddler(lambda: values.update(last=5)), last=1)
     assert _core.decode(_core.encode({"value": values}))["value"] == {"first": 1, "last": 5}
+
+
+def test_a_dict_another_thread_changes_while_it_is_encoded_is_refused_or_written_never_a_panic() -> None:
+    # Without the GIL (free-threaded Python), another thread may change a dict at any moment.
+    values = {f"k{index}": index for index in range(200)}
+    stop = threading.Event()
+    seen: list[str] = []
+
+    def change() -> None:
+        index = 0
+        while not stop.is_set():
+            values[f"x{index % 50}"] = index
+            values.pop(f"x{(index + 25) % 50}", None)
+            index += 1
+
+    def encode() -> None:
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline:
+            try:
+                _core.encode({"value": values})
+            except InvalidDocumentError as error:
+                if "the dict changed while it was encoded" not in str(error):
+                    seen.append(str(error))
+                    return
+            except BaseException as error:
+                seen.append(f"{type(error).__name__}: {error}")
+                return
+
+    changing = threading.Thread(target=change)
+    encoding = [threading.Thread(target=encode) for _ in range(2)]
+    changing.start()
+    for thread in encoding:
+        thread.start()
+    for thread in encoding:
+        thread.join()
+    stop.set()
+    changing.join()
+    assert seen == []
