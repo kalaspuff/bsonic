@@ -200,9 +200,9 @@ counts what servers do. No feature is new.
 - **`None` under an aliased field's name is still refused where the input gives no alias**: the
   check of input that [#506](https://github.com/kalaspuff/bsonic/pull/506) narrows to the keys
   pydantic reads also reads a field's name when the input gives none of its aliases, as 0.7.0 did,
-  since a call may validate by name (`model_validate(..., by_name=True)`, as bsonic.strawberry's
-  update does) where the model's configuration does not: such `None` is refused as input
-  (`none_refused`), not by the write with `InvalidDocumentError`.
+  since a call may validate by name (`model_validate(..., by_name=True)`) where the model's
+  configuration does not: such `None` is refused as input (`none_refused`), not by the write with
+  `InvalidDocumentError`.
 
 ### Documentation
 
