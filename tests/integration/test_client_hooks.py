@@ -626,7 +626,7 @@ async def test_a_write_whose_outcome_was_unknown_runs_the_client_hooks_when_it_i
     recorder = Recorder()
     recorder.on(models, "after_save", Account)
     ada = Account(email="ada@example.com")
-    await cancel_once_answered(accounts.create(ada))  # applied, unanswered
+    await cancel_once_answered(accounts.create(ada), models)  # applied, unanswered
     assert recorder.points() == []
     assert await accounts.create(ada) is ada  # settled: its after_save hooks run once
     assert recorder.points() == [("after_save", "create")]
