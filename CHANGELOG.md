@@ -197,6 +197,13 @@ counts what servers do. No feature is new.
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
 
+- **A base's path of a field that the model only narrows is taken, as in 0.7.0**: the refusal of
+  [#535](https://github.com/kalaspuff/bsonic/pull/535) counted any other type as declared
+  differently, so a subclass that narrows a field (`Literal["a", "b"]` of `str`, `int` of
+  `int | None`, a subclass of the embedded document, a list of narrower elements) had its base's
+  paths refused in queries, sorts and updates. A type that stores only values the base's type
+  stores reads as the base's path does; another type or stored name is still refused.
+
 ### Documentation
 
 - **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of

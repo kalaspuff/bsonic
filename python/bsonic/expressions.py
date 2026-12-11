@@ -3163,9 +3163,30 @@ def _redeclared(owner: type, model: type, stored: object) -> tuple[str, str] | N
     differences: list[str] = []
     if found.stored != declared.stored:
         differences.append(f"stored as {found.stored!r}, not {declared.stored!r}")
-    if found.type.name != declared.type.name or found.type.documents != declared.type.documents:
+    if not _narrows(found.type, declared.type):
         differences.append(f"of type {found.type.name}, not {declared.type.name}")
     return (declared.name, "; ".join(differences)) if differences else None
+
+
+def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
+    """Whether ``found`` stores only values that ``declared`` stores too, as a narrower type does.
+
+    ``Literal["a"]`` of ``str``, ``int`` of ``int | None``, a subclass of an embedded document, a list
+    of narrower elements: the base's path reads every document of the model as the base's type does.
+    """
+    if found.name == declared.name and found.documents == declared.documents:
+        return True
+    if "*" in declared.bson:
+        return True
+    if not found.bson <= declared.bson:
+        return False
+    if not all(any(issubclass(cls, base) for base in declared.documents) for cls in found.documents):
+        return False
+    found_element = (found.inner or found).element
+    declared_element = (declared.inner or declared).element
+    if found_element is not None and declared_element is not None:
+        return _narrows(found_element, declared_element)
+    return True
 
 
 def _shared(path: Path[Any], model: type) -> str:
@@ -3185,7 +3206,7 @@ def _shared(path: Path[Any], model: type) -> str:
         if declared is None or any(
             (found := schema_of(cls).declared.get(field)) is None
             or found.stored != declared.stored
-            or found.type.name != declared.type.name
+            or not _narrows(found.type, declared.type)
             for cls in (owner, model)
         ):
             return ""  # one of them declares it again, otherwise: the base's path would not read its documents

@@ -949,6 +949,18 @@ def test_a_base_path_of_a_field_the_model_declares_again_differently_is_refused(
     assert plain(compile_filter(RedeclaredPet.age > 1, RedeclaredDog)) == {"age": {"$gt": 1}}
 
 
+def test_a_base_path_of_a_field_the_model_narrows_is_taken() -> None:
+    # A narrower type stores only values the base's type stores: the base's path reads them, as in 0.7.0.
+    assert plain(compile_filter(NarrowedBase.kind == "a", NarrowedPost)) == {"kind": {"$eq": "a"}}
+    assert plain(compile_filter(NarrowedBase.count == 1, NarrowedPost)) == {"count": {"$eq": 1}}
+    assert plain(compile_filter(NarrowedBase.home.city == "x", NarrowedPost)) == {"home.city": {"$eq": "x"}}
+    assert plain(compile_filter(NarrowedBase.tags.contains("x"), NarrowedPost)) == {"tags": {"$eq": "x"}}
+    assert compile_sort([NarrowedBase.kind.desc()], NarrowedPost) == {"kind": -1}
+    # Elements of another type are not narrower.
+    with pytest.raises(TypeError, match=r"\(of type list\[int\], not list\[str\]\): use NarrowedPost\.marks$"):
+        compile_filter(NarrowedBase.marks.contains("x"), NarrowedPost)
+
+
 def test_a_pydantic_model_names_its_own_path_of_a_field_it_declares_again() -> None:
     from typing import Annotated
 
@@ -1540,6 +1552,26 @@ class Town(bsonic.Document):
     city: Attr[str]
     town: Attr[str] = field(default="")
     note: Attr[str] = field(default="")
+
+
+class NarrowedTown(Town):
+    code: Attr[str] = field(default="")
+
+
+class NarrowedBase(bsonic.Model, abstract=True):
+    kind: Attr[str] = field(default="a")
+    count: Attr[int | None] = field(default=None)
+    home: Attr[Town | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+    marks: Attr[list[str]] = field(default_factory=list)
+
+
+class NarrowedPost(NarrowedBase, collection="unit_narrowed_posts"):
+    kind: Attr[Literal["a", "b"]] = field(default="a")  # pyrefly: ignore[bad-override]
+    count: Attr[int] = field(default=0)  # pyrefly: ignore[bad-override]
+    home: Attr[NarrowedTown | None] = field(default=None)  # pyrefly: ignore[bad-override]
+    tags: Attr[list[Literal["x", "y"]]] = field(default_factory=list)  # pyrefly: ignore[bad-override]
+    marks: Attr[list[int]] = field(default_factory=list)  # pyrefly: ignore[bad-override]  # (of another type)
 
 
 class Resident(bsonic.Model, collection="residents"):
