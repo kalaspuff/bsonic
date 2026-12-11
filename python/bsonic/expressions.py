@@ -43,7 +43,17 @@ from typing import (
 
 from bsonic import _core, _delete_rules
 from bsonic._core import EncodedValue, Ref, ValueKind
-from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_keys, schema_of, subclasses
+from bsonic._schema import (
+    FieldSpec,
+    Invalid,
+    TypeSpec,
+    check_key,
+    field_errors,
+    is_pydantic,
+    mask_keys,
+    schema_of,
+    subclasses,
+)
 from bsonic.errors import FieldError, ValidationError, validation_error
 from bsonic.geo import EARTH_RADIUS, Geometry, GeometryCodec, MultiPolygon, Point, Polygon
 from bsonic.refs import find_unwritten
@@ -53,7 +63,7 @@ if TYPE_CHECKING:
     import uuid
     from datetime import datetime, timedelta
 
-    from bsonic._schema import Chosen, FieldSpec, TypeSpec
+    from bsonic._schema import Chosen
     from bsonic.expr import Expression
     from bsonic.models import _Persistence
 

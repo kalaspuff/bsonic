@@ -21,15 +21,16 @@ from __future__ import annotations
 import enum
 import functools
 import inspect
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload, override
 
+from bsonic.codecs import Codec  # noqa: TC001 - typing.get_type_hints() reads it (#533)
+
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Sequence
     from datetime import datetime
 
-    from bsonic.codecs import Codec
     from bsonic.expressions import Attr
 
 __all__ = [

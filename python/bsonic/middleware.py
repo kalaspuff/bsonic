@@ -25,11 +25,10 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from bsonic.results import OperationRecord
-    from bsonic.session import Session
+from bsonic.results import OperationRecord  # noqa: TC001 - typing.get_type_hints() reads it (#533)
+from bsonic.session import Session  # noqa: TC001 - typing.get_type_hints() reads it (#533)
 
 __all__ = ["CallNext", "Middleware", "Request", "Response"]
 

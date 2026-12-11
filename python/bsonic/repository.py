@@ -40,7 +40,9 @@ from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
 from bsonic.changes import watch as _watch
+from bsonic.client import Client  # noqa: TC001 - typing.get_type_hints() reads it (#533)
 from bsonic.codecs import EpochMillisCodec
+from bsonic.collection import Collection  # noqa: TC001 - typing.get_type_hints() reads it (#533)
 from bsonic.errors import (
     BsonicError,
     CommandError,
@@ -104,8 +106,6 @@ if TYPE_CHECKING:
     from bsonic._core import BulkWriteSpec, RawBatch, RawDocument
     from bsonic._schema import FieldSpec, Schema
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
-    from bsonic.client import Client
-    from bsonic.collection import Collection
     from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
     from bsonic.hooks import HookOperation, _Hook
     from bsonic.indexes import TimeSeries

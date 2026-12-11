@@ -41,13 +41,13 @@ from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import unquote
 
 from bsonic import _core
+from bsonic.results import OperationRecord
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
 
     from bsonic._core import CallStats
     from bsonic.client import Client
-    from bsonic.results import OperationRecord
 
 __all__ = ["Collector", "Telemetry", "collect"]
 
@@ -844,8 +844,6 @@ def operation_record(
     error: BaseException | None,
 ) -> OperationRecord:
     """The record of a finished operation (``wall``: seconds measured around it in Python)."""
-    from bsonic.results import OperationRecord
-
     duration = stats.duration
     code = getattr(error, "code", None) if error is not None else None
     return OperationRecord(
