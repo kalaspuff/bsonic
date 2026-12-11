@@ -36,6 +36,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   dict raises `RuntimeError`. Without the GIL, a dict is written from a copy of its items, so that
   another thread's change is refused or not seen, never a crash.
 
+- **Encoding a dict costs what it did in 0.7.0**: the check above made dict encoding 5-7% slower
+  with the GIL (a 50-key dict 1.82 to 1.96 µs, 1,000 documents as dicts 0.50 to 0.52 ms; an insert
+  of 1,000 dicts +3% client CPU). It now checks the dict's size once after each item is written,
+  in a loop without the wrapper that cost the time, and encodes as fast as before.
+
 - **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
   that only type checkers could resolve), which tools that read a class's hints (documentation
