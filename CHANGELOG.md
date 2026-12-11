@@ -219,7 +219,6 @@ counts what servers do. No feature is new.
   `ref_paths()`'s paths on 16 models that each refer to the later ones took 856 ms, and
   `ref_paths()` itself 5.5 s; they take 3.9 ms and 0.1 s.
 
-
 ## [0.7.0] - 2026-12-10
 
 bsonic 0.7.0 comes from porting a production service to 0.6.0. It fixes what that port found:
