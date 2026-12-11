@@ -197,9 +197,16 @@ counts what servers do. No feature is new.
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
 
+- **`None` under an aliased field's name is still refused where the input gives no alias**: the
+  check of input that [#506](https://github.com/kalaspuff/bsonic/pull/506) narrows to the keys
+  pydantic reads also reads a field's name when the input gives none of its aliases, as 0.7.0 did,
+  since a call may validate by name (`model_validate(..., by_name=True)`) where the model's
+  configuration does not: such `None` is refused as input (`none_refused`), not by the write with
+  `InvalidDocumentError`.
+
 - **A base's path of a field that the model only narrows is taken, as in 0.7.0**: the refusal of
   [#535](https://github.com/kalaspuff/bsonic/pull/535) counted any other type as declared
-  differently, so a subclass that narrows a field (`Literal["a", "b"]` of `str`, `int` of
+  differently, so a subclass that narrows a field (`Literal["a", "b"]` or a `StrEnum` of `str`, `int` of
   `int | None`, a subclass of the embedded document, a reference to a subclass, a list of narrower
   elements) had its base's paths refused in queries, sorts and updates. Such a narrower type reads
   as the base's path does; another type (also one that only shares a BSON type, as `UUID` and

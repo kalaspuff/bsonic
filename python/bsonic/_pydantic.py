@@ -593,11 +593,12 @@ def _find_none_refused(cls: type, specs: Sequence[FieldSpec], decorators: Any) -
 
     Construction, validation and assignments refuse ``None`` in them, rather than the write that
     would hand it to ``encode()``: ``__bsonic_refuses_none__`` (by name: the type shown) for
-    assignments, ``__bsonic_none_inputs__`` (the input keys, the name, the type shown) for input,
-    worked out here once. A field with a validator of its own that runs before its type's (a
-    ``@field_validator`` of mode before, wrap or plain, or such a validator in its ``Annotated``
-    metadata) may turn ``None`` into a value: its input is left to it, and so are its assignments
-    when the model validates them; a ``None`` it leaves is refused by the write.
+    assignments, ``__bsonic_none_inputs__`` (the input keys, the name where the configuration reads
+    only aliases, the name, the type shown) for input, worked out here once. A field with a
+    validator of its own that runs before its type's (a ``@field_validator`` of mode before, wrap or
+    plain, or such a validator in its ``Annotated`` metadata) may turn ``None`` into a value: its
+    input is left to it, and so are its assignments when the model validates them; a ``None`` it
+    leaves is refused by the write.
     """
     validated: set[str] = set()
     for decorator in decorators.field_validators.values():
@@ -609,7 +610,7 @@ def _find_none_refused(cls: type, specs: Sequence[FieldSpec], decorators: Any) -
     by_name = bool(config.get("validate_by_name") or config.get("populate_by_name"))
     by_alias = config.get("validate_by_alias", True) is not False
     refused: dict[str, str] = {}
-    inputs: list[tuple[tuple[str, ...], str, str]] = []
+    inputs: list[tuple[tuple[str, ...], tuple[str, ...], str, str]] = []
     for spec in specs:
         kind = spec.type.kind
         if spec.type.form != "codec" or len(kind) <= 5 or kind[5] is None:
@@ -632,8 +633,10 @@ def _find_none_refused(cls: type, specs: Sequence[FieldSpec], decorators: Any) -
         if alias is not None and by_alias:
             choices = alias.choices if isinstance(alias, AliasChoices) else (alias,)
             keys = (*keys, *(choice for choice in choices if isinstance(choice, str) and choice not in keys))
-        if keys:
-            inputs.append((keys, spec.name, shown))
+        # The name, where the configuration reads only aliases: a call may still validate by name
+        # (model_validate(..., by_name=True)), so None under it is refused when no alias is given.
+        by_name_keys = () if spec.name in keys else (spec.name,)
+        inputs.append((keys, by_name_keys, spec.name, shown))
     type.__setattr__(cls, "__bsonic_refuses_none__", refused)
     type.__setattr__(cls, "__bsonic_none_inputs__", tuple(inputs))
 
@@ -1978,12 +1981,13 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                     {"key": key, "model": cls.__name__, "name": name},
                 )
         # None given to a field stored by a codec whose type takes none (its own schema may).
-        for keys, name, shown in type.__getattribute__(cls, "__dict__").get("__bsonic_none_inputs__", ()):
-            for key in keys:
-                if key in data and data[key] is None:
-                    raise PydanticCustomError(
-                        "none_refused", "{field}: " + NONE_REFUSED, {"field": name, "type": shown}
-                    )
+        # The field's name counts where no alias is given: a call may validate by name (by_name=True).
+        for keys, by_name_keys, name, shown in type.__getattribute__(cls, "__dict__").get("__bsonic_none_inputs__", ()):
+            given = [key for key in keys if key in data]
+            if not given:
+                given = [key for key in by_name_keys if key in data]
+            if any(data[key] is None for key in given):
+                raise PydanticCustomError("none_refused", "{field}: " + NONE_REFUSED, {"field": name, "type": shown})
         return data
 
     def __init_subclass__(
