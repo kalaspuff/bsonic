@@ -23,6 +23,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **The in-memory MongoDB counts a `$push` whose `$slice` removes what it pushed as a change**: a
+  `$push` with `$each` and `$slice` that left an empty array empty (`{"$each": [x], "$slice": 0}`)
+  was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
+  as modified, since it inserted elements. Found by the generated differential cases.
+
 - **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
   that only type checkers could resolve), which tools that read a class's hints (documentation
