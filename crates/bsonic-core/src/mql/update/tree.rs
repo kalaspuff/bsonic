@@ -523,8 +523,9 @@ impl<'a, 'e> Apply<'a, 'e> {
             how = Modified::Nothing;
         } else {
             let element = resolve_mut(self.root, &self.taken).ok_or_else(lost)?;
-            // `$push` with `$sort` reports a change even when the array stays empty.
-            let was_empty = matches!(element, Bson::Array(array) if array.is_empty());
+            // `$push` with `$sort` reports a change even when the array stays empty: the server
+            // writes nothing then, unless it inserted elements (that `$slice` took off again).
+            let was_empty = matches!(element, Bson::Array(array) if array.is_empty()) && !modifier.inserts();
             let target = Target { path: &path, name: &name };
             match modifier.update_existing(element, &target, &mut self.env) {
                 Ok(Modified::Nothing) => return Ok(false),

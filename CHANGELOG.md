@@ -23,6 +23,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **The in-memory MongoDB counts a `$push` whose `$slice` removes what it pushed as a change**: a
+  `$push` with `$each` and `$slice` that left an empty array empty (`{"$each": [x], "$slice": 0}`)
+  was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
+  as modified, since it inserted elements. Found by the generated differential cases.
+
 - **A dict changed while it is written is refused, never a panic**: when keys were added to or
   removed from a dict while bsonic encoded it (by a codec's `encode()` that changes the document it
   is in, or by another thread under free-threaded Python), the write raised pyo3's
