@@ -187,6 +187,16 @@ def test_the_deprecated_backport_passes_the_subclass_to_the_init_subclass_of_the
     assert registered == [Sub]
 
 
+def _hints(cls: type) -> dict[str, object]:
+    """typing.get_type_hints() of a class, as Python 3.12.4 and later evaluate it.
+
+    Python before 3.12.4 leaves a class's PEP 695 type parameters out of the names it evaluates the
+    class's string annotations with (CPython gh-114053): they are given here.
+    """
+    params = {param.__name__: param for param in getattr(cls, "__type_params__", ())}
+    return typing.get_type_hints(cls, localns=params if sys.version_info < (3, 13) else None, include_extras=True)
+
+
 def test_the_hints_of_every_public_class_resolve() -> None:
     """typing.get_type_hints() finds the names of every public class's annotations at runtime (#533).
 
@@ -201,19 +211,16 @@ def test_the_hints_of_every_public_class_resolve() -> None:
     for module, name in public:
         value = getattr(module, name)
         if inspect.isclass(value):
-            # Python before 3.12.4 leaves a class's PEP 695 type parameters out of the names it
-            # evaluates the class's string annotations with (CPython gh-114053): give them.
-            params = {param.__name__: param for param in value.__type_params__} if sys.version_info < (3, 13) else None
             try:
-                typing.get_type_hints(value, localns=params, include_extras=True)
+                _hints(value)
             except Exception as error:
                 failed[f"{module.__name__}.{name}"] = repr(error)
     assert failed == {}
     # A field named `type` hides the builtin from the class's own annotations.
-    assert typing.get_type_hints(bsonic.FieldSchema)["declared_in"] is type
-    assert typing.get_type_hints(bsonic.FieldSchema)["reference"] == type | None
-    assert typing.get_type_hints(bsonic.HookContext)["client"] is bsonic.Client
-    assert typing.get_type_hints(bsonic.Repository)["collection"] is bsonic.Collection
+    assert _hints(bsonic.FieldSchema)["declared_in"] is type
+    assert _hints(bsonic.FieldSchema)["reference"] == type | None
+    assert _hints(bsonic.HookContext)["client"] is bsonic.Client
+    assert _hints(bsonic.Repository)["collection"] is bsonic.Collection
 
 
 def test_the_hints_of_public_classes_import_no_optional_dependency() -> None:
