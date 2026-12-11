@@ -3163,9 +3163,53 @@ def _redeclared(owner: type, model: type, stored: object) -> tuple[str, str] | N
     differences: list[str] = []
     if found.stored != declared.stored:
         differences.append(f"stored as {found.stored!r}, not {declared.stored!r}")
-    if found.type.name != declared.type.name or found.type.documents != declared.type.documents:
+    if not _narrows(found.type, declared.type):
         differences.append(f"of type {found.type.name}, not {declared.type.name}")
     return (declared.name, "; ".join(differences)) if differences else None
+
+
+def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
+    """Whether ``found`` is ``declared``, or a narrower type of it whose values ``declared`` reads alike.
+
+    ``Literal["a"]`` or a ``StrEnum`` of ``str``, ``int`` of ``int | None``, a member of a union, a
+    subclass of an embedded document, a reference to a subclass, a list of narrower elements: the
+    base's path reads every document of the model as the base's type does. Types that only share a
+    BSON type (``UUID`` and ``bytes``, ``date`` and ``datetime``, references to unrelated models,
+    a field stored by a codec) are not narrower.
+    """
+    if found.name == declared.name and found.documents == declared.documents:
+        return True
+    if (declared.inner or declared).form == "any":  # (Any, or Any | None: any value the base encodes as it is)
+        return (found.inner or found).form != "codec"  # (a codec's field stores its values its own way)
+    if found.nullable and not declared.nullable:
+        return False
+    found = found.inner or found
+    declared = declared.inner or declared
+    if found.name == declared.name and found.documents == declared.documents:
+        return True
+    if found.form == "union":
+        return all(_narrows(member, declared) for member in found.members)
+    if declared.form == "union":
+        return any(_narrows(found, member) for member in declared.members)
+    if found.literal is not None:
+        return found.bson <= declared.bson and all(declared.accepts(value) for value in found.literal)
+    if found.form == "enum" and declared.form != "enum":  # stored as its values: ("enum", name, class, by value)
+        return found.bson <= declared.bson and all(declared.accepts(value) for value in found.kind[3])
+    if found.form != declared.form:
+        return False
+    if found.form == "document":
+        return all(any(issubclass(cls, base) for base in declared.documents) for cls in found.documents)
+    if found.form == "ref":  # ("ref", name, how the id is stored, the model)
+        target, base = found.kind[3], declared.kind[3]
+        return (
+            found.kind[2] == declared.kind[2]
+            and isinstance(target, type)
+            and isinstance(base, type)
+            and issubclass(target, base)
+        )
+    if found.element is not None and declared.element is not None:
+        return _narrows(found.element, declared.element)
+    return False
 
 
 def _shared(path: Path[Any], model: type) -> str:
@@ -3185,7 +3229,7 @@ def _shared(path: Path[Any], model: type) -> str:
         if declared is None or any(
             (found := schema_of(cls).declared.get(field)) is None
             or found.stored != declared.stored
-            or found.type.name != declared.type.name
+            or not _narrows(found.type, declared.type)
             for cls in (owner, model)
         ):
             return ""  # one of them declares it again, otherwise: the base's path would not read its documents
