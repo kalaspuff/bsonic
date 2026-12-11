@@ -79,6 +79,13 @@ counts what servers do. No feature is new.
   aborts in the background, as a cancelled block and `run_transaction()` do
   ([#505](https://github.com/kalaspuff/bsonic/pull/505)).
 
+- **`async with session.start_transaction():` still commits a transaction the block restarted**:
+  the exit commits (or, on an error, aborts) whatever transaction is in progress, as in 0.7.0 and
+  as PyMongo's block does, so a transaction the block started after committing its own is not left
+  open to be aborted with its writes when the session ends. The refusals of
+  [#505](https://github.com/kalaspuff/bsonic/pull/505) (a handle entered twice, or after its
+  transaction ended) are unchanged.
+
 - **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
   `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
   refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
@@ -197,12 +204,12 @@ counts what servers do. No feature is new.
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
 
-- **`async with session.start_transaction():` still commits a transaction the block restarted**:
-  the exit commits (or, on an error, aborts) whatever transaction is in progress, as in 0.7.0 and
-  as PyMongo's block does, so a transaction the block started after committing its own is not left
-  open to be aborted with its writes when the session ends. The refusals of
-  [#505](https://github.com/kalaspuff/bsonic/pull/505) (a handle entered twice, or after its
-  transaction ended) are unchanged.
+- **`None` under an aliased field's name is still refused where the input gives no alias**: the
+  check of input that [#506](https://github.com/kalaspuff/bsonic/pull/506) narrows to the keys
+  pydantic reads also reads a field's name when the input gives none of its aliases, as 0.7.0 did,
+  since a call may validate by name (`model_validate(..., by_name=True)`) where the model's
+  configuration does not: such `None` is refused as input (`none_refused`), not by the write with
+  `InvalidDocumentError`.
 
 ### Documentation
 
