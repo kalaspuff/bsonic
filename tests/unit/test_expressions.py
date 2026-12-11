@@ -959,6 +959,7 @@ def test_a_base_path_of_a_field_the_model_narrows_is_taken() -> None:
     assert plain(compile_filter(NarrowedBase.owner.exists(), NarrowedPost)) == {"owner": {"$exists": True}}
     assert plain(compile_filter(NarrowedBase.status == "open", NarrowedPost)) == {"status": {"$eq": "open"}}
     assert plain(compile_filter(NarrowedBase.either == 1, NarrowedPost)) == {"either": {"$eq": 1}}
+    assert plain(compile_filter(NarrowedBase.payload == 1, NarrowedPost)) == {"payload": {"$eq": 1}}
     for path, shown in (
         (NarrowedBase.required, "int | None, not int"),
         (NarrowedBase.mixed, "str | date, not str"),
@@ -1603,6 +1604,7 @@ class NarrowedStatus(enum.StrEnum):
 
 class NarrowedBase(bsonic.Model, abstract=True):
     status: Attr[str] = field(default="open")
+    payload: Attr[Any | None] = field(default=None)
     either: Attr[date | int] = field(default=0)
     required: Attr[int] = field(default=0)
     mixed: Attr[str] = field(default="")
@@ -1621,6 +1623,7 @@ class NarrowedBase(bsonic.Model, abstract=True):
 
 class NarrowedPost(NarrowedBase, collection="unit_narrowed_posts"):
     status: Attr[NarrowedStatus] = field(default=NarrowedStatus.OPEN)  # pyrefly: ignore[bad-override]
+    payload: Attr[int | None] = field(default=None)  # pyrefly: ignore[bad-override]
     either: Attr[int] = field(default=0)  # pyrefly: ignore[bad-override]
     required: Attr[int | None] = field(default=None)  # pyrefly: ignore[bad-override]  # (takes None)
     mixed: Attr[str | date] = field(default="")  # pyrefly: ignore[bad-override]  # (takes a date)

@@ -3185,8 +3185,8 @@ def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
         return False
     found = found.inner or found
     declared = declared.inner or declared
-    if found.name == declared.name and found.documents == declared.documents:
-        return True
+    if declared.form == "any" or (found.name == declared.name and found.documents == declared.documents):
+        return True  # (an Any | None base takes any value, None too)
     if found.form == "union":
         return all(_narrows(member, declared) for member in found.members)
     if declared.form == "union":
