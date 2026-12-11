@@ -133,13 +133,14 @@ counts what servers do. No feature is new.
 
 - **`typing.get_type_hints()` of bsonic's classes works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
-  that only type checkers could resolve), and the same for `Attr`, `Path`, `Expression`,
-  `Repository`, `HookContext`, `Request`, `Response`, `ReadPreference`, `WriteConcern`,
-  `bsonic.schema_of()`'s classes and other public classes of bsonic, whose annotations named types
-  imported only for type checkers. Tools that read a class's hints (documentation generators,
-  dependency injection, serializers) hit it. The names are imported at run time now, from modules
-  that `import bsonic` loads anyway
-  ([#522](https://github.com/kalaspuff/bsonic/issues/522),
+  that only type checkers could resolve), and `NameError` for `Attr`, `Path`, `Expression`,
+  `Repository`, `HookContext`, `Request`, `Response`, `Collector`, `ReadPreference`,
+  `WriteConcern`, `BinaryOptions`, `UseCodec`, `Code`, `MetricsSnapshot`, `RefPaths`,
+  `ModelWatchOptions` and the classes of `bsonic.schema_of()`, whose annotations named types
+  imported only for type checkers; and `FieldSchema`'s `type | None` annotations read its own
+  `type` field. Tools that read a class's hints (documentation generators, dependency injection,
+  serializers) hit it. `import bsonic` loads the same modules as before, and neither pydantic nor
+  OpenTelemetry ([#522](https://github.com/kalaspuff/bsonic/issues/522),
   [#533](https://github.com/kalaspuff/bsonic/issues/533)).
 
 - **A reference to an instance of a subclass fits a union of references under mypy**: mypy read
@@ -173,14 +174,6 @@ counts what servers do. No feature is new.
   path's type: `contains_any()` for membership in a list (`tags.in_`), and nothing where the
   method would refuse the field (`starts_with()` of a number, `contains_all()` of a str)
   ([#517](https://github.com/kalaspuff/bsonic/pull/517)).
-
-- **`typing.get_type_hints()` of every public class works**: it raised `NameError` for `Attr`,
-  `Path`, `Expression`, `Repository`, `HookContext`, `Request`, `Response`, `Collector`,
-  `ReadPreference`, `WriteConcern`, `BinaryOptions`, `UseCodec`, `Code`, `MetricsSnapshot`,
-  `RefPaths`, `ModelWatchOptions` and the classes of `bsonic.schema_of()`, whose annotations named
-  types imported only for type checkers; and `FieldSchema`'s `type | None` annotations read its
-  own `type` field. `import bsonic` loads the same modules as before, and neither pydantic nor
-  OpenTelemetry ([#533](https://github.com/kalaspuff/bsonic/issues/533)).
 
 - **The in-memory MongoDB refuses in a transaction what servers refuse**: it created collections
   (`create`) in a transaction whatever its read concern, where MongoDB 7.0 to 9.0 refuse `create`
