@@ -8,11 +8,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-11
+
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
 fixes after them found: delete rules of a transaction's own writes, `async with
 session.start_transaction()` entered twice, a field whose type takes `None` refused it,
 refusals of a query built from an abstract base's path, `chosen_by=` keys that never choose,
-`pydantic.JsonValue` fields, `typing.get_type_hints()` of a native model, `bsonic.ref_paths()`
+`pydantic.JsonValue` fields, `typing.get_type_hints()` of bsonic's classes, `bsonic.ref_paths()`
 through unions of embedded documents, a dict changed while it is written (a refusal where there
 was a panic), mypy's reading of `Ref`, and the in-memory MongoDB, which now refuses, lists and
 counts what servers do. No feature is new.
@@ -20,8 +22,9 @@ counts what servers do. No feature is new.
 **Upgrading from 0.7.0.** Nothing needs changing for code that works as it should; check these
 (details below):
 
-- **Some code that was let through is refused**: reading a base's path of a field that a model
-  declares again differently (`PostBase.title` in a query of `ArchivedPost`) raises `TypeError`
+- **Some code that was let through is refused**: a base's path of a field that a model declares
+  again under another stored name, as an unrelated type or stored by a codec (`PostBase.title` in
+  a query of `ArchivedPost`) raises `TypeError`; a field it only narrows keeps working
   ([#519](https://github.com/kalaspuff/bsonic/issues/519)); a `chosen_by=` key that its field
   refuses or changes raises `TypeError` when the class is created
   ([#520](https://github.com/kalaspuff/bsonic/issues/520)); `@property` over `@bsonic.stored`
@@ -76,15 +79,10 @@ counts what servers do. No feature is new.
   that was awaited, then ended, took the session's next transaction for its own. Both now raise
   `RuntimeError`. A coroutine closed in the block (`GeneratorExit`, as when a task's coroutine is
   collected) raised `RuntimeError: coroutine ignored GeneratorExit` from the abort it awaited: it
-  aborts in the background, as a cancelled block and `run_transaction()` do
+  aborts in the background, as a cancelled block and `run_transaction()` do. The exit of a block
+  still commits (or, on an error, aborts) whatever transaction is in progress, as PyMongo's block
+  does, so a transaction the block started after committing its own is committed too
   ([#505](https://github.com/kalaspuff/bsonic/pull/505)).
-
-- **`async with session.start_transaction():` still commits a transaction the block restarted**:
-  the exit commits (or, on an error, aborts) whatever transaction is in progress, as in 0.7.0 and
-  as PyMongo's block does, so a transaction the block started after committing its own is not left
-  open to be aborted with its writes when the session ends. The refusals of
-  [#505](https://github.com/kalaspuff/bsonic/pull/505) (a handle entered twice, or after its
-  transaction ended) are unchanged.
 
 - **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
   `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
@@ -94,19 +92,23 @@ counts what servers do. No feature is new.
   given `None` in its argument (`Tree[int | None]`), and an enum with a member whose value is
   `None` (such fields also take a default of `None`). A `BeforeValidator` (or wrap or plain) in a
   type alias's metadata may turn `None` into a value, as one in the field's own `Annotated`
-  metadata may, and the check of input reads the keys pydantic reads (a field's name, when it has
-  an alias, only with `validate_by_name=True`). A generic alias with unhashable metadata in its
+  metadata may, and the check of input reads the keys pydantic reads (a field's name too, when the
+  input gives none of its aliases, since a call may validate by name). A generic alias with unhashable metadata in its
   argument (`Tree[Annotated[int, {}]]`) is no longer refused with a `TypeError` when the class is
   created ([#506](https://github.com/kalaspuff/bsonic/pull/506)).
 
 - **A base's path of a field that the model declares again differently is refused**: a query,
   sort, projection, update or aggregation of a model took the path of an abstract base or a
   polymorphic base (`PostBase.title`) for a field the model declares again under another stored
-  name or type, compiled it to the base's stored name and checked values against the base's type:
+  name, as another type (an unrelated document or reference target, or a type that only shares a
+  BSON type, such as `UUID` and `bytes`) or stored by a codec, compiled it to the base's stored name and checked values against the base's type:
   a filter matched nothing in the model's documents, and an update wrote a value they could not
   read back (`DocumentDecodeError`). It raises `TypeError` naming the model's own path
   (`ArchivedPost.title`) before any I/O now; a field the model declares alike (another default)
-  keeps working through the base's path ([#519](https://github.com/kalaspuff/bsonic/issues/519)).
+  keeps working through the base's path, also where the model only narrows the field (`Literal["a",
+  "b"]` or a `StrEnum` of `str`, `int` of `int | None`, a subclass of the embedded document, a
+  reference to a subclass, a list of narrower elements)
+  ([#519](https://github.com/kalaspuff/bsonic/issues/519)).
 
 - **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
   in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
@@ -120,14 +122,9 @@ counts what servers do. No feature is new.
   its validation changes (`"A"` of a pydantic `str` that lowercases), never chooses its member, and
   the class was created without complaint. Each key now goes through the field's whole validation
   when the class is created, and such a key is refused with a `TypeError` that names it and the
-  constraint ([#520](https://github.com/kalaspuff/bsonic/issues/520)).
-
-- **A strict enum field, or a `Literal` of enum members, chooses by its values with `bsonic.ChosenBy`
-  again**: the check of each key of [#534](https://github.com/kalaspuff/bsonic/pull/534) ran the
-  pydantic validation of the field that chooses on the key as given (`"grid"`), which a strict field
-  or a `Literal` of members refuses, so such a class was refused when it was created; 0.7.0 took it.
-  The check validates the value the key stands for (the enum member); keys the field refuses or
-  changes are still refused.
+  constraint ([#520](https://github.com/kalaspuff/bsonic/issues/520)). A key stands for a value of
+  the field, so a strict enum or `Literal` of enum members is checked with the member of each key
+  (`"grid"` for `Layout.GRID`), and such a class is taken as in 0.7.0.
 
 - **A `PydanticModel` field of `pydantic.JsonValue` is taken**: the class was refused (`TypeError:
   discriminator= is for a union of embedded documents ...`), since pydantic's alias tells its
@@ -144,11 +141,17 @@ counts what servers do. No feature is new.
   another thread's change is refused or not seen, never a crash. With the GIL the check costs a
   read of the dict's size per item, and dicts encode as fast as in 0.7.0.
 
-- **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
+- **`typing.get_type_hints()` of bsonic's classes works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
-  that only type checkers could resolve), which tools that read a class's hints (documentation
-  generators, dependency injection, serializers) hit
-  ([#522](https://github.com/kalaspuff/bsonic/issues/522)).
+  that only type checkers could resolve), and `NameError` for `Attr`, `Path`, `Expression`,
+  `Repository`, `HookContext`, `Request`, `Response`, `Collector`, `ReadPreference`,
+  `WriteConcern`, `BinaryOptions`, `UseCodec`, `Code`, `MetricsSnapshot`, `RefPaths`,
+  `ModelWatchOptions` and the classes of `bsonic.schema_of()`, whose annotations named types
+  imported only for type checkers; and `FieldSchema`'s `type | None` annotations read its own
+  `type` field. Tools that read a class's hints (documentation generators, dependency injection,
+  serializers) hit it. `import bsonic` loads the same modules as before, and neither pydantic nor
+  OpenTelemetry ([#522](https://github.com/kalaspuff/bsonic/issues/522),
+  [#533](https://github.com/kalaspuff/bsonic/issues/533)).
 
 - **A reference to an instance of a subclass fits a union of references under mypy**: mypy read
   `bsonic.Ref` as invariant, so `bsonic.Ref(book)` (a `Ref[Book]`, where `Book` subclasses `Item`)
@@ -182,14 +185,6 @@ counts what servers do. No feature is new.
   method would refuse the field (`starts_with()` of a number, `contains_all()` of a str)
   ([#517](https://github.com/kalaspuff/bsonic/pull/517)).
 
-- **`typing.get_type_hints()` of every public class works**: it raised `NameError` for `Attr`,
-  `Path`, `Expression`, `Repository`, `HookContext`, `Request`, `Response`, `Collector`,
-  `ReadPreference`, `WriteConcern`, `BinaryOptions`, `UseCodec`, `Code`, `MetricsSnapshot`,
-  `RefPaths`, `ModelWatchOptions` and the classes of `bsonic.schema_of()`, whose annotations named
-  types imported only for type checkers; and `FieldSchema`'s `type | None` annotations read its
-  own `type` field. `import bsonic` loads the same modules as before, and neither pydantic nor
-  OpenTelemetry ([#533](https://github.com/kalaspuff/bsonic/issues/533)).
-
 - **The in-memory MongoDB refuses in a transaction what servers refuse**: it created collections
   (`create`) in a transaction whatever its read concern, where MongoDB 7.0 to 9.0 refuse `create`
   and `createIndexes` in a transaction whose read concern is not `"local"` (`"snapshot"`, the
@@ -210,21 +205,6 @@ counts what servers do. No feature is new.
   `$push` with `$each` and `$slice` that left an empty array empty (`{"$each": [x], "$slice": 0}`)
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
-
-- **`None` under an aliased field's name is still refused where the input gives no alias**: the
-  check of input that [#506](https://github.com/kalaspuff/bsonic/pull/506) narrows to the keys
-  pydantic reads also reads a field's name when the input gives none of its aliases, as 0.7.0 did,
-  since a call may validate by name (`model_validate(..., by_name=True)`) where the model's
-  configuration does not: such `None` is refused as input (`none_refused`), not by the write with
-  `InvalidDocumentError`.
-
-- **A base's path of a field that the model only narrows is taken, as in 0.7.0**: the refusal of
-  [#535](https://github.com/kalaspuff/bsonic/pull/535) counted any other type as declared
-  differently, so a subclass that narrows a field (`Literal["a", "b"]` or a `StrEnum` of `str`, `int` of
-  `int | None`, a subclass of the embedded document, a reference to a subclass, a list of narrower
-  elements) had its base's paths refused in queries, sorts and updates. Such a narrower type reads
-  as the base's path does; another type (also one that only shares a BSON type, as `UUID` and
-  `bytes` do) or stored name is still refused.
 
 ### Documentation
 
