@@ -1354,6 +1354,19 @@ def test_a_dict_changed_while_it_is_encoded_is_refused_not_a_panic(change: Any) 
         read.to_document()
 
 
+@pytest.mark.parametrize("change", ["adds", "removes"])
+def test_a_dict_changed_as_its_last_item_is_encoded_is_refused(change: str) -> None:
+    """A change made while the last item (or the only one) is written is refused too, with or without the GIL."""
+    values: dict[str, Any] = {"first": 0}
+    values["last"] = Meddler(lambda: values.update(late=2) if change == "adds" else values.pop("first"))
+    with pytest.raises(InvalidDocumentError, match=r"document\.value: the dict changed while it was encoded"):
+        _core.encode({"value": values})
+    only: dict[str, Any] = {}
+    only["only"] = Meddler(lambda: only.update(late=2) if change == "adds" else only.pop("only"))
+    with pytest.raises(InvalidDocumentError, match=r"document\.value: the dict changed while it was encoded"):
+        _core.encode({"value": only})
+
+
 @pytest.mark.skipif(_WITHOUT_GIL, reason="written from a copy without the GIL")
 def test_a_dict_whose_values_change_while_it_is_encoded_is_written_as_it_is_then() -> None:
     values: dict[str, Any] = {}
