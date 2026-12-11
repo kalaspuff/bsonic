@@ -115,6 +115,13 @@ counts what servers do. No feature is new.
   when the class is created, and such a key is refused with a `TypeError` that names it and the
   constraint ([#520](https://github.com/kalaspuff/bsonic/issues/520)).
 
+- **A strict enum field, or a `Literal` of enum members, chooses by its values with `bsonic.ChosenBy`
+  again**: the check of each key of [#534](https://github.com/kalaspuff/bsonic/pull/534) ran the
+  pydantic validation of the field that chooses on the key as given (`"grid"`), which a strict field
+  or a `Literal` of members refuses, so such a class was refused when it was created; 0.7.0 took it.
+  The check validates the value the key stands for (the enum member); keys the field refuses or
+  changes are still refused.
+
 - **A `PydanticModel` field of `pydantic.JsonValue` is taken**: the class was refused (`TypeError:
   discriminator= is for a union of embedded documents ...`), since pydantic's alias tells its
   members apart with a `Discriminator` of its own. It is stored as `bsonic.JsonValue` is, any JSON
@@ -197,12 +204,12 @@ counts what servers do. No feature is new.
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
 
-- **A strict enum field, or a `Literal` of enum members, chooses by its values with `bsonic.ChosenBy`
-  again**: the check of each key of [#534](https://github.com/kalaspuff/bsonic/pull/534) ran the
-  pydantic validation of the field that chooses on the key as given (`"grid"`), which a strict field
-  or a `Literal` of members refuses, so such a class was refused when it was created; 0.7.0 took it.
-  The check validates the value the key stands for (the enum member); keys the field refuses or
-  changes are still refused.
+- **`None` under an aliased field's name is still refused where the input gives no alias**: the
+  check of input that [#506](https://github.com/kalaspuff/bsonic/pull/506) narrows to the keys
+  pydantic reads also reads a field's name when the input gives none of its aliases, as 0.7.0 did,
+  since a call may validate by name (`model_validate(..., by_name=True)`) where the model's
+  configuration does not: such `None` is refused as input (`none_refused`), not by the write with
+  `InvalidDocumentError`.
 
 ### Documentation
 
