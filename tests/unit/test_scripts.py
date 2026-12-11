@@ -657,4 +657,28 @@ def test_the_soak_test_tells_a_steady_state_from_a_leak() -> None:
     pooled_base = samples(objects, rss, threads=[2, 5, 5, 5, 5, 5, 5])
     assert any("more threads than the fewest" in problem for problem in soak._check(pooled_base, 1, bounds, 5))
     climbing = samples(objects, rss, threads=[2, 4, 5, 6, 7, 8, 9])
-    assert any("threads grew at every checkpoint" in problem for problem in soak._check(climbing, 1, bounds, 2))
+    assert any("threads grew at every checkpoint" in problem for problem in soak._check(climbing, 1, bounds, 9))
+    assert any("threads grew at every checkpoint" in problem for problem in soak._check(climbing, 1, bounds))
+
+
+def test_the_soak_test_tells_late_pool_threads_from_leaked_ones() -> None:
+    """Pool threads that start at the last checkpoints of a short run end; leaked ones do not (#530)."""
+    soak = load("soak")
+    # CI's replica set run of 82dd35d: 8 checkpoints, a warm-up of 3, two pool threads that started late.
+    threads = [2, 4, 4, 4, 4, 4, 4, 5, 6]
+    samples = [
+        soak.Sample(index * 2500, float(index), 65.0, 50_000, 40, count, 2, 0, 0, 20)
+        for index, count in enumerate(threads)
+    ]
+    bounds = soak.Bounds()
+    # Once the operations end, the run waits for the threads the second half gained to end, not only
+    # for the count to come within the bound of the fewest (2 + 2), which 4 already was.
+    assert soak._settle_limit(samples, 3, bounds) == 4
+    assert soak._check(samples, 3, bounds, settled=4) == []
+    assert soak._check(samples, 3, bounds, settled=3) == []
+    # Threads the second half gained that never end are a leak.
+    leaked = soak._check(samples, 3, bounds, settled=5)
+    assert any("threads grew at every checkpoint of the second half: [4, 5, 6]" in problem for problem in leaked)
+    # A run whose threads did not climb at every checkpoint waits for the bound of the fewest only.
+    steady = [*samples[:-1], soak.Sample(20_000, 8.0, 65.0, 50_000, 40, 5, 2, 0, 0, 20)]
+    assert soak._settle_limit(steady, 3, bounds) == 4

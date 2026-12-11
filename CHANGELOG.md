@@ -23,6 +23,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
+  is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
+  that only type checkers could resolve), which tools that read a class's hints (documentation
+  generators, dependency injection, serializers) hit
+  ([#522](https://github.com/kalaspuff/bsonic/issues/522)).
+
 - **`client.transaction()` applies the delete rules of a collection that its own writes create**:
   since 0.7.0 a delete skips the rules of collections that do not exist, and asks
   `listCollections` outside the transaction, which does not list a collection that an earlier write
@@ -82,6 +88,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   fetched `ref_paths()` loaded none of them. Each field name of the members is listed once, as
   `Post.attachment.owner`. `depth=` refuses what is not an int (`TypeError`), where `1.5` read as
   2 and `True` as 1.
+
+- **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
+  `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
+  refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
+  names (`type Json = Scalar | list[Json] | dict[str, Json]` with `type Scalar = str | ... |
+  None`), whose documents holding `null` were read but could not be written back, a generic alias
+  given `None` in its argument (`Tree[int | None]`), and an enum with a member whose value is
+  `None` (such fields also take a default of `None`). A `BeforeValidator` (or wrap or plain) in a
+  type alias's metadata may turn `None` into a value, as one in the field's own `Annotated`
+  metadata may, and the check of input reads the keys pydantic reads (a field's name, when it has
+  an alias, only with `validate_by_name=True`). A generic alias with unhashable metadata in its
+  argument (`Tree[Annotated[int, {}]]`) is no longer refused with a `TypeError` when the class is
+  created.
 
 - **A base's path of a field that the model declares again differently is refused**: a query,
   sort, projection, update or aggregation of a model took the path of an abstract base or a
