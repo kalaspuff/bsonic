@@ -8,6 +8,44 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
+fixes after them found: delete rules of a transaction's own writes, `async with
+session.start_transaction()` entered twice, a field whose type takes `None` refused it,
+refusals of a query built from an abstract base's path, `chosen_by=` keys that never choose,
+`pydantic.JsonValue` fields, `typing.get_type_hints()` of a native model, `bsonic.ref_paths()`
+through unions of embedded documents, a dict changed while it is written (a refusal where there
+was a panic), mypy's reading of `Ref`, and the in-memory MongoDB, which now refuses, lists and
+counts what servers do. No feature is new.
+
+**Upgrading from 0.7.0.** Nothing needs changing for code that works as it should; check these
+(details below):
+
+- **Some code that was let through is refused**: reading a base's path of a field that a model
+  declares again differently (`PostBase.title` in a query of `ArchivedPost`) raises `TypeError`
+  ([#519](https://github.com/kalaspuff/bsonic/issues/519)); a `chosen_by=` key that its field
+  refuses or changes raises `TypeError` when the class is created
+  ([#520](https://github.com/kalaspuff/bsonic/issues/520)); `@property` over `@bsonic.stored`
+  raises when the class is created ([#516](https://github.com/kalaspuff/bsonic/issues/516));
+  entering one `session.start_transaction()` handle twice raises `RuntimeError`
+  ([#505](https://github.com/kalaspuff/bsonic/pull/505)); `ref_paths(depth=)` refuses what is not an
+  int. Each of them was a silent wrong result or a failure later in 0.7.0.
+- **The in-memory MongoDB is stricter and lists collections as servers do**: `create` and
+  `createIndexes` in a transaction whose read concern is not `"local"` (the default of
+  `run_transaction()`, `client.transaction()` and `start_transaction()` is `"snapshot"`) fail with
+  code 72, and `drop`, `collMod`, `count`, `listCollections` and other commands are refused in a
+  transaction (263), as on MongoDB 7.0-9.0; a collection that a transaction creates is not listed
+  before it commits ([#525](https://github.com/kalaspuff/bsonic/issues/525),
+  [#504](https://github.com/kalaspuff/bsonic/issues/504)). A test that passed there and would
+  fail on a server fails there too now: create the collections first (`ensure_indexes()`), or give
+  the transaction `read_concern="local"`.
+- **`client.transaction()` applies the delete rules of collections its own writes create**: a
+  `"deny"` rule that let such a delete through now denies it, and cascades, nullifies and pulls that
+  were left out run ([#503](https://github.com/kalaspuff/bsonic/pull/503)).
+- **Messages changed wording** (the exception types stay): the refusals of the pytest plugin,
+  `VersionConflictError` after `update(returning=False)` or `batch.update()`, `tx.check()` and
+  `tx.save()` / `tx.update()` / `tx.delete()` of the same instance, and the hints of other ODMs'
+  spellings. Tests that match on them need to follow.
+
 ### Changes in behaviour
 
 - **The pytest plugin says why a unique constraint did not raise**: a test of the plugin's client
@@ -23,10 +61,65 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
-- **The in-memory MongoDB counts a `$push` whose `$slice` removes what it pushed as a change**: a
-  `$push` with `$each` and `$slice` that left an empty array empty (`{"$each": [x], "$slice": 0}`)
-  was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
-  as modified, since it inserted elements. Found by the generated differential cases.
+- **`client.transaction()` applies the delete rules of a collection that its own writes create**:
+  since 0.7.0 a delete skips the rules of collections that do not exist, and asks
+  `listCollections` outside the transaction, which does not list a collection that an earlier write
+  of the same transaction created (`tx.create()` of the first document of a model, then
+  `tx.delete()` of what it refers to). The cascade, nullify and pull of such a rule were left out,
+  leaving references to deleted documents, and its `"deny"` rule let the delete through. The
+  collections that the transaction writes to are no longer asked about (ADR 0059,
+  [#503](https://github.com/kalaspuff/bsonic/pull/503)).
+
+- **`async with session.start_transaction():` is entered once, and closes cleanly**: entering the
+  same handle again inside its block was let through, and the inner block's exit committed, so the
+  rest of the outer block ran outside any transaction (and its error aborted nothing); a handle
+  that was awaited, then ended, took the session's next transaction for its own. Both now raise
+  `RuntimeError`. A coroutine closed in the block (`GeneratorExit`, as when a task's coroutine is
+  collected) raised `RuntimeError: coroutine ignored GeneratorExit` from the abort it awaited: it
+  aborts in the background, as a cancelled block and `run_transaction()` do
+  ([#505](https://github.com/kalaspuff/bsonic/pull/505)).
+
+- **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
+  `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
+  refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
+  names (`type Json = Scalar | list[Json] | dict[str, Json]` with `type Scalar = str | ... |
+  None`), whose documents holding `null` were read but could not be written back, a generic alias
+  given `None` in its argument (`Tree[int | None]`), and an enum with a member whose value is
+  `None` (such fields also take a default of `None`). A `BeforeValidator` (or wrap or plain) in a
+  type alias's metadata may turn `None` into a value, as one in the field's own `Annotated`
+  metadata may, and the check of input reads the keys pydantic reads (a field's name, when it has
+  an alias, only with `validate_by_name=True`). A generic alias with unhashable metadata in its
+  argument (`Tree[Annotated[int, {}]]`) is no longer refused with a `TypeError` when the class is
+  created ([#506](https://github.com/kalaspuff/bsonic/pull/506)).
+
+- **A base's path of a field that the model declares again differently is refused**: a query,
+  sort, projection, update or aggregation of a model took the path of an abstract base or a
+  polymorphic base (`PostBase.title`) for a field the model declares again under another stored
+  name or type, compiled it to the base's stored name and checked values against the base's type:
+  a filter matched nothing in the model's documents, and an update wrote a value they could not
+  read back (`DocumentDecodeError`). It raises `TypeError` naming the model's own path
+  (`ArchivedPost.title`) before any I/O now; a field the model declares alike (another default)
+  keeps working through the base's path ([#519](https://github.com/kalaspuff/bsonic/issues/519)).
+
+- **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
+  in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
+  union with a discriminator) was left out, though `fetch()` takes such paths, so a port that
+  fetched `ref_paths()` loaded none of them. Each field name of the members is listed once, as
+  `Post.attachment.owner`. `depth=` refuses what is not an int (`TypeError`), where `1.5` read as
+  2 and `True` as 1 ([#507](https://github.com/kalaspuff/bsonic/pull/507)).
+
+- **`chosen_by=` and `bsonic.ChosenBy` refuse a key that the field that chooses refuses or
+  changes**: a key outside the field's bounds or constraints (`0` of a version with `ge=1`), or one
+  its validation changes (`"A"` of a pydantic `str` that lowercases), never chooses its member, and
+  the class was created without complaint. Each key now goes through the field's whole validation
+  when the class is created, and such a key is refused with a `TypeError` that names it and the
+  constraint ([#520](https://github.com/kalaspuff/bsonic/issues/520)).
+
+- **A `PydanticModel` field of `pydantic.JsonValue` is taken**: the class was refused (`TypeError:
+  discriminator= is for a union of embedded documents ...`), since pydantic's alias tells its
+  members apart with a `Discriminator` of its own. It is stored as `bsonic.JsonValue` is, any JSON
+  value as given, and pydantic still validates it
+  ([#521](https://github.com/kalaspuff/bsonic/issues/521)).
 
 - **A dict changed while it is written is refused, never a panic**: when keys were added to or
   removed from a dict while bsonic encoded it (by a codec's `encode()` that changes the document it
@@ -42,6 +135,38 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   generators, dependency injection, serializers) hit
   ([#522](https://github.com/kalaspuff/bsonic/issues/522)).
 
+- **A reference to an instance of a subclass fits a union of references under mypy**: mypy read
+  `bsonic.Ref` as invariant, so `bsonic.Ref(book)` (a `Ref[Book]`, where `Book` subclasses `Item`)
+  did not fit a field, argument or variable of `Ref[Item] | Ref[Member]`, nor a `Sequence[Ref[Item]]`,
+  where pyright and pyrefly accepted it. `Ref` is covariant for all three now
+  ([#510](https://github.com/kalaspuff/bsonic/issues/510)).
+
+- **A `datetime` field of a `PydanticModel` is a GraphQL `DateTime` in `bsonic.strawberry`**: a
+  plain `datetime` field (alone, optional or in a list) as `strawberry.auto` of
+  `bsonic.strawberry.type()` or `input()` failed when the schema was built (`Unexpected type
+  '<class 'pydantic.types.AwareDatetime'>'`), since bsonic declares such fields `AwareDatetime`. It
+  is a `DateTime` now, as are fields declared with pydantic's other datetime types, and an input
+  still refuses a naive one ([#508](https://github.com/kalaspuff/bsonic/issues/508)).
+
+- **A raw cursor's `sort()` takes PyMongo's lists of names**: `cursor.sort(["name", "total"])` (a
+  name alone is ascending) and `[name, direction]` lists, as PyMongo takes them, were refused with
+  a `TypeError` ([#518](https://github.com/kalaspuff/bsonic/pull/518)).
+
+- **`@property` over `@bsonic.stored` is refused when the class is created**: the class was created
+  and the document written without the stored field, and reading the attribute raised `TypeError:
+  'Stored' object is not callable`. The refusal says to leave `@property` out (on a `PydanticModel`,
+  `@computed_field` goes directly over `@bsonic.stored`)
+  ([#516](https://github.com/kalaspuff/bsonic/issues/516)).
+
+- **Refusal hints no longer name a path or method that would misread**: the refusal of a sibling
+  model's path named the path of their abstract base as "a path of both" even when one of them
+  declares the field again under another stored name or type, where the base's path matches
+  nothing in its documents or writes a value they cannot read; it is named only where both store
+  the field as the base does. The hints of other ODMs' spellings name what bsonic spells for the
+  path's type: `contains_any()` for membership in a list (`tags.in_`), and nothing where the
+  method would refuse the field (`starts_with()` of a number, `contains_all()` of a str)
+  ([#517](https://github.com/kalaspuff/bsonic/pull/517)).
+
 - **The in-memory MongoDB refuses in a transaction what servers refuse**: it created collections
   (`create`) in a transaction whatever its read concern, where MongoDB 7.0 to 9.0 refuse `create`
   and `createIndexes` in a transaction whose read concern is not `"local"` (`"snapshot"`, the
@@ -52,100 +177,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   passed its tests on the in-memory MongoDB and failed on a server now fails on both
   ([#525](https://github.com/kalaspuff/bsonic/issues/525)).
 
-- **`client.transaction()` applies the delete rules of a collection that its own writes create**:
-  since 0.7.0 a delete skips the rules of collections that do not exist, and asks
-  `listCollections` outside the transaction, which does not list a collection that an earlier write
-  of the same transaction created (`tx.create()` of the first document of a model, then
-  `tx.delete()` of what it refers to). The cascade, nullify and pull of such a rule were left out,
-  leaving references to deleted documents, and its `"deny"` rule let the delete through. The
-  collections that the transaction writes to are no longer asked about (ADR 0059).
-
-- **`async with session.start_transaction():` is entered once, and closes cleanly**: entering the
-  same handle again inside its block was let through, and the inner block's exit committed, so the
-  rest of the outer block ran outside any transaction (and its error aborted nothing); a handle
-  that was awaited, then ended, took the session's next transaction for its own. Both now raise
-  `RuntimeError`. A coroutine closed in the block (`GeneratorExit`, as when a task's coroutine is
-  collected) raised `RuntimeError: coroutine ignored GeneratorExit` from the abort it awaited: it
-  aborts in the background, as a cancelled block and `run_transaction()` do.
-
-- **A reference to an instance of a subclass fits a union of references under mypy**: mypy read
-  `bsonic.Ref` as invariant, so `bsonic.Ref(book)` (a `Ref[Book]`, where `Book` subclasses `Item`)
-  did not fit a field, argument or variable of `Ref[Item] | Ref[Member]`, nor a `Sequence[Ref[Item]]`,
-  where pyright and pyrefly accepted it. `Ref` is covariant for all three now
-  ([#510](https://github.com/kalaspuff/bsonic/issues/510)).
-
-- **A raw cursor's `sort()` takes PyMongo's lists of names**: `cursor.sort(["name", "total"])` (a
-  name alone is ascending) and `[name, direction]` lists, as PyMongo takes them, were refused with
-  a `TypeError`.
-
-- **A `datetime` field of a `PydanticModel` is a GraphQL `DateTime` in `bsonic.strawberry`**: a
-  plain `datetime` field (alone, optional or in a list) as `strawberry.auto` of
-  `bsonic.strawberry.type()` or `input()` failed when the schema was built (`Unexpected type
-  '<class 'pydantic.types.AwareDatetime'>'`), since bsonic declares such fields `AwareDatetime`. It
-  is a `DateTime` now, as are fields declared with pydantic's other datetime types, and an input
-  still refuses a naive one ([#508](https://github.com/kalaspuff/bsonic/issues/508)).
-
-- **Refusal hints no longer name a path or method that would misread**: the refusal of a sibling
-  model's path named the path of their abstract base as "a path of both" even when one of them
-  declares the field again under another stored name or type, where the base's path matches
-  nothing in its documents or writes a value they cannot read; it is named only where both store
-  the field as the base does. The hints of other ODMs' spellings name what bsonic spells for the
-  path's type: `contains_any()` for membership in a list (`tags.in_`), and nothing where the
-  method would refuse the field (`starts_with()` of a number, `contains_all()` of a str).
-
 - **The in-memory MongoDB lists a collection that a transaction creates once it commits**:
   `listCollections` and `list_collection_names()` outside an open transaction listed the
   collections it had created (by a write, or an explicit `create`), which a server lists only once
   the transaction commits, and an explicit `create` in a transaction stayed when it aborted. Both
   are as on MongoDB 7.0-9.0 now ([#504](https://github.com/kalaspuff/bsonic/issues/504)).
 
-- **`@property` over `@bsonic.stored` is refused when the class is created**: the class was created
-  and the document written without the stored field, and reading the attribute raised `TypeError:
-  'Stored' object is not callable`. The refusal says to leave `@property` out (on a `PydanticModel`,
-  `@computed_field` goes directly over `@bsonic.stored`)
-  ([#516](https://github.com/kalaspuff/bsonic/issues/516)).
-
-- **`bsonic.ref_paths()` lists the references inside unions of embedded documents**: a reference
-  in a member of a union (`Attr[Image | Video]`, a list of them, a `chosen_by=` union, a pydantic
-  union with a discriminator) was left out, though `fetch()` takes such paths, so a port that
-  fetched `ref_paths()` loaded none of them. Each field name of the members is listed once, as
-  `Post.attachment.owner`. `depth=` refuses what is not an int (`TypeError`), where `1.5` read as
-  2 and `True` as 1.
-
-- **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
-  `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
-  refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
-  names (`type Json = Scalar | list[Json] | dict[str, Json]` with `type Scalar = str | ... |
-  None`), whose documents holding `null` were read but could not be written back, a generic alias
-  given `None` in its argument (`Tree[int | None]`), and an enum with a member whose value is
-  `None` (such fields also take a default of `None`). A `BeforeValidator` (or wrap or plain) in a
-  type alias's metadata may turn `None` into a value, as one in the field's own `Annotated`
-  metadata may, and the check of input reads the keys pydantic reads (a field's name, when it has
-  an alias, only with `validate_by_name=True`). A generic alias with unhashable metadata in its
-  argument (`Tree[Annotated[int, {}]]`) is no longer refused with a `TypeError` when the class is
-  created.
-
-- **`chosen_by=` and `bsonic.ChosenBy` refuse a key that the field that chooses refuses or
-  changes**: a key outside the field's bounds or constraints (`0` of a version with `ge=1`), or one
-  its validation changes (`"A"` of a pydantic `str` that lowercases), never chooses its member, and
-  the class was created without complaint. Each key now goes through the field's whole validation
-  when the class is created, and such a key is refused with a `TypeError` that names it and the
-  constraint ([#520](https://github.com/kalaspuff/bsonic/issues/520)).
-
-- **A `PydanticModel` field of `pydantic.JsonValue` is taken**: the class was refused (`TypeError:
-  discriminator= is for a union of embedded documents ...`), since pydantic's alias tells its
-  members apart with a `Discriminator` of its own. It is stored as `bsonic.JsonValue` is, any JSON
-  value as given, and pydantic still validates it
-  ([#521](https://github.com/kalaspuff/bsonic/issues/521)).
-
-- **A base's path of a field that the model declares again differently is refused**: a query,
-  sort, projection, update or aggregation of a model took the path of an abstract base or a
-  polymorphic base (`PostBase.title`) for a field the model declares again under another stored
-  name or type, compiled it to the base's stored name and checked values against the base's type:
-  a filter matched nothing in the model's documents, and an update wrote a value they could not
-  read back (`DocumentDecodeError`). It raises `TypeError` naming the model's own path
-  (`ArchivedPost.title`) before any I/O now; a field the model declares alike (another default)
-  keeps working through the base's path ([#519](https://github.com/kalaspuff/bsonic/issues/519)).
+- **The in-memory MongoDB counts a `$push` whose `$slice` removes what it pushed as a change**: a
+  `$push` with `$each` and `$slice` that left an empty array empty (`{"$each": [x], "$slice": 0}`)
+  was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
+  as modified, since it inserted elements. Found by the generated differential cases.
 
 ### Documentation
 
