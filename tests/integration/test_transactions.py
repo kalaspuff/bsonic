@@ -222,6 +222,30 @@ async def test_commands_a_transaction_does_not_run_are_refused_and_leave_it_runn
 
 
 @pytest.mark.usefixtures("replicated")
+async def test_a_refusal_as_the_first_operation_of_a_transaction_leaves_none_running(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # A refused first operation never starts the transaction (263, which a later one survives) or
+    # aborts it (72): either way the next operation finds none.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    refused: list[tuple[dict[str, Any], int]] = [({"drop": "items"}, 263), ({"create": "created"}, 72)]
+    for command, code in refused:
+        async with client.start_session() as session:
+            await session.start_transaction()
+            with pytest.raises(bsonic.CommandError) as caught:
+                await database.command(command, session=session)
+            assert caught.value.code == code, command
+            with pytest.raises(bsonic.CommandError) as caught:
+                await items.insert_one({"_id": 1}, session=session)
+            assert caught.value.code == 251, command  # NoSuchTransaction
+    assert await items.count_documents({}) == 1
+    assert await database.list_collection_names() == ["items"]
+
+
+@pytest.mark.usefixtures("replicated")
 async def test_transactions_can_be_run_step_by_step(client: bsonic.Client, accounts: bsonic.Collection) -> None:
     async with client.start_session() as session:
         with pytest.raises(bsonic.ValidationError):
