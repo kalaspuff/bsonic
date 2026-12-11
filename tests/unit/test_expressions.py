@@ -966,6 +966,7 @@ def test_a_base_path_of_a_field_the_model_narrows_is_taken() -> None:
         (NarrowedBase.letter, "Literal['c'], not Literal['a', 'b']"),
         (NarrowedBase.place, "NarrowedPlace | None, not Town | None"),
         (NarrowedBase.seen, "datetime | None, not datetime (epoch milliseconds) | None"),
+        (NarrowedBase.stamp, "datetime (epoch milliseconds) | None, not Any | None"),
     ):
         with pytest.raises(TypeError, match=re.escape(f"(of type {shown})")):
             compile_filter(path.exists(), NarrowedPost)
@@ -1605,6 +1606,7 @@ class NarrowedStatus(enum.StrEnum):
 class NarrowedBase(bsonic.Model, abstract=True):
     status: Attr[str] = field(default="open")
     payload: Attr[Any | None] = field(default=None)
+    stamp: Attr[Any | None] = field(default=None)
     either: Attr[date | int] = field(default=0)
     required: Attr[int] = field(default=0)
     mixed: Attr[str] = field(default="")
@@ -1624,6 +1626,7 @@ class NarrowedBase(bsonic.Model, abstract=True):
 class NarrowedPost(NarrowedBase, collection="unit_narrowed_posts"):
     status: Attr[NarrowedStatus] = field(default=NarrowedStatus.OPEN)  # pyrefly: ignore[bad-override]
     payload: Attr[int | None] = field(default=None)  # pyrefly: ignore[bad-override]
+    stamp: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())  # pyrefly: ignore[bad-override]
     either: Attr[int] = field(default=0)  # pyrefly: ignore[bad-override]
     required: Attr[int | None] = field(default=None)  # pyrefly: ignore[bad-override]  # (takes None)
     mixed: Attr[str | date] = field(default="")  # pyrefly: ignore[bad-override]  # (takes a date)

@@ -3179,14 +3179,14 @@ def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
     """
     if found.name == declared.name and found.documents == declared.documents:
         return True
-    if declared.form == "any":
-        return True  # (any value; a field stored by a codec is not one)
+    if (declared.inner or declared).form == "any":  # (Any, or Any | None: any value the base encodes as it is)
+        return (found.inner or found).form != "codec"  # (a codec's field stores its values its own way)
     if found.nullable and not declared.nullable:
         return False
     found = found.inner or found
     declared = declared.inner or declared
-    if declared.form == "any" or (found.name == declared.name and found.documents == declared.documents):
-        return True  # (an Any | None base takes any value, None too)
+    if found.name == declared.name and found.documents == declared.documents:
+        return True
     if found.form == "union":
         return all(_narrows(member, declared) for member in found.members)
     if declared.form == "union":
