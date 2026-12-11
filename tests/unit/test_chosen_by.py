@@ -1070,3 +1070,50 @@ def test_input_of_a_dict_beside_an_enum_taken_by_its_values_builds_its_member() 
     crate = Crate.model_validate({"packing": "pallet", "box": {"count": 2}})
     assert (crate.packing, crate.box) == ("pallet", Rows(count=2))
     assert type(Crate(packing=Packing.PARCEL, box={"count": 3}).box) is Columns  # type: ignore[arg-type]
+
+
+def test_a_key_the_chooser_refuses_or_changes_is_refused_when_the_class_is_created() -> None:
+    # A key that the chooser's bounds, constraints or validators refuse would never choose its member (#520).
+    with pytest.raises(TypeError, match=r"chosen_by= gives a member for 0, which version refuses: must be >= 1"):
+
+        class Bounded(bsonic.Model, collection="x"):
+            version: Attr[int] = field(default=1, ge=1)
+            content: Attr[Grid | Stack] = field(chosen_by=("version", {1: Grid, 0: Stack}))
+
+    with pytest.raises(TypeError, match=r"for 'stack-wide', which layout refuses: must have a length of at most 5"):
+
+        class Short(bsonic.Model, collection="x"):
+            layout: Attr[str] = field(default="grid", max_length=5)
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "stack-wide": Stack}))
+
+    with pytest.raises(TypeError, match=r"for 'Stack', which layout changes to 'stack': give the member"):
+
+        class Lowered(bsonic.Model, collection="x"):
+            layout: Attr[str] = field(default="grid", validators=(str.lower,))
+            content: Attr[Grid | Stack] = field(chosen_by=("layout", {"grid": Grid, "Stack": Stack}))
+
+    class Kept(bsonic.Model, collection="x"):  # keys that the chooser takes as they are
+        version: Attr[int] = field(default=1, ge=1, le=2)
+        content: Attr[Grid | Stack] = field(chosen_by=("version", {1: Grid, 2: Stack}))
+
+    assert type(Kept(version=2, content=Stack()).content) is Stack
+
+
+def test_a_key_a_pydantic_chooser_refuses_or_changes_is_refused_when_the_class_is_created() -> None:
+    with pytest.raises(TypeError, match=r"ChosenBy\(\.\.\.\) gives a member for 'A', which kind changes to 'a'"):
+
+        class Lowered(bsonic.PydanticModel, collection="x"):
+            kind: Annotated[str, pydantic.StringConstraints(to_lower=True)] = "b"
+            body: Annotated[Columns | Rows, bsonic.ChosenBy("kind", {"A": Columns, "b": Rows})]
+
+    with pytest.raises(TypeError, match=r"gives a member for 0, which version refuses: Input should be greater than"):
+
+        class Bounded(bsonic.PydanticModel, collection="x"):
+            version: Annotated[int, pydantic.Field(ge=1)] = 1
+            body: Annotated[Columns | Rows, bsonic.ChosenBy("version", {1: Columns, 0: Rows})]
+
+    class Kept(bsonic.PydanticModel, collection="x"):
+        kind: Annotated[str, pydantic.StringConstraints(to_lower=True)] = "b"
+        body: Annotated[Columns | Rows, bsonic.ChosenBy("kind", {"a": Columns, "b": Rows})]
+
+    assert type(Kept(kind="A", body={}).body) is Columns  # type: ignore[arg-type]
