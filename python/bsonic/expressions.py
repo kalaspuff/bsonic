@@ -3169,24 +3169,44 @@ def _redeclared(owner: type, model: type, stored: object) -> tuple[str, str] | N
 
 
 def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
-    """Whether ``found`` stores only values that ``declared`` stores too, as a narrower type does.
+    """Whether ``found`` is ``declared``, or a narrower type of it whose values ``declared`` reads alike.
 
-    ``Literal["a"]`` of ``str``, ``int`` of ``int | None``, a subclass of an embedded document, a list
-    of narrower elements: the base's path reads every document of the model as the base's type does.
+    ``Literal["a"]`` of ``str``, ``int`` of ``int | None``, a member of a union, a subclass of an
+    embedded document, a reference to a subclass, a list of narrower elements: the base's path reads
+    every document of the model as the base's type does. Types that only share a BSON type (``UUID``
+    and ``bytes``, ``date`` and ``datetime``, references to unrelated models) are not narrower.
     """
     if found.name == declared.name and found.documents == declared.documents:
         return True
     if "*" in declared.bson:
+        return True  # (any value)
+    if found.nullable and not declared.nullable:
+        return False
+    found = found.inner or found
+    declared = declared.inner or declared
+    if found.name == declared.name and found.documents == declared.documents:
         return True
-    if not found.bson <= declared.bson:
+    if found.form == "union":
+        return all(_narrows(member, declared) for member in found.members)
+    if declared.form == "union":
+        return any(_narrows(found, member) for member in declared.members)
+    if found.literal is not None:
+        return found.bson <= declared.bson and all(declared.accepts(value) for value in found.literal)
+    if found.form != declared.form:
         return False
-    if not all(any(issubclass(cls, base) for base in declared.documents) for cls in found.documents):
-        return False
-    found_element = (found.inner or found).element
-    declared_element = (declared.inner or declared).element
-    if found_element is not None and declared_element is not None:
-        return _narrows(found_element, declared_element)
-    return True
+    if found.form == "document":
+        return all(any(issubclass(cls, base) for base in declared.documents) for cls in found.documents)
+    if found.form == "ref":  # ("ref", name, how the id is stored, the model)
+        target, base = found.kind[3], declared.kind[3]
+        return (
+            found.kind[2] == declared.kind[2]
+            and isinstance(target, type)
+            and isinstance(base, type)
+            and issubclass(target, base)
+        )
+    if found.element is not None and declared.element is not None:
+        return _narrows(found.element, declared.element)
+    return False
 
 
 def _shared(path: Path[Any], model: type) -> str:

@@ -200,9 +200,10 @@ counts what servers do. No feature is new.
 - **A base's path of a field that the model only narrows is taken, as in 0.7.0**: the refusal of
   [#535](https://github.com/kalaspuff/bsonic/pull/535) counted any other type as declared
   differently, so a subclass that narrows a field (`Literal["a", "b"]` of `str`, `int` of
-  `int | None`, a subclass of the embedded document, a list of narrower elements) had its base's
-  paths refused in queries, sorts and updates. A type that stores only values the base's type
-  stores reads as the base's path does; another type or stored name is still refused.
+  `int | None`, a subclass of the embedded document, a reference to a subclass, a list of narrower
+  elements) had its base's paths refused in queries, sorts and updates. Such a narrower type reads
+  as the base's path does; another type (also one that only shares a BSON type, as `UUID` and
+  `bytes` do) or stored name is still refused.
 
 ### Documentation
 
