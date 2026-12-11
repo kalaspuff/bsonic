@@ -14,7 +14,7 @@ bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial po
 fixes after them found: delete rules of a transaction's own writes, `async with
 session.start_transaction()` entered twice, a field whose type takes `None` refused it,
 refusals of a query built from an abstract base's path, `chosen_by=` keys that never choose,
-`pydantic.JsonValue` fields, `typing.get_type_hints()` of a native model, `bsonic.ref_paths()`
+`pydantic.JsonValue` fields, `typing.get_type_hints()` of bsonic's classes, `bsonic.ref_paths()`
 through unions of embedded documents, a dict changed while it is written (a refusal where there
 was a panic), mypy's reading of `Ref`, and the in-memory MongoDB, which now refuses, lists and
 counts what servers do. No feature is new.
@@ -131,11 +131,16 @@ counts what servers do. No feature is new.
   dict raises `RuntimeError`. Without the GIL, a dict is written from a copy of its items, so that
   another thread's change is refused or not seen, never a crash.
 
-- **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
+- **`typing.get_type_hints()` of bsonic's classes works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
-  that only type checkers could resolve), which tools that read a class's hints (documentation
-  generators, dependency injection, serializers) hit
-  ([#522](https://github.com/kalaspuff/bsonic/issues/522)).
+  that only type checkers could resolve), and the same for `Attr`, `Path`, `Expression`,
+  `Repository`, `HookContext`, `Request`, `Response`, `ReadPreference`, `WriteConcern`,
+  `bsonic.schema_of()`'s classes and other public classes of bsonic, whose annotations named types
+  imported only for type checkers. Tools that read a class's hints (documentation generators,
+  dependency injection, serializers) hit it. The names are imported at run time now, from modules
+  that `import bsonic` loads anyway
+  ([#522](https://github.com/kalaspuff/bsonic/issues/522),
+  [#533](https://github.com/kalaspuff/bsonic/issues/533)).
 
 - **A reference to an instance of a subclass fits a union of references under mypy**: mypy read
   `bsonic.Ref` as invariant, so `bsonic.Ref(book)` (a `Ref[Book]`, where `Book` subclasses `Item`)
