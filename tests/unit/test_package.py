@@ -201,8 +201,11 @@ def test_the_hints_of_every_public_class_resolve() -> None:
     for module, name in public:
         value = getattr(module, name)
         if inspect.isclass(value):
+            # Python before 3.12.4 leaves a class's PEP 695 type parameters out of the names it
+            # evaluates the class's string annotations with (CPython gh-114053): give them.
+            params = {param.__name__: param for param in value.__type_params__} if sys.version_info < (3, 13) else None
             try:
-                typing.get_type_hints(value, include_extras=True)
+                typing.get_type_hints(value, localns=params, include_extras=True)
             except Exception as error:
                 failed[f"{module.__name__}.{name}"] = repr(error)
     assert failed == {}
@@ -220,7 +223,10 @@ def test_the_hints_of_public_classes_import_no_optional_dependency() -> None:
         "for name in bsonic.__all__:\n"
         "    value = vars(bsonic).get(name)\n"
         "    if inspect.isclass(value):\n"
-        "        typing.get_type_hints(value)\n"
+        "        try:\n"
+        "            typing.get_type_hints(value)\n"
+        "        except NameError:\n"
+        "            pass  # a type parameter before Python 3.12.4; the test above checks the names\n"
         "print(sorted(m for m in ('pydantic', 'opentelemetry', 'strawberry') if m in sys.modules))\n"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
