@@ -197,12 +197,12 @@ counts what servers do. No feature is new.
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
 
-- **`model_validate(..., by_name=True)` refuses `None` given by a field's name again**: since the
-  fix of [#506](https://github.com/kalaspuff/bsonic/pull/506), the check of `None` in a field stored by
-  a codec read the field's name only when the model's configuration validates by name, so a field
-  with an alias given `None` by its name in a call that validates by name (`by_name=True`) was taken,
-  and its write failed with `InvalidDocumentError`. It is refused as input again, as in 0.7.0, where
-  the input gives none of its aliases.
+- **`None` under an aliased field's name is still refused where the input gives no alias**: the
+  check of input that [#506](https://github.com/kalaspuff/bsonic/pull/506) narrows to the keys
+  pydantic reads also reads a field's name when the input gives none of its aliases, as 0.7.0 did,
+  since a call may validate by name (`model_validate(..., by_name=True)`, as bsonic.strawberry's
+  update does) where the model's configuration does not: such `None` is refused as input
+  (`none_refused`), not by the write with `InvalidDocumentError`.
 
 ### Documentation
 
