@@ -24,7 +24,7 @@ import functools
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload, override
 
-from bsonic._schema import Invalid, resolve_type, schema_of
+from bsonic._schema import FieldSpec, Invalid, TypeSpec, resolve_type, schema_of
 from bsonic.errors import FieldError
 from bsonic.expressions import (
     _ANY,
@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from datetime import date, datetime, timedelta
 
     from bsonic._core import EncodedValue
-    from bsonic._schema import FieldSpec, TypeSpec
 
 __all__ = [
     "Expression",

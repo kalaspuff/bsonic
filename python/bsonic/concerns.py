@@ -10,13 +10,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import timedelta  # noqa: TC003 - typing.get_type_hints() reads it (#533)
 from typing import TYPE_CHECKING, Literal, Self, cast, override
 
 from bsonic._utils import count, seconds
 
 if TYPE_CHECKING:
-    from datetime import timedelta
-
     from bsonic._core import ConcernsDict, CoreClient, ReadPreferenceDict, WriteConcernDict
     from bsonic.client import Client
     from bsonic.session import Session
