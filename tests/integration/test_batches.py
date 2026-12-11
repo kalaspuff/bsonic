@@ -667,9 +667,9 @@ async def test_a_batch_settles_an_earlier_write_it_finds_applied_and_does_not_se
     gone = await accounts.create(Account(owner="old"))
     new = Account(owner="grace")
     # Each write is applied, and cancelled once its answer came: its instance remembers it.
-    await cancel_once_answered(members.update(member, Member.visits.increment()))
-    await cancel_once_answered(accounts.create(new))
-    await cancel_once_answered(accounts.delete(gone))
+    await cancel_once_answered(members.update(member, Member.visits.increment()), models)
+    await cancel_once_answered(accounts.create(new), models)
+    await cancel_once_answered(accounts.delete(gone), models)
     assert member.visits == 0
     assert not new.is_loaded
     batch = models.batch_writer()
@@ -718,7 +718,7 @@ async def test_a_batch_does_not_send_a_write_whose_earlier_one_is_still_unknown(
 ) -> None:
     accounts = models.model(Account)
     paid = await accounts.create(Account(owner="ada", balance=1))
-    await cancel_once_answered(accounts.update(paid, Account.balance.increment(5)))  # applied, unversioned
+    await cancel_once_answered(accounts.update(paid, Account.balance.increment(5)), models)  # applied, unversioned
     first, last = Account(owner="grace"), Account(owner="alan")
     batch = models.batch_writer(ordered=ordered)
     batch.create(first)
@@ -768,7 +768,7 @@ async def test_a_batch_whose_settling_fails_sends_nothing(
 ) -> None:
     accounts = models.model(Account)
     member = await members.create(Member(email="ada@example.com"))
-    await cancel_once_answered(members.update(member, Member.visits.increment()))  # applied
+    await cancel_once_answered(members.update(member, Member.visits.increment()), models)  # applied
     other = Account(owner="grace")
     batch = models.batch_writer()
     batch.create(other)
@@ -796,8 +796,8 @@ async def test_a_batch_whose_settling_fails_sends_nothing(
 async def test_batch_create_put_and_delete_settle_their_instances_earlier_writes(models: bsonic.Client) -> None:
     accounts = models.model(Account)
     new, gone = Account(owner="grace"), await accounts.create(Account(owner="old"))
-    await cancel_once_answered(accounts.create(new))  # applied, and remembered
-    await cancel_once_answered(accounts.delete(gone))
+    await cancel_once_answered(accounts.create(new), models)  # applied, and remembered
+    await cancel_once_answered(accounts.delete(gone), models)
     # Found applied: done, not sent again, and counted.
     created = Account(owner="alan")
     assert await accounts.batch_create([new, created]) == bsonic.BatchWriteResult(created=2, found_applied=1)
@@ -807,7 +807,7 @@ async def test_batch_create_put_and_delete_settle_their_instances_earlier_writes
     assert await accounts.find().count() == 2
     # An update of a model without a version, still unknown: an ordered batch stops at it.
     paid = await accounts.create(Account(owner="ada", balance=1))
-    await cancel_once_answered(accounts.update(paid, Account.balance.increment(5)))
+    await cancel_once_answered(accounts.update(paid, Account.balance.increment(5)), models)
     paid.balance = 2
     last = Account(owner="hedy")
     with pytest.raises(bsonic.BatchWriteError) as caught:
@@ -848,9 +848,9 @@ async def test_a_batch_that_raises_before_it_sends_names_the_writes_it_found_don
     models: bsonic.Client, members: bsonic.Repository[Member]
 ) -> None:
     created = Member(email="ada@example.com")
-    await cancel_once_answered(members.create(created))  # applied
+    await cancel_once_answered(members.create(created), models)  # applied
     member = await members.create(Member(email="grace@example.com"))
-    await cancel_once_answered(members.update(member, Member.visits.increment()))  # applied
+    await cancel_once_answered(members.update(member, Member.visits.increment()), models)  # applied
     member.visits = 7  # unsaved, of the field the update changed
     with pytest.raises(ValueError, match="changed visits") as caught:
         await members.batch_create([created, member])
@@ -864,8 +864,8 @@ async def test_a_batch_that_raises_before_it_sends_names_the_writes_it_found_don
     # A write that cannot be prepared (a hook raises) after those found done names them too.
     tickets = models.model(Ticket)
     first, second = Ticket(title="first"), Ticket(title="second")
-    await cancel_once_answered(tickets.create(first))
-    await cancel_once_answered(tickets.create(second))
+    await cancel_once_answered(tickets.create(first), models)
+    await cancel_once_answered(tickets.create(second), models)
     with pytest.raises(ValueError, match="a refused title") as refusal:
         await tickets.batch_create([first, Ticket(title="refused"), second])
     assert refusal.value.__notes__ == [
@@ -879,8 +879,8 @@ async def test_a_batch_that_raises_before_it_sends_names_the_writes_it_found_don
 async def test_a_batch_cancelled_while_it_settles_keeps_the_writes_it_found_done(models: bsonic.Client) -> None:
     gated = models.model(Gated)
     done, waiting, other = Gated(title="done"), Gated(title="waiting"), Gated(title="other")
-    await cancel_once_answered(gated.create(done))  # applied
-    await cancel_once_answered(gated.create(waiting))
+    await cancel_once_answered(gated.create(done), models)  # applied
+    await cancel_once_answered(gated.create(waiting), models)
 
     async def cancelled_in_the_hook(call: Awaitable[Any], entered: asyncio.Event) -> asyncio.CancelledError:
         task = asyncio.ensure_future(call)
@@ -913,8 +913,8 @@ async def test_a_batch_cancelled_while_it_settles_keeps_the_writes_it_found_done
 
     # A write found done whose hook is cancelled is done too: batch_create() names both.
     first, second = Gated(title="first"), Gated(title="second")
-    await cancel_once_answered(gated.create(first))
-    await cancel_once_answered(gated.create(second))
+    await cancel_once_answered(gated.create(first), models)
+    await cancel_once_answered(gated.create(second), models)
     cancelled = await cancelled_in_the_hook(gated.batch_create([first, second]), second.gate())
     assert cancelled.__notes__ == [
         "(write 1 of the batch: create() of a Gated)",
