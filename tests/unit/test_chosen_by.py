@@ -1117,3 +1117,30 @@ def test_a_key_a_pydantic_chooser_refuses_or_changes_is_refused_when_the_class_i
         body: Annotated[Columns | Rows, bsonic.ChosenBy("kind", {"a": Columns, "b": Rows})]
 
     assert type(Kept(kind="A", body={}).body) is Columns  # type: ignore[arg-type]
+
+
+class SheetLayout(enum.Enum):
+    COLUMNS = "columns"
+    ROWS = "rows"
+
+
+class StrictSheet(bsonic.PydanticModel, collection="chosen_strict_sheets"):
+    """A strict enum field chooses: the keys are its values, as 0.7.0 took them."""
+
+    model_config = pydantic.ConfigDict(strict=True)
+    layout: SheetLayout
+    content: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+
+
+class MembersSheet(bsonic.PydanticModel, collection="chosen_members_sheets"):
+    """A Literal of enum members chooses, keyed by their values."""
+
+    layout: Literal[SheetLayout.COLUMNS, SheetLayout.ROWS]
+    content: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+
+
+def test_a_strict_or_member_literal_field_chooses_by_its_values() -> None:
+    for model in (StrictSheet, MembersSheet):
+        assert bsonic.schema_of(model).fields["content"].chosen_by is not None
+    sheet = StrictSheet(layout=SheetLayout.ROWS, content=Rows())
+    assert StrictSheet.from_document(sheet.to_document()).content == Rows()

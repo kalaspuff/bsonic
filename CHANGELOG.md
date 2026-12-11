@@ -197,6 +197,13 @@ counts what servers do. No feature is new.
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
 
+- **A strict enum field, or a `Literal` of enum members, chooses by its values with `bsonic.ChosenBy`
+  again**: the check of each key of [#534](https://github.com/kalaspuff/bsonic/pull/534) ran the
+  pydantic validation of the field that chooses on the key as given (`"grid"`), which a strict field
+  or a `Literal` of members refuses, so such a class was refused when it was created; 0.7.0 took it.
+  The check validates the value the key stands for (the enum member); keys the field refuses or
+  changes are still refused.
+
 ### Documentation
 
 - **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
