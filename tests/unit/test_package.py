@@ -191,10 +191,13 @@ def _hints(cls: type) -> dict[str, object]:
     """typing.get_type_hints() of a class, as Python 3.12.4 and later evaluate it.
 
     Python before 3.12.4 leaves a class's PEP 695 type parameters out of the names it evaluates the
-    class's string annotations with (CPython gh-114053): they are given here.
+    class's string annotations with (CPython gh-114053): they are given there, and only to a class
+    that has them, since a ``localns`` hides the class's own namespace (a field named ``type``).
     """
     params = {param.__name__: param for param in getattr(cls, "__type_params__", ())}
-    return typing.get_type_hints(cls, localns=params if sys.version_info < (3, 13) else None, include_extras=True)
+    return typing.get_type_hints(
+        cls, localns=params if params and sys.version_info < (3, 13) else None, include_extras=True
+    )
 
 
 def test_the_hints_of_every_public_class_resolve() -> None:
