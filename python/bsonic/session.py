@@ -788,7 +788,9 @@ class SessionTransaction:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
         session = self._session
-        if not self._current():  # committed or aborted in the block, or the session ended
+        # Whatever transaction is in progress, as PyMongo's block does: one the block started itself
+        # after committing its own is committed (or aborted) too, as in 0.7.0.
+        if not session.in_transaction:  # committed or aborted in the block, or the session ended
             return
         if exc is None:
             await session.commit_transaction()

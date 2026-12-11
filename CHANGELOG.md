@@ -197,6 +197,13 @@ counts what servers do. No feature is new.
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
 
+- **`async with session.start_transaction():` still commits a transaction the block restarted**:
+  the exit commits (or, on an error, aborts) whatever transaction is in progress, as in 0.7.0 and
+  as PyMongo's block does, so a transaction the block started after committing its own is not left
+  open to be aborted with its writes when the session ends. The refusals of
+  [#505](https://github.com/kalaspuff/bsonic/pull/505) (a handle entered twice, or after its
+  transaction ended) are unchanged.
+
 ### Documentation
 
 - **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
