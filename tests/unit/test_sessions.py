@@ -398,6 +398,27 @@ async def test_a_transaction_block_is_entered_once() -> None:
     assert native.calls[-2:] == ["start", "commit"]
 
 
+async def test_a_transaction_block_commits_the_transaction_it_restarted() -> None:
+    # As PyMongo's block and 0.7.0 do: the exit commits whatever transaction is in progress.
+    _, session, native = scripted()
+    async with session.start_transaction():
+        await session.commit_transaction()
+        await session.start_transaction()
+    assert not session.in_transaction
+    assert native.calls == ["start", "commit", "start", "commit"]
+
+    async def restarts_and_fails() -> None:
+        async with session.start_transaction():
+            await session.abort_transaction()
+            await session.start_transaction()
+            raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        await restarts_and_fails()
+    assert not session.in_transaction
+    assert native.calls[4:] == ["start", "abort", "start", "abort"]
+
+
 async def test_a_transaction_block_closed_with_its_coroutine_aborts_without_waiting() -> None:
     # A coroutine closed in the block (GeneratorExit: a task's coroutine collected, or close()) must
     # not await, as run_transaction() does not.

@@ -81,6 +81,13 @@ counts what servers do. No feature is new.
   aborts in the background, as a cancelled block and `run_transaction()` do
   ([#505](https://github.com/kalaspuff/bsonic/pull/505)).
 
+- **`async with session.start_transaction():` still commits a transaction the block restarted**:
+  the exit commits (or, on an error, aborts) whatever transaction is in progress, as in 0.7.0 and
+  as PyMongo's block does, so a transaction the block started after committing its own is not left
+  open to be aborted with its writes when the session ends. The refusals of
+  [#505](https://github.com/kalaspuff/bsonic/pull/505) (a handle entered twice, or after its
+  transaction ended) are unchanged.
+
 - **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
   `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
   refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
@@ -116,6 +123,13 @@ counts what servers do. No feature is new.
   the class was created without complaint. Each key now goes through the field's whole validation
   when the class is created, and such a key is refused with a `TypeError` that names it and the
   constraint ([#520](https://github.com/kalaspuff/bsonic/issues/520)).
+
+- **A strict enum field, or a `Literal` of enum members, chooses by its values with `bsonic.ChosenBy`
+  again**: the check of each key of [#534](https://github.com/kalaspuff/bsonic/pull/534) ran the
+  pydantic validation of the field that chooses on the key as given (`"grid"`), which a strict field
+  or a `Literal` of members refuses, so such a class was refused when it was created; 0.7.0 took it.
+  The check validates the value the key stands for (the enum member); keys the field refuses or
+  changes are still refused.
 
 - **A `PydanticModel` field of `pydantic.JsonValue` is taken**: the class was refused (`TypeError:
   discriminator= is for a union of embedded documents ...`), since pydantic's alias tells its
@@ -196,6 +210,21 @@ counts what servers do. No feature is new.
   `$push` with `$each` and `$slice` that left an empty array empty (`{"$each": [x], "$slice": 0}`)
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
+
+- **`None` under an aliased field's name is still refused where the input gives no alias**: the
+  check of input that [#506](https://github.com/kalaspuff/bsonic/pull/506) narrows to the keys
+  pydantic reads also reads a field's name when the input gives none of its aliases, as 0.7.0 did,
+  since a call may validate by name (`model_validate(..., by_name=True)`) where the model's
+  configuration does not: such `None` is refused as input (`none_refused`), not by the write with
+  `InvalidDocumentError`.
+
+- **A base's path of a field that the model only narrows is taken, as in 0.7.0**: the refusal of
+  [#535](https://github.com/kalaspuff/bsonic/pull/535) counted any other type as declared
+  differently, so a subclass that narrows a field (`Literal["a", "b"]` or a `StrEnum` of `str`, `int` of
+  `int | None`, a subclass of the embedded document, a reference to a subclass, a list of narrower
+  elements) had its base's paths refused in queries, sorts and updates. Such a narrower type reads
+  as the base's path does; another type (also one that only shares a BSON type, as `UUID` and
+  `bytes` do) or stored name is still refused.
 
 ### Documentation
 

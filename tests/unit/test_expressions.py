@@ -949,6 +949,42 @@ def test_a_base_path_of_a_field_the_model_declares_again_differently_is_refused(
     assert plain(compile_filter(RedeclaredPet.age > 1, RedeclaredDog)) == {"age": {"$gt": 1}}
 
 
+def test_a_base_path_of_a_field_the_model_narrows_is_taken() -> None:
+    # A narrower type stores only values the base's type stores: the base's path reads them, as in 0.7.0.
+    assert plain(compile_filter(NarrowedBase.kind == "a", NarrowedPost)) == {"kind": {"$eq": "a"}}
+    assert plain(compile_filter(NarrowedBase.count == 1, NarrowedPost)) == {"count": {"$eq": 1}}
+    assert plain(compile_filter(NarrowedBase.home.city == "x", NarrowedPost)) == {"home.city": {"$eq": "x"}}
+    assert plain(compile_filter(NarrowedBase.tags.contains("x"), NarrowedPost)) == {"tags": {"$eq": "x"}}
+    assert compile_sort([NarrowedBase.kind.desc()], NarrowedPost) == {"kind": -1}
+    assert plain(compile_filter(NarrowedBase.owner.exists(), NarrowedPost)) == {"owner": {"$exists": True}}
+    assert plain(compile_filter(NarrowedBase.status == "open", NarrowedPost)) == {"status": {"$eq": "open"}}
+    assert plain(compile_filter(NarrowedBase.either == 1, NarrowedPost)) == {"either": {"$eq": 1}}
+    assert plain(compile_filter(NarrowedBase.payload == 1, NarrowedPost)) == {"payload": {"$eq": 1}}
+    for path, shown in (
+        (NarrowedBase.required, "int | None, not int"),
+        (NarrowedBase.mixed, "str | date, not str"),
+        (NarrowedBase.letter, "Literal['c'], not Literal['a', 'b']"),
+        (NarrowedBase.place, "NarrowedPlace | None, not Town | None"),
+        (NarrowedBase.seen, "datetime | None, not datetime (epoch milliseconds) | None"),
+        (NarrowedBase.stamp, "datetime (epoch milliseconds) | None, not Any | None"),
+    ):
+        with pytest.raises(TypeError, match=re.escape(f"(of type {shown})")):
+            compile_filter(path.exists(), NarrowedPost)
+    # Elements of another type, a reference to an unrelated model, a type that only shares a BSON type.
+    with pytest.raises(TypeError, match=r"\(of type list\[int\], not list\[str\]\): use NarrowedPost\.marks$"):
+        compile_filter(NarrowedBase.marks.contains("x"), NarrowedPost)
+    with pytest.raises(TypeError, match=r"of type Ref\[NarrowedStranger\] \| None, not Ref\[NarrowedOwner\]"):
+        compile_filter(NarrowedBase.other.exists(), NarrowedPost)
+    with pytest.raises(TypeError, match=r"\(of type UUID, not bytes\): use NarrowedPost\.blob$"):
+        compile_filter(NarrowedBase.blob == b"abc", NarrowedPost)
+    # The hint of a path of a sibling names the abstract base where both narrow the field, and only then.
+    with pytest.raises(TypeError, match=r"NarrowedBase\.kind, is a path of both$"):
+        compile_filter(NarrowedPost.kind == "a", NarrowedNote)
+    with pytest.raises(TypeError) as caught:
+        compile_filter(NarrowedPost.marks.contains(1), NarrowedNote)
+    assert str(caught.value) == "NarrowedPost.marks is a path of NarrowedPost, not of NarrowedNote"
+
+
 def test_a_pydantic_model_names_its_own_path_of_a_field_it_declares_again() -> None:
     from typing import Annotated
 
@@ -1540,6 +1576,75 @@ class Town(bsonic.Document):
     city: Attr[str]
     town: Attr[str] = field(default="")
     note: Attr[str] = field(default="")
+
+
+class NarrowedTown(Town):
+    code: Attr[str] = field(default="")
+
+
+class NarrowedOwner(bsonic.Model, collection="unit_narrowed_owners"):
+    name: Attr[str] = field(default="")
+
+
+class NarrowedAdmin(NarrowedOwner, entity="admin"):
+    level: Attr[int] = field(default=0)
+
+
+class NarrowedStranger(bsonic.Model, collection="unit_narrowed_strangers"):
+    name: Attr[str] = field(default="")
+
+
+class NarrowedPlace(bsonic.Document):
+    city: Attr[str] = field(default="")
+
+
+class NarrowedStatus(enum.StrEnum):
+    OPEN = "open"
+    SHUT = "shut"
+
+
+class NarrowedBase(bsonic.Model, abstract=True):
+    status: Attr[str] = field(default="open")
+    payload: Attr[Any | None] = field(default=None)
+    stamp: Attr[Any | None] = field(default=None)
+    either: Attr[date | int] = field(default=0)
+    required: Attr[int] = field(default=0)
+    mixed: Attr[str] = field(default="")
+    letter: Attr[Literal["a", "b"]] = field(default="a")
+    place: Attr[Town | None] = field(default=None)
+    seen: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())
+    owner: Attr[bsonic.Ref[NarrowedOwner] | None] = field(default=None)
+    other: Attr[bsonic.Ref[NarrowedOwner] | None] = field(default=None)
+    blob: Attr[bytes] = field(default=b"")
+    kind: Attr[str] = field(default="a")
+    count: Attr[int | None] = field(default=None)
+    home: Attr[Town | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+    marks: Attr[list[str]] = field(default_factory=list)
+
+
+class NarrowedPost(NarrowedBase, collection="unit_narrowed_posts"):
+    status: Attr[NarrowedStatus] = field(default=NarrowedStatus.OPEN)  # pyrefly: ignore[bad-override]
+    payload: Attr[int | None] = field(default=None)  # pyrefly: ignore[bad-override]
+    stamp: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())  # pyrefly: ignore[bad-override]
+    either: Attr[int] = field(default=0)  # pyrefly: ignore[bad-override]
+    required: Attr[int | None] = field(default=None)  # pyrefly: ignore[bad-override]  # (takes None)
+    mixed: Attr[str | date] = field(default="")  # pyrefly: ignore[bad-override]  # (takes a date)
+    letter: Attr[Literal["c"]] = field(default="c")  # pyrefly: ignore[bad-override]  # (another value)
+    place: Attr[NarrowedPlace | None] = field(default=None)  # pyrefly: ignore[bad-override]  # (unrelated)
+    seen: Attr[datetime | None] = field(default=None)  # (stored as a date, not by the base's codec)
+    owner: Attr[bsonic.Ref[NarrowedAdmin] | None] = field(default=None)  # pyrefly: ignore[bad-override]
+    other: Attr[bsonic.Ref[NarrowedStranger] | None] = field(default=None)  # pyrefly: ignore[bad-override]
+    blob: Attr[uuid.UUID] = field(default_factory=uuid.uuid4)  # pyrefly: ignore[bad-override]  # (binData too)
+    kind: Attr[Literal["a", "b"]] = field(default="a")  # pyrefly: ignore[bad-override]
+    count: Attr[int] = field(default=0)  # pyrefly: ignore[bad-override]
+    home: Attr[NarrowedTown | None] = field(default=None)  # pyrefly: ignore[bad-override]
+    tags: Attr[list[Literal["x", "y"]]] = field(default_factory=list)  # pyrefly: ignore[bad-override]
+    marks: Attr[list[int]] = field(default_factory=list)  # pyrefly: ignore[bad-override]  # (of another type)
+
+
+class NarrowedNote(NarrowedBase, collection="unit_narrowed_notes"):
+    kind: Attr[Literal["a"]] = field(default="a")  # pyrefly: ignore[bad-override]
 
 
 class Resident(bsonic.Model, collection="residents"):
