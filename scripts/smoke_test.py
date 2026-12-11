@@ -29,7 +29,9 @@ fields, computed updates and groups), GeoJSON values and the geospatial and text
 ``sort()``, ``skip()`` and ``limit()``, ``bsonic.ref_paths()``, an ``int`` field that chooses a union's member
 (``chosen_by=``), a codec field that refuses ``None``, and (where pydantic is installed, which the
 release's smoke environments leave out) ``save()`` writing what a validated read's validators
-changed; and that ``bsonic guide`` prints a shipped guide.
+changed; an eighth what 0.7.1 fixes (``typing.get_type_hints()`` of a native model, a raw cursor's
+``sort()`` of lists of names, a transaction handle entered twice); and that ``bsonic guide`` prints a
+shipped guide.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import typing
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from importlib import resources
@@ -684,6 +687,34 @@ async def added_in_0_7_0() -> None:
         await validated_read_is_saved()
 
 
+async def fixed_in_0_7_1() -> None:
+    """Touches what 0.7.1 fixes in 0.7.0, each once."""
+    # typing.get_type_hints() of a native model resolves the annotations of its bases.
+    hints = typing.get_type_hints(User)
+    assert "email" in hints, hints
+    async with bsonic.testing.memory_client() as client:
+        # A raw cursor's sort() takes PyMongo's lists of names and of (name, direction).
+        orders = client.collection("orders")
+        await orders.insert_many([{"_id": n, "group": n % 2, "total": n * 10} for n in range(1, 5)])
+        by_name = await orders.find({}).sort(["group", "total"]).to_list()
+        assert [item["_id"] for item in by_name] == [2, 4, 1, 3], by_name
+        by_pairs = await orders.find({}).sort([("group", -1), ("total", -1)]).to_list()
+        assert [item["_id"] for item in by_pairs] == [3, 1, 4, 2], by_pairs
+        # A transaction handle is entered once: entering it again raises, and the block's exit commits once.
+        async with client.start_session() as session:
+            handle = session.start_transaction()
+            async with handle:
+                await orders.insert_one({"_id": 5, "group": 1, "total": 50}, session=session)
+                try:
+                    async with handle:
+                        raise AssertionError("a handle that is entered was entered again")
+                except RuntimeError:
+                    pass
+                assert session.in_transaction, "the transaction ended with the inner block"
+            assert not session.in_transaction
+        assert await orders.find_one({"_id": 5}) is not None
+
+
 async def validated_read_is_saved() -> None:
     """A validator that changes a value on a read: save() writes it, and bsonic.changed() lists it."""
     from pydantic import field_validator
@@ -819,6 +850,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(latest_features())
     asyncio.run(newest_features())
     asyncio.run(added_in_0_7_0())
+    asyncio.run(fixed_in_0_7_1())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):
