@@ -146,6 +146,56 @@ pub(crate) fn python(error: PyErr) -> Box<EncodeError> {
     Box::new(EncodeError { message: String::new(), cause: Some(error), path: Vec::new() })
 }
 
+/// The items of a dict that is being encoded, refused with an error (never pyo3's panic) when keys
+/// are added or removed while they are written: by a codec, a hook, or another thread.
+///
+/// pyo3's iterator panics when a dict changes size during iteration, or yields more items than it
+/// held; this checks the size before each step, and stops at the first item past the dict's
+/// length, as Python's `dict` iteration raises `RuntimeError` there.
+pub(crate) struct DictItems<'py> {
+    dict: Bound<'py, PyDict>,
+    items: pyo3::types::iter::BoundDictIterator<'py>,
+    len: usize,
+    seen: usize,
+}
+
+impl<'py> DictItems<'py> {
+    #[inline]
+    pub(crate) fn new(dict: &Bound<'py, PyDict>) -> Self {
+        Self { dict: dict.clone(), items: dict.iter(), len: dict.len(), seen: 0 }
+    }
+}
+
+impl<'py> Iterator for DictItems<'py> {
+    type Item = Encoded<(Bound<'py, PyAny>, Bound<'py, PyAny>)>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.seen > self.len {
+            return None; // refused already
+        }
+        if self.dict.len() != self.len {
+            self.seen = self.len + 1;
+            return Some(Err(changed_while_encoded()));
+        }
+        let pair = self.items.next()?;
+        if self.seen == self.len {
+            self.seen = self.len + 1;
+            return Some(Err(changed_while_encoded()));
+        }
+        self.seen += 1;
+        Some(Ok(pair))
+    }
+}
+
+#[cold]
+fn changed_while_encoded() -> Box<EncodeError> {
+    refuse(
+        "the dict changed while it was encoded (keys were added or removed, by a codec or another thread): \
+         leave a value unchanged while it is written, or write a copy of it",
+    )
+}
+
 pub(crate) trait At<T> {
     fn at(self, segment: impl FnOnce() -> Segment) -> Encoded<T>;
 }
@@ -298,7 +348,8 @@ impl<'py> Encoder<'py> {
             if add_id && !dict.contains(intern!(self.py, "_id")).map_err(python)? {
                 self.new_id();
             }
-            for (key, item) in dict.iter() {
+            for pair in DictItems::new(dict) {
+                let (key, item) = pair?;
                 self.element(&key, &item, depth)?;
             }
         } else if value.is_instance(self.types.mapping.bind(self.py)).map_err(python)? {

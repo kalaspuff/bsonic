@@ -23,6 +23,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A dict changed while it is written is refused, never a panic**: when keys were added to or
+  removed from a dict while bsonic encoded it (by a codec's `encode()` that changes the document it
+  is in, or by another thread under free-threaded Python), the write raised pyo3's
+  `PanicException` ("dictionary changed size during iteration"), which `except Exception` does not
+  catch; it now raises `InvalidDocumentError` naming the field, as Python's own iteration of the
+  dict raises `RuntimeError`.
+
 - **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
   that only type checkers could resolve), which tools that read a class's hints (documentation
