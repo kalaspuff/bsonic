@@ -23,6 +23,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
+  is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
+  that only type checkers could resolve), which tools that read a class's hints (documentation
+  generators, dependency injection, serializers) hit
+  ([#522](https://github.com/kalaspuff/bsonic/issues/522)).
+
 - **`client.transaction()` applies the delete rules of a collection that its own writes create**:
   since 0.7.0 a delete skips the rules of collections that do not exist, and asks
   `listCollections` outside the transaction, which does not list a collection that an earlier write
