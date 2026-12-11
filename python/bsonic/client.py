@@ -10,7 +10,7 @@ from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, Unpack, overload, override
 from urllib.parse import unquote
 
-from bsonic import _core
+from bsonic import _core, hooks
 from bsonic._core import CoreClient, MemoryStore, ObjectId
 from bsonic._utils import LoopLocal, count, seconds
 from bsonic.change_stream import (
@@ -1788,3 +1788,8 @@ def _model_watch_options(options: dict[str, Any]) -> dict[str, Any]:
         if name not in known:
             raise TypeError(f"watch() of models got an unexpected keyword argument {name!r}")
     return {**known, **options}
+
+
+# typing.get_type_hints(HookContext) evaluates `Client` in bsonic.hooks, which cannot import it: this
+# module imports that one before Client exists (#533).
+hooks.__dict__["Client"] = Client

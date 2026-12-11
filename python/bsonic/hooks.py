@@ -29,12 +29,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from bsonic import _delete_rules
+from bsonic.session import Session  # noqa: TC001 - typing.get_type_hints() reads it (#533)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from bsonic.client import Client
-    from bsonic.session import Session
 
 __all__ = ["HOOK_POINTS", "ClientHook", "HookContext", "HookOperation", "HookPoint"]
 

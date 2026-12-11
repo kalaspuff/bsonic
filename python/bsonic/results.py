@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping  # noqa: TC003 - typing.get_type_hints() reads it (#533)
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, TypedDict, override
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from bsonic import _core
 
 __all__ = [

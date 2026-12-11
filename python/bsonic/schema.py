@@ -15,23 +15,26 @@ call it often.
 
 from __future__ import annotations
 
+import builtins  # noqa: TC003 - typing.get_type_hints() reads it (#533)
 import contextlib
 import copy
 import typing
+from collections.abc import Callable, Mapping  # noqa: TC003 - typing.get_type_hints() reads it (#533)
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic._schema import COPY, DEFAULT, FACTORY, FACTORY_VALUES, REQUIRED, FieldSpec, TypeSpec
 from bsonic._schema import schema_of as _schema_of
+from bsonic.attributes import OnDeleteRule, Role  # noqa: TC001 - typing.get_type_hints() reads it (#533)
+from bsonic.codecs import Codec  # noqa: TC001 - typing.get_type_hints() reads it (#533)
+from bsonic.expressions import Path  # noqa: TC001 - typing.get_type_hints() reads it (#533)
+from bsonic.indexes import TimeSeries  # noqa: TC001 - typing.get_type_hints() reads it (#533)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Sequence
 
-    from bsonic.attributes import OnDeleteRule, Role
-    from bsonic.codecs import Codec
-    from bsonic.expressions import Path
-    from bsonic.indexes import DeclaredIndex, TimeSeries
+    from bsonic.indexes import DeclaredIndex
 
 __all__ = [
     "FieldSchema",
@@ -178,7 +181,7 @@ class FieldSchema:
     name: str
     stored_name: str
     type: TypeSchema
-    declared_in: type
+    declared_in: builtins.type
     required: bool = False
     init: bool = True
     has_default: bool = False
@@ -202,13 +205,13 @@ class FieldSchema:
     repr: bool = True
     read_names: tuple[str, ...] = ()
     discriminator: str | None = None
-    chosen_by: tuple[str, Mapping[Any, type]] | None = None
+    chosen_by: tuple[str, Mapping[Any, builtins.type]] | None = None
     on_delete: OnDeleteRule = "ignore"
     on_delete_hooks: bool = False
     owns_files: str | None = None
     store_none: bool = True
     description: str | None = None
-    reference: type | None = None
+    reference: builtins.type | None = None
 
     def __repr__(self) -> str:
         return _field_line(self)

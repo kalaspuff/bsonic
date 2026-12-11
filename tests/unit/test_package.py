@@ -7,6 +7,7 @@ import subprocess
 import sys
 import sysconfig
 import tomllib
+import typing
 import warnings
 from pathlib import Path
 
@@ -182,3 +183,35 @@ def test_the_deprecated_backport_passes_the_subclass_to_the_init_subclass_of_the
             pass
 
     assert registered == [Sub]
+
+
+def test_the_hints_of_every_public_class_resolve() -> None:
+    """typing.get_type_hints() finds the names of every public class's annotations at runtime (#533)."""
+    failed: dict[str, str] = {}
+    for name in bsonic.__all__:
+        value = getattr(bsonic, name)
+        if inspect.isclass(value):
+            try:
+                typing.get_type_hints(value, include_extras=True)
+            except Exception as error:  # noqa: BLE001 - every failure is reported below
+                failed[name] = repr(error)
+    assert failed == {}
+    # A field named `type` hides the builtin from the class's own annotations.
+    assert typing.get_type_hints(bsonic.FieldSchema)["declared_in"] is type
+    assert typing.get_type_hints(bsonic.FieldSchema)["reference"] == type | None
+    assert typing.get_type_hints(bsonic.HookContext)["client"] is bsonic.Client
+    assert typing.get_type_hints(bsonic.Repository)["collection"] is bsonic.Collection
+
+
+def test_the_hints_of_public_classes_import_no_optional_dependency() -> None:
+    """Resolving the hints of the classes ``import bsonic`` makes loads neither pydantic nor OpenTelemetry."""
+    code = (
+        "import inspect, sys, typing, bsonic\n"
+        "for name in bsonic.__all__:\n"
+        "    value = vars(bsonic).get(name)\n"
+        "    if inspect.isclass(value):\n"
+        "        typing.get_type_hints(value)\n"
+        "print(sorted(m for m in ('pydantic', 'opentelemetry', 'strawberry') if m in sys.modules))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "[]"
