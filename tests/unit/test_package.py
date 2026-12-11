@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
+import pkgutil
 import subprocess
 import sys
 import sysconfig
 import tomllib
+import typing
 import warnings
 from pathlib import Path
 
@@ -182,3 +185,59 @@ def test_the_deprecated_backport_passes_the_subclass_to_the_init_subclass_of_the
             pass
 
     assert registered == [Sub]
+
+
+def _hints(cls: type) -> dict[str, object]:
+    """typing.get_type_hints() of a class, as Python 3.12.4 and later evaluate it.
+
+    Python before 3.12.4 leaves a class's PEP 695 type parameters out of the names it evaluates the
+    class's string annotations with (CPython gh-114053): they are given there, and only to a class
+    that has them, since a ``localns`` hides the class's own namespace (a field named ``type``).
+    """
+    params = {param.__name__: param for param in getattr(cls, "__type_params__", ())}
+    return typing.get_type_hints(
+        cls, localns=params if params and sys.version_info < (3, 13) else None, include_extras=True
+    )
+
+
+def test_the_hints_of_every_public_class_resolve() -> None:
+    """typing.get_type_hints() finds the names of every public class's annotations at runtime (#533).
+
+    The public classes are those of ``bsonic.__all__`` and of the ``__all__`` of each public submodule.
+    """
+    public = [(bsonic, name) for name in bsonic.__all__]
+    for module in pkgutil.iter_modules(bsonic.__path__):
+        if not module.name.startswith("_"):
+            submodule = importlib.import_module(f"bsonic.{module.name}")
+            public += [(submodule, name) for name in getattr(submodule, "__all__", ())]
+    failed: dict[str, str] = {}
+    for module, name in public:
+        value = getattr(module, name)
+        if inspect.isclass(value):
+            try:
+                _hints(value)
+            except Exception as error:
+                failed[f"{module.__name__}.{name}"] = repr(error)
+    assert failed == {}
+    # A field named `type` hides the builtin from the class's own annotations.
+    assert _hints(bsonic.FieldSchema)["declared_in"] is type
+    assert _hints(bsonic.FieldSchema)["reference"] == type | None
+    assert _hints(bsonic.HookContext)["client"] is bsonic.Client
+    assert _hints(bsonic.Repository)["collection"] is bsonic.Collection
+
+
+def test_the_hints_of_public_classes_import_no_optional_dependency() -> None:
+    """Resolving the hints of the classes ``import bsonic`` makes loads neither pydantic nor OpenTelemetry."""
+    code = (
+        "import inspect, sys, typing, bsonic\n"
+        "for name in bsonic.__all__:\n"
+        "    value = vars(bsonic).get(name)\n"
+        "    if inspect.isclass(value):\n"
+        "        try:\n"
+        "            typing.get_type_hints(value)\n"
+        "        except NameError:\n"
+        "            pass  # a type parameter before Python 3.12.4; the test above checks the names\n"
+        "print(sorted(m for m in ('pydantic', 'opentelemetry', 'strawberry') if m in sys.modules))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "[]"

@@ -169,6 +169,14 @@ counts what servers do. No feature is new.
   method would refuse the field (`starts_with()` of a number, `contains_all()` of a str)
   ([#517](https://github.com/kalaspuff/bsonic/pull/517)).
 
+- **`typing.get_type_hints()` of every public class works**: it raised `NameError` for `Attr`,
+  `Path`, `Expression`, `Repository`, `HookContext`, `Request`, `Response`, `Collector`,
+  `ReadPreference`, `WriteConcern`, `BinaryOptions`, `UseCodec`, `Code`, `MetricsSnapshot`,
+  `RefPaths`, `ModelWatchOptions` and the classes of `bsonic.schema_of()`, whose annotations named
+  types imported only for type checkers; and `FieldSchema`'s `type | None` annotations read its
+  own `type` field. `import bsonic` loads the same modules as before, and neither pydantic nor
+  OpenTelemetry ([#533](https://github.com/kalaspuff/bsonic/issues/533)).
+
 - **The in-memory MongoDB refuses in a transaction what servers refuse**: it created collections
   (`create`) in a transaction whatever its read concern, where MongoDB 7.0 to 9.0 refuse `create`
   and `createIndexes` in a transaction whose read concern is not `"local"` (`"snapshot"`, the

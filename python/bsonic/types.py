@@ -8,13 +8,11 @@ compare by value.
 
 from __future__ import annotations
 
+from collections.abc import Mapping  # noqa: TC003 - typing.get_type_hints() reads it (#533)
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, override
+from typing import Any, ClassVar, Final, Self, override
 
 from bsonic._core import ObjectId
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 __all__ = ["Binary", "Code", "Int64", "JsonValue", "MaxKey", "MinKey", "ObjectId", "Regex", "Timestamp"]
 

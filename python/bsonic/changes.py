@@ -27,7 +27,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, TypedDict, cast, overload, override
 
 from bsonic import _core
@@ -48,8 +48,6 @@ from bsonic.expressions import _SECRET, Path, _secret_inside, _Value
 from bsonic.types import Timestamp
 
 if TYPE_CHECKING:
-    from datetime import timedelta
-
     from bsonic._schema import TypeSpec
     from bsonic.client import Client
     from bsonic.collection import Collection
