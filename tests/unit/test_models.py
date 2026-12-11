@@ -8,6 +8,7 @@ import inspect
 import itertools
 import pickle
 import traceback
+import typing
 from datetime import UTC, datetime, timedelta, timezone
 from enum import IntEnum, StrEnum
 from typing import Any, ClassVar
@@ -298,6 +299,18 @@ def test_the_signature_of_an_embedded_document_and_of_a_model_with_an_object_id(
         ("id", ObjectId, "<factory>"),
         ("place", Place, repr(inspect.Parameter.empty)),
     ]
+
+
+def test_get_type_hints_of_a_model_and_an_embedded_document() -> None:
+    """The annotations bsonic's base classes declare resolve at runtime, as tools that read hints need (#522)."""
+    hints = typing.get_type_hints(User)
+    assert (hints["id"], hints["email"], hints["address"]) == (Attr[ObjectId], Attr[str], Attr[Address | None])
+    assert hints["limit"] == ClassVar[int]
+    assert typing.get_type_hints(Address)["street"] == Attr[str]
+    assert typing.get_type_hints(Pet)["nickname"] == Attr[str | None]
+    assert typing.get_type_hints(Pet, include_extras=True)["legs"] == Attr[int]
+    for base in (bsonic.Model, bsonic.Document):
+        assert "__bsonic_plan__" in typing.get_type_hints(base)
 
 
 def test_abstract_classes_and_classes_that_define_init_keep_their_signatures() -> None:
