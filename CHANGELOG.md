@@ -13,8 +13,9 @@ fixes after them found: delete rules of a transaction's own writes, `async with
 session.start_transaction()` entered twice, a field whose type takes `None` refused it,
 refusals of a query built from an abstract base's path, `chosen_by=` keys that never choose,
 `pydantic.JsonValue` fields, `typing.get_type_hints()` of a native model, `bsonic.ref_paths()`
-through unions of embedded documents, mypy's reading of `Ref`, and the in-memory MongoDB, which now
-refuses and lists what servers do. No feature is new.
+through unions of embedded documents, a dict changed while it is written (a refusal where there
+was a panic), mypy's reading of `Ref`, and the in-memory MongoDB, which now refuses, lists and
+counts what servers do. No feature is new.
 
 **Upgrading from 0.7.0.** Nothing needs changing for code that works as it should; check these
 (details below):
@@ -120,6 +121,14 @@ refuses and lists what servers do. No feature is new.
   value as given, and pydantic still validates it
   ([#521](https://github.com/kalaspuff/bsonic/issues/521)).
 
+- **A dict changed while it is written is refused, never a panic**: when keys were added to or
+  removed from a dict while bsonic encoded it (by a codec's `encode()` that changes the document it
+  is in, or by another thread under free-threaded Python), the write raised pyo3's
+  `PanicException` ("dictionary changed size during iteration"), which `except Exception` does not
+  catch; it now raises `InvalidDocumentError` naming the field, as Python's own iteration of the
+  dict raises `RuntimeError`. Without the GIL, a dict is written from a copy of its items, so that
+  another thread's change is refused or not seen, never a crash.
+
 - **`typing.get_type_hints()` of a native model works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
   that only type checkers could resolve), which tools that read a class's hints (documentation
@@ -173,6 +182,11 @@ refuses and lists what servers do. No feature is new.
   collections it had created (by a write, or an explicit `create`), which a server lists only once
   the transaction commits, and an explicit `create` in a transaction stayed when it aborted. Both
   are as on MongoDB 7.0-9.0 now ([#504](https://github.com/kalaspuff/bsonic/issues/504)).
+
+- **The in-memory MongoDB counts a `$push` whose `$slice` removes what it pushed as a change**: a
+  `$push` with `$each` and `$slice` that left an empty array empty (`{"$each": [x], "$slice": 0}`)
+  was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
+  as modified, since it inserted elements. Found by the generated differential cases.
 
 ### Documentation
 

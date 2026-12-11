@@ -355,14 +355,14 @@ async def test_instances_written_in_a_block_are_not_bound_to_a_quiet_repository(
 
 
 async def test_a_write_whose_outcome_was_unknown_runs_the_hooks_it_was_made_with_when_it_is_settled(
-    members: bsonic.Repository[Member],
+    models: bsonic.Client, members: bsonic.Repository[Member]
 ) -> None:
     quiet_first = Member(email="quiet@example.com")
-    await cancel_once_answered(members.without_hooks().create(quiet_first))  # applied, unanswered
+    await cancel_once_answered(members.without_hooks().create(quiet_first), models)  # applied, unanswered
     assert await members.create(quiet_first) is quiet_first  # settled by a loud call
     assert events(quiet_first) == []  # the write skipped its hooks: settling it runs none
     loud_first = Member(email="loud@example.com")
-    await cancel_once_answered(members.create(loud_first))
+    await cancel_once_answered(members.create(loud_first), models)
     assert events(loud_first) == ["before_save"]
     assert await members.without_hooks().create(loud_first) is loud_first  # settled by a quiet call
     assert events(loud_first) == ["before_save", "send_welcome"]  # the hooks the write was made with

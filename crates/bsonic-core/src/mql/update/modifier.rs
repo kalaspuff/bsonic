@@ -440,6 +440,11 @@ impl Modifier {
         }
     }
 
+    /// Whether the modifier inserts elements into the array it changes (`$push` with values).
+    pub(crate) fn inserts(&self) -> bool {
+        matches!(self, Modifier::Push(push) if !push.values.is_empty())
+    }
+
     /// Whether the value of a new field is built element by element (`$push` and `$addToSet`
     /// with values): the server's storage check then sees no value of an array `_id` to refuse
     /// with 53, and the upsert refuses it with 54 after.

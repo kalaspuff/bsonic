@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import enum
+import sys
+import threading
+import time
 from datetime import timedelta
 from typing import Annotated, Any, ClassVar, override
 
@@ -1256,3 +1259,141 @@ def test_the_check_of_none_reads_the_keys_that_pydantic_reads() -> None:
         ByName.model_validate({"due": None})
     with pytest.raises(pydantic.ValidationError, match=r"due: got None, which Moment does not allow"):
         ByName.model_validate({"dueAt": None})
+
+
+# ---- a dict that changes while it is encoded ---------------------------------------------------------
+
+
+class Meddler:
+    """A value whose codec adds or removes keys of the dict it is in as it is encoded."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Meddler]]
+
+    __slots__ = ("change",)
+
+    def __init__(self, change: Any) -> None:
+        self.change = change
+
+
+class MeddlerCodec(bsonic.Codec[Meddler]):
+    @override
+    def validate(self, value: object) -> Meddler:
+        if type(value) is not Meddler:
+            raise ValueError(f"expected Meddler, got {type(value).__name__}")
+        return value
+
+    @override
+    def encode(self, value: Meddler) -> int:
+        value.change()
+        return 1
+
+    @override
+    def decode(self, value: object) -> Meddler:
+        return Meddler(lambda: None)
+
+
+Meddler.__bsonic_codec__ = MeddlerCodec()
+
+
+class Meddled(bsonic.Model, collection="meddled"):
+    anything: Attr[Any] = field(default=None)
+    by_name: Attr[dict[str, Meddler]] = field(default_factory=dict)
+
+
+def _adds(values: dict[str, Any]) -> Meddler:
+    return Meddler(lambda: values.update(late=2))
+
+
+def _removes(values: dict[str, Any]) -> Meddler:
+    return Meddler(lambda: values.pop("last"))
+
+
+def _swaps(values: dict[str, Any]) -> Meddler:
+    # The same size, a key written already replaced by another: Python's own iteration refuses it too.
+    def swap() -> None:
+        del values["first"]
+        values["other"] = 3
+
+    return Meddler(swap)
+
+
+#: Without the GIL, a dict is written from a copy of its items: keys swapped for others (the same
+#: size) and values changed as it is written are not seen.
+_WITHOUT_GIL = not getattr(sys, "_is_gil_enabled", lambda: True)()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _adds,
+        _removes,
+        pytest.param(_swaps, marks=pytest.mark.skipif(_WITHOUT_GIL, reason="written from a copy without the GIL")),
+    ],
+)
+def test_a_dict_changed_while_it_is_encoded_is_refused_not_a_panic(change: Any) -> None:
+    values: dict[str, Any] = {}
+    values.update(first=change(values), middle=0, last=1)
+    with pytest.raises(InvalidDocumentError, match=r"document\.value: the dict changed while it was encoded"):
+        _core.encode({"value": values})
+    values = {}
+    values.update(first=change(values), middle=0, last=1)
+    with pytest.raises(InvalidDocumentError, match=r"Meddled\.anything: the dict changed while it was encoded"):
+        Meddled(anything=values).to_document()
+    instance = Meddled()
+    instance.by_name = {name: Meddler(lambda: None) for name in ("first", "middle", "last")}
+    held = instance.by_name  # the dict the instance holds, whose codec changes it as it is written
+    held["first"] = change(held)
+    with pytest.raises(InvalidDocumentError, match=r"Meddled\.by_name: the dict changed while it was encoded"):
+        instance.to_document()
+    # Keys that no field declares, which the instance keeps in a dict of its own.
+    read = Meddled.from_document({"_id": bsonic.ObjectId(), "kept": 1})
+    undeclared: dict[str, Any] = object.__getattribute__(read, "_bsonic_extra")
+    undeclared.clear()
+    undeclared.update(first=change(undeclared), middle=0, last=1)
+    with pytest.raises(InvalidDocumentError, match=r"Meddled: the dict changed while it was encoded"):
+        read.to_document()
+
+
+@pytest.mark.skipif(_WITHOUT_GIL, reason="written from a copy without the GIL")
+def test_a_dict_whose_values_change_while_it_is_encoded_is_written_as_it_is_then() -> None:
+    values: dict[str, Any] = {}
+    values.update(first=Meddler(lambda: values.update(last=5)), last=1)
+    assert _core.decode(_core.encode({"value": values}))["value"] == {"first": 1, "last": 5}
+
+
+def test_a_dict_another_thread_changes_while_it_is_encoded_is_refused_or_written_never_a_panic() -> None:
+    # Without the GIL (free-threaded Python), another thread may change a dict at any moment.
+    values = {f"k{index}": index for index in range(200)}
+    stop = threading.Event()
+    seen: list[str] = []
+
+    def change() -> None:
+        index = 0
+        while not stop.is_set():
+            values[f"x{index % 50}"] = index
+            values.pop(f"x{(index + 25) % 50}", None)
+            index += 1
+
+    def encode() -> None:
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline:
+            try:
+                _core.encode({"value": values})
+            except InvalidDocumentError as error:
+                if "the dict changed while it was encoded" not in str(error):
+                    seen.append(str(error))
+                    return
+            except BaseException as error:
+                seen.append(f"{type(error).__name__}: {error}")
+                return
+
+    changing = threading.Thread(target=change)
+    encoding = [threading.Thread(target=encode) for _ in range(2)]
+    changing.start()
+    for thread in encoding:
+        thread.start()
+    for thread in encoding:
+        thread.join()
+    stop.set()
+    changing.join()
+    assert seen == []

@@ -311,6 +311,7 @@ pub fn cases() -> Vec<Case> {
             ("sort-of-an-empty-array-changes-nothing", ops(doc! {"$push": {"e": {"$each": [], "$sort": 1}}})),
             ("sort-of-an-empty-array-with-other-changes", ops(doc! {"$push": {"e": {"$each": [], "$sort": 1}}, "$set": {"z": 1}})),
             ("slice-of-an-empty-array-changes-nothing", ops(doc! {"$push": {"e": {"$each": [], "$slice": 1}}})),
+            ("slice-of-what-it-pushed-to-an-empty-array-changes", ops(doc! {"$push": {"e": {"$each": [3], "$slice": 0}}})),
             ("sort-then-slice", ops(doc! {"$push": {"a": {"$each": [0, 5, 3], "$sort": -1, "$slice": 2}}})),
             ("sort-by-field-reads-others-as-null", ops(doc! {"$push": {"docs": {"$each": [], "$sort": {"k": 1}}}})),
             ("sort-by-field-descending", ops(doc! {"$push": {"docs": {"$each": [{"k": 0}], "$sort": {"k": -1}}}})),
