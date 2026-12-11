@@ -2373,6 +2373,7 @@ class Schema:
         "owned_files",
         "plan",
         "pydantic",
+        "redeclared",
         "scopes",
         "upgrades",
         "validators",
@@ -2415,6 +2416,10 @@ class Schema:
         #: query model and stored key, and the token of the model classes they were found with
         #: (``bsonic.expressions._subclass_scope``, ADR 0061).
         self.scopes: tuple[object, dict[tuple[type, object], dict[str, Any] | None]] = (None, {})
+        #: The fields of bases that this class declares again under another stored name or type, by
+        #: base and stored key: the field's name and how it differs, or ``None`` where it is alike
+        #: (``bsonic.expressions.check_redeclared``).
+        self.redeclared: dict[tuple[type, object], tuple[str, str] | None] = {}
 
     @property
     def forms(self) -> tuple[tuple[str, Any], ...]:

@@ -888,6 +888,110 @@ def test_the_path_of_an_abstract_base_is_named_only_where_both_store_the_field_a
         Old.find(client).sort(Live.title)
 
 
+class RedeclaredBase(bsonic.Model, abstract=True):
+    title: Attr[str] = field(default="")
+    rank: Attr[str] = field(default="")
+    body: Attr[str] = field(default="")
+    home: Attr[Town | None] = field(default=None)
+
+
+class RedeclaredPost(RedeclaredBase, collection="unit_redeclared_posts"):
+    title: Attr[str] = field(default="", stored_name="t")  # stored under another name
+    rank: Attr[int] = field(default=0)  # pyrefly: ignore[bad-override]  # (of another type)
+    body: Attr[str] = field(default="-")  # declared alike: another default only
+
+
+class RedeclaredPet(bsonic.Model, collection="unit_redeclared_pets", type_attribute="kind"):
+    name: Attr[str] = field(default="")
+    age: Attr[int] = field(default=0)
+
+
+class RedeclaredDog(RedeclaredPet, entity="dog"):
+    name: Attr[str] = field(default="", stored_name="n")
+
+
+class RedeclaredPuppy(RedeclaredDog, entity="puppy"):
+    pass
+
+
+def test_a_base_path_of_a_field_the_model_declares_again_differently_is_refused() -> None:
+    # The base's path compiles to the base's stored name and checks the base's type: it would match
+    # nothing in the model's documents (title), or write a value they cannot read back (rank).
+    with pytest.raises(TypeError) as caught:
+        compile_filter(RedeclaredBase.title == "x", RedeclaredPost)
+    assert str(caught.value) == (
+        "RedeclaredBase.title is a path of RedeclaredBase, whose title RedeclaredPost declares again (stored as 't', "
+        "not 'title'): use RedeclaredPost.title"
+    )
+    with pytest.raises(TypeError) as caught:
+        compile_update([RedeclaredBase.rank.set("high")], RedeclaredPost)
+    assert str(caught.value) == (
+        "RedeclaredBase.rank is a path of RedeclaredBase, whose rank RedeclaredPost declares again (of type int, "
+        "not str): use RedeclaredPost.rank"
+    )
+    with pytest.raises(TypeError, match=r"use RedeclaredPost\.title$"):
+        compile_sort([RedeclaredBase.title.desc()], RedeclaredPost)
+    with pytest.raises(TypeError, match=r"use RedeclaredPost\.rank$"):
+        compile_filter(RedeclaredBase.rank.exists(), RedeclaredPost)
+    # The model's own paths, and the base's of fields declared alike (or not again), keep working.
+    assert plain(compile_filter(RedeclaredPost.title == "x", RedeclaredPost)) == {"t": {"$eq": "x"}}
+    assert plain(compile_filter(RedeclaredBase.body == "x", RedeclaredPost)) == {"body": {"$eq": "x"}}
+    assert plain(compile_filter(RedeclaredBase.home.city == "x", RedeclaredPost)) == {"home.city": {"$eq": "x"}}
+    assert plain(compile_filter(RedeclaredBase.id == ObjectId("0" * 24), RedeclaredPost)) == {
+        "_id": {"$eq": ObjectId("0" * 24)}
+    }
+    # A polymorphic query: the subclass (and its own subclasses) the query is of reads its own field.
+    with pytest.raises(TypeError, match=r"use RedeclaredDog\.name$"):
+        compile_filter(RedeclaredPet.name == "x", RedeclaredDog)
+    with pytest.raises(TypeError, match=r"whose name RedeclaredPuppy declares again .*: use RedeclaredPuppy\.name$"):
+        compile_filter(RedeclaredPet.name == "x", RedeclaredPuppy)
+    assert plain(compile_filter(RedeclaredDog.name == "x", RedeclaredPuppy)) == {"n": {"$eq": "x"}}
+    assert plain(compile_filter(RedeclaredPet.age > 1, RedeclaredDog)) == {"age": {"$gt": 1}}
+
+
+def test_a_pydantic_model_names_its_own_path_of_a_field_it_declares_again() -> None:
+    from typing import Annotated
+
+    class PTown(pydantic.BaseModel):
+        city: str = ""
+
+    class PBase(bsonic.PydanticModel, abstract=True):
+        title: str = ""
+        home: PTown | None = None
+
+    class PPost(PBase, collection="unit_redeclared_p_posts"):
+        title: Annotated[str, bsonic.StoredName("t")] = ""
+        home: Annotated[PTown | None, bsonic.StoredName("h")] = None
+
+    with pytest.raises(TypeError) as caught:
+        compile_filter(bsonic.attr(PBase.title) == "x", PPost)
+    assert str(caught.value) == (
+        "PBase.title is a path of PBase, whose title PPost declares again (stored as 't', not 'title'): "
+        "use bsonic.attr(PPost.title)"
+    )
+    # A path into the field: the rest of the path follows the model's.
+    with pytest.raises(TypeError, match=r"use bsonic\.attr\(PPost\.home\)\.city$"):
+        compile_filter(bsonic.attr(PBase.home).city == "x", PPost)
+    assert plain(compile_filter(bsonic.attr(PPost.home).city == "x", PPost)) == {"h.city": {"$eq": "x"}}
+
+
+async def test_queries_refuse_a_base_path_of_a_field_declared_again_before_any_io() -> None:
+    from bsonic.testing import memory_client
+
+    async with memory_client() as client:
+        post = await RedeclaredPost.create(client, title="x", rank=3)
+        with pytest.raises(TypeError, match=r"use RedeclaredPost\.title$"):
+            await RedeclaredPost.find(client, RedeclaredBase.title == "x").all()
+        with pytest.raises(TypeError, match=r"use RedeclaredPost\.rank$"):
+            await RedeclaredPost.find(client, RedeclaredPost.id == post.id).update(RedeclaredBase.rank.set("high"))
+        with pytest.raises(TypeError, match=r"use RedeclaredPost\.rank$"):
+            await client.model(RedeclaredPost).update(post.id, RedeclaredBase.rank.set("high"))
+        with pytest.raises(TypeError, match=r"use RedeclaredPost\.title$"):
+            await RedeclaredPost.aggregate(client).match(RedeclaredBase.title == "x").all()
+        assert await RedeclaredPost.get(client, post.id) == post  # nothing was written
+        assert [found.id for found in await RedeclaredPost.find(client, RedeclaredPost.title == "x").all()] == [post.id]
+
+
 def test_free_paths() -> None:
     assert where(F("legacy.code") == "x") == {"legacy.code": {"$eq": "x"}}
     assert where(F("tags")[0] == 1) == {"tags.0": {"$eq": 1}}

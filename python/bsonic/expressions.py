@@ -685,6 +685,7 @@ class Path[T](_Operand[T]):
     """
 
     __slots__ = (
+        "_alike",
         "_array",
         "_chooser",
         "_field",
@@ -718,6 +719,9 @@ class Path[T](_Operand[T]):
     #: The guard that a computed value reading the path takes (:func:`_read_guard`): ``None`` for
     #: none. Unset until a computed update reads the path.
     _reads: _ReadGuard | None
+    #: The last model, a subclass of this path's, found to declare the path's field as this path's
+    #: model does (:func:`check_redeclared`). Unset until a query of a subclass takes the path.
+    _alike: type
 
     def __init__(self, model: type, name: str, stored: str, *, relative: bool = False) -> None:
         """The path of the field ``name`` of ``model``, stored as ``stored`` (models create these).
@@ -3084,9 +3088,12 @@ class _Context:
             if root == _ABSOLUTE and self.seen is not None:
                 self.seen.add(owner)
             model = self.model
-            if model is not None and not (issubclass(owner, model) or issubclass(model, owner)):
-                hint = _shared(path, model)
-                raise TypeError(f"{path!r} is a path of {owner.__name__}, not of {model.__name__}{hint}")
+            if model is not None and owner is not model:
+                if issubclass(model, owner):
+                    check_redeclared(path, model)
+                elif not issubclass(owner, model):
+                    hint = _shared(path, model)
+                    raise TypeError(f"{path!r} is a path of {owner.__name__}, not of {model.__name__}{hint}")
             return
         if root == _ABSOLUTE:
             names = " | ".join(cls.__name__ for cls in self.documents) or "the element"
@@ -3097,6 +3104,58 @@ class _Context:
         if not any(issubclass(owner, cls) or issubclass(cls, owner) for cls in self.documents):
             names = " | ".join(cls.__name__ for cls in self.documents) or "values"
             raise TypeError(f"{path!r} is not a field of the array's elements ({names})")
+
+
+def check_redeclared(path: Path[Any], model: type) -> None:
+    """Refuses a path of a base of ``model`` whose field ``model`` declares again under another stored name or type.
+
+    Such a path compiles to the base's stored name and checks values against the base's type: a
+    condition on it would match nothing in ``model``'s documents, and an update would write a value
+    they cannot read back. A field ``model`` declares alike (another default, say) keeps its base's
+    path. Found once per base and stored key, in ``model``'s schema (classes do not change once made).
+
+    Raises:
+        TypeError: ``model`` declares the field differently; the message names ``model``'s own path.
+    """
+    if getattr(path, "_alike", None) is model:
+        return  # (a path a query of the model took before: an attribute read is all it pays)
+    stored = path._stored
+    if not stored:
+        return
+    owner = path._model
+    assert owner is not None
+    known = schema_of(model).redeclared
+    key = (owner, stored[0])
+    found = known.get(key, _UNRESOLVED)
+    if found is _UNRESOLVED:
+        found = known[key] = _redeclared(owner, model, stored[0])
+    if found is None:
+        path._alike = model
+        return
+    name, differences = found
+    written = f"{model.__name__}.{path._python}"
+    if is_pydantic(model):
+        written = f"bsonic.attr({model.__name__}.{name}){path._python[len(name) :]}"
+    raise TypeError(
+        f"{path!r} is a path of {owner.__name__}, whose {name} {model.__name__} declares again ({differences}): "
+        f"use {written}"
+    )
+
+
+def _redeclared(owner: type, model: type, stored: object) -> tuple[str, str] | None:
+    """The field of ``owner`` stored as ``stored`` and how ``model`` declares it differently (``None``: alike)."""
+    declared = schema_of(owner).by_stored.get(stored) if isinstance(stored, str) else None
+    if declared is None:
+        return None
+    found = schema_of(model).declared.get(declared.name)
+    if found is None:
+        return None
+    differences: list[str] = []
+    if found.stored != declared.stored:
+        differences.append(f"stored as {found.stored!r}, not {declared.stored!r}")
+    if found.type.name != declared.type.name or found.type.documents != declared.type.documents:
+        differences.append(f"of type {found.type.name}, not {declared.type.name}")
+    return (declared.name, "; ".join(differences)) if differences else None
 
 
 def _shared(path: Path[Any], model: type) -> str:

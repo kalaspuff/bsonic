@@ -52,6 +52,9 @@ pub(super) struct MemorySession {
     /// The write concern the transaction's commit is sent with: the transaction's, the
     /// session's default, or the client's.
     pub(super) write_concern: Option<WriteConcernConfig>,
+    /// The read concern level of the transaction: the transaction's, the session's default, or
+    /// the client's (`None`: none sent, the server's default `local` applies).
+    pub(super) read_concern: Option<String>,
 }
 
 impl MemorySession {
@@ -65,6 +68,7 @@ impl MemorySession {
             snapshot: None,
             backend: Some(backend),
             write_concern: None,
+            read_concern: None,
         }
     }
 
@@ -213,6 +217,10 @@ impl SessionPort for MemorySession {
             .write_concern
             .or_else(|| self.options.default_transaction.as_ref().and_then(|defaults| defaults.write_concern.clone()))
             .or_else(|| self.backend.as_ref().and_then(|backend| backend.write_concern.clone()));
+        self.read_concern = options
+            .read_concern
+            .or_else(|| self.options.default_transaction.as_ref().and_then(|defaults| defaults.read_concern.clone()))
+            .or_else(|| self.backend.as_ref().and_then(|backend| backend.read_concern.clone()));
         Ok(())
     }
 

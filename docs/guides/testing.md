@@ -373,7 +373,10 @@ What bsonic sends, the way a server answers it:
   and 73), the creation of a
   `system.buckets.*` collection by a write on 8.0 (20), what a transaction may not touch
   (`system.profile` and `system.views`, 263; writes to `system.*`, 50791; 7.0's codes for
-  `system.views`), the read concerns `linearizable` and `snapshot` on a standalone topology
+  `system.views`), the commands a transaction does not run (`drop`, `collMod`, `count`,
+  `listCollections`, `ping` and the like, 263), `create` and `createIndexes` in a transaction
+  whose read concern is not `"local"` (72, which aborts it: bsonic's default, `"snapshot"`,
+  refuses them), the read concerns `linearizable` and `snapshot` on a standalone topology
   (123), and results nested deeper than the 200 levels a server returns (15), each with the
   error class of a server's refusal.
 - **Write concerns**: as a replica set of one member answers them (`w` above 1 is applied, then

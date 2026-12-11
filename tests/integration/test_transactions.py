@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import pytest
 
@@ -133,6 +135,114 @@ async def test_a_collection_a_transaction_creates_is_listed_once_it_commits(
             else:
                 await session.abort_transaction()
     assert await names() == ["explicit_True", "implicit_True", "other"]
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_create_and_create_indexes_run_in_transactions_of_the_read_concern_local_only(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # #525: the in-memory MongoDB ran them in a transaction of any read concern (snapshot is bsonic's default).
+    if topology == "sharded":
+        pytest.skip("a sharded cluster of MongoDB 7.0 wants collections created before a transaction (see accounts)")
+    items = database["items"]
+    await items.insert_one({"_id": 0})  # the database exists
+    commands: list[dict[str, Any]] = [
+        {"create": "created"},
+        {"create": "items"},  # (refused for the read concern before the collection is found to exist)
+        {"createIndexes": "created", "indexes": [{"key": {"a": 1}, "name": "a_1"}]},
+    ]
+    for level in ("snapshot", "majority"):
+        for command in commands:
+            name = next(iter(command))
+            message = (
+                f"Command {name} does not support this transaction's "
+                f'{{ readConcern: {{ level: "{level}", provenance: "clientSupplied" }} }} '
+                ":: caused by :: read concern not supported"
+            )
+            async with client.start_session() as session:
+                await session.start_transaction(read_concern=level)
+                await items.insert_one({"_id": 1}, session=session)
+                with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+                    await database.command(command, session=session)
+                assert (caught.value.code, caught.value.code_name) == (72, "InvalidOptions"), (level, command)
+                # The refusal aborts the transaction.
+                with pytest.raises(bsonic.CommandError) as caught:
+                    await items.insert_one({"_id": 2}, session=session)
+                assert caught.value.code == 251  # NoSuchTransaction
+    assert await database.list_collection_names() == ["items"]
+    assert await items.count_documents({}) == 1
+    # The read concern local runs them.
+    async with client.start_session() as session:
+        await session.start_transaction(read_concern="local")
+        await database.command({"create": "created"}, session=session)
+        await session.commit_transaction()
+    assert sorted(await database.list_collection_names()) == ["created", "items"]
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_commands_a_transaction_does_not_run_are_refused_and_leave_it_running(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # The in-memory MongoDB ran them in a transaction (a drop at once, outside it) where servers refuse them.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+
+    def cannot(name: str) -> str:
+        return f"Cannot run '{name}' in a multi-document transaction."
+
+    unsupported = "This command is not supported in transactions"
+    nine = await client.server_version() >= (9, 0)
+    commands: list[tuple[dict[str, Any], str]] = [
+        ({"drop": "items"}, cannot("drop")),
+        ({"dropDatabase": 1}, cannot("dropDatabase")),
+        ({"collMod": "items"}, cannot("collMod")),
+        ({"dropIndexes": "items", "index": "*"}, cannot("dropIndexes")),
+        ({"count": "items"}, cannot("count")),
+        ({"listCollections": 1}, cannot("listCollections")),
+        ({"listIndexes": "items"}, cannot("listIndexes")),
+        ({"dbStats": 1}, cannot("dbStats")),
+        ({"buildInfo": 1}, cannot("buildInfo") if nine else unsupported),
+        ({"ping": 1}, unsupported),
+        ({"hello": 1}, unsupported),
+    ]
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await items.insert_one({"_id": 1}, session=session)
+        for command, message in commands:
+            with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+                await database.command(command, session=session)
+            assert (caught.value.code, caught.value.code_name) == (263, "OperationNotSupportedInTransaction"), command
+        # The transaction goes on: a distinct runs in it.
+        reply = await database.command({"distinct": "items", "key": "_id"}, session=session)
+        assert sorted(reply["values"]) == [0, 1]
+        await session.commit_transaction()
+    assert await items.count_documents({}) == 2
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_a_refusal_as_the_first_operation_of_a_transaction_leaves_none_running(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # A refused first operation never starts the transaction (263, which a later one survives) or
+    # aborts it (72): either way the next operation finds none.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    refused: list[tuple[dict[str, Any], int]] = [({"drop": "items"}, 263), ({"create": "created"}, 72)]
+    for command, code in refused:
+        async with client.start_session() as session:
+            await session.start_transaction()
+            with pytest.raises(bsonic.CommandError) as caught:
+                await database.command(command, session=session)
+            assert caught.value.code == code, command
+            with pytest.raises(bsonic.CommandError) as caught:
+                await items.insert_one({"_id": 1}, session=session)
+            assert caught.value.code == 251, command  # NoSuchTransaction
+    assert await items.count_documents({}) == 1
+    assert await database.list_collection_names() == ["items"]
 
 
 @pytest.mark.usefixtures("replicated")
