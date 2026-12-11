@@ -1954,3 +1954,58 @@ def test_a_recursive_type_alias_is_stored_as_pydantic_dumps_it() -> None:
         "_Even",
         "_Json | None",
     )
+
+
+async def test_a_field_of_pydantic_json_value_is_stored_as_bsonic_json_value_is() -> None:
+    # The class was refused: pydantic's JsonValue tells its members apart with a Discriminator of its
+    # own, which was taken for the discriminator= of a union of documents (#521).
+    class Event(bsonic.PydanticModel, collection="pydantic_json_values"):
+        data: pydantic.JsonValue = None
+        items: list[pydantic.JsonValue] = Field(default_factory=list)
+        by_name: dict[str, pydantic.JsonValue] | None = None
+
+    class Same(bsonic.PydanticModel, collection="pydantic_json_values"):
+        data: bsonic.JsonValue = None
+        items: list[bsonic.JsonValue] = Field(default_factory=list)
+        by_name: dict[str, bsonic.JsonValue] | None = None
+
+    def types(model: type[bsonic.PydanticModel]) -> dict[str, str]:
+        return {name: field.type.name for name, field in bsonic.schema_of(model).fields.items() if name != "id"}
+
+    assert types(Event) == types(Same)
+    event = Event(data={"a": [1, 2.5, None, True, "x"]}, items=[None, {"b": []}], by_name={"k": "v"})
+    async with memory_client() as client:
+        await event.save(client)
+        stored = await client.collection("pydantic_json_values").find_one({"_id": event.id})
+        assert stored == {
+            "_id": event.id,
+            "data": {"a": [1, 2.5, None, True, "x"]},
+            "items": [None, {"b": []}],
+            "by_name": {"k": "v"},
+        }
+        assert await client.model(Event).get(event.id) == event
+        empty = await Event.create(client)
+        assert await client.model(Event).get(empty.id) == Event(id=empty.id)
+    with pytest.raises(pydantic.ValidationError):
+        Event(data={"a": {1, 2}})  # type: ignore[dict-item]  # pydantic's validation still applies
+
+
+async def test_a_native_field_of_pydantic_json_value_is_stored_as_bsonic_json_value_is() -> None:
+    # pydantic makes JsonValue a typing_extensions.TypeAliasType, a class of its own before 3.15 (#521).
+    class Note(bsonic.Model, collection="native_json_values"):
+        data: bsonic.Attr[pydantic.JsonValue] = bsonic.field(default=None)
+        items: bsonic.Attr[list[pydantic.JsonValue]] = bsonic.field(default_factory=list)
+
+    class Same(bsonic.Model, collection="native_json_values"):
+        data: bsonic.Attr[bsonic.JsonValue] = bsonic.field(default=None)
+        items: bsonic.Attr[list[bsonic.JsonValue]] = bsonic.field(default_factory=list)
+
+    def types(model: type[bsonic.Model]) -> dict[str, str]:
+        return {name: field.type.name for name, field in bsonic.schema_of(model).fields.items() if name != "id"}
+
+    assert types(Note) == types(Same) == {"data": "Any", "items": "list[Any]"}
+    async with memory_client() as client:
+        note = await Note.create(client, data={"a": [1, None, "x"]}, items=[None, {"b": 2.5}])
+        stored = await client.collection("native_json_values").find_one({"_id": note.id})
+        assert stored == {"_id": note.id, "data": {"a": [1, None, "x"]}, "items": [None, {"b": 2.5}]}
+        assert await client.model(Note).get(note.id) == note

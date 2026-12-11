@@ -102,6 +102,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   argument (`Tree[Annotated[int, {}]]`) is no longer refused with a `TypeError` when the class is
   created.
 
+- **`chosen_by=` and `bsonic.ChosenBy` refuse a key that the field that chooses refuses or
+  changes**: a key outside the field's bounds or constraints (`0` of a version with `ge=1`), or one
+  its validation changes (`"A"` of a pydantic `str` that lowercases), never chooses its member, and
+  the class was created without complaint. Each key now goes through the field's whole validation
+  when the class is created, and such a key is refused with a `TypeError` that names it and the
+  constraint ([#520](https://github.com/kalaspuff/bsonic/issues/520)).
+
+- **A `PydanticModel` field of `pydantic.JsonValue` is taken**: the class was refused (`TypeError:
+  discriminator= is for a union of embedded documents ...`), since pydantic's alias tells its
+  members apart with a `Discriminator` of its own. It is stored as `bsonic.JsonValue` is, any JSON
+  value as given, and pydantic still validates it
+  ([#521](https://github.com/kalaspuff/bsonic/issues/521)).
+
 - **A base's path of a field that the model declares again differently is refused**: a query,
   sort, projection, update or aggregation of a model took the path of an abstract base or a
   polymorphic base (`PostBase.title`) for a field the model declares again under another stored
