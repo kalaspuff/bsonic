@@ -79,6 +79,13 @@ counts what servers do. No feature is new.
   aborts in the background, as a cancelled block and `run_transaction()` do
   ([#505](https://github.com/kalaspuff/bsonic/pull/505)).
 
+- **`async with session.start_transaction():` still commits a transaction the block restarted**:
+  the exit commits (or, on an error, aborts) whatever transaction is in progress, as in 0.7.0 and
+  as PyMongo's block does, so a transaction the block started after committing its own is not left
+  open to be aborted with its writes when the session ends. The refusals of
+  [#505](https://github.com/kalaspuff/bsonic/pull/505) (a handle entered twice, or after its
+  transaction ended) are unchanged.
+
 - **A field whose type takes `None` of its own is no longer refused `None`**: 0.7.0's refusal of
   `None` in a field stored by a codec ([#478](https://github.com/kalaspuff/bsonic/issues/478))
   refused it where the type takes it: a recursive type alias whose `None` comes from an alias it
