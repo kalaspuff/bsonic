@@ -197,6 +197,13 @@ counts what servers do. No feature is new.
   was counted as not modified (`modified_count` 0), where MongoDB 7.0 and 8.0 count the document
   as modified, since it inserted elements. Found by the generated differential cases.
 
+- **`None` under an aliased field's name is still refused where the input gives no alias**: the
+  check of input that [#506](https://github.com/kalaspuff/bsonic/pull/506) narrows to the keys
+  pydantic reads also reads a field's name when the input gives none of its aliases, as 0.7.0 did,
+  since a call may validate by name (`model_validate(..., by_name=True)`) where the model's
+  configuration does not: such `None` is refused as input (`none_refused`), not by the write with
+  `InvalidDocumentError`.
+
 ### Documentation
 
 - **The guides' recipes run and type-check as strict projects copy them**: the FastAPI recipe of
