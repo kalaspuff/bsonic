@@ -436,10 +436,15 @@ pub(super) async fn run(
             };
             Err(Error::server(43, Some("CursorNotFound".to_owned()), format!("cursor id {id} not found")))
         }
-        _ if NOT_IMPLEMENTED.contains(&name) => Err(not_implemented(format!(
-            "the {name} command (bsonic sends the commands of documents, indexes and transactions through its own \
-             methods, which it implements)"
-        ))),
+        _ if NOT_IMPLEMENTED.contains(&name) => {
+            // What a server refuses before it runs one: a createIndexes in a transaction whose
+            // read concern is not local (which it aborts), a dropIndexes in a transaction, a name.
+            backend.refuse(&Command::write(name, namespace.as_ref(), Retry::Never), session)?;
+            Err(not_implemented(format!(
+                "the {name} command (bsonic sends the commands of documents, indexes and transactions through its own \
+                 methods, which it implements)"
+            )))
+        }
         _ => Err(Error::server(59, Some("CommandNotFound".to_owned()), format!("no such command: '{name}'"))),
     }
 }

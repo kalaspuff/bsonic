@@ -416,11 +416,18 @@ impl MemoryBackend {
         &self.store.engine
     }
 
-    /// What a server refuses of `command` before it runs it, in the order it checks: the
-    /// collections it names ([`namespaces`]), then its read concern, which a standalone server
-    /// refuses when it is `linearizable` (123) or `snapshot` (123, as the driver reports it).
+    /// What a server refuses of `command` before it runs it, in the order it checks: what a
+    /// transaction does not run ([`in_a_transaction`]), the collections it names ([`namespaces`]),
+    /// then its read concern, which a standalone server refuses when it is `linearizable` (123)
+    /// or `snapshot` (123, as the driver reports it).
     fn refusal(&self, command: &Command<'_>, session: Option<&MemorySession>) -> Option<namespaces::Refusal> {
         let in_transaction = session.is_some_and(MemorySession::in_transaction_now);
+        if in_transaction
+            && let Some(refusal) =
+                in_a_transaction(command.name, session.and_then(|session| session.read_concern.as_deref()))
+        {
+            return Some(refusal);
+        }
         let what = Use::of(command.name);
         let version = self.engine().version;
         let named = command.namespace.into_iter().chain(command.namespaces.iter().copied());
@@ -440,6 +447,21 @@ impl MemoryBackend {
             _ => return None,
         };
         Some(namespaces::Refusal { error, aborts: false })
+    }
+
+    /// Refuses what a server refuses of `command` before it runs it ([`refusal`](Self::refusal)),
+    /// aborting the session's transaction where the refusal does.
+    fn refuse(&self, command: &Command<'_>, session: Option<&mut MemorySession>) -> Result<()> {
+        let Some(refusal) = self.refusal(command, session.as_deref()) else { return Ok(()) };
+        if let Some(session) = session {
+            let mut state = self.store.state.lock();
+            if refusal.aborts {
+                session.failed(&mut state);
+            } else {
+                session.faulted(&mut state);
+            }
+        }
+        Err(refusal.error)
     }
 
     /// The fault for the next attempt of `command`, if one applies.
@@ -621,17 +643,7 @@ impl MemoryBackend {
         mut session: Option<&mut MemorySession>,
         attempt: &mut (impl FnMut(&mut State, Option<&mut MemorySession>) -> Step<T> + Send),
     ) -> Result<T> {
-        if let Some(refusal) = self.refusal(command, session.as_deref()) {
-            if let Some(session) = session.as_deref_mut() {
-                let mut state = self.store.state.lock();
-                if refusal.aborts {
-                    session.failed(&mut state);
-                } else {
-                    session.faulted(&mut state);
-                }
-            }
-            return Err(refusal.error);
-        }
+        self.refuse(command, session.as_deref_mut())?;
         // A limit past what the clock counts is none.
         let limit = command.max_time.and_then(|limit| Instant::now().checked_add(limit));
         loop {
@@ -1649,6 +1661,44 @@ fn named_only(error: Error) -> Error {
     named.details = error.details.clone();
     named.operation = error.operation;
     named
+}
+
+/// A server's refusal of the command `name` in a transaction whose read concern level is
+/// `read_concern`, before any other check (as MongoDB 7.0.48 and 8.0.38 refuse it):
+///
+/// * commands that take no part in transactions (263): `drop`, `dropDatabase`, `collMod`,
+///   `dropIndexes`, `count`, `listCollections`, `listIndexes` and `dbStats` ("Cannot run ..."), and `ping`, `hello`,
+///   `isMaster` and `buildInfo` ("This command is not supported in transactions"; 9.0 words
+///   `buildInfo`'s as the others). The transaction goes on;
+/// * `create` and `createIndexes` in a transaction whose read concern is not `local` (72, the
+///   level as the client gave it, which a client always sends with the transaction's first
+///   command). This aborts the transaction.
+fn in_a_transaction(name: &str, read_concern: Option<&str>) -> Option<namespaces::Refusal> {
+    let not_supported = |message: String| {
+        Some(namespaces::Refusal { error: Error::server(263, Some(code_name(263)), message), aborts: false })
+    };
+    match name {
+        "drop" | "dropDatabase" | "collMod" | "dropIndexes" | "listCollections" | "listIndexes" | "dbStats" => {
+            not_supported(format!("Cannot run '{name}' in a multi-document transaction."))
+        }
+        "count" => not_supported(
+            "Cannot run 'count' in a multi-document transaction. Please see \
+             http://dochub.mongodb.org/core/transaction-count for a recommended alternative."
+                .to_owned(),
+        ),
+        "ping" | "hello" | "isMaster" | "ismaster" | "buildInfo" | "buildinfo" => {
+            not_supported("This command is not supported in transactions".to_owned())
+        }
+        "create" | "createIndexes" => {
+            let level = read_concern.filter(|level| *level != "local")?;
+            let message = format!(
+                "Command {name} does not support this transaction's {{ readConcern: {{ level: \"{level}\", \
+                 provenance: \"clientSupplied\" }} }} :: caused by :: read concern not supported"
+            );
+            Some(namespaces::Refusal { error: Error::server(72, Some(code_name(72)), message), aborts: true })
+        }
+        _ => None,
+    }
 }
 
 /// Whether MongoDB refuses a command with `error` as it parses it, before the command runs in
