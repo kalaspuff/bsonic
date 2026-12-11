@@ -3171,15 +3171,16 @@ def _redeclared(owner: type, model: type, stored: object) -> tuple[str, str] | N
 def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
     """Whether ``found`` is ``declared``, or a narrower type of it whose values ``declared`` reads alike.
 
-    ``Literal["a"]`` of ``str``, ``int`` of ``int | None``, a member of a union, a subclass of an
-    embedded document, a reference to a subclass, a list of narrower elements: the base's path reads
-    every document of the model as the base's type does. Types that only share a BSON type (``UUID``
-    and ``bytes``, ``date`` and ``datetime``, references to unrelated models) are not narrower.
+    ``Literal["a"]`` or a ``StrEnum`` of ``str``, ``int`` of ``int | None``, a member of a union, a
+    subclass of an embedded document, a reference to a subclass, a list of narrower elements: the
+    base's path reads every document of the model as the base's type does. Types that only share a
+    BSON type (``UUID`` and ``bytes``, ``date`` and ``datetime``, references to unrelated models,
+    a field stored by a codec) are not narrower.
     """
     if found.name == declared.name and found.documents == declared.documents:
         return True
-    if "*" in declared.bson:
-        return True  # (any value)
+    if declared.form == "any":
+        return True  # (any value; a field stored by a codec is not one)
     if found.nullable and not declared.nullable:
         return False
     found = found.inner or found
@@ -3192,6 +3193,8 @@ def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
         return any(_narrows(found, member) for member in declared.members)
     if found.literal is not None:
         return found.bson <= declared.bson and all(declared.accepts(value) for value in found.literal)
+    if found.form == "enum" and declared.form != "enum":  # stored as its values: ("enum", name, class, by value)
+        return found.bson <= declared.bson and all(declared.accepts(value) for value in found.kind[3])
     if found.form != declared.form:
         return False
     if found.form == "document":
