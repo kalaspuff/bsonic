@@ -45,7 +45,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **`typing.get_type_hints()` of every public class works**: it raised `NameError` for `Attr`,
   `Path`, `Expression`, `Repository`, `HookContext`, `Request`, `Response`, `Collector`,
   `ReadPreference`, `WriteConcern`, `BinaryOptions`, `UseCodec`, `Code`, `MetricsSnapshot`,
-  `RefPaths` and the classes of `bsonic.schema_of()`, whose annotations named types imported only
+  `RefPaths`, `ModelWatchOptions` and the classes of `bsonic.schema_of()`, whose annotations named types imported only
   for type checkers; and `FieldSchema`'s `type | None` annotations read its own `type` field.
   `import bsonic` loads the same modules as before, and neither pydantic nor OpenTelemetry
   ([#533](https://github.com/kalaspuff/bsonic/issues/533)).

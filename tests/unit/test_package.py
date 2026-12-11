@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
+import pkgutil
 import subprocess
 import sys
 import sysconfig
@@ -186,15 +188,23 @@ def test_the_deprecated_backport_passes_the_subclass_to_the_init_subclass_of_the
 
 
 def test_the_hints_of_every_public_class_resolve() -> None:
-    """typing.get_type_hints() finds the names of every public class's annotations at runtime (#533)."""
+    """typing.get_type_hints() finds the names of every public class's annotations at runtime (#533).
+
+    The public classes are those of ``bsonic.__all__`` and of the ``__all__`` of each public submodule.
+    """
+    public = [(bsonic, name) for name in bsonic.__all__]
+    for module in pkgutil.iter_modules(bsonic.__path__):
+        if not module.name.startswith("_"):
+            submodule = importlib.import_module(f"bsonic.{module.name}")
+            public += [(submodule, name) for name in getattr(submodule, "__all__", ())]
     failed: dict[str, str] = {}
-    for name in bsonic.__all__:
-        value = getattr(bsonic, name)
+    for module, name in public:
+        value = getattr(module, name)
         if inspect.isclass(value):
             try:
                 typing.get_type_hints(value, include_extras=True)
-            except Exception as error:  # noqa: BLE001 - every failure is reported below
-                failed[name] = repr(error)
+            except Exception as error:
+                failed[f"{module.__name__}.{name}"] = repr(error)
     assert failed == {}
     # A field named `type` hides the builtin from the class's own annotations.
     assert typing.get_type_hints(bsonic.FieldSchema)["declared_in"] is type
