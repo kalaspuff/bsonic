@@ -82,7 +82,7 @@ pub(crate) struct Types {
     /// `bsonic.codecs.encoding_codec`: the codec of a class (`__bsonic_codec__`, `register_codec()`).
     pub(crate) type_codec: Py<PyAny>,
     /// Whether the interpreter ran without the GIL when the codec started: other threads may then
-    /// change a dict while it is encoded, which is walked from a copy of its items ([`DictItems`]).
+    /// change a dict while it is encoded, which is walked from a copy of its items ([`for_each_item`]).
     pub(crate) without_gil: bool,
 }
 
@@ -154,65 +154,66 @@ pub(crate) fn python(error: PyErr) -> Box<EncodeError> {
     Box::new(EncodeError { message: String::new(), cause: Some(error), path: Vec::new() })
 }
 
-/// The items of a dict that is being encoded, refused with an error (never pyo3's panic) when keys
-/// are added or removed while they are written: by a codec or a hook, or another thread.
+/// Calls `write` with each item of a dict that is being encoded, refused with an error (never
+/// pyo3's panic) when keys are added or removed while they are written: by a codec or a hook, or
+/// another thread.
 ///
 /// pyo3's iterator panics when a dict changes size during iteration, or yields more items than it
-/// held. With the GIL, only the encoder's own calls into Python can change the dict, between two
-/// steps: this checks the size before each step, and stops at the first item past the dict's
-/// length, as Python's own iteration of a dict raises `RuntimeError` there. Without the GIL,
-/// another thread could change it between that check and pyo3's: the items are then copied first
-/// (`PyDict_Items`, under the dict's lock) and written as they were, and a change of the dict's
-/// size before the last of them is written is refused all the same.
-pub(crate) enum DictItems<'py> {
-    Checked { dict: Bound<'py, PyDict>, items: pyo3::types::iter::BoundDictIterator<'py>, len: usize, seen: usize },
-    Copied { dict: Bound<'py, PyDict>, items: pyo3::types::iter::BoundListIterator<'py>, len: usize },
-}
-
-impl<'py> DictItems<'py> {
-    #[inline]
-    pub(crate) fn new(dict: &Bound<'py, PyDict>, types: &Types) -> Self {
-        if types.without_gil {
-            let items = dict.items();
-            Self::Copied { dict: dict.clone(), len: items.len(), items: items.into_iter() }
-        } else {
-            Self::Checked { dict: dict.clone(), items: dict.iter(), len: dict.len(), seen: 0 }
+/// held. With the GIL, only the encoder's own calls into Python (in `write`) can change the dict:
+/// this compares its size after each item, which costs a read of a field (pyo3's own iterator reads
+/// the same), and refuses an item past the dict's length, as Python's own iteration of a dict raises
+/// `RuntimeError` there. Without the GIL, another thread could change it between that check and
+/// pyo3's: the items are then copied first (`PyDict_Items`, under the dict's lock) and written as
+/// they were, and a change of the dict's size before the last of them is written is refused all the
+/// same.
+#[inline]
+pub(crate) fn for_each_item<'py>(
+    dict: &Bound<'py, PyDict>,
+    types: &Types,
+    mut write: impl FnMut(Bound<'py, PyAny>, Bound<'py, PyAny>) -> Encoded,
+) -> Encoded {
+    if types.without_gil {
+        return for_each_copied(dict, write);
+    }
+    let len = dict.len();
+    let mut items = dict.iter();
+    for _ in 0..len {
+        let Some((key, value)) = items.next() else {
+            return Ok(());
+        };
+        write(key, value)?;
+        if dict.len() != len {
+            return Err(changed_while_encoded());
         }
+    }
+    // As many items as the dict held are written: one more means that keys were swapped.
+    match items.next() {
+        Some(_) => Err(changed_while_encoded()),
+        None => Ok(()),
     }
 }
 
-impl<'py> Iterator for DictItems<'py> {
-    type Item = Encoded<(Bound<'py, PyAny>, Bound<'py, PyAny>)>;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Checked { dict, items, len, seen } => {
-                if *seen > *len {
-                    return None; // refused already
-                }
-                if dict.len() != *len {
-                    *seen = *len + 1;
-                    return Some(Err(changed_while_encoded()));
-                }
-                let pair = items.next()?;
-                if *seen == *len {
-                    *seen = *len + 1;
-                    return Some(Err(changed_while_encoded()));
-                }
-                *seen += 1;
-                Some(Ok(pair))
-            }
-            Self::Copied { dict, items, len } => {
-                if dict.len() != *len {
-                    *items = PyList::empty(dict.py()).into_iter();
-                    return Some(Err(changed_while_encoded()));
-                }
-                let pair = items.next()?;
-                Some(pair.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>().map_err(python))
-            }
+/// [`for_each_item`] without the GIL: the items of a copy, refused when the dict's size changes
+/// before the last of them is written, or as it is.
+#[inline(never)]
+fn for_each_copied<'py>(
+    dict: &Bound<'py, PyDict>,
+    mut write: impl FnMut(Bound<'py, PyAny>, Bound<'py, PyAny>) -> Encoded,
+) -> Encoded {
+    let items = dict.items();
+    let len = items.len();
+    for pair in items {
+        if dict.len() != len {
+            return Err(changed_while_encoded());
         }
+        let (key, value) = pair.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>().map_err(python)?;
+        write(key, value)?;
     }
+    // A change made as the last item was written is refused too, as with the GIL.
+    if dict.len() != len {
+        return Err(changed_while_encoded());
+    }
+    Ok(())
 }
 
 #[cold]
@@ -375,10 +376,7 @@ impl<'py> Encoder<'py> {
             if add_id && !dict.contains(intern!(self.py, "_id")).map_err(python)? {
                 self.new_id();
             }
-            for pair in DictItems::new(dict, self.types) {
-                let (key, item) = pair?;
-                self.element(&key, &item, depth)?;
-            }
+            for_each_item(dict, self.types, |key, item| self.element(&key, &item, depth))?;
         } else if value.is_instance(self.types.mapping.bind(self.py)).map_err(python)? {
             if add_id && !value.contains(intern!(self.py, "_id")).map_err(python)? {
                 self.new_id();

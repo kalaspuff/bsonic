@@ -177,23 +177,21 @@ impl<'py> Encoder<'py> {
         skip: Option<&Bound<'py, PyDict>>,
         depth: usize,
     ) -> Encoded {
-        for pair in crate::codec::DictItems::new(extra, self.types) {
-            let (key, value) = pair?;
+        crate::codec::for_each_item(extra, self.types, |key, value| {
             let text = key.cast::<PyString>().map_err(|_| refuse("undeclared keys must be str"))?;
             let text = text.to_str().map_err(python)?;
             if let Some(skip) = skip
                 && skip.contains(&key).map_err(python)?
             {
-                continue;
+                return Ok(());
             }
             if body.by_key.contains_key(text.as_bytes())
                 || body.entity.as_ref().is_some_and(|(entity, _)| **entity == *text.as_bytes())
             {
                 return Err(refuse(format!("the undeclared key {text:?} is a field's stored name")));
             }
-            self.element(&key, &value, depth)?;
-        }
-        Ok(())
+            self.element(&key, &value, depth)
+        })
     }
 
     fn entity(&mut self, body: &crate::plan::Body) -> Encoded {
@@ -335,10 +333,8 @@ impl<'py> Encoder<'py> {
             Ok(())
         };
         if let Ok(dict) = value.cast::<PyDict>() {
-            for pair in crate::codec::DictItems::new(dict, self.types) {
-                let (key, item) = pair?;
-                write(self, &key, &item)?;
-            }
+            let types = self.types;
+            crate::codec::for_each_item(dict, types, |key, item| write(self, &key, &item))?;
         } else {
             let items = value.call_method0(intern!(self.py, "items")).map_err(python)?;
             for pair in items.try_iter().map_err(python)? {

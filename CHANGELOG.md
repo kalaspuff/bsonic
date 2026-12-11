@@ -129,7 +129,8 @@ counts what servers do. No feature is new.
   `PanicException` ("dictionary changed size during iteration"), which `except Exception` does not
   catch; it now raises `InvalidDocumentError` naming the field, as Python's own iteration of the
   dict raises `RuntimeError`. Without the GIL, a dict is written from a copy of its items, so that
-  another thread's change is refused or not seen, never a crash.
+  another thread's change is refused or not seen, never a crash. With the GIL the check costs a
+  read of the dict's size per item, and dicts encode as fast as in 0.7.0.
 
 - **`typing.get_type_hints()` of bsonic's classes works**: it raised `NameError: name 'DocumentPlan'
   is not defined` for every `bsonic.Model` and `bsonic.Document` class (an annotation of their base
