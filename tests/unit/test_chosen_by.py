@@ -1139,8 +1139,42 @@ class MembersSheet(bsonic.PydanticModel, collection="chosen_members_sheets"):
     content: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
 
 
+class SheetVersion(enum.IntEnum):
+    ONE = 1
+    TWO = 2
+
+
+class StrictVersionedSheet(bsonic.PydanticModel, collection="chosen_strict_versioned_sheets"):
+    """A strict IntEnum field chooses, keyed by ints."""
+
+    model_config = pydantic.ConfigDict(strict=True)
+    version: SheetVersion
+    content: Annotated[Columns | Rows, bsonic.ChosenBy("version", {1: Columns, 2: Rows})]
+
+
 def test_a_strict_or_member_literal_field_chooses_by_its_values() -> None:
-    for model in (StrictSheet, MembersSheet):
+    for model in (StrictSheet, MembersSheet, StrictVersionedSheet):
         assert bsonic.schema_of(model).fields["content"].chosen_by is not None
     sheet = StrictSheet(layout=SheetLayout.ROWS, content=Rows())
     assert StrictSheet.from_document(sheet.to_document()).content == Rows()
+    members = MembersSheet(layout=SheetLayout.ROWS, content=Rows())
+    assert members.to_document()["layout"] == "rows"
+    assert MembersSheet.from_document(members.to_document()).content == Rows()
+    versioned = StrictVersionedSheet(version=SheetVersion.ONE, content=Columns())
+    assert versioned.to_document()["version"] == 1
+    assert StrictVersionedSheet.from_document(versioned.to_document()).content == Columns()
+
+
+def _only_columns(value: SheetLayout) -> SheetLayout:
+    if value is not SheetLayout.COLUMNS:
+        raise ValueError("only columns")
+    return value
+
+
+def test_an_enum_field_that_refuses_a_member_refuses_its_key() -> None:
+    # The member a key stands for goes through the field's whole validation, its validators too.
+    with pytest.raises(TypeError, match=r"gives a member for 'rows', which layout refuses: .*only columns"):
+
+        class Refusing(bsonic.PydanticModel, collection="chosen_refusing_sheets"):
+            layout: Annotated[SheetLayout, pydantic.AfterValidator(_only_columns)]
+            content: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
