@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-11
+
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
 fixes after them found: delete rules of a transaction's own writes, `async with
 session.start_transaction()` entered twice, a field whose type takes `None` refused it,
@@ -216,6 +218,7 @@ counts what servers do. No feature is new.
   of references, which grows exponentially with the models: building `fetch()` of
   `ref_paths()`'s paths on 16 models that each refer to the later ones took 856 ms, and
   `ref_paths()` itself 5.5 s; they take 3.9 ms and 0.1 s.
+
 
 ## [0.7.0] - 2026-12-10
 
