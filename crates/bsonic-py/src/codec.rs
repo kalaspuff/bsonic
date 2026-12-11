@@ -81,6 +81,9 @@ pub(crate) struct Types {
     pub(crate) max_key: Py<PyType>,
     /// `bsonic.codecs.encoding_codec`: the codec of a class (`__bsonic_codec__`, `register_codec()`).
     pub(crate) type_codec: Py<PyAny>,
+    /// Whether the interpreter ran without the GIL when the codec started: other threads may then
+    /// change a dict while it is encoded, which is walked from a copy of its items ([`DictItems`]).
+    pub(crate) without_gil: bool,
 }
 
 static TYPES: Cache<Types> = Cache::new();
@@ -112,6 +115,11 @@ pub(crate) fn types(py: Python<'_>) -> PyResult<&'static Types> {
             min_key: class("MinKey")?,
             max_key: class("MaxKey")?,
             type_codec: py.import("bsonic.codecs")?.getattr("encoding_codec")?.unbind(),
+            without_gil: !py
+                .import("sys")?
+                .getattr("_is_gil_enabled")
+                .and_then(|enabled| enabled.call0()?.is_truthy())
+                .unwrap_or(true),
         })
     })
 }
@@ -144,6 +152,75 @@ pub(crate) fn refuse(message: impl Into<String>) -> Box<EncodeError> {
 
 pub(crate) fn python(error: PyErr) -> Box<EncodeError> {
     Box::new(EncodeError { message: String::new(), cause: Some(error), path: Vec::new() })
+}
+
+/// The items of a dict that is being encoded, refused with an error (never pyo3's panic) when keys
+/// are added or removed while they are written: by a codec or a hook, or another thread.
+///
+/// pyo3's iterator panics when a dict changes size during iteration, or yields more items than it
+/// held. With the GIL, only the encoder's own calls into Python can change the dict, between two
+/// steps: this checks the size before each step, and stops at the first item past the dict's
+/// length, as Python's own iteration of a dict raises `RuntimeError` there. Without the GIL,
+/// another thread could change it between that check and pyo3's: the items are then copied first
+/// (`PyDict_Items`, under the dict's lock) and written as they were, and a change of the dict's
+/// size before the last of them is written is refused all the same.
+pub(crate) enum DictItems<'py> {
+    Checked { dict: Bound<'py, PyDict>, items: pyo3::types::iter::BoundDictIterator<'py>, len: usize, seen: usize },
+    Copied { dict: Bound<'py, PyDict>, items: pyo3::types::iter::BoundListIterator<'py>, len: usize },
+}
+
+impl<'py> DictItems<'py> {
+    #[inline]
+    pub(crate) fn new(dict: &Bound<'py, PyDict>, types: &Types) -> Self {
+        if types.without_gil {
+            let items = dict.items();
+            Self::Copied { dict: dict.clone(), len: items.len(), items: items.into_iter() }
+        } else {
+            Self::Checked { dict: dict.clone(), items: dict.iter(), len: dict.len(), seen: 0 }
+        }
+    }
+}
+
+impl<'py> Iterator for DictItems<'py> {
+    type Item = Encoded<(Bound<'py, PyAny>, Bound<'py, PyAny>)>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Checked { dict, items, len, seen } => {
+                if *seen > *len {
+                    return None; // refused already
+                }
+                if dict.len() != *len {
+                    *seen = *len + 1;
+                    return Some(Err(changed_while_encoded()));
+                }
+                let pair = items.next()?;
+                if *seen == *len {
+                    *seen = *len + 1;
+                    return Some(Err(changed_while_encoded()));
+                }
+                *seen += 1;
+                Some(Ok(pair))
+            }
+            Self::Copied { dict, items, len } => {
+                if dict.len() != *len {
+                    *items = PyList::empty(dict.py()).into_iter();
+                    return Some(Err(changed_while_encoded()));
+                }
+                let pair = items.next()?;
+                Some(pair.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>().map_err(python))
+            }
+        }
+    }
+}
+
+#[cold]
+fn changed_while_encoded() -> Box<EncodeError> {
+    refuse(
+        "the dict changed while it was encoded (keys were added or removed, by a codec or another thread): \
+         leave a value unchanged while it is written, or write a copy of it",
+    )
 }
 
 pub(crate) trait At<T> {
@@ -298,7 +375,8 @@ impl<'py> Encoder<'py> {
             if add_id && !dict.contains(intern!(self.py, "_id")).map_err(python)? {
                 self.new_id();
             }
-            for (key, item) in dict.iter() {
+            for pair in DictItems::new(dict, self.types) {
+                let (key, item) = pair?;
                 self.element(&key, &item, depth)?;
             }
         } else if value.is_instance(self.types.mapping.bind(self.py)).map_err(python)? {
