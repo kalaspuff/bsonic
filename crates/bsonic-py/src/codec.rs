@@ -193,7 +193,8 @@ pub(crate) fn for_each_item<'py>(
     }
 }
 
-/// [`for_each_item`] without the GIL: the items of a copy, refused when the dict's size changes.
+/// [`for_each_item`] without the GIL: the items of a copy, refused when the dict's size changes
+/// before the last of them is written, or as it is.
 #[inline(never)]
 fn for_each_copied<'py>(
     dict: &Bound<'py, PyDict>,
@@ -207,6 +208,10 @@ fn for_each_copied<'py>(
         }
         let (key, value) = pair.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>().map_err(python)?;
         write(key, value)?;
+    }
+    // A change made as the last item was written is refused too, as with the GIL.
+    if dict.len() != len {
+        return Err(changed_while_encoded());
     }
     Ok(())
 }
