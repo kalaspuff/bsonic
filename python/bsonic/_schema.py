@@ -1023,7 +1023,7 @@ def chosen_union(
                 f"{where}: {spelled} gives {member.__name__} for {value!r}, which is not a member of {name}"
             )
         tag = checked.value if isinstance(checked, enum.Enum) else checked
-        _refuse_unchosen_key(where, spelled, sibling_name, value, tag, validate)
+        _refuse_unchosen_key(where, spelled, sibling_name, value, checked, tag, validate)
         if tag in by_tag and by_tag[tag] is not member:
             raise TypeError(f"{where}: {spelled} gives two members for {value!r}")
         by_tag[tag] = member
@@ -1066,16 +1066,24 @@ def chosen_union(
 
 
 def _refuse_unchosen_key(
-    where: str, spelled: str, sibling_name: str, value: Any, tag: Any, validate: Callable[[Any], Any] | None
+    where: str,
+    spelled: str,
+    sibling_name: str,
+    value: Any,
+    checked: Any,
+    tag: Any,
+    validate: Callable[[Any], Any] | None,
 ) -> None:
     """Refuses a key of ``chosen_by=`` that the validation of the field that chooses refuses or changes.
 
-    Such a key never chooses its member: no value of the field is ever it (#520).
+    Such a key never chooses its member: no value of the field is ever it (#520). The validation
+    gets the value the key stands for (``checked``: an enum's member for its value), as the field
+    holds it, so that a strict field, or a ``Literal`` of enum members, takes a key given as a value.
     """
     if validate is None:
         return
     try:
-        validated = validate(value)
+        validated = validate(checked)
     except (ValueError, Invalid) as error:  # (pydantic's ValidationError is a ValueError)
         raise TypeError(
             f"{where}: {spelled} gives a member for {value!r}, which {sibling_name} refuses: {_reason(error)}"

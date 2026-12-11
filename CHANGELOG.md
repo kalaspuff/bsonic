@@ -122,6 +122,13 @@ counts what servers do. No feature is new.
   when the class is created, and such a key is refused with a `TypeError` that names it and the
   constraint ([#520](https://github.com/kalaspuff/bsonic/issues/520)).
 
+- **A strict enum field, or a `Literal` of enum members, chooses by its values with `bsonic.ChosenBy`
+  again**: the check of each key of [#534](https://github.com/kalaspuff/bsonic/pull/534) ran the
+  pydantic validation of the field that chooses on the key as given (`"grid"`), which a strict field
+  or a `Literal` of members refuses, so such a class was refused when it was created; 0.7.0 took it.
+  The check validates the value the key stands for (the enum member); keys the field refuses or
+  changes are still refused.
+
 - **A `PydanticModel` field of `pydantic.JsonValue` is taken**: the class was refused (`TypeError:
   discriminator= is for a union of embedded documents ...`), since pydantic's alias tells its
   members apart with a `Discriminator` of its own. It is stored as `bsonic.JsonValue` is, any JSON
