@@ -119,6 +119,7 @@ from bsonic._schema import (
     schema_of,
     stored_hint,
     stored_values,
+    takes_none,
 )
 from bsonic.attributes import (
     MISSING,
@@ -603,7 +604,10 @@ def _find_none_refused(cls: type, specs: Sequence[FieldSpec], decorators: Any) -
         if decorator.info.mode != "after":
             validated.update(decorator.info.fields)
     fields = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
-    validates_assignment = bool(cls.model_config.get("validate_assignment"))  # pyrefly: ignore[missing-attribute]
+    config = cls.model_config  # pyrefly: ignore[missing-attribute]
+    validates_assignment = bool(config.get("validate_assignment"))
+    by_name = bool(config.get("validate_by_name") or config.get("populate_by_name"))
+    by_alias = config.get("validate_by_alias", True) is not False
     refused: dict[str, str] = {}
     inputs: list[tuple[tuple[str, ...], str, str]] = []
     for spec in specs:
@@ -615,16 +619,21 @@ def _find_none_refused(cls: type, specs: Sequence[FieldSpec], decorators: Any) -
         own = (
             spec.name in validated
             or "*" in validated
-            or any(isinstance(item, _VALIDATORS_BEFORE) for item in field.metadata)
+            or any(isinstance(item, _VALIDATORS_BEFORE) for item in (*field.metadata, *_alias_metadata(field)))
         )
         if not (own and validates_assignment):
             refused[spec.name] = shown
         if own:
             continue
         alias = field.validation_alias if field.validation_alias is not None else field.alias
-        choices = alias.choices if isinstance(alias, AliasChoices) else (alias,)
-        keys = (spec.name, *(choice for choice in choices if isinstance(choice, str) and choice != spec.name))
-        inputs.append((keys, spec.name, shown))
+        keys: tuple[str, ...] = ()
+        if alias is None or by_name:  # (with an alias, pydantic reads the name only when it validates by name)
+            keys = (spec.name,)
+        if alias is not None and by_alias:
+            choices = alias.choices if isinstance(alias, AliasChoices) else (alias,)
+            keys = (*keys, *(choice for choice in choices if isinstance(choice, str) and choice not in keys))
+        if keys:
+            inputs.append((keys, spec.name, shown))
     type.__setattr__(cls, "__bsonic_refuses_none__", refused)
     type.__setattr__(cls, "__bsonic_none_inputs__", tuple(inputs))
 
@@ -804,6 +813,26 @@ _INPUT_CHECK: Final = "_refuse_stored_input"
 #: Validators in a field's ``Annotated`` metadata that run before its type's, and may take ``None``.
 _VALIDATORS_BEFORE: Final = (BeforeValidator, WrapValidator, PlainValidator)
 _AUTOMATIC_ROLES: Final = frozenset({"created_at", "updated_at", "version"})
+
+
+def _alias_metadata(field: Any) -> list[Any]:
+    """The ``Annotated`` metadata inside the type aliases of a field's annotation.
+
+    pydantic keeps it out of ``field.metadata`` (``type Due = Annotated[Moment, BeforeValidator(...)]``).
+    """
+    found: list[Any] = []
+    annotation = field.annotation
+    seen: set[int] = set()
+    while id(annotation) not in seen:
+        seen.add(id(annotation))
+        if isinstance(annotation, typing.TypeAliasType):
+            annotation = annotation.__value__
+        elif typing.get_origin(annotation) is Annotated:
+            annotation, *metadata = typing.get_args(annotation)
+            found.extend(metadata)
+        else:
+            break
+    return found
 
 
 def _takes_input_key(model: type[BaseModel], key: str) -> bool:
@@ -1138,8 +1167,10 @@ class _Fallback:
         if held is None and isinstance(origin, type) and origin.__module__ != "builtins":
             held = origin  # a generic class, parameterized (Box[int]): a codec of Box would store it
         # The class fifth: bsonic.register_codec() refuses a class that a model stores as pydantic dumps it.
-        # Then the type, which takes no None (a union with None is optional around it), even when its schema does.
-        return TypeSpec(name, ("codec", name, inner, form, held, name), form.validate, accepts, bson)
+        # Then the type, which takes no None (a union with None is optional around it), even when its schema
+        # does, unless None is one of its own values (an alias a union names, an enum member's value).
+        shown = None if takes_none(annotation) else name
+        return TypeSpec(name, ("codec", name, inner, form, held, shown), form.validate, accepts, bson)
 
 
 # ---- validation outside pydantic's own calls -----------------------------------------------------
@@ -1273,6 +1304,19 @@ def _field_validation(model: type[BaseModel], name: str) -> Callable[[Any], Any]
     if definitions:
         schema = {"type": "definitions", "schema": schema, "definitions": definitions}
     return SchemaValidator(schema, node.get("config")).validate_python
+
+
+def _chooser_validation(model: type, name: str) -> Callable[[Any], Any] | None:
+    """The validation of the field that chooses a union's member (``bsonic.ChosenBy``), or ``None``.
+
+    Each key of the mapping goes through it when the class is created (``chosen_union``).
+    """
+    if not issubclass(model, BaseModel) or not model.__pydantic_complete__:
+        return None
+    try:
+        return _field_validation(model, name)
+    except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+        return None
 
 
 def _without_info_validators(node: Any) -> Any:
@@ -1585,7 +1629,9 @@ def build_schema(cls: type) -> Schema:
         fallback.secret = False
         chosen: Chosen | None = None
         if info.chosen_by is not None:
-            spec, chosen = chosen_union(annotation, where, info, specs, pydantic=True)
+            spec, chosen = chosen_union(
+                annotation, where, info, specs, pydantic=True, validate=_chooser_validation(cls, info.chosen_by[0])
+            )
         else:
             spec = resolve_type(annotation, where, info, fallback=fallback)
         if fallback.secret:

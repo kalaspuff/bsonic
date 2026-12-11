@@ -723,7 +723,11 @@ field as an `Int`). Its other values choose no member: a stored document that ho
 read with `DocumentDecodeError`, as an unknown tag does, and a write of an instance or an update
 that sets one is refused with a `ValidationError` or a `ValueError` that gives the values that
 choose. A default of the field is one of the keys, or the class is refused when it is created; a
-stored whole double (`2.0`, as some writers store integers) chooses as the int it holds.
+stored whole double (`2.0`, as some writers store integers) chooses as the int it holds. Each key
+goes through the field's own validation when the class is created (its bounds, constraints and
+validators; a pydantic model's validator of the field): a key it refuses (`0` of a field with
+`ge=1`) or changes (`"A"` of a field that lowercases) would never choose its member, and the class
+is refused with a `TypeError` that names the key.
 
 <!-- check: alone -->
 ```python

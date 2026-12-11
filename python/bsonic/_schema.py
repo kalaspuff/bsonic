@@ -14,6 +14,7 @@ exactly (docs/design/api.md section 3.4).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as _dt
 import enum
@@ -943,18 +944,27 @@ class Chosen:
 
 
 def chosen_union(
-    annotation: Any, where: str, info: FieldInfo, earlier: Sequence[FieldSpec], *, pydantic: bool
+    annotation: Any,
+    where: str,
+    info: FieldInfo,
+    earlier: Sequence[FieldSpec],
+    *,
+    pydantic: bool,
+    validate: Callable[[Any], Any] | None = None,
 ) -> tuple[TypeSpec, Chosen]:
     """The type of a union of documents whose member a field declared before it chooses (``chosen_by=``).
 
     The field that chooses is a ``Literal`` or an enum, whose values all choose a member, or an
     ``int`` or a ``str``, whose values are then the mapping's keys: a stored value outside them is
-    a document that does not fit, and a write of one is refused.
+    a document that does not fit, and a write of one is refused. Each key goes through the whole
+    validation of the field that chooses (``validate``; a native field's check, with its bounds,
+    constraints and validators, when not given), which must take it as it is: a value it refuses
+    or changes never chooses its member.
 
     Raises:
         TypeError: The field is not such a union, the field that chooses is not declared before it
-            as a ``Literal``, an enum, an ``int`` or a ``str``, or the members its values name do not
-            match the union's.
+            as a ``Literal``, an enum, an ``int`` or a ``str``, its validation refuses or changes a
+            key, or the members its values name do not match the union's.
     """
     assert info.chosen_by is not None
     sibling_name, given = info.chosen_by
@@ -985,6 +995,8 @@ def chosen_union(
             f"{where}: {spelled} names {sibling_name!r}, which is not a field declared before it: declare the field "
             "whose value chooses the member first"
         )
+    if validate is None and not pydantic:
+        validate = sibling.check  # its type, bounds, constraints and validators
     base = sibling.type
     open_type = base.kind in ("int", "str")  # its values: the mapping's keys
     if base.form not in ("literal", "enum") and not open_type:
@@ -1011,6 +1023,7 @@ def chosen_union(
                 f"{where}: {spelled} gives {member.__name__} for {value!r}, which is not a member of {name}"
             )
         tag = checked.value if isinstance(checked, enum.Enum) else checked
+        _refuse_unchosen_key(where, spelled, sibling_name, value, tag, validate)
         if tag in by_tag and by_tag[tag] is not member:
             raise TypeError(f"{where}: {spelled} gives two members for {value!r}")
         by_tag[tag] = member
@@ -1050,6 +1063,40 @@ def chosen_union(
     )
     values = {tag: stored[tag] for tag in by_tag}
     return (_optional_spec(spec) if nullable else spec), Chosen(sibling, by_tag, values)
+
+
+def _refuse_unchosen_key(
+    where: str, spelled: str, sibling_name: str, value: Any, tag: Any, validate: Callable[[Any], Any] | None
+) -> None:
+    """Refuses a key of ``chosen_by=`` that the validation of the field that chooses refuses or changes.
+
+    Such a key never chooses its member: no value of the field is ever it (#520).
+    """
+    if validate is None:
+        return
+    try:
+        validated = validate(value)
+    except (ValueError, Invalid) as error:  # (pydantic's ValidationError is a ValueError)
+        raise TypeError(
+            f"{where}: {spelled} gives a member for {value!r}, which {sibling_name} refuses: {_reason(error)}"
+        ) from None
+    found = validated.value if isinstance(validated, enum.Enum) else validated
+    if type(found) is not type(tag) or found != tag:
+        raise TypeError(
+            f"{where}: {spelled} gives a member for {value!r}, which {sibling_name} changes to {found!r}: give the "
+            f"member for {found!r}"
+        )
+
+
+def _reason(error: ValueError | Invalid) -> str:
+    """What a check's error says: its messages (an ``Invalid``'s or a pydantic ``ValidationError``'s)."""
+    if isinstance(error, Invalid):
+        return "; ".join(message for _, message in error.problems)
+    errors = getattr(error, "errors", None)
+    if callable(errors):  # pydantic's ValidationError
+        with contextlib.suppress(Exception):
+            return "; ".join(str(problem["msg"]) for problem in errors(include_url=False))
+    return str(error)
 
 
 def _inferred_discriminator(classes: list[type], where: str) -> str | None:
@@ -1535,6 +1582,25 @@ def _names_itself(alias: typing.TypeAliasType) -> bool:
     return False
 
 
+#: The modules whose ``JsonValue`` type alias a field stores as any JSON value: bsonic's, and
+#: pydantic's, whose union tells its members apart with a ``Discriminator`` of its own (#521).
+_JSON_VALUE_MODULES: Final = frozenset({"bsonic.types", "pydantic.types"})
+
+
+def _is_json_value(annotation: Any) -> bool:
+    """Whether the annotation is bsonic's or pydantic's ``JsonValue`` alias (stored as any JSON value).
+
+    pydantic makes its alias with ``typing_extensions.TypeAliasType``, a class of its own before
+    Python 3.15 (``typing.TypeAliasType`` from then on): the alias is told by its class's name, not
+    by ``isinstance``.
+    """
+    return (
+        type(annotation).__name__ == "TypeAliasType"
+        and getattr(annotation, "__name__", None) == "JsonValue"
+        and getattr(annotation, "__module__", None) in _JSON_VALUE_MODULES
+    )
+
+
 def resolve_type(
     annotation: Any,
     where: str,
@@ -1558,15 +1624,14 @@ def resolve_type(
         discriminator = info.discriminator
     original = annotation  # what the fallback stores (with its Annotated metadata)
     while True:
+        if _is_json_value(annotation):
+            return ANY
         if isinstance(annotation, typing.TypeAliasType):
-            if annotation.__name__ == "JsonValue" and annotation.__module__ == "bsonic.types":
-                return ANY
             if _names_itself(annotation):
                 if fallback is not None:  # stored as pydantic dumps it, recursion and all
-                    value = _bare(annotation)
-                    union = typing.get_origin(value) in (types.UnionType, typing.Union)
                     spec = fallback(original, where)
-                    return _optional_spec(spec) if union and type(None) in typing.get_args(value) else spec
+                    # (None may come from an alias it names: type Json = Scalar | list[Json])
+                    return _optional_spec(spec) if takes_none(annotation) else spec
                 name = annotation.__name__
                 raise TypeError(
                     f"{where}: {name} is a recursive type alias (its value names {name} again), which a native model "
@@ -1631,7 +1696,10 @@ def resolve_type(
         return ANY
     if origin is Ref or annotation is Ref:
         return _ref_spec(annotation, where)
-    primitive = _PRIMITIVES.get(annotation)
+    try:
+        primitive = _PRIMITIVES.get(annotation)
+    except TypeError:  # an annotation that holds unhashable metadata (Annotated[int, {}] in an argument)
+        primitive = None
     if primitive is not None:
         return primitive
     if annotation is type(None) or annotation is None:
@@ -1783,7 +1851,7 @@ def refuse_none_default(
     if (
         default is None
         and (spec.form == "codec" or (unchecked and not spec.nullable and spec.kind != "any"))
-        and _bare(annotation) not in (Any, object)
+        and not takes_none(annotation)
     ):
         shown = _annotation_text(_bare(annotation))
         raise TypeError(
@@ -1801,6 +1869,75 @@ def _bare(annotation: Any) -> Any:
             annotation = typing.get_args(annotation)[0]
         else:
             return annotation
+
+
+def _pydantic_takes_none(annotation: Any) -> bool:
+    """Whether pydantic's validation of a parameterized generic alias takes ``None`` (``takes_none``).
+
+    pydantic binds the alias's parameters to its arguments; a type it cannot build, or anything it
+    raises but a validation error, is taken to take ``None`` (never refused before pydantic sees it).
+    """
+    try:
+        from pydantic import ConfigDict, TypeAdapter
+        from pydantic import ValidationError as PydanticValidationError
+    except ImportError:  # (a native model: nothing binds it)
+        return True
+    try:
+        # (An arbitrary class is checked by isinstance(), which refuses None.)
+        TypeAdapter(annotation, config=ConfigDict(arbitrary_types_allowed=True)).validate_python(None)
+    except PydanticValidationError:
+        return False
+    except Exception:  # noqa: BLE001  # (RecursionError, a schema it cannot build)
+        return True
+    return True
+
+
+def takes_none(annotation: Any) -> bool:
+    """Whether a type may take ``None`` as one of its own values: ``False`` only where it surely cannot.
+
+    ``None`` in a union (``str | None``, also through an alias that a union names, as a recursive
+    ``type Json = Scalar | list[Json]`` does), ``Literal[None]``, an enum with a member whose value is
+    ``None``, and ``Any`` or ``object`` take it. A parameterized generic alias (``Tree[int | None]``)
+    takes it where pydantic's validation of it does (pydantic binds its parameters), and a type
+    too deep to settle, or that pydantic cannot build, is taken to take it: never refused ``None``
+    before pydantic's own validation sees it, and never raising.
+    """
+    seen: set[int] = set()
+    pending = [annotation]
+    steps = 0
+    while pending:
+        steps += 1
+        if steps > 1_000:
+            return True  # (too deep to settle: not refused)
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if current is None or current is type(None) or current is Any or current is object:
+            return True
+        if isinstance(current, typing.TypeVar):
+            return True  # (a parameter of an alias: whatever it is given)
+        if isinstance(current, typing.TypeAliasType):
+            pending.append(current.__value__)
+        elif isinstance(current, typing.NewType):
+            pending.append(current.__supertype__)
+        elif isinstance(current, type) and issubclass(current, enum.Enum):
+            if any(member.value is None for member in current):
+                return True
+        else:
+            origin = typing.get_origin(current)
+            arguments = typing.get_args(current)
+            if isinstance(origin, typing.TypeAliasType):
+                if _pydantic_takes_none(current):  # a generic alias, parameterized: pydantic binds it
+                    return True
+                continue
+            if origin is typing.Annotated:
+                pending.append(arguments[0])
+            elif origin is types.UnionType or origin is typing.Union:
+                pending.extend(arguments)
+            elif origin is typing.Literal and None in arguments:
+                return True
+    return False
 
 
 def _annotation_text(annotation: Any) -> str:
