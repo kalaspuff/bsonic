@@ -593,6 +593,31 @@ mod tests {
     }
 
     #[test]
+    fn a_push_that_inserts_counts_as_a_change_even_when_its_slice_removes_what_it_inserted() {
+        // Servers count a document modified when `$push` inserted an element, though `$slice`
+        // takes it off again and the array stays empty (found by the generated differential
+        // cases); a `$sort` or `$slice` of an empty array that inserts nothing changes nothing.
+        let options = Options::default();
+        let mut clock = SystemClock::default();
+        let stored = doc! {"_id": 0, "b": []};
+        let apply = |update: Document, clock: &mut SystemClock| {
+            Update::parse(Value::Document((&update).into()), &[], false, &options)
+                .unwrap()
+                .apply(&stored, clock)
+                .unwrap()
+        };
+        let pushed = apply(doc! {"$push": {"b": {"$each": [0], "$slice": 0}}}, &mut clock);
+        assert_eq!(pushed, Some(stored.clone()));
+        for unchanged in [
+            doc! {"$push": {"b": {"$each": [], "$slice": 0}}},
+            doc! {"$push": {"b": {"$each": [], "$sort": 1}}},
+            doc! {"$push": {"b": {"$each": [], "$sort": 1, "$slice": -1}}},
+        ] {
+            assert_eq!(apply(unchanged.clone(), &mut clock), None, "{unchanged}");
+        }
+    }
+
+    #[test]
     fn update_paths_have_at_most_255_parts() {
         let options = Options::default();
         let path = |parts: usize| vec!["a"; parts].join(".");
