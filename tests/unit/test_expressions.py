@@ -949,6 +949,32 @@ def test_a_base_path_of_a_field_the_model_declares_again_differently_is_refused(
     assert plain(compile_filter(RedeclaredPet.age > 1, RedeclaredDog)) == {"age": {"$gt": 1}}
 
 
+def test_a_pydantic_model_names_its_own_path_of_a_field_it_declares_again() -> None:
+    from typing import Annotated
+
+    class PTown(pydantic.BaseModel):
+        city: str = ""
+
+    class PBase(bsonic.PydanticModel, abstract=True):
+        title: str = ""
+        home: PTown | None = None
+
+    class PPost(PBase, collection="unit_redeclared_p_posts"):
+        title: Annotated[str, bsonic.StoredName("t")] = ""
+        home: Annotated[PTown | None, bsonic.StoredName("h")] = None
+
+    with pytest.raises(TypeError) as caught:
+        compile_filter(bsonic.attr(PBase.title) == "x", PPost)
+    assert str(caught.value) == (
+        "PBase.title is a path of PBase, whose title PPost declares again (stored as 't', not 'title'): "
+        "use bsonic.attr(PPost.title)"
+    )
+    # A path into the field: the rest of the path follows the model's.
+    with pytest.raises(TypeError, match=r"use bsonic\.attr\(PPost\.home\)\.city$"):
+        compile_filter(bsonic.attr(PBase.home).city == "x", PPost)
+    assert plain(compile_filter(bsonic.attr(PPost.home).city == "x", PPost)) == {"h.city": {"$eq": "x"}}
+
+
 async def test_queries_refuse_a_base_path_of_a_field_declared_again_before_any_io() -> None:
     from bsonic.testing import memory_client
 
