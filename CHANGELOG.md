@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
+  took a cursor whose sort value was a document nested so deep that the filter it goes in could
+  not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
+  `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
+  500. `after()` refuses such a cursor as one that no page returned.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the

@@ -355,6 +355,21 @@ def test_cursors_continue_the_order_they_were_made_for(client: bsonic.Client) ->
         assert query.after(cursor({"f": fingerprint, "v": values}))._after is not None
 
 
+def test_a_cursor_too_deep_for_the_filter_is_refused_as_a_cursor(client: bsonic.Client) -> None:
+    # A crafted cursor's document nested so deep that the filter it goes in could not be sent:
+    # InvalidCursorError (which a web API answers with 400), never an error of the read.
+    query = client.model(User).find().sort(User.address)
+    fingerprint = _fingerprint(query._keyset())
+    deep: dict[str, Any] = {"city": "x"}
+    for _ in range(94):
+        deep = {"city": deep}
+    data = base64.urlsafe_b64encode(encode({"f": fingerprint, "v": [deep, ObjectId()]})).decode().rstrip("=")
+    with pytest.raises(bsonic.InvalidCursorError, match="not a page cursor"):
+        query.after(data)
+    shallow = base64.urlsafe_b64encode(encode({"f": fingerprint, "v": [{"city": "x"}, ObjectId()]}))
+    assert query.after(shallow.decode().rstrip("="))._after is not None
+
+
 async def test_ids_takes_only_the_path_of_the_id(client: bsonic.Client) -> None:
     query = client.model(User).find().limit(0)
     for wrong in (User.name, bsonic.F("_id"), "id", User.address.city):
