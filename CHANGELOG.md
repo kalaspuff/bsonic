@@ -8,6 +8,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **An update through a base's path checks its value against the type of each model it writes**:
+  where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
+  `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
+  value that `Sub` could not read back. Each update action is now built again through the path of
+  every model the update reaches that declares the field with another type, and refused before any
+  I/O as that path refuses it (`Sub.kind.set("zzz")`), on every update path: `find().update()`,
+  `update_many()`, `find_one_and_update()`, updates by id or instance, batches and transactions.
+  The update of a polymorphic base reaches its subclasses' documents too: a value that a subclass
+  declares a narrower type for is refused there (update that subclass through `client.model()`);
+  an update of one instance checks its own class only
+  ([#553](https://github.com/kalaspuff/bsonic/issues/553)).
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the

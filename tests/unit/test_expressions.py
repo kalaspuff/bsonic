@@ -985,6 +985,65 @@ def test_a_base_path_of_a_field_the_model_narrows_is_taken() -> None:
     assert str(caught.value) == "NarrowedPost.marks is a path of NarrowedPost, not of NarrowedNote"
 
 
+async def test_an_update_through_a_base_path_checks_values_with_the_type_of_the_model() -> None:
+    # The base's path checks the base's wider type: an update of the model checks the model's too,
+    # on every update path and before any I/O, as the model's own path does (#553).
+    from bsonic.testing import memory_client
+
+    async with memory_client() as client:
+        post = await NarrowedPost.create(client)
+        posts = client.model(NarrowedPost)
+        tx = client.transaction()
+        batch = client.batch_writer()
+        refused = re.escape("NarrowedPost.kind: expected Literal['a', 'b']")  # (as NarrowedPost.kind.set() refuses)
+        zzz = NarrowedBase.kind.set("zzz")
+        for write in (
+            lambda: NarrowedPost.find(client, NarrowedPost.id == post.id).update(zzz),
+            lambda: posts.update_many(NarrowedPost.id == post.id, zzz),
+            lambda: posts.find_one_and_update(NarrowedPost.id == post.id, zzz),
+            lambda: posts.update(post.id, zzz),
+            lambda: posts.update(post, zzz),
+            lambda: post.update(client, zzz),
+            lambda: posts.update_many(NarrowedPost.id == ObjectId(), NarrowedBase.kind.set_on_insert("z"), upsert=True),
+        ):
+            with pytest.raises(ValidationError, match=refused):
+                await write()
+        for register in (
+            lambda: batch.update(post, zzz),
+            lambda: tx.update(post, zzz),
+            lambda: tx.update(post.id, zzz, model=NarrowedPost),
+            lambda: tx.update_many(NarrowedPost.id == post.id, zzz),
+            lambda: tx.update_many(bsonic.raw_filter({"_id": post.id}), zzz, model=NarrowedPost),
+        ):
+            with pytest.raises(ValidationError, match=refused):
+                register()
+        # Every kind of action, and paths into the field, as the model's own path takes or refuses them.
+        for action, message in (
+            (lambda: NarrowedBase.count.set(None), "NarrowedPost.count: expected int, got None"),
+            (lambda: NarrowedBase.tags.append(iter(["y", "z"])), "NarrowedPost.tags[*]: expected Literal['x', 'y']"),
+            (lambda: NarrowedBase.status.set("ajar"), "NarrowedPost.status: expected NarrowedStatus"),
+            (lambda: NarrowedBase.either.set(date(2026, 1, 1)), "NarrowedPost.either: expected int"),
+            (lambda: NarrowedBase.payload.set("x"), "NarrowedPost.payload: expected int, got str"),
+            (lambda: NarrowedBase.home.set(Town(city="x")), "NarrowedPost.home: expected NarrowedTown, got Town"),
+        ):
+            with pytest.raises((ValidationError, ValueError, TypeError), match=re.escape(message)):
+                await posts.update(post, action())
+        assert await NarrowedPost.get(client, post.id) == post  # nothing was written
+        await posts.update(
+            post,
+            NarrowedBase.kind.set("b"),
+            NarrowedBase.tags.append(iter(["y"])),
+            NarrowedBase.count.increment(2),
+            NarrowedBase.status.set("shut"),
+            NarrowedBase.home.set(NarrowedTown(city="x")),
+        )
+        await posts.update(post, NarrowedBase.home.city.set("y"), NarrowedBase.tags.each().set("x"))
+        found = await NarrowedPost.get(client, post.id)
+        assert found is not None
+        assert (found.kind, found.tags, found.count, found.status) == ("b", ["x"], 2, NarrowedStatus.SHUT)
+        assert found.home == NarrowedTown(city="y")
+
+
 def test_a_pydantic_model_names_its_own_path_of_a_field_it_declares_again() -> None:
     from typing import Annotated
 
