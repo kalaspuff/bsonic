@@ -445,8 +445,9 @@ answers with a guess.
   nested groups; a match that takes more than 10 million backtracking steps, which depends on
   the text matched as well as the pattern; and patterns past what the engine lets compiled
   patterns take at once (512 MiB, each automaton a pattern compiles to counted as 16 KiB,
-  256 KiB, 4 MiB or 64 MiB by its size, and a lookaround, atomic group or backreference, and
-  each `|` of a group that holds one, adding two: an `$in` or `$or` of many large patterns).
+  256 KiB, 4 MiB or 64 MiB by its size, and a lookaround, atomic group or backreference other
+  than the `$` that ends a pattern, and then each `|`, adding two: an `$in` or `$or` of many
+  large patterns).
 - Values larger than the engine keeps in memory: `$concatArrays` of arrays that take more than 64
   MiB as a server counts them (about 16 bytes an element, and what its strings, binary data,
   documents and other values hold; a server takes up to 2 GiB), and, in MongoDB 8.0's slot-based

@@ -164,23 +164,19 @@ impl Regex {
     }
 }
 
-/// How many automata a translated pattern may compile to, at most: a pattern without
-/// lookarounds, atomic groups, backreferences or possessive quantifiers compiles to one; with
-/// any, `fancy_regex` hands each part between (and within) them to the `regex` crate as an
-/// automaton of its own, each within the size limit, and so each branch of an alternation whose
-/// group holds one: each such construct, and each `|` of such a group, may add two. An
-/// alternation in a group without one stays in one automaton. (An escaped character that looks
-/// like one only makes the count larger.)
+/// How many automata a translated pattern may compile to, at most. Without lookarounds, atomic
+/// groups, backreferences or possessive quantifiers, it compiles to one, and so it does with
+/// only a positive lookahead that ends it (what `$` becomes), which `fancy_regex` keeps with
+/// the rest. With any other, `fancy_regex` may hand each part between (and within) them, and
+/// each branch of an alternation, to the `regex` crate as an automaton of its own, each within
+/// the size limit: each such construct and each `|` may add two. (An escaped character that
+/// looks like one only makes the count larger.)
 fn pieces(translated: &str) -> usize {
-    /// A group being read: its `|`, and whether it holds a construct that splits it.
-    #[derive(Default)]
-    struct Group {
-        branches: usize,
-        splits: bool,
-    }
     let bytes = translated.as_bytes();
-    let mut groups = vec![Group::default()];
     let (mut constructs, mut branches) = (0usize, 0usize);
+    // The groups open, each with whether it is a positive lookahead.
+    let mut groups: Vec<bool> = Vec::new();
+    let mut trailing = false;
     let mut class = 0usize;
     let mut index = 0;
     while index < bytes.len() {
@@ -190,7 +186,6 @@ fn pieces(translated: &str) -> usize {
             b'\\' => {
                 if class == 0 && next.is_some_and(|next| next.is_ascii_digit() || next == b'k') {
                     constructs += 1;
-                    groups.iter_mut().for_each(|group| group.splits = true);
                 }
                 index += 2;
                 continue;
@@ -200,27 +195,18 @@ fn pieces(translated: &str) -> usize {
             _ if class > 0 => {}
             b'(' => {
                 let rest = &translated[index..];
-                let splits = ["(?=", "(?!", "(?<=", "(?<!", "(?>"].iter().any(|start| rest.starts_with(start));
-                if splits {
+                if ["(?=", "(?!", "(?<=", "(?<!", "(?>"].iter().any(|start| rest.starts_with(start)) {
                     constructs += 1;
-                    groups.iter_mut().for_each(|group| group.splits = true);
                 }
-                groups.push(Group { branches: 0, splits });
+                groups.push(rest.starts_with("(?="));
             }
-            b')' if groups.len() > 1 => {
-                let group = groups.pop().unwrap_or_default();
-                if group.splits {
-                    branches += group.branches;
-                }
+            b')' => {
+                let lookahead = groups.pop().unwrap_or(false);
+                trailing = lookahead && groups.is_empty() && index + 1 == bytes.len();
             }
-            b'|' => {
-                if let Some(group) = groups.last_mut() {
-                    group.branches += 1;
-                }
-            }
+            b'|' => branches += 1,
             b'*' | b'+' | b'?' | b'}' if next == Some(b'+') => {
                 constructs += 1;
-                groups.iter_mut().for_each(|group| group.splits = true);
                 index += 2;
                 continue;
             }
@@ -228,10 +214,11 @@ fn pieces(translated: &str) -> usize {
         }
         index += 1;
     }
-    for group in groups {
-        if group.splits {
-            branches += group.branches;
-        }
+    if trailing && constructs == 1 {
+        return 3;
+    }
+    if constructs == 0 {
+        return 1;
     }
     constructs.saturating_add(branches).saturating_mul(2).saturating_add(1)
 }
@@ -1345,10 +1332,12 @@ mod tests {
         assert_eq!(pieces("a|b|c"), 1);
         assert_eq!(pieces("a(?=b)c(?!d)"), 5);
         // Each branch of an alternation may be an automaton of its own beside a lookaround, but
-        // not an alternation in a group without one.
+        // not beside only a positive lookahead that ends the pattern (what `$` becomes).
         assert_eq!(pieces("(?:a|b|(?=c))"), 7);
+        assert_eq!(pieces("(?:a|b)(?!x)"), 5);
         assert_eq!(pieces("^(?:a|b|c)(?=\\n?\\z)"), 3);
-        assert_eq!(pieces("(?:a|(?:b|c)|(?=d))x|y"), 9);
+        assert_eq!(pieces("^(?:a|b|c)(?=\\n|\\z)"), 3);
+        assert_eq!(pieces("(?=a)(?:a|b|c)(?=\\n?\\z)"), 9);
         // What only looks like one: escaped, or in a class.
         assert_eq!(pieces(r"\(?=a\|b[|(?=]"), 1);
         assert_eq!(pieces(r"(a)\1(?>b)c++"), 7);

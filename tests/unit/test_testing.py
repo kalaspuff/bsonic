@@ -478,6 +478,8 @@ async def test_the_compiled_patterns_of_commands_are_bounded() -> None:
         # A small pattern counts for little: an $in of thousands of them runs.
         small = [bsonic.Regex(f"^x{i}$") for i in range(5000)]
         assert await items.find({"s": {"$in": small}}).to_list() == []
-        # An alternation stays one automaton beside the lookahead its `$` becomes.
-        words = "^(?:" + "|".join(f"word{i}" for i in range(500)) + ")$"
-        assert await items.find({"$or": [{"s": {"$regex": words + "x" * i}} for i in range(20)]}).to_list() == []
+        # An alternation stays one automaton beside the lookahead its `$` becomes, and the words
+        # between lookarounds are small automata.
+        listed = "|".join(f"word{i}" for i in range(500))
+        for words in (f"^(?:{listed})$", f"\\b(?:{listed})\\b"):
+            assert await items.find({"$or": [{"s": {"$regex": words + "x" * i}} for i in range(20)]}).to_list() == []
