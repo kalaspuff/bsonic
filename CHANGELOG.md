@@ -103,6 +103,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `$concatArrays` refuses arrays past 64 MiB with `UnsupportedFeatureError` (servers take up to
   2 GiB).
 
+- **`bsonic.strawberry` refuses a `Literal` beside a `datetime` again**: since the `datetime` fix of
+  0.7.1 ([#524](https://github.com/kalaspuff/bsonic/pull/524)), a `strawberry.auto` field whose type
+  holds a pydantic datetime and a `Literal` (`datetime | Literal["never"]`, alone, optional or in a
+  list) skipped the refusal of the `Literal` when the type was declared, and Strawberry failed when
+  the schema was built instead. It is refused when the type is declared again. Its advice says that
+  a GraphQL union holds object types only, so neither `str` nor an enum can stand beside the
+  `datetime`: declare the field with a resolver of its own, or split the model's field in two.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the

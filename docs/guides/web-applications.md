@@ -322,8 +322,11 @@ for (checked with Strawberry 0.345 on a model that has all of them):
 - **GraphQL has no `Literal`**: declare a `Literal["draft", "sent"]` field as `str` (or make the
   model's field an `enum.Enum`, which becomes a GraphQL enum), and the `kind` tag of an embedded
   model as `str`. A `strawberry.auto` field of a `Literal`, written in the model or behind a
-  `type Status = Literal[...]` alias, alone or in an optional or a list, is refused by
-  `bsonic.strawberry.type()` and `input()` when the class is declared, with this advice.
+  `type Status = Literal[...]` alias, alone, in an optional or a list, or beside another type
+  (`datetime | Literal["never"]`), is refused by `bsonic.strawberry.type()` and `input()` when the
+  class is declared, with this advice. Beside another type, the advice differs: a GraphQL union holds
+  object types only, so neither `str` nor an enum can stand beside a `datetime`. Declare such a field
+  with a resolver of its own, or split the model's field in two.
 - **Types GraphQL has no scalar of**: a `timedelta`, `bytes`, `set[...]`, `dict[...]`, `Any` or
   `bsonic.JsonValue` field as `strawberry.auto` fails when the schema is built (`Unexpected type`).
   Declare such a field yourself: `tags: list[str]` for a set, `strawberry.scalars.JSON` for a dict,
