@@ -1854,7 +1854,8 @@ class Path[T](_Operand[T]):
 
         The new key is a stored name that no field declares (``User.nick.rename_to("legacy_nick")``);
         documents without this field are left alone. It is refused for a required field (documents
-        without it could not be read), and for the key of another field. See :meth:`rename_from`
+        without it could not be read), and for the key of another field (of a subclass too, whose
+        documents an update through the model writes). See :meth:`rename_from`
         for the other direction.
         """
         path = _path(self)
@@ -1867,7 +1868,8 @@ class Path[T](_Operand[T]):
     def rename_from(self, key: str, /) -> UpdateAction:
         """``$rename``: moves the value of the stored key ``key``, next to this field, to this field.
 
-        The old key is a stored name that no field declares (``User.nick.rename_from("old_nick")``):
+        The old key is a stored name that no field declares, nor a subclass's field
+        (``User.nick.rename_from("old_nick")``):
         the way to move data written under an old name into a declared field. Documents without
         the key are left alone; one that has both gets the old key's value, and bsonic does not
         check that value against the field (a read that finds one of another type raises
@@ -1897,7 +1899,8 @@ class Path[T](_Operand[T]):
                 raise TypeError(f"{self!r}.{what}(): MongoDB cannot rename a field of an array element")
         if self._model is not None and self._root == _ABSOLUTE:
             if len(stored) == 1:
-                classes: tuple[type, ...] = (self._model,)
+                # The documents of its subclasses too, which an update through the model writes.
+                classes: tuple[type, ...] = (self._model, *subclasses(self._model))
             else:
                 classes = _documents_of(_walk(self, stored[:-1])[1])
             for cls in classes:

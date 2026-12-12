@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Security
+
+- **`rename_from()` and `rename_to()` refuse the keys of a subclass's fields**: on a polymorphic
+  model, `Person.nick.rename_from("token")` checked only the fields of `Person`, so an update
+  through the base could move the value of a field that a subclass declares (a `secret=True` one
+  too) into another field, or overwrite it. The key of a field of the model's subclasses, whose
+  documents such an update writes, is now refused (`ValueError`) as a key of the model's own
+  fields is.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the

@@ -1572,6 +1572,21 @@ def test_rename_refuses_the_type_attribute_of_a_polymorphic_model() -> None:
     assert renamed.update == {"$rename": {"_type": "nick"}}
 
 
+class RenamedAdmin(RenamedPet, entity="admin"):
+    token: Attr[str] = field(default="", secret=True, stored_name="tok")
+
+
+def test_rename_refuses_the_keys_that_subclasses_declare() -> None:
+    # An update through the base writes the documents of its subclasses too, where the key is a
+    # field (a secret one, say): renaming into it or out of it would move a value it holds.
+    with pytest.raises(ValueError, match=r"'tok' is the stored name of RenamedAdmin\.token"):
+        RenamedPet.nick.rename_from("tok")
+    with pytest.raises(ValueError, match=r"'tok' is the stored name of RenamedAdmin\.token"):
+        RenamedPet.nick.rename_to("tok")
+    # A sibling's documents are not the subclass's: its updates never write them.
+    assert compile_update([RenamedDog.nick.rename_from("tok")], RenamedDog).update == {"$rename": {"tok": "nick"}}
+
+
 class Town(bsonic.Document):
     city: Attr[str]
     town: Attr[str] = field(default="")
