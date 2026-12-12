@@ -260,7 +260,12 @@ target's id here, as it is in JSON; the object it points to is a resolver, below
 lists and optional ones of them need no annotation, and `from_pydantic()` fills them with the ids.
 A `datetime` field is a GraphQL `DateTime` too: a `PydanticModel` declares its plain `datetime`
 fields pydantic's `AwareDatetime` (naive values are refused), which Strawberry alone does not know,
-and an input's `to_pydantic()` still refuses a naive one.
+and an input's `to_pydantic()` still refuses a naive one. A field of an input type whose model
+default comes from a factory (the id, a timestamp of `datetime.now`) is optional in the schema
+(`id: ID`), with no default shown: each input left without one (or given `null`) takes a new value
+from the factory. Strawberry alone shows the factory's value of when the schema was built, which
+GraphQL then gives every request, so that every new document got the same id. A factory of an
+empty container (`list`) keeps its default (`tags: [String!]! = []`).
 
 <!-- check -->
 ```python

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime as _datetime
 import difflib
+import functools
 import itertools
 import math
 import re
@@ -46,6 +47,7 @@ from bsonic._core import EncodedValue, Ref, ValueKind
 from bsonic._schema import (
     FieldSpec,
     Invalid,
+    Schema,
     TypeSpec,
     check_key,
     field_errors,
@@ -2249,6 +2251,72 @@ class Path[T](_Operand[T]):
         return ".".join(segment if isinstance(segment, str) else repr(segment) for segment in self._stored)
 
 
+def _recorded(method: Callable[..., UpdateAction], arity: int) -> Callable[..., UpdateAction]:
+    """``method``, an update action of :class:`Path`, recording on each action it builds how it was built.
+
+    An update builds the action again through the path of a model it reaches that declares the
+    field with another type (:func:`check_reached`). ``arity``: the method takes one argument
+    (``1``), none or one (``0``), an iterable of values (``2``: an iterator, which would be empty
+    for the second build, is read into a list first), or any (``-1``).
+    """
+    build: Callable[..., UpdateAction]
+    if arity == 1:
+
+        def build(self: Path[Any], value: Any, /) -> UpdateAction:
+            action = method(self, value)
+            action._call = (method, (value,), _NO_KEYWORDS)
+            return action
+
+    elif arity == 2:
+
+        def build(self: Path[Any], values: Any, /) -> UpdateAction:
+            if isinstance(values, Iterator):
+                values = list(values)
+            action = method(self, values)
+            action._call = (method, (values,), _NO_KEYWORDS)
+            return action
+
+    else:
+
+        def build(self: Path[Any], /, *args: Any, **kwargs: Any) -> UpdateAction:
+            action = method(self, *args, **kwargs)
+            action._call = (method, args, kwargs)
+            return action
+
+    return functools.wraps(method)(build)
+
+
+_NO_KEYWORDS: Final[dict[str, Any]] = {}
+
+#: The update actions of paths, built again through the paths of other models (:func:`check_reached`),
+#: and the arguments each takes (:func:`_recorded`).
+_ACTIONS: Final = {
+    "add": 2,
+    "add_to_set": 2,
+    "append": 2,
+    "decrement": 0,
+    "discard": 2,
+    "increment": 0,
+    "max": 1,
+    "min": 1,
+    "mul": 1,
+    "pop_first": 0,
+    "pop_last": 0,
+    "prepend": 2,
+    "pull": 1,
+    "push": -1,
+    "remove": 0,
+    "rename_from": 1,
+    "rename_to": 1,
+    "set": 1,
+    "set_now": 0,
+    "set_on_insert": 1,
+}
+for _name, _arity in _ACTIONS.items():
+    type.__setattr__(Path, _name, _recorded(type.__getattribute__(Path, _name), _arity))
+del _name, _arity
+
+
 def _out_of_bounds(info: Any, value: Any) -> str | None:
     """Which bound of a field (``ge=``, ``gt=``, ``le=``, ``lt=``) ``value`` breaks (``ge=5``); ``None``: none."""
     if (bound := info.ge) is not None and value < bound:
@@ -3166,6 +3234,150 @@ def _redeclared(owner: type, model: type, stored: object) -> tuple[str, str] | N
     if not _narrows(found.type, declared.type):
         differences.append(f"of type {found.type.name}, not {declared.type.name}")
     return (declared.name, "; ".join(differences)) if differences else None
+
+
+def check_reached(
+    actions: Sequence[object], model: type, exact: bool = False, method: str = "update", schema: Schema | None = None
+) -> None:
+    """Refuses, before any I/O, an action that writes a value a model the update reaches cannot read (issue #553).
+
+    An action checks its value against the type of its path's model. Where a model whose documents
+    the update changes declares the field with another type (a subclass that narrows the base's
+    ``str`` to a ``Literal``, or a polymorphic subclass of ``model`` that declares it again), the
+    action is built again, with the same arguments, through that model's path, and refused as that
+    path refuses it: ``Sub.find(...).update(Base.kind.set("zzz"))`` as ``Sub.kind.set("zzz")``.
+
+    The documents an update reaches are those of ``model`` and of its subclasses (a polymorphic
+    model's collection holds both); with ``exact``, an update of one instance, those of ``model``
+    alone, as an upsert's insert (``set_on_insert()``) stores. Found once per path's model and
+    field, and again once a model class is created. ``method`` names the call in messages, and
+    ``schema`` is ``model``'s, when the caller has it.
+
+    Raises:
+        ValidationError: A model reached refuses the value (or ``TypeError``, ``ValueError``: the
+            action, as its path's methods refuse it).
+    """
+    if schema is None:
+        schema = schema_of(model)
+    generation = _delete_rules._generation  # read first: a class created meanwhile makes the answer stale
+    known = schema.reached
+    if known[0] is not generation:
+        known = (generation, {}, {})
+        schema.reached = known  # replaced whole: a thread never pairs one generation with another's answers
+    differs = known[1].get(exact)
+    if differs is None:
+        differs = known[1][exact] = _typed_otherwise(model, exact)
+    if not differs:
+        return  # (most models: no class the update reaches, nor a base, declares a field with another type)
+    found: Any
+    for action in actions:
+        if type(action) is not UpdateAction or (path := action.path) is None or path._root != _ABSOLUTE:
+            continue  # (a raw_update() or raw_pipeline(): none of bsonic's checks apply)
+        stored = path._stored
+        if not stored:
+            continue
+        key = (path._model, stored[0], exact)
+        found = known[2].get(key, _UNRESOLVED)
+        if found is _UNRESOLVED:
+            found = known[2][key] = _declared_otherwise(path._model, stored[0], model, exact)
+        for reached, name in found:
+            if reached is model or action.operator != "$setOnInsert":  # (an insert stores a document of model)
+                _build_again(action, path, reached, name, model, method)
+
+
+def _typed_otherwise(model: type, exact: bool) -> bool:
+    """Whether the models an update of ``model`` reaches, and its bases, declare a field with types that differ."""
+    classes = [model] if exact else [model, *subclasses(model)]
+    classes.extend(cls for cls in model.__mro__[1:] if type.__getattribute__(cls, "__dict__").get("__bsonic_created__"))
+    types: dict[str, tuple[str, tuple[type, ...]]] = {}
+    for cls in classes:
+        for name, field in schema_of(cls).declared.items():
+            typed = (field.type.name, field.type.documents)
+            if types.setdefault(name, typed) != typed and field.role != "id":  # (bsonic.Model's id: an ObjectId)
+                return True
+    return False
+
+
+def _declared_otherwise(owner: type | None, stored: object, model: type, exact: bool) -> tuple[tuple[type, str], ...]:
+    """The models an update of ``model`` reaches that declare ``owner``'s field stored as ``stored`` with another type.
+
+    Each with the field's name. Models that store the field under another name are left out: a
+    query of ``model`` refuses the path of such a field (:func:`check_redeclared`), and the base's
+    key is no field of a subclass that does.
+    """
+    if owner is None or not isinstance(stored, str) or not (issubclass(model, owner) or issubclass(owner, model)):
+        return ()
+    declared = schema_of(owner).by_stored.get(stored)
+    if declared is None:
+        return ()
+    found: list[tuple[type, str]] = []
+    for cls in (model,) if exact else (model, *subclasses(model)):
+        if cls is owner:
+            continue
+        schema = schema_of(cls)
+        if schema.abstract and cls is not model:
+            continue  # (no documents of its own; its subclasses are among these)
+        field = schema.declared.get(declared.name)
+        if field is None or field.stored != declared.stored:
+            continue
+        if field.type.name != declared.type.name or field.type.documents != declared.type.documents:
+            found.append((cls, declared.name))
+    return tuple(found)
+
+
+def _build_again(action: UpdateAction, path: Path[Any], reached: type, name: str, model: type, method: str) -> None:
+    """Builds ``action`` again through ``reached``'s path of the field ``name`` (:func:`check_reached`)."""
+    call = getattr(action, "_call", None)
+    if call is None:  # (every update action of a path records its call: a safeguard)
+        raise TypeError(
+            f"{path!r}: {reached.__name__} declares {name} with another type; build the action with "
+            f"{reached.__name__}'s path of it"
+        )
+    build, args, kwargs = call
+    try:
+        build(_path_in(path, reached, name), *args, **kwargs)
+    except (ValidationError, TypeError, ValueError, AttributeError) as error:
+        if reached is model:
+            raise  # (what the model's own path raises: Sub.kind.set("zzz"))
+        message = (
+            f"{method}() of {model.__name__}: {path!r} writes the documents of {reached.__name__} too, whose {name} "
+            f"is {schema_of(reached).declared[name].type.name} ({error}): update them through "
+            f"client.model({reached.__name__}), and the others through the model of each"
+        )
+        if isinstance(error, ValidationError):
+            raise validation_error(message, getattr(error, "errors", ())) from None
+        raise type(error)(message) from None
+
+
+def _path_in(path: Path[Any], model: type, name: str) -> Path[Any]:
+    """``model``'s path of what ``path`` names, a path into ``model``'s field ``name`` (``path``'s own field)."""
+    paths: Mapping[str, Path[Any]] = type.__getattribute__(model, "__bsonic_paths__")
+    found = paths[name]
+    for segment in path._stored[1:]:
+        if isinstance(segment, _Each):
+            found = found.each()  # type: ignore[misc]  # (a path of a list: each() takes a protocol)
+        elif isinstance(segment, _Matching):
+            element = found._element()
+            found = found._child(f"{found._python}.where(…)", segment, None, element._type())
+        else:
+            base = _unwrap(found._type())
+            if base is None or base.form in ("any", "dict"):
+                found = found[segment]
+            elif base.form in _ARRAYS:
+                found = found[int(segment)]
+            else:
+                field = next(
+                    (
+                        each
+                        for cls in _documents_of(base)
+                        if (each := schema_of(cls).by_stored.get(segment)) is not None
+                    ),
+                    None,
+                )
+                if field is None:
+                    raise AttributeError(f"{found!r} has no field stored as {segment!r} ({path!r})")
+                found = found._attribute(field.name)
+    return found
 
 
 def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
@@ -4228,7 +4440,12 @@ class UpdateAction:
         path: The path it changes (``None`` for :func:`raw_update`).
     """
 
-    __slots__ = ("_given", "_guard", "_unwritten", "_value", "operator", "path")
+    __slots__ = ("_call", "_given", "_guard", "_unwritten", "_value", "operator", "path")
+
+    #: The method of :class:`Path` that built the action and its arguments (``_recorded``), unset for
+    #: actions built otherwise: an update builds it again through the path of each model it reaches
+    #: that declares the field with another type (:func:`check_reached`).
+    _call: tuple[Callable[..., UpdateAction], tuple[Any, ...], Mapping[str, Any]]
 
     #: The value a ``set()`` or ``set_on_insert()`` stores, kept (as an instance attribute) only where
     #: a field chooses the member of a union in another (``chosen_by=``), for :func:`_chosen_guards`.
@@ -4276,7 +4493,11 @@ class _RawUpdate(UpdateAction):
 def raw_update(document: Mapping[str, Mapping[str, Any]]) -> UpdateAction:
     """Update operators in MongoDB's own language (``{"$currentDate": {"seen": True}}``), sent as given.
 
-    It combines with typed actions; none of bsonic's checks apply to its values.
+    It combines with typed actions; none of bsonic's checks apply to it. Its keys are field paths:
+    never build them from user input. A value of ``$set`` or ``$push`` is stored as given, so check
+    a value from user input with the type you expect first (a dict of it could hold keys that
+    start with ``$``), and ``$pull`` takes a condition: put such a value in ``{"$eq": value}``
+    there. A typed action (``User.email.set(value)``) does both for you.
     """
     if not isinstance(document, Mapping) or not document:
         raise TypeError("raw_update() takes a non-empty mapping of update operators")
@@ -4290,6 +4511,11 @@ def raw_update(document: Mapping[str, Mapping[str, Any]]) -> UpdateAction:
 
 class RawPipeline:
     """An aggregation pipeline in MongoDB's own language, sent as given (``bsonic.raw_pipeline([...])``).
+
+    None of bsonic's checks apply to it: in expressions a string that starts with ``$`` is a field
+    path and a dict with ``$`` keys an operator, so a value from user input goes in
+    ``{"$literal": value}`` there (or in the variables of ``let()``), and in ``{"$eq": value}`` in
+    a ``$match``.
 
     Attributes:
         stages: The stages, each a mapping of one ``$stage`` key.
@@ -4316,7 +4542,11 @@ class RawPipeline:
 
 
 def raw_pipeline(stages: Sequence[Mapping[str, Any]]) -> RawPipeline:
-    """An aggregation pipeline in MongoDB's own language, sent as given."""
+    """An aggregation pipeline in MongoDB's own language, sent as given.
+
+    None of bsonic's checks apply to it: a value from user input goes in ``{"$literal": value}`` in
+    expressions (or in the variables of ``let()``), and in ``{"$eq": value}`` in a ``$match``.
+    """
     return RawPipeline(stages)
 
 
