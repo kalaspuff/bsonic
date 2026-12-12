@@ -1793,7 +1793,6 @@ fn read_document(document: Option<&RawDocumentBuf>) {
     }
 }
 
-/// The bytes a write of a bulk write sends to be written: its document, replacement or update.
 /// The refusal of a write whose document is larger than a server stores (an insert, a
 /// replacement, or an update whose operators or pipeline alone are), before it is sent.
 fn too_large(model: &WriteModel) -> Option<Error> {
@@ -1805,6 +1804,7 @@ fn too_large(model: &WriteModel) -> Option<Error> {
     }
 }
 
+/// The bytes a write of a bulk write sends to be written: its document, replacement or update.
 fn write_size(model: &WriteModel) -> usize {
     match model {
         WriteModel::Insert(document) => document.as_bytes().len(),
