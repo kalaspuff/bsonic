@@ -19,8 +19,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ### Security
 
 - **bsonic's own error messages no longer quote values, ids or the keys of data**: as `errors.py`
-  and the architecture promise, since messages end up in logs. A read's `DocumentDecodeError`
-  named the document's `_id` (now: "a document of db.coll; its _id is in .id"); the encoder quoted
+  and the architecture promise, since messages end up in logs (an `ObjectId` `_id`, never personal
+  data, is still named). A read's `DocumentDecodeError` named the document's `_id` whatever it was
+  (now only an `ObjectId`; any other: "a document of db.coll; its _id is in .id"); the encoder quoted
   a `Decimal` it could not store exactly, a key holding NUL and the `repr()` of a key that is not a
   `str`; the paths of refusals showed the keys of dict fields and of `Any` values that a model
   writes or `from_document()` is given (`Profile.scores.ada@example.com: ...`, now

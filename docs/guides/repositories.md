@@ -577,7 +577,7 @@ does with the documents they cannot fix is its `on_decode_error`, or the model's
 
 | Policy | |
 | --- | --- |
-| `"raise"` (the default) | `DocumentDecodeError`, naming the fields and the collection; the document's id is in `.id`, never in the message (ids may be data, and messages end up in logs) |
+| `"raise"` (the default) | `DocumentDecodeError`, naming the fields and the collection; the document's id is in `.id`, and in the message only when it is an `ObjectId` (other ids may be data, and messages end up in logs) |
 | `"skip"` | Leaves it out and emits `document.skipped`, which names the model, the collection and the fields (never the id or the values) |
 | a function | Receives the error and returns an instance in its place, or `None` to leave it out |
 

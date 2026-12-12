@@ -54,8 +54,9 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
 
 Validation errors of models carry ``.errors``, a :class:`FieldError` for each field that failed (its
 path, such as ``"address.city"`` or ``"tags[2]"``, and what is wrong). bsonic's messages never quote
-document values or ids, and show the keys of dicts as ``[…]`` (``labels[…]``): errors carry them as
-attributes (``.id``, ``.document``, ``.errors``). Errors the server
+document values or ids other than an ``ObjectId`` ``_id`` (never personal data), and show the keys of
+dicts as ``[…]`` (``labels[…]``): errors carry them as attributes (``.id``, ``.document``,
+``.errors``). Errors the server
 returned keep its message, which may quote them (the ``_id`` of a document an update cannot apply
 to). :class:`DuplicateKeyError` names the index and its fields; the duplicated key is in ``.key_value``
 (when the server's reply reaches bsonic: updates and replacements; for inserts and the writes of a
