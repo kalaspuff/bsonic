@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import collections
 import copy
 import dataclasses
 import enum
@@ -1492,6 +1493,101 @@ def test_a_nested_model_under_a_field_of_one_of_its_names_is_checked_too() -> No
         Body.model_validate({"name": {"name": "a", "created": "2024-01-01T00:00:00Z"}})
     with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
         Body.model_validate({"name": {"name": "a", "_id": str(ObjectId())}})
+
+
+class PathStamped(bsonic.PydanticModel, collection="path_stamped_inputs"):
+    name: str
+    created: Annotated[datetime | None, bsonic.CreatedAt()] = Field(
+        default=None, validation_alias=pydantic.AliasPath("meta", "created")
+    )
+    version: Annotated[str | None, bsonic.Version()] = Field(
+        default=None, validation_alias=pydantic.AliasChoices("ver", pydantic.AliasPath("m", 0))
+    )
+
+
+@pytest.mark.parametrize(
+    ("data", "key"),
+    [
+        ({"name": "a", "meta": {"created": "1999-01-01T00:00:00Z"}}, "meta.created"),
+        ({"name": "a", "m": ["v1"]}, "m.0"),
+        ({"name": "a", "ver": "v1"}, "ver"),
+    ],
+)
+def test_the_fields_bsonic_sets_are_refused_under_a_path_alias(data: dict[str, Any], key: str) -> None:
+    # An AliasPath (bare or among AliasChoices) reads the field from inside the input: it is not input there either.
+    message = rf"`{key}` is not input: bsonic sets PathStamped\.\w+ when it writes the document"
+    with pytest.raises(pydantic.ValidationError, match=message):
+        PathStamped.model_validate(data)
+    with pytest.raises(pydantic.ValidationError, match=message):
+        PathStamped.model_validate_json(json.dumps(data))
+    # The path holding None, another value beside it, or no value is taken.
+    assert PathStamped.model_validate({"name": "a", "meta": {"created": None, "other": 1}}).created is None
+    assert PathStamped.model_validate({"name": "a", "meta": "x", "m": []}).version is None
+
+
+def test_a_path_alias_and_a_plain_alias_of_the_same_text_are_both_refused() -> None:
+    class Both(bsonic.PydanticModel, collection="both_alias_inputs"):
+        name: str
+        created: Annotated[datetime | None, bsonic.CreatedAt()] = Field(
+            default=None, validation_alias=pydantic.AliasChoices("meta.created", pydantic.AliasPath("meta", "created"))
+        )
+
+    for data in ({"name": "a", "meta.created": "1999-01-01T00:00:00Z"}, {"name": "a", "meta": {"created": "1999"}}):
+        with pytest.raises(pydantic.ValidationError, match=r"`meta\.created` is not input"):
+            Both.model_validate(data)
+
+
+def test_the_check_of_the_fields_bsonic_sets_never_reads_a_missing_key() -> None:
+    # A mapping's missing key is never read through __missing__, which would add it (a defaultdict)
+    # or give a value that is not None (a Counter's 0), and refuse what holds none of them.
+    class Zeros(dict[str, Any]):  # as a Counter reads a missing key
+        def __missing__(self, key: str) -> int:
+            return 0
+
+    for mapping in (collections.defaultdict(list, name="a"), Zeros(name="a")):
+        assert Stamped.model_validate(mapping).name == "a"
+        assert PathStamped.model_validate(mapping).name == "a"
+        assert dict(mapping) == {"name": "a"}
+
+
+def test_the_fields_bsonic_sets_are_refused_from_attributes() -> None:
+    # from_attributes reads an object's attributes (another model, a dataclass, an ORM row): a request
+    # body validated into a plain model with extra="allow", then into the bsonic model, is still input.
+    class Body(BaseModel):
+        model_config = pydantic.ConfigDict(extra="allow")
+        name: str
+
+    @dataclasses.dataclass
+    class Row:
+        name: str
+        version: str | None = None
+
+    body = Body.model_validate_json('{"name": "a", "createdAt": "1999-01-01T00:00:00Z"}')
+    with pytest.raises(pydantic.ValidationError, match=r"`createdAt` is not input: bsonic sets Stamped\.created"):
+        Stamped.model_validate(body, from_attributes=True)
+    with pytest.raises(pydantic.ValidationError, match=r"`version` is not input: bsonic sets Stamped\.version"):
+        Stamped.model_validate(Row("a", "v1"), from_attributes=True)
+    body = Body.model_validate_json('{"name": "a", "meta": {"created": "1999-01-01T00:00:00Z"}}')
+    with pytest.raises(pydantic.ValidationError, match=r"`meta\.created` is not input"):
+        PathStamped.model_validate(body, from_attributes=True)
+
+    class Envelope(BaseModel):
+        item: Stamped
+
+    @dataclasses.dataclass
+    class Outer:
+        item: Row
+
+    with pytest.raises(pydantic.ValidationError, match=r"`version` is not input"):
+        Envelope.model_validate(Outer(Row("a", "v1")), from_attributes=True)
+    # What holds none of them, or None in them, is taken; and so is an instance of the model, which is code.
+    assert Stamped.model_validate(Row("a"), from_attributes=True).name == "a"
+    assert Stamped.model_validate(Body(name="b"), from_attributes=True).name == "b"
+    assert Envelope.model_validate(Outer(Row("c")), from_attributes=True).item.name == "c"
+    stamped = Stamped(name="d")
+    stamped.version = "v1"
+    assert Stamped.model_validate(stamped).version == "v1"
+    assert Stamped.model_validate(stamped, from_attributes=True).version == "v1"
 
 
 async def test_assigning_an_undeclared_attribute_of_a_written_instance_works() -> None:

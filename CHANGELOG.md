@@ -47,6 +47,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   documents such an update writes, and of the subclasses of an embedded document, is now refused
   (`ValueError`) as a key of the model's own fields is.
 
+- **`PydanticModel.model_validate()` refuses the fields bsonic sets under a path alias and from
+  attributes**: a request body could still set `created_at`, `updated_at` or `version` through a
+  field's `validation_alias` that is an `AliasPath` (alone or among `AliasChoices`), whose value
+  the check of input keys never looked for, and through `model_validate(obj, from_attributes=True)`
+  of an object that holds them (a request body validated into a plain model with
+  `extra="allow"`, a dataclass), which it never checked. `put()` kept such a `created_at`. Both
+  are refused now with the `ValidationError` that a key of the input gets; an instance of a bsonic
+  model, which is code, is taken from attributes as before.
+
 - **A key of a value of any type is never read as an index of an array**: an update action on a
   key of an `Any` field, or of a `dict[str, Any]`'s value (`Profile.settings[key].set(...)`), was
   guarded by `{"$type": "object"}`, which an array of documents matches by its elements, and
