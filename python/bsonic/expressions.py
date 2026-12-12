@@ -4276,7 +4276,11 @@ class _RawUpdate(UpdateAction):
 def raw_update(document: Mapping[str, Mapping[str, Any]]) -> UpdateAction:
     """Update operators in MongoDB's own language (``{"$currentDate": {"seen": True}}``), sent as given.
 
-    It combines with typed actions; none of bsonic's checks apply to its values.
+    It combines with typed actions; none of bsonic's checks apply to it. Its keys are field paths:
+    never build them from user input. A value of ``$set`` or ``$push`` is stored as given, so check
+    a value from user input with the type you expect first (a dict of it could hold keys that
+    start with ``$``), and ``$pull`` takes a condition: put such a value in ``{"$eq": value}``
+    there. A typed action (``User.email.set(value)``) does both for you.
     """
     if not isinstance(document, Mapping) or not document:
         raise TypeError("raw_update() takes a non-empty mapping of update operators")
@@ -4290,6 +4294,11 @@ def raw_update(document: Mapping[str, Mapping[str, Any]]) -> UpdateAction:
 
 class RawPipeline:
     """An aggregation pipeline in MongoDB's own language, sent as given (``bsonic.raw_pipeline([...])``).
+
+    None of bsonic's checks apply to it: in expressions a string that starts with ``$`` is a field
+    path and a dict with ``$`` keys an operator, so a value from user input goes in
+    ``{"$literal": value}`` there (or in the variables of ``let()``), and in ``{"$eq": value}`` in
+    a ``$match``.
 
     Attributes:
         stages: The stages, each a mapping of one ``$stage`` key.
@@ -4316,7 +4325,11 @@ class RawPipeline:
 
 
 def raw_pipeline(stages: Sequence[Mapping[str, Any]]) -> RawPipeline:
-    """An aggregation pipeline in MongoDB's own language, sent as given."""
+    """An aggregation pipeline in MongoDB's own language, sent as given.
+
+    None of bsonic's checks apply to it: a value from user input goes in ``{"$literal": value}`` in
+    expressions (or in the variables of ``let()``), and in ``{"$eq": value}`` in a ``$match``.
+    """
     return RawPipeline(stages)
 
 

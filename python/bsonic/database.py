@@ -239,8 +239,9 @@ class Database:
         ``writeConcern`` in the command document.
 
         Args:
-            command: The command document. Values from user input must be checked first, as in
-                any filter (see the guide on untrusted values).
+            command: The command document, sent as given: none of bsonic's checks apply to it.
+                Values from user input go in ``{"$eq": value}`` in its filters and in
+                ``{"$literal": value}`` in its expressions, and never in its keys.
             session: Run it in this session (and its transaction, if one is in progress).
 
         Returns:
@@ -353,7 +354,8 @@ class Database:
     ) -> RawBatchChangeStream:
         """The changes of :meth:`watch` as the server sent them: batches of BSON change events, not decoded.
 
-        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch`::
+        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch` (the
+        pipeline is sent as given, as there)::
 
             async with database.watch_raw_batches() as stream:
                 async for batch in stream:
