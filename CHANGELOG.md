@@ -120,6 +120,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   clients could not tell a client's bad token from a failure of the server. A token without its
   `_data` text, or with a key that starts with `$`, raises `ValueError`.
 
+- **A child forked while other threads start event loops never hangs on its first call**: on
+  free-threaded Python, bsonic's registry of event loops (a Python dict that each thread locks as
+  its loop makes its first call) could be left locked by a thread that `fork()` did not copy, and
+  the child then waited forever as it made its first call. A forked child now has a registry of
+  its own ([#586](https://github.com/kalaspuff/bsonic/issues/586)).
+
 - **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
   took a cursor whose sort value was a document nested so deep that the filter it goes in could
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with

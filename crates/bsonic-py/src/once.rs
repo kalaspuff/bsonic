@@ -21,6 +21,12 @@ use pyo3::types::PyString;
 /// `fork()` (see the module's documentation): two threads may both make it, and one value is kept.
 pub struct Cache<T>(OnceLock<T>);
 
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T> Cache<T> {
     /// An empty cache.
     pub const fn new() -> Self {
