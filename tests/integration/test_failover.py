@@ -347,9 +347,17 @@ async def test_a_cursor_read_across_a_failover_ends(
                 read.append(event.n)
                 await asyncio.sleep(0.005)
         except bsonic.BsonicError as error:
-            return f"raised {type(error).__name__}"
-        assert read == list(range(500))  # a cursor that ends without an error read every document
-        return "read"
+            failure = error
+        else:
+            assert read == list(range(500))  # a cursor that ends without an error read every document
+            return "read"
+        if isinstance(failure, bsonic.ServerSelectionError):
+            # The cursor's server is gone (killed, and found down by monitoring before the getMore
+            # was sent): the members that answer, the primary among them, cannot serve its next
+            # batch, and the message says so rather than that the read needs a primary.
+            assert "needs a primary" not in str(failure), str(failure)
+            assert "only from the server that opened it" in str(failure), str(failure)
+        return f"raised {type(failure).__name__}"
 
     outcome = await during(getattr(replica_set, how), lambda: bounded(read(), "a cursor"), delay=0.5)
     assert outcome == "read" or outcome.startswith("raised")
