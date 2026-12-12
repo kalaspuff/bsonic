@@ -2623,7 +2623,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 12, a: [] }, { _id: 16, a: MaxKey }, { _id: 19, a: Timestamp(1, 1) }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 30, a: Code("x") }, { _id: 33, a: Decimal128('0.1') }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 39, a: [ MinKey, 5 ] } ]
+answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 29, a: Symbol("abc") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) } ]
 the engine refuses this on purpose
 
 ## find
@@ -6504,6 +6504,46 @@ answer: matched 1, modified 1; documents: [ { _id: 1, b: { c: 2 }, arr: [ { x: 1
 documents: as above
 update: { q: {}, u: { $rename: { a: "d", d: "a" } } }
 answer: error 40: Updating the path 'd' would create a conflict at 'd'; documents: [ { _id: 1, a: 1, b: { c: 2 }, d: 3, arr: [ { x: 1 } ], s: 5 } ]
+
+### update/padded/rename-through-an-element-inc-padded
+documents: [ { _id: 1, a: [], n: [ null ] } ]
+update: { q: {}, u: { $inc: { "a.1": 0 }, $rename: { "a.0.b": "b" } } }
+answer: error 28: cannot use the part (0 of a.0.b) to traverse the element ({: null}); documents: [ { _id: 1, a: [], n: [ null ] } ]
+
+### update/padded/rename-through-an-element-max-padded
+documents: as above
+update: { q: {}, u: { $rename: { "a.0.b": "b" }, $max: { "a.1": 0 } } }
+answer: error 28: cannot use the part (0 of a.0.b) to traverse the element ({: null}); documents: [ { _id: 1, a: [], n: [ null ] } ]
+
+### update/padded/rename-through-an-element-min-padded
+documents: as above
+update: { q: {}, u: { $min: { "a.1": 0 }, $rename: { "a.0.b": "b" } } }
+answer: error 28: cannot use the part (0 of a.0.b) to traverse the element ({: null}); documents: [ { _id: 1, a: [], n: [ null ] } ]
+
+### update/padded/rename-through-an-element-push-padded
+documents: as above
+update: { q: {}, u: { $rename: { "a.0.b": "b" }, $push: { "a.1": 0 } } }
+answer: error 28: cannot use the part (0 of a.0.b) to traverse the element ({: null}); documents: [ { _id: 1, a: [], n: [ null ] } ]
+
+### update/padded/rename-through-one-of-several-padded
+documents: as above
+update: { q: {}, u: { $set: { "a.3": 1 }, $rename: { "a.1.b": "b" } } }
+answer: error 28: cannot use the part (1 of a.1.b) to traverse the element ({: null}); documents: [ { _id: 1, a: [], n: [ null ] } ]
+
+### update/padded/padded-by-an-index-with-a-leading-zero
+documents: as above
+update: { q: {}, u: { $set: { "a.02": 1 }, $rename: { "a.1.b": "b" } } }
+answer: error 28: cannot use the part (1 of a.1.b) to traverse the element ({: null}); documents: [ { _id: 1, a: [], n: [ null ] } ]
+
+### update/padded/rename-through-a-null-of-the-document
+documents: as above
+update: { q: {}, u: { $rename: { "n.0.b": "b" } } }
+answer: error 28: cannot use the part (0 of n.0.b) to traverse the element ({0: null}); documents: [ { _id: 1, a: [], n: [ null ] } ]
+
+### update/padded/rename-through-the-element-the-update-set
+documents: as above
+update: { q: {}, u: { $set: { "a.1": 1 }, $rename: { "a.1.b": "b" } } }
+answer: error 40: Updating the path 'a.1.b' would create a conflict at 'a.1'; documents: [ { _id: 1, a: [], n: [ null ] } ]
 
 ### update/all-elements/set-each
 documents: [ { _id: 1, a: [ 1, 2, 3 ], docs: [ { b: 1 }, { b: 2 }, { c: 1 } ], s: 5, e: [], m: [ 1, "x" ] } ]
