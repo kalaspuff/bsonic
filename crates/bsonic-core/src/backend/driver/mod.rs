@@ -138,7 +138,9 @@ impl DeploymentState {
     }
 
     /// Why no server could be selected, from what monitoring saw (`None`: it saw nothing).
-    fn selection_failure(&self) -> Option<String> {
+    /// `cursor`: for a cursor's next batch, which only the server that opened the cursor answers
+    /// (the driver selects it by its address), so every server that answers is another one.
+    fn selection_failure(&self, cursor: bool) -> Option<String> {
         let seen = self.1.lock();
         let mut reasons: Vec<String> = Vec::new();
         let expected = seen.set_name.as_deref().unwrap_or_default();
@@ -170,7 +172,13 @@ impl DeploymentState {
                 (kind, _) => available.push(format!("{address} ({kind:?})")),
             }
         }
-        if !available.is_empty() {
+        if !available.is_empty() && cursor {
+            reasons.push(format!(
+                "{} answer, but a cursor reads its next batch only from the server that opened it, which is \
+                 not among them: read again from the start, which opens a new cursor",
+                available.join(", ")
+            ));
+        } else if !available.is_empty() {
             reasons.push(format!(
                 "none of {} suits the operation (a write, or a read of the primary, needs a primary; a read \
                  preference with tags or max_staleness may exclude members)",
@@ -976,8 +984,8 @@ impl Backend for DriverBackend {
         self.deployment.get() != Deployment::Standalone
     }
 
-    fn explain_selection(&self) -> Option<String> {
-        self.deployment.selection_failure()
+    fn explain_selection(&self, cursor: bool) -> Option<String> {
+        self.deployment.selection_failure(cursor)
     }
 
     fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {
@@ -1436,17 +1444,17 @@ mod tests {
 
     #[test]
     fn selection_failures_say_why_each_server_was_left_out() {
-        assert_eq!(DeploymentState::default().selection_failure(), None);
+        assert_eq!(DeploymentState::default().selection_failure(false), None);
         let refused = state(None, vec![("a:1", ServerType::Unknown, Some("network error: Connection refused"))]);
         assert_eq!(
-            refused.selection_failure().unwrap(),
+            refused.selection_failure(false).unwrap(),
             "a:1 could not be reached (network error: Connection refused); is each server running and reachable from \
              here, and are the connection string's hosts and ports right?"
         );
         let secondaries =
             state(Some("rs0"), vec![("a:1", ServerType::RsSecondary, None), ("b:2", ServerType::Unknown, None)]);
         assert_eq!(
-            secondaries.selection_failure().unwrap(),
+            secondaries.selection_failure(false).unwrap(),
             "b:2 has not answered yet; none of a:1 (RsSecondary) suits the operation (a write, or a read of the \
              primary, needs a primary; a read preference with tags or max_staleness may exclude members); is each \
              server running and reachable from here, and are the connection string's hosts and ports right?"
@@ -1457,20 +1465,42 @@ mod tests {
         let other_address = ServerAddress::Tcp { host: "b".into(), port: Some(2) };
         other.named_set(&other_address, Ok(None));
         assert_eq!(
-            other.selection_failure().unwrap(),
+            other.selection_failure(false).unwrap(),
             "a:1 is a member of the replica set \"rs0\", not of \"wrong\" that the connection string names \
              (replicaSet=wrong); b:2 is not a member of a replica set (a standalone server or a mongos), and the \
              connection string names one (replicaSet=wrong): remove replicaSet"
         );
         // A server that names the right set again is no longer reported.
         other.named_set(&address, Ok(Some("wrong")));
-        assert!(!other.selection_failure().unwrap().contains("a:1"));
+        assert!(!other.selection_failure(false).unwrap().contains("a:1"));
         // A member of a set that is not initialized yet names none: the topology keeps it as a ghost.
         let ghost = state(Some("rs0"), vec![("c:3", ServerType::RsGhost, None)]);
         ghost.named_set(&ServerAddress::Tcp { host: "c".into(), port: Some(3) }, Err(()));
         assert_eq!(
-            ghost.selection_failure().unwrap(),
+            ghost.selection_failure(false).unwrap(),
             "c:3 is a replica set member that is not initialized yet (run rs.initiate())"
         );
+    }
+
+    #[test]
+    fn a_cursor_whose_server_is_gone_is_not_said_to_need_a_primary() {
+        // A cursor's next batch goes to the server that opened it: when that one is down, the
+        // primary and the secondaries that answer are no use to it, whatever their kind.
+        let killed = state(
+            Some("rs0"),
+            vec![
+                ("a:1", ServerType::Unknown, Some("network error: Connection refused")),
+                ("b:2", ServerType::RsSecondary, None),
+                ("c:3", ServerType::RsPrimary, None),
+            ],
+        );
+        assert_eq!(
+            killed.selection_failure(true).unwrap(),
+            "a:1 could not be reached (network error: Connection refused); b:2 (RsSecondary), c:3 (RsPrimary) \
+             answer, but a cursor reads its next batch only from the server that opened it, which is not among \
+             them: read again from the start, which opens a new cursor; is each server running and reachable \
+             from here, and are the connection string's hosts and ports right?"
+        );
+        assert!(!killed.selection_failure(true).unwrap().contains("needs a primary"));
     }
 }
