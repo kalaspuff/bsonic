@@ -943,6 +943,11 @@ def check_chosen_by(chosen_by: object, spelled: str) -> tuple[str, Mapping[Any, 
     return name, dict(members)
 
 
+def _typed_items(members: Mapping[Any, type]) -> tuple[tuple[type, Any, type], ...]:
+    """The items of a ``ChosenBy``'s mapping, in order, each with its key's type."""
+    return tuple((type(key), key, member) for key, member in members.items())
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class ChosenBy:
     """The member of a pydantic model's union of embedded models, chosen by another field of the model.
@@ -978,6 +983,15 @@ class ChosenBy:
         name, checked = check_chosen_by((field, members), "bsonic.ChosenBy()")
         object.__setattr__(self, "field", name)
         object.__setattr__(self, "members", checked)
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        # Its keys' types count, and their order: typing caches an Annotated[...] by equality, and a
+        # marker equal to another's (a StrEnum's member and its str, 1 and True) would hand a later
+        # annotation the earlier marker's keys (#554).
+        if not isinstance(other, ChosenBy):
+            return NotImplemented
+        return self.field == other.field and _typed_items(self.members) == _typed_items(other.members)
 
     @override
     def __hash__(self) -> int:

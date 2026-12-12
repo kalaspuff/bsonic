@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import pickle
+import re
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
@@ -507,9 +508,39 @@ def test_updates_through_the_base_name_the_class_that_declares_the_field(client:
     with pytest.raises(ValueError, match=r"Horse\.name is a field that Horse declares, .* client\.model\(Horse\)"):
         plan(animals, Horse.name.set("bolt"))
     assert plan(horses, Horse.name.set("bolt")) is not None
-    assert plan(animals, Mammal.name.set("x")) is not None  # the base's field, reached through a subclass
+    # The base's field, reached through a subclass, with a value that Horse, whose documents it reaches, reads.
+    assert plan(animals, Mammal.name.set("star")) is not None
+    # A value that Horse does not read is refused: the update would write it on horses too (#553).
+    with pytest.raises(bsonic.ValidationError) as caught:
+        plan(animals, Mammal.name.set("x"))
+    assert str(caught.value) == (
+        "update_many() of Animal: Mammal.name writes the documents of Horse too, whose name is Literal['star', "
+        "'bolt'] (Horse.name: expected Literal['star', 'bolt']): update them through client.model(Horse), and the "
+        "others through the model of each"
+    )
+    with pytest.raises(bsonic.ValidationError, match=r"of Mammal: Animal\.name writes the documents of Horse too"):
+        plan(mammals, Animal.name.set("x"))
+    assert plan(client.model(Person), Person.name.set("x")) is not None
     # Without entities, the subclass's repository writes the same documents: nothing to refuse.
     assert plan(client.model(Person), Admin.perms.set(1)) is not None
+
+
+async def test_an_update_of_one_instance_checks_its_own_class_only() -> None:
+    # The document of an instance is of its class: the subclasses' types of the field do not apply,
+    # nor to what an upsert inserts, a document of the repository's class (#553).
+    from bsonic.testing import memory_client
+
+    async with memory_client() as client:
+        animals = client.model(Animal)
+        animal, horse = await animals.create(Animal(name="a")), await animals.create(Horse())
+        await animals.update(animal, Animal.name.set("x"))
+        await animal.update(client, Animal.name.set("y"))
+        with pytest.raises(bsonic.ValidationError, match=re.escape("Horse.name: expected Literal['star', 'bolt']")):
+            await animals.update(horse, Animal.name.set("x"))
+        with pytest.raises(bsonic.ValidationError, match="writes the documents of Horse too"):
+            await animals.update(animal.id, Animal.name.set("x"))
+        await animals.update_many(Animal.name == "none", Animal.name.set_on_insert("z"), upsert=True)
+        assert sorted(found.name for found in await animals.find().all()) == ["star", "y", "z"]
 
 
 def test_only_and_exclude_read_the_fields_partial_instances_need(client: bsonic.Client) -> None:

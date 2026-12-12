@@ -308,9 +308,17 @@ fn logic() -> Vec<Case> {
     ]
 }
 
+/// A document whose `s` is a string of 8 MiB less one byte: two of them and two bytes make 16 MiB.
+pub fn long_string() -> Vec<Document> {
+    vec![doc! {"_id": 1, "s": "x".repeat(8 * 1024 * 1024 - 1)}]
+}
+
 fn strings() -> Vec<Case> {
     let values = values();
+    let long = long_string();
     vec![
+        computed("concat-of-16-mib-is-refused", &long, doc! {"$strLenBytes": {"$concat": ["$s", "$s", "x", "x"]}}),
+        computed("concat-of-a-byte-less-is-made", &long, doc! {"$strLenBytes": {"$concat": ["$s", "$s", "x"]}}),
         computed("concat", &values, doc! {"$concat": ["$s", "-", "$s"]}),
         computed("concat-of-nothing", &values, doc! {"$concat": []}),
         computed("concat-a-number", &values, doc! {"$concat": ["$s", "$a"]}),

@@ -166,6 +166,7 @@ impl ChangeStreamPipeline {
                 }
                 _ => unreachable!("a change stream's pipeline holds the stages a change stream takes only"),
             };
+            item = super::within_stage_levels(item)?;
         }
         Ok(if changed { Applied::Changed(item.into_document()) } else { Applied::Unchanged })
     }
