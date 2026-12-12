@@ -301,9 +301,10 @@ class FieldNotLoadedError(BsonicError, AttributeError):
 class InvalidCursorError(BsonicError, ValueError):
     """``after()`` was given something that is not the cursor of a page of the query's order.
 
-    A cursor that a client sends back (a ``?cursor=`` parameter) is input: catch this error and
-    answer 400. It is a ``ValueError``, so code that caught that keeps working. The message never
-    holds the cursor.
+    A read of the query (``page()``, ``all()``, ...) raises it too for a cursor whose values are
+    too deep for the filter the query sends. A cursor that a client sends back (a ``?cursor=``
+    parameter) is input: catch this error around ``after()`` and the read, and answer 400. It is a
+    ``ValueError``, so code that caught that keeps working. The message never holds the cursor.
     """
 
 
