@@ -10,6 +10,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A document too large is refused before a batch or a transaction sends it**: bsonic refused an
+  insert or a replacement over 16 MiB before sending it only in single writes and `insert_many()`.
+  In a batch on MongoDB 8.0 and later, a write over 16 MiB and 16 KiB made the server refuse the
+  whole `bulkWrite` request, and bsonic reported every write of the batch as
+  `WriteOutcomeUnknownError` although none was applied, leaving each instance with a write to
+  settle; a transaction raised a bare `DocumentTooLargeError` on a server and
+  `TransactionCanceledError` on the in-memory MongoDB. bsonic now refuses each insert, replacement
+  and update whose document is over 16 MiB before anything is sent, on every write path and
+  backend: a batch reports it alone in `BatchWriteError.failed` and sends its other writes
+  (`batch_create()` included, which used to raise `DocumentTooLargeError` and create none), and a
+  transaction raises `TransactionCanceledError` with it in `.errors`. `update()` and
+  `find_one_and_update()` refuse an update document over 16 MiB the same way ([#601](https://github.com/kalaspuff/bsonic/issues/601)).
+- **A cursor whose server is gone is no longer said to need a primary**: when the member that
+  opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
+  read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
+  the members that answered, the new primary among them, suited the operation because "a read of
+  the primary needs a primary". It now says that a cursor reads its next batch only from the
+  server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
 - **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
   decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
   1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
@@ -18,12 +36,6 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   see as the class you wrote. No checker sees the `from_pydantic()` and `to_pydantic()` that the
   decorator adds when the class is created: pyright users mark the calls as the guides do
   (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
-- **A cursor whose server is gone is no longer said to need a primary**: when the member that
-  opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
-  read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
-  the members that answered, the new primary among them, suited the operation because "a read of
-  the primary needs a primary". It now says that a cursor reads its next batch only from the
-  server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
 
 ## [0.7.2] - 2026-12-12
 

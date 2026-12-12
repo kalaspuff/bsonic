@@ -228,8 +228,8 @@ impl Error {
         Self::new(ErrorKind::InvalidArgument, message)
     }
 
-    /// A document of `size` bytes, which a server would refuse (`what`: `"insert"` or
-    /// `"replacement"`), detected before anything is sent: an invalid argument that
+    /// A document of `size` bytes, which a server would refuse (`what`: `"insert"`,
+    /// `"replacement"` or `"update"`), detected before anything is sent: an invalid argument that
     /// [`Error::is_document_too_large`] recognizes. It names the sizes, never the document.
     pub fn document_too_large(what: &str, size: usize) -> Self {
         Self::invalid_argument(format!(
