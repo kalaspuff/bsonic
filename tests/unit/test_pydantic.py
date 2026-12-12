@@ -1528,7 +1528,11 @@ def test_the_fields_bsonic_sets_are_refused_under_a_path_alias(data: dict[str, A
 def test_the_check_of_the_fields_bsonic_sets_never_reads_a_missing_key() -> None:
     # A mapping's missing key is never read through __missing__, which would add it (a defaultdict)
     # or give a value that is not None (a Counter's 0), and refuse what holds none of them.
-    for mapping in (collections.defaultdict(list, name="a"), collections.Counter(name="a")):
+    class Zeros(dict[str, Any]):  # as a Counter reads a missing key
+        def __missing__(self, key: str) -> int:
+            return 0
+
+    for mapping in (collections.defaultdict(list, name="a"), Zeros(name="a")):
         assert Stamped.model_validate(mapping).name == "a"
         assert PathStamped.model_validate(mapping).name == "a"
         assert dict(mapping) == {"name": "a"}
