@@ -437,6 +437,21 @@ faulthandler.register(signal.SIGUSR1, all_threads=True)  # inherited by the chil
 asyncio.new_event_loop().close()
 
 
+# A lock that a thread of the parent held at fork() stays held in the child for good, and on
+# free-threaded Python every object has one: a thread that waits for an object's lock past 1 ms is
+# handed it as the lock is released, and a fork() before it wakes leaves the child an object locked
+# by a thread it does not have (a child forked while 16 threads look up a set hangs on it about once
+# in 30 forks on 3.14t). asyncio.run(), ensure_future() and wait() look up every coroutine or task
+# they take in asyncio's set of coroutine types (#586): run(coro) runs the exact coroutine of an
+# `async def` on a new loop, through the C task's own check, which never looks it up.
+def run(coro):
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(loop.create_task(coro))
+    finally:
+        loop.close()
+
+
 def wait_for_child(pid, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -595,22 +610,27 @@ def test_children_forked_while_cancelled_writes_end_start() -> None:
         store.inject_fault(commands=["insert"], latency=0.003, times=None)
         stop = threading.Event()
 
+        # The threads and the children share no object of asyncio's (see run()), only bsonic's.
         async def cancel_writes():
             items = memory_client(store=store)["db"][f"items{threading.get_ident()}"]
-            sent = 0
+            loop, sent = asyncio.get_running_loop(), 0
             while not stop.is_set():
-                tasks = [asyncio.ensure_future(items.insert_one({"_id": sent + i})) for i in range(64)]
+                tasks = [loop.create_task(items.insert_one({"_id": sent + i})) for i in range(64)]
                 sent += len(tasks)
                 await asyncio.sleep(0.001)  # sent, held: cancelled, they go on detached
                 for task in tasks:
                     task.cancel()
-                await asyncio.wait(tasks)
+                for task in tasks:
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
 
         async def ended():
             async with asyncio.timeout(2):
                 await _core.cancelled_writes_ended()
 
-        threads = [threading.Thread(target=asyncio.run, args=(cancel_writes(),)) for _ in range(2)]
+        threads = [threading.Thread(target=run, args=(cancel_writes(),)) for _ in range(2)]
         for thread in threads:
             thread.start()
         try:
@@ -620,7 +640,7 @@ def test_children_forked_while_cancelled_writes_end_start() -> None:
                 forks += 1
                 pid = os.fork()
                 if pid == 0:
-                    asyncio.run(ended())
+                    run(ended())
                     os._exit(0)
                 assert wait_for_child(pid) == 0
         finally:
