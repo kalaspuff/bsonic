@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Security
+
+- **`hook.failed` and a middleware's `Response` no longer carry payloads**: the event of a hook
+  that raised, and its log line, held the exception's `repr()` and its traceback, whose message can
+  quote a document or the server's error message (a hook that ran a query, say); they now name the
+  exception's class and the frames it was raised in. `repr()` of a `bsonic.Response` showed its
+  `output`, the documents the operation returned, which a middleware that logs responses wrote to
+  its logs; it now leaves it out (`response.output` still holds them).
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the

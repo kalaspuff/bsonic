@@ -458,10 +458,27 @@ async def test_no_document_value_or_credential_reaches_logs_events_spans_metrics
             mongodb_uri, app_name=app_name, telemetry=telemetry.settings, slow_operation_threshold=1e-9
         ) as client:
             client.events.subscribe("*", events.append)
+            failing = {"sync": True, "async": True, "failure": True}
+
+            def failing_hook(event: bsonic.Event) -> None:  # the hook's own error quotes a value
+                if failing.pop("sync", False):
+                    raise ValueError(f"no such user {SENTINEL!r}")
+
+            async def failing_async_hook(event: bsonic.Event) -> None:
+                if failing.pop("async", False):
+                    raise ValueError(f"no such user {SENTINEL!r}")
+
+            def failing_failure_hook(event: bsonic.Event) -> None:
+                if failing.pop("failure", False):
+                    raise ValueError(f"no such user {SENTINEL!r}")
+
+            client.events.subscribe("operation.succeeded", failing_hook)
+            client.events.subscribe("operation.succeeded", failing_async_hook)
+            client.events.subscribe("hook.failed", failing_failure_hook)
 
             async def note(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
                 response = await call_next(request)
-                captured.append(repr(request) + repr(response.record))
+                captured.append(repr(request) + repr(response))
                 return response
 
             client.use(note)
@@ -480,6 +497,8 @@ async def test_no_document_value_or_credential_reaches_logs_events_spans_metrics
             assert SENTINEL in str(conversion.value)
             await client[database.name].command({"count": "items", "query": {"secret": SENTINEL}})
             await items.delete_many({"secret": {"$eq": SENTINEL}})
+            await client.events.drain()
+        assert failing == {}
         # Credentials in the connection string, refused by the server.
         scheme, _, rest = mongodb_uri.partition("://")
         with_credentials = f"{scheme}://bsonic-user:{SENTINEL}@{rest}"
@@ -493,6 +512,7 @@ async def test_no_document_value_or_credential_reaches_logs_events_spans_metrics
     assert len(usage.records) >= 12
     assert any(event.kind is bsonic.EventKind.OPERATION_SLOW for event in events)
     assert any(event.kind is bsonic.EventKind.OPERATION_FAILED for event in events)
+    assert sum(event.kind is bsonic.EventKind.HOOK_FAILED for event in events) == 2
     texts = [
         *(repr(record.__dict__) + record.getMessage() for record in caplog.records),
         *(repr(event) for event in events),
