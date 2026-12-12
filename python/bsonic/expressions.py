@@ -873,21 +873,33 @@ class Path[T](_Operand[T]):
             raise _invalid(self, error, value) from None
         return spec.encode(checked, self)
 
-    def _encode_stored(self, value: Any) -> EncodedValue:
+    def _encode_stored(self, value: Any, depth: int | None = None) -> EncodedValue:
         """``value`` checked by the path's type and encoded as an update stores it.
 
         Unlike :meth:`_encode` (what a condition compares with), the discriminator functions of the
-        unions it holds check what it is stored as, as a write of an instance does.
+        unions it holds check what it is stored as, as a write of an instance does. ``depth``: the
+        level the value is stored at (default: the path's, :meth:`_depth`).
         """
+        if depth is None:
+            depth = self._depth()
         spec = self._type()
         if spec is None or spec.form == "any":
             _no_pattern(self, value)
-            return _ANY.encode(value, self)
+            return _ANY.encode(value, self, depth)
         try:
             checked = spec.check(value)
         except (ValueError, Invalid) as error:
             raise _invalid(self, error, value) from None
-        return spec.encode(checked, self, True)
+        return spec.encode(checked, self, True, depth)
+
+    def _depth(self) -> int:
+        """The level that an update stores a value of the path at, as a write of a document counts it.
+
+        A field of the document is at 1, and each document or array that holds the value adds one
+        (``address.city``: 2; ``lines.$[].qty``: 3), so that the nesting of what an update stores
+        is limited as a write of the whole document limits it (100 levels).
+        """
+        return max(len(self._stored), 1)
 
     def _element_type(self) -> TypeSpec | None:
         """The type of the elements of this array path (``None``: any value)."""
@@ -897,11 +909,14 @@ class Path[T](_Operand[T]):
     def _encode_element(self, value: Any, what: str, *, stored: bool = False) -> EncodedValue:
         spec = _unwrap(self._type())
         if spec is None or spec.form == "any":
+            if stored:  # an element of the array the path holds: one level below it
+                _no_pattern(self, value)
+                return _ANY.encode(value, self, self._depth() + 1)
             return self._encode(value, None)
         if spec.form not in _ARRAYS:
             raise TypeError(f"{self!r}.{what}() is for lists and sets; {self!r} is {spec.name}")
         element = self._element()
-        return element._encode_stored(value) if stored else element._encode(value)
+        return element._encode_stored(value, self._depth() + 1) if stored else element._encode(value)
 
     # ---- paths into values ------------------------------------------------------------------
 
@@ -1988,7 +2003,7 @@ class Path[T](_Operand[T]):
             checked = field.check(value)
         except (ValueError, Invalid) as error:
             raise _invalid(self, error, value) from None
-        return field.type.encode(checked, self, True)
+        return field.type.encode(checked, self, True, self._depth())
 
     def _number(self, what: str) -> TypeSpec | None:
         base = _unwrap(self._type())

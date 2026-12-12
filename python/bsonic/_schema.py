@@ -210,12 +210,14 @@ class TypeSpec:
             found = self._chooses = _may_choose(self, frozenset())
         return found
 
-    def encode(self, value: Any, what: object, checked: bool = False) -> EncodedValue:
+    def encode(self, value: Any, what: object, checked: bool = False, depth: int = 1) -> EncodedValue:
         """``value`` (checked already) encoded as this type stores it, for a filter or an update.
 
         ``checked`` is for a value that a write stores (an update action's, never a condition's):
         the discriminator functions of the unions it holds are checked against what it is stored
-        as, as a write of an instance checks them.
+        as, as a write of an instance checks them. ``depth`` is the level an update stores the
+        value at (``1``: a field of the document; one more for each document or array holding
+        it), so that its nesting is limited as a write of the whole document limits it.
 
         Raises:
             InvalidDocumentError: The value is not of the type, holds a key that MongoDB would read
@@ -231,8 +233,8 @@ class TypeSpec:
             if chooses is None:
                 chooses = self.holds_choices()
             if chooses:
-                return value_kind.encode_stored(value, what)
-        return value_kind.encode(value, what)
+                return value_kind.encode_stored(value, what, depth)
+        return value_kind.encode(value, what, depth)
 
     def __repr__(self) -> str:
         return f"TypeSpec({self.name})"

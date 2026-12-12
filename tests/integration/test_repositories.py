@@ -1262,6 +1262,49 @@ async def test_pages_read_in_a_session(models: bsonic.Client) -> None:
 # ---- documents that do not fit -------------------------------------------------------------------
 
 
+class _Holder(bsonic.Document):
+    data: Attr[Any] = field(default=None)
+
+
+class Crate(bsonic.Model, collection="crates"):
+    name: Attr[str] = field(default="")
+    holder: Attr[_Holder | None] = field(default=None)
+    holders: Attr[list[_Holder]] = field(default_factory=list)
+
+
+def _nested(levels: int) -> dict[str, Any]:
+    value: dict[str, Any] = {"a": 1}
+    for _ in range(levels - 1):
+        value = {"a": value}
+    return value
+
+
+async def test_an_update_refuses_a_value_too_deep_for_the_documents_that_models_read(models: bsonic.Client) -> None:
+    # One request's value, set through a path inside an embedded document, would otherwise store
+    # a document nested deeper than a write of the whole document takes, which every model read
+    # of the collection then failed on.
+    crates = models.model(Crate)
+    crate = await crates.create(Crate(name="c", holder=_Holder(), holders=[_Holder()]))
+    for path in (Crate.holder.data, Crate.holders.each().data):
+        with pytest.raises(bsonic.InvalidDocumentError, match="nest more than 100 levels deep"):
+            await crates.find(Crate.id == crate.id).update(path.set(_nested(99)))
+    await crates.find(Crate.id == crate.id).update(Crate.holder.data.set(_nested(98)))
+    assert [found.name for found in await crates.find().all()] == ["c"]
+
+
+async def test_a_document_too_deep_for_models_is_a_decode_error_of_its_own(models: bsonic.Client) -> None:
+    crates = models.model(Crate)
+    good = await crates.create(Crate(name="good"))
+    deep = await crates.create(Crate(name="deep", holder=_Holder(data={})))
+    # Another writer's raw update stores more levels than a model reads (100).
+    path = "holder.data." + ".".join(["a"] * 50)
+    await crates.collection.update_one({"_id": {"$eq": deep.id}}, {"$set": {path: _nested(60)}})
+    with pytest.raises(bsonic.DocumentDecodeError, match="nest more than 100 levels deep") as caught:
+        await crates.find().all()
+    assert caught.value.id == deep.id
+    assert [crate.id for crate in await crates.find().on_decode_error("skip").all()] == [good.id]
+
+
 async def test_decode_errors_raise_skip_or_call_a_function(models: bsonic.Client) -> None:
     notes = models.model(Note)
     good = await notes.create(Note(title="good"))
