@@ -317,7 +317,10 @@ bsonic.changed(article)  # frozenset of the fields save() would write ("title", 
   deletes the instance, `await (await users.get_or_raise(user_id)).delete()` (the recipe in section
   18, "An audit log"). `context` has `operation` (`"create"`, `"put"`, `"save"`, `"update"`, `"delete"`,
   `"load"`), `model`, `client` and `session` (write in the same transaction with
-  `(context.session or context.client).model(Event)`). `client.hook(point, User, fn)` returns a
+  `(context.session or context.client).model(Event)`; it is the session of `session.model()`
+  writes, as in `session.run_transaction()`, and `None` in `client.transaction()` blocks and batch
+  writers, whose `after_*` hooks run after the commit, outside the transaction: section 18, "An
+  audit log"). `client.hook(point, User, fn)` returns a
   function that removes it; `without_hooks("fn")` skips it by its function's name or `name=`.
 
 ### References between models
@@ -1555,7 +1558,7 @@ class AuditEntry(bsonic.Model, collection="audit"):
 @client.hook("after_update", Doc)
 @client.hook("after_delete", Doc)
 async def audit(doc: Doc, context: bsonic.HookContext) -> None:
-    entries = (context.session or context.client).model(AuditEntry)  # in the write's transaction, if any
+    entries = (context.session or context.client).model(AuditEntry)  # in session.run_transaction(), if any
     await entries.create(AuditEntry(operation=context.operation, model=context.model.__name__, target=doc.id))
 
 
@@ -1570,6 +1573,36 @@ assert [entry.operation for entry in await AuditEntry.find(client).sort(AuditEnt
     "delete",
     "create",
 ]
+```
+
+The hook writes its entry in the write's transaction only where it has the session: a write
+through `session.model(...)` in `session.run_transaction()` (`context.session`). In a
+`client.transaction()` block, and in a batch writer, the `after_*` hooks run after the commit,
+outside the transaction, with `context.session` `None`: the entry is a write of its own. A request
+cancelled between the two (the client went away), an entry that fails, or a process that dies then
+leaves a committed document without its entry; and an error the hook raises comes after the
+commit: the document was written, so a handler must not answer as if it failed (a client that
+retries would write it twice). Where every entry must commit with its document, write the entry in
+the transaction: in a `client.transaction()` block, register it yourself and skip the hook for
+that write, or write through `session.run_transaction()` and `session.model(...)`, whose hook gets
+the session:
+
+<!-- check: continues -->
+```python
+plan = Doc(title="Budget")
+async with client.transaction() as tx:
+    with tx.without_hooks("audit"):  # the entry below takes the hook's place, in the transaction
+        tx.create(plan)
+    tx.create(AuditEntry(operation="create", model="Doc", target=plan.id))
+
+
+async def create_draft(session: bsonic.Session) -> None:
+    await session.model(Doc).create(Doc(title="Draft"))  # audit() writes in the session
+
+
+async with client.start_session() as session:
+    await session.run_transaction(create_draft)  # the document and its entry, or neither
+assert await AuditEntry.find(client).count() == 5
 ```
 
 ### FastAPI: the client, and tests that need no server

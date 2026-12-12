@@ -1229,7 +1229,7 @@ assert evicted == [grace.id]
 | `operation` | What the write does: `"create"` (also a `save()` of a new instance, which creates it), `"put"`, `"save"`, `"update"` or `"delete"`, the same in a batch or a transaction; `"load"` for `after_load` |
 | `model` | The model of the repository that runs it: `type(instance)` is the instance's own class, a subclass for a [polymorphic model](#polymorphic-models); for `after_load` on an aggregation's results `into()` another model, that model |
 | `client` | The client |
-| `session` | The session of a repository from `session.model(User)`, so that the hook writes in the same session and its transaction; `None` outside one, and for batch writers and `client.transaction()` blocks, whose hooks run before and after their writes are sent |
+| `session` | The session of a repository from `session.model(User)`, so that the hook writes in the same session and its transaction; `None` outside one, and for batch writers and `client.transaction()` blocks, whose hooks run before and after their writes are sent: their `after_*` hooks run after the commit, outside the transaction, so a hook's own write there is a write of its own (see below) |
 
 An outbox is a hook that writes in the session of the write, so that the event and the document
 it tells of commit or abort together:
@@ -1243,7 +1243,7 @@ class Event(bsonic.Model, collection="outbox"):
 
 @client.hook("after_save", User)
 async def outbox(user: User, context: bsonic.HookContext) -> None:
-    events = (context.session or context.client).model(Event)  # in the write's transaction, if any
+    events = (context.session or context.client).model(Event)  # in session.run_transaction(), if any
     await events.create(Event(kind=context.operation, user=user.id))
 
 
@@ -1254,6 +1254,14 @@ async def sign_up(session: bsonic.Session) -> None:
 async with client.start_session() as session:
     await session.run_transaction(sign_up)  # the user and its event, or neither
 ```
+
+The writes of a [`client.transaction()`](transactions-and-sessions.md) block and of a batch writer
+give their hooks no session: their `after_*` hooks run once the transaction committed (or the
+batch was written), outside it, so the event of such a write is a write of its own, which a
+cancelled task, a failure or a crash between the two loses, and an error the hook raises comes
+after the write was applied. To keep the event in the transaction there, register it in the block
+(`tx.create(Event(...))`) and skip the hook for that write (`with tx.without_hooks("outbox"):`), or
+write through `session.run_transaction()` as above.
 
 A hook's class may be a mixin rather than a model: `client.hook(point, Auditable)` runs for every
 model that inherits `Auditable`, as `issubclass()` says, also on the instances that the repository of

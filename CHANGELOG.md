@@ -17,6 +17,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the primary needs a primary". It now says that a cursor reads its next batch only from the
   server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
 
+### Documentation
+
+- **Hooks of `client.transaction()` writes run after the commit, outside the transaction**: the
+  usage guide's audit-log recipe and the outbox of the repositories guide wrote their entry with
+  `(context.session or context.client)`, "in the write's transaction, if any", but the writes of a
+  `client.transaction()` block and of a batch writer give their hooks no session, and their
+  `after_*` hooks run once the transaction committed: the entry was a write of its own, which a
+  cancelled request or a failure lost, and an error of the hook came after the commit. The guides
+  (usage, repositories, transactions) now say so, and show how to keep the entry in the
+  transaction: register it in the block with the hook skipped for that write
+  (`tx.without_hooks("audit")`), or write through `session.run_transaction()` and
+  `session.model()` ([#602](https://github.com/kalaspuff/bsonic/issues/602)).
+
 ## [0.7.2] - 2026-12-12
 
 bsonic 0.7.2 is a release of fixes and no feature, from a security review of the library's own
