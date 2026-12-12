@@ -5,7 +5,9 @@ from __future__ import annotations
 import enum
 import inspect
 import re
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
@@ -489,6 +491,75 @@ def test_conditions_combine() -> None:
         TypeError, match=r"^expected a bsonic condition, got the path User\.age: compare it \(User\.age == value\)$"
     ):
         bsonic.and_(a, User.age)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+
+
+def test_conditions_combined_one_at_a_time_take_linear_time() -> None:
+    # Each & or | copied every part before it: 100,000 terms took 31 s, blocking the event loop.
+    terms = [User.age == number for number in range(50_000)]
+    started = time.perf_counter()
+    left = right = alternatives = terms[0]
+    for term in terms[1:]:
+        left = left & term
+        right = term & right
+        alternatives = alternatives | term
+    assert time.perf_counter() - started < 5  # ~0.1 s (the copies took ~25 s)
+    expected = [{"age": {"$eq": number}} for number in range(50_000)]
+    assert where(left) == {"$and": expected}
+    assert where(right) == {"$and": expected[::-1]}
+    assert where(alternatives) == {"$or": expected}
+    # a chain inside another junction, and junctions made of it, flatten as before
+    a, b = User.email == "x", User.name == "y"
+    assert where(a & left & b) == {"$and": [{"email": {"$eq": "x"}}, *expected, {"n": {"$eq": "y"}}]}
+    assert where(bsonic.and_(left, a, left)) == {"$and": [*expected, {"email": {"$eq": "x"}}, *expected]}
+    assert where(~alternatives) == {"$nor": expected}
+    assert where(left | b) == {"$or": [{"$and": expected}, {"n": {"$eq": "y"}}]}
+
+
+def test_a_long_chain_of_conditions_reads_the_same_from_threads() -> None:
+    # A chain flattens when first read: threads reading it at once (free-threaded builds) agree.
+    chain = User.age == 0
+    for number in range(1, 2_000):
+        chain = chain | (User.age == number)
+    with ThreadPoolExecutor(8) as pool:
+        found = list(pool.map(lambda _: where(chain), range(16)))
+    assert found == [{"$or": [{"age": {"$eq": number}} for number in range(2_000)]}] * 16
+
+
+def test_conditions_nested_deeper_than_a_filter_can_be_are_refused_as_they_combine() -> None:
+    a, b = User.age > 1, User.email == "x"
+    deepest: bsonic.Condition = a
+    for level in range(100):  # | inside & inside | ...: each level holds the one before
+        deepest = (deepest | b) if level % 2 else (deepest & b)
+    assert where(deepest)  # 100 levels compile (more than a filter that is sent may hold)
+    message = (
+        r"^conditions nest more than 100 levels deep \(\| inside & inside \| \.\.\.\), deeper than a filter can be: "
+        r"combine a list of conditions with bsonic\.and_\(\*conditions\) or bsonic\.or_\(\*conditions\)$"
+    )
+    for build in (
+        lambda: deepest & b,
+        lambda: b & deepest,
+        lambda: bsonic.and_(b, deepest),
+        lambda: ~deepest,
+        lambda: bsonic.not_(deepest),
+    ):
+        with pytest.raises(InvalidDocumentError, match=message):
+            build()
+    assert where(deepest | b)  # an | of the top level's kind adds none
+    lines: bsonic.Condition = Line.qty > 1
+    for level in range(100):
+        lines = (lines | (Line.sku == "x")) if level % 2 else (lines & (Line.sku == "x"))
+    with pytest.raises(InvalidDocumentError, match=message):
+        User.lines.elem_match(lines)
+
+    def alternate(times: int) -> bsonic.Condition:
+        condition: bsonic.Condition = a
+        for level in range(times):
+            condition = (condition | b) if level % 2 else (condition & b)
+        return condition
+
+    # Alternating 100,000 times raised a bare RecursionError when the filter compiled.
+    with pytest.raises(InvalidDocumentError, match=message):
+        alternate(100_000)
 
 
 def test_a_dict_given_as_a_condition_points_at_typed_conditions_and_raw_filter() -> None:
@@ -1218,11 +1289,13 @@ def test_chosen_paths_go_through_an_allowlist() -> None:
     assert bsonic.path(User, "age", allow=allow) is User.age
     assert str(bsonic.path(User, "address.city", allow=allow)) == "address.city"
     with pytest.raises(
-        ValueError, match=r"'email' is not one of the allowed paths of User \(name, age, address\.city\)"
+        ValueError, match=r"path\(\): the name is not one of the allowed paths of User \(name, age, address\.city\)"
     ):
         bsonic.path(User, "email", allow=allow)
-    with pytest.raises(ValueError, match="…' is not one of"):
-        bsonic.path(User, "x" * 100, allow=allow)
+    # The name comes from a request: never in the message, which ends up in logs.
+    with pytest.raises(ValueError, match="the name is not one of") as caught:
+        bsonic.path(User, "s3ntinel-572", allow=allow)
+    assert "s3ntinel-572" not in str(caught.value)
     with pytest.raises(ValueError, match="secret field"):
         bsonic.path(User, "age", allow=(User.age, User.secret_hash))
     with pytest.raises(TypeError, match="is not a path of User"):
@@ -2125,7 +2198,7 @@ def test_geo_conditions_compile_to_geojson_operands() -> None:
         (lambda: Venue.location.intersects({"type": "Point"}), TypeError, "takes a bsonic.geo geometry, got dict"),  # type: ignore[arg-type]
         (lambda: Venue.location.within_distance((1, 2), 5), TypeError, "takes a geo.Point, got tuple"),  # type: ignore[arg-type]
         (lambda: Venue.location.near(CENTER, max_distance=-1), ValueError, "max_distance= is a distance in meters"),
-        (lambda: Venue.location.near(CENTER, min_distance=float("inf")), ValueError, "0 or more, got inf"),
+        (lambda: Venue.location.near(CENTER, min_distance=float("inf")), ValueError, "got a number that is not finite"),
         (lambda: Venue.location.near(CENTER, max_distance=True), TypeError, "takes a number of meters, got bool"),
         (lambda: Venue.location.near(CENTER, min_distance=5, max_distance=1), ValueError, "is above max_distance"),
         (lambda: Venue.location.within_distance(CENTER, float("nan")), ValueError, "distance= is a distance"),
@@ -2239,3 +2312,9 @@ class UnscopedAdmin(UnscopedUser):  # no entity=: its documents carry no type at
 
 def test_a_subclass_without_entities_is_not_scoped() -> None:
     assert plain(compile_filter(UnscopedAdmin.perms == 1, UnscopedUser)) == {"perms": {"$eq": 1}}
+
+
+def test_a_refused_distance_is_never_quoted() -> None:
+    for meters, said in ((-7.25, "a negative number"), (float("nan"), "a number that is not finite")):
+        with pytest.raises(ValueError, match=f"max_distance= is a distance in meters, 0 or more, got {said}$"):
+            Venue.location.near(CENTER, max_distance=meters)

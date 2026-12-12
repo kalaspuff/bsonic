@@ -82,6 +82,13 @@ enum member by its value, a `datetime` to the millisecond. `None` compares only 
 `!=`. A condition is not a boolean: `if condition`, `and`, `or` and `not` raise `TypeError`, since
 they are always a mistake; combine conditions with `&`, `|` and `~`.
 
+A list of conditions, such as one for each word of a search box, combines with
+`bsonic.and_(*conditions)` (or `bsonic.or_(*conditions)`); `condition = condition & part` in a
+loop makes the same filter, in time linear in the number of parts. Conditions nest at most 100
+levels deep (`|` inside `&` inside `|` ...), which is more than a filter can hold when it is sent:
+a deeper one raises `InvalidDocumentError` as it is combined. Bound how many terms a request may
+give all the same: MongoDB limits the size of the filter it is sent.
+
 `to_filter()` gives the filter with values as bsonic reads them back, for logs and tests, and
 `repr(condition)` shows it.
 

@@ -95,7 +95,26 @@ impl Tag {
         }
     }
 
-    /// The tag as messages show it, as Python would (`'grid'`, `2`, `True`).
+    /// The Python type of the tag, for messages that name a stored value without quoting it.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Str(_) => "str",
+            Self::Int(_) => "int",
+            Self::Bool(_) => "bool",
+        }
+    }
+
+    /// The tag as a Python value (a `str`, an `int` or a `bool`).
+    pub fn to_python(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(match self {
+            Self::Str(text) => PyString::new(py, text).into_any().unbind(),
+            Self::Int(number) => number.into_pyobject(py)?.into_any().unbind(),
+            Self::Bool(flag) => PyBool::new(py, *flag).to_owned().into_any().unbind(),
+        })
+    }
+
+    /// The tag as messages show it, as Python would (`'grid'`, `2`, `True`): only for the tags a
+    /// model declares (code), never for one read from a document.
     pub fn shown(&self) -> String {
         match self {
             Self::Str(text) => format!("'{text}'"),

@@ -261,7 +261,7 @@ async def test_a_write_refuses_a_member_that_the_function_reads_back_as_another(
     async with memory_client() as client:
         with pytest.raises(
             bsonic.ValidationError,
-            match=r"body: the discriminator function of Sparse \| Dense gives 'dense' \(Dense\) for the document "
+            match=r"body: the discriminator function of Sparse \| Dense gives the tag of Dense for the document "
             r"this Sparse is stored as: it would read back as Dense",
         ):
             await Sheet.create(client, body=Sparse())
@@ -359,7 +359,7 @@ async def test_a_write_refuses_a_member_whose_document_the_function_cannot_tell(
         with pytest.raises(
             bsonic.ValidationError,
             match=r"picked: the discriminator function of Sparse \| Dense cannot read the document this Sparse is "
-            r"stored as: StopIteration",
+            r"stored as: it raised StopIteration",
         ):
             await Sheet.create(client, body=Dense(), picked=Sparse())
         written = await Sheet.create(client, body=Dense(), told=Sparse(columns=0), picked=Sparse(columns=1))
@@ -438,7 +438,7 @@ def test_a_native_function_discriminator_names_classes_of_their_own() -> None:
 
 A = bsonic.attr
 _READS_AS_DENSE = (
-    r"the discriminator function of Sparse \| Dense gives 'dense' \(Dense\) for the document this Sparse is stored as"
+    r"the discriminator function of Sparse \| Dense gives the tag of Dense for the document this Sparse is stored as"
 )
 
 
@@ -624,3 +624,69 @@ async def test_a_part_of_a_member_changes_through_the_whole_member_or_a_save() -
         desk.side = Panel(columns=5)
         await desk.save()
         assert (await client.model(Desk).get_or_raise(desk.id)).side == Panel(columns=5)
+
+
+# ---- refusals never quote what the function read or gave, nor its exception's text -----------------
+
+SENTINEL = "s3ntinel-572"
+
+
+class Left(BaseModel):
+    kind: str = "left"
+
+
+class Right(BaseModel):
+    kind: str = "right"
+
+
+def by_kind(value: Any) -> str:
+    """The stored kind: "raise..." makes the function raise, quoting it; another unknown kind is its tag."""
+    if not isinstance(value, dict):
+        return "left" if isinstance(value, Left) else "right"
+    kind = value["kind"]
+    if kind.startswith("raise"):
+        raise ValueError(f"no member for {kind}")
+    return kind
+
+
+class Sided(bsonic.PydanticModel, collection="fn_sided"):
+    side: Annotated[Annotated[Left, Tag("left")] | Annotated[Right, Tag("right")], Discriminator(by_kind)]
+
+
+async def test_refusals_never_quote_what_the_function_reads_or_raises() -> None:
+    async with memory_client() as client:
+        repository = client.model(Sided)
+        # Writes: a tag no member has, another member's tag, and the function's exception (its __cause__).
+        with pytest.raises(bsonic.ValidationError) as caught:
+            await repository.create(Sided(side=Left(kind=SENTINEL)))
+        assert SENTINEL not in str(caught.value)
+        assert "side: the discriminator function of Left | Right gives a str, a tag that Left | Right does not " in (
+            str(caught.value)
+        )
+        with pytest.raises(bsonic.ValidationError) as caught:
+            await repository.create(Sided(side=Left(kind="right")))
+        assert "side: the discriminator function of Left | Right gives the tag of Right for the document this Left" in (
+            str(caught.value)
+        )
+        with pytest.raises(bsonic.ValidationError) as caught:
+            await repository.create(Sided(side=Left(kind=f"raise {SENTINEL}")))
+        assert SENTINEL not in str(caught.value)
+        assert "cannot read the document this Left is stored as: it raised ValueError" in str(caught.value)
+        assert isinstance(caught.value.__cause__, ValueError)
+        assert SENTINEL in str(caught.value.__cause__)
+        # Reads.
+        collection = client.collection("fn_sided")
+        await collection.insert_one({"_id": (key := bsonic.ObjectId()), "side": {"kind": SENTINEL}})
+        with pytest.raises(bsonic.DocumentDecodeError) as decoded:
+            await repository.get(key)
+        assert SENTINEL not in str(decoded.value)
+        assert "side: a document whose discriminator function gave a str, a tag that Left | Right does not" in str(
+            decoded.value
+        )
+        await collection.replace_one({"_id": key}, {"side": {"kind": f"raise {SENTINEL}"}})
+        with pytest.raises(bsonic.DocumentDecodeError) as decoded:
+            await repository.get(key)
+        assert SENTINEL not in str(decoded.value)
+        assert "cannot read the stored document: it raised ValueError" in str(decoded.value)
+        assert isinstance(decoded.value.__cause__, ValueError)
+        assert SENTINEL in str(decoded.value.__cause__)

@@ -97,6 +97,23 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **Error messages no longer quote an undeclared key, the value that chooses a union's member, a
+  discriminator function's error or a few other values of data**: as `bsonic.errors` promises,
+  since messages end up in logs. A model with `undeclared="forbid"` named the stored key it
+  refused (now `[…]: a key that no field declares`; the `FieldError`'s path holds it); the
+  refusals of a union chosen by another field (`chosen_by=`) quoted that field's value on reads,
+  writes, update actions, upserts and pydantic input (now its type: `the document's kind is a str
+  that chooses no member of Box | Crate`; a read's `FieldError` holds the value); a discriminator
+  function that raised had its exception's text in the message, which now names its class, the
+  exception being the error's `__cause__` (on reads too, through every read path), and the tag it
+  gave is named by its type; so is an exception other than a `ValueError` or `TypeError` that a
+  codec's `decode()` or `encode()` raised (`total: Money cannot read the stored value: it raised
+  KeyError`, where it quoted `KeyError: 'cents'`); and a stored datetime Python cannot hold quoted its milliseconds, a
+  stored reference quoted its model name and keys, a reference given as a dict of other keys
+  quoted them, `bsonic.path()` quoted the name it refused (a request's sort field), a refused
+  distance quoted it, and `bsonic.expr` refusals quoted their constants (now `Order.qty + a str`)
+  ([#572](https://github.com/kalaspuff/bsonic/issues/572)).
+
 - **A resume token without MongoDB's shape is refused before anything is sent**:
   `ResumeToken.from_text()` and `resume_after=` or `start_after=` of every `watch()` took any
   document, which the server refused with a `CommandError`, so a web API that hands tokens to its
@@ -108,6 +125,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
+
+- **Combining conditions one at a time takes linear time, and nesting them too deep is refused**:
+  `&` and `|` copied every part of the condition before them, so a loop such as
+  `condition = condition & part` over the words of a search box took quadratic time (31 s for
+  100,000 terms, blocking the event loop). It now takes linear time (0.2 s), and the filter is the
+  same; `bsonic.and_(*conditions)` combines a list. Conditions alternated deeper than 100 levels
+  (`|` inside `&` inside `|` ...), which no filter can hold when it is sent, raised a bare
+  `RecursionError` when a few hundred levels or more compiled; they raise `InvalidDocumentError`
+  as they are combined ([#571](https://github.com/kalaspuff/bsonic/issues/571)).
+
 - **An update through a base's path checks its value against the type of each model it writes**:
   where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
   `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
@@ -164,6 +191,26 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the element by its index (`{0: null}`), where MongoDB 7.0 and 8.0 print it with no name
   (`{: null}`). The code and the outcome were the same
   ([#543](https://github.com/kalaspuff/bsonic/issues/543)).
+
+- **The in-memory MongoDB answers commands in a transaction as servers do**: in a transaction,
+  `create` of a collection that exists failed with 48 as servers do, but a view or a time series
+  collection was created where servers refuse it (263, which aborts the transaction);
+  `explain`, `renameCollection`, `validate`, `collStats`, `listDatabases`, `serverStatus` and
+  the like ran or failed as unsupported where servers refuse them with 263 and the transaction
+  goes on; an aggregation with `$out`, `$merge`, `$collStats`, `$indexStats`, `$currentOp`,
+  `$listLocalSessions` and their kin failed as unsupported, without aborting the transaction,
+  where servers refuse it with 263 and abort it; and `createIndexes` through
+  `database.command()` was not implemented. It now runs, as on a server, in a transaction too: on
+  a collection the transaction created and that holds no document, and refused with 263 (which
+  aborts the transaction) on any other ([#552](https://github.com/kalaspuff/bsonic/issues/552)).
+
+- **The in-memory MongoDB refuses concerns and cursors of commands in a transaction as servers
+  do**: in a transaction, `database.command()` ran a command's own read concern, which the driver
+  refuses (`ValidationError`), and its write concern on `create` and `createIndexes`, which
+  servers refuse with 72 (a write concern on a command that takes none was refused, but as the
+  transaction's first command it still started the transaction, which servers never start);
+  `killCursors` ran with a session, which the driver refuses; and a `getMore` of a cursor that
+  does not exist (43) left the transaction going, where servers abort it.
 
 ### Performance
 

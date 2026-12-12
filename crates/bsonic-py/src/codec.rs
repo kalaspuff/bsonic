@@ -147,6 +147,36 @@ pub(crate) fn type_name(value: &Bound<'_, PyAny>) -> String {
     value.get_type().name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
 }
 
+/// A value as messages name it without quoting it (it may be data): `None`, a class by its name
+/// (code), anything else by its type (`a str`, `an int`).
+pub(crate) fn described(value: &Bound<'_, PyAny>) -> String {
+    let value = &unwrapped_choice(value);
+    if value.is_none() {
+        return "None".to_owned();
+    }
+    if let Ok(class) = value.cast::<pyo3::types::PyType>() {
+        return format!("the class {}", class.name().map_or_else(|_| "?".to_owned(), |name| name.to_string()));
+    }
+    with_article(&type_name(value))
+}
+
+/// `a str`, `an int`.
+pub(crate) fn with_article(name: &str) -> String {
+    let article = if name.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+    format!("{article} {name}")
+}
+
+/// What a discriminator function returned: a native model's function's value that is not a class
+/// of its union comes wrapped (`bsonic._schema._NoMember`, which no tag equals), and is unwrapped.
+pub(crate) fn unwrapped_choice<'py>(value: &Bound<'py, PyAny>) -> Bound<'py, PyAny> {
+    if value.get_type().name().is_ok_and(|name| name == "_NoMember")
+        && let Ok(found) = value.getattr("found")
+    {
+        return found;
+    }
+    value.clone()
+}
+
 // ---- encoding -------------------------------------------------------------------------------
 
 /// Where a value is in the document being encoded, for messages (`address.zip`, `tags[2]`).
@@ -173,6 +203,31 @@ pub(crate) type Encoded<T = ()> = Result<T, Box<EncodeError>>;
 
 pub(crate) fn refuse(message: impl Into<String>) -> Box<EncodeError> {
     Box::new(EncodeError { message: message.into(), cause: None, path: Vec::new() })
+}
+
+/// A refusal found by the application's code (a discriminator function), whose exception becomes
+/// the error's `__cause__`: its text may quote the document, and stays out of the message.
+pub(crate) fn refuse_because(message: impl Into<String>, cause: PyErr) -> Box<EncodeError> {
+    Box::new(EncodeError { message: message.into(), cause: Some(cause), path: Vec::new() })
+}
+
+/// An exception that a codec's `validate()` or `encode()` raised: a `ValueError` or a `TypeError`
+/// says what the value may be, as `bsonic.Codec` asks (without quoting it), and keeps its message;
+/// any other `Exception` (an `AttributeError`, a `KeyError`) is incidental, its text may quote the
+/// value, and the message names its class only, the exception being the error's `__cause__`.
+/// `MemoryError`, and what is not an `Exception`, propagate as they are.
+pub(crate) fn codec_raised(error: PyErr) -> Box<EncodeError> {
+    Python::attach(|py| {
+        if error.is_instance_of::<PyValueError>(py)
+            || error.is_instance_of::<PyTypeError>(py)
+            || !error.is_instance_of::<pyo3::exceptions::PyException>(py)
+            || error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+        {
+            return python(error);
+        }
+        let kind = error.get_type(py).qualname().map_or_else(|_| "an exception".to_owned(), |name| name.to_string());
+        refuse_because(format!("its codec raised {kind}"), error)
+    })
 }
 
 pub(crate) fn python(error: PyErr) -> Box<EncodeError> {
@@ -311,8 +366,21 @@ impl EncodeError {
         });
         let location = format!("{what}{}", elide_path(parts.collect()));
         match self.cause {
-            // Errors of bsonic's own checks (a nested ObjectId(...) call, ...) keep their class.
-            Some(cause) if cause.is_instance_of::<InvalidDocumentError>(py) => cause,
+            Some(cause) if !self.message.is_empty() => {
+                let error = InvalidDocumentError::new_err(format!("{location}: {}", self.message));
+                error.set_cause(py, Some(cause));
+                error
+            }
+            // Errors of bsonic's own checks (a nested ObjectId(...) call, ...) keep their class, and
+            // `MemoryError` and what is not an `Exception` (`KeyboardInterrupt`) propagate as they
+            // are: they say nothing of the value.
+            Some(cause)
+                if cause.is_instance_of::<InvalidDocumentError>(py)
+                    || cause.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+                    || !cause.is_instance_of::<pyo3::exceptions::PyException>(py) =>
+            {
+                cause
+            }
             Some(cause) => {
                 let error = InvalidDocumentError::new_err(format!("{location}: {}", cause.value(py)));
                 error.set_cause(py, Some(cause));
@@ -868,7 +936,7 @@ impl<'py> Encoder<'py> {
             if error.is_instance_of::<PyValueError>(py) || error.is_instance_of::<PyTypeError>(py) {
                 refuse(format!("{}: {}", type_name(value), error.value(py)))
             } else {
-                python(error)
+                codec_raised(error)
             }
         };
         let codec = self.types.type_codec.bind(py).call1((&class,)).map_err(refused)?;
@@ -887,7 +955,7 @@ impl<'py> Encoder<'py> {
         let tag = self.value(&stored, depth + 1);
         self.strict = strict;
         tag.map(Some).map_err(|mut error| {
-            if error.cause.is_none() {
+            if !error.message.is_empty() {
                 error.message =
                     format!("{} (in the value that the codec of {} returned)", error.message, type_name(value));
             }
@@ -1092,9 +1160,8 @@ fn datetime_to_py(py: Python<'_>, millis: i64) -> PyResult<Bound<'_, PyAny>> {
     let types = types(py)?;
     let civil = bsonic_core::datetime::civil_from_millis(millis);
     if !(1..=9999).contains(&civil.year) {
-        return Err(InvalidResponseError::new_err(format!(
-            "a datetime outside the years 1 to 9999 that Python supports ({millis} ms since 1970-01-01)"
-        )));
+        // (Its instant is a stored value: left out of the message.)
+        return Err(InvalidResponseError::new_err("a datetime outside the years 1 to 9999 that Python supports"));
     }
     types.datetime.bind(py).call1((
         civil.year,

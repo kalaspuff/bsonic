@@ -75,8 +75,10 @@ class Codec[T]:
 
         Any exception it raises (a ``KeyError`` of a document that lacks a key as much as a
         ``ValueError``) says that the stored value cannot be read: the read raises
-        ``DocumentDecodeError``, which names the field (and the exception's type, unless it is a
-        ``ValueError`` or a ``TypeError``, whose message is taken as it is), or follows the query's
+        ``DocumentDecodeError``, which names the field and takes the message of a ``ValueError`` or
+        a ``TypeError`` as it is (say what is wrong without quoting the value, as ``validate()``
+        does); any other exception is named by its class, and is the error's ``__cause__`` (its
+        text may quote the value), or the read follows the query's
         ``on_decode_error``. ``MemoryError``, and what is not an ``Exception``
         (``KeyboardInterrupt``), stop the read.
 

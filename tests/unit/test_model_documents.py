@@ -154,8 +154,12 @@ def test_documents_that_from_document_upgrades_cannot_hold_operators_or_paths() 
 
 
 def test_forbidden_undeclared_keys_fail_reads() -> None:
-    with pytest.raises(DocumentDecodeError, match='the key "extra" that no field declares'):
-        Strict.from_document({"_id": ObjectId(), "name": "x", "extra": 1})
+    # The key is a stored name another writer chose (an email used as a key): masked, as dict keys are.
+    with pytest.raises(DocumentDecodeError) as caught:
+        Strict.from_document({"_id": ObjectId(), "name": "x", "ada@example,com": 1})
+    assert str(caught.value).endswith('[…]: a key that no field declares (the model is undeclared="forbid")')
+    assert "ada@example,com" not in str(caught.value)
+    assert [error.path for error in caught.value.errors] == ["['ada@example,com']"]
 
 
 def test_upgrades_run_for_documents_that_fail() -> None:
