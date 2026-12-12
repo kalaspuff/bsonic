@@ -220,8 +220,9 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
   `bsonic.ttl()` (the datetime that expires the document; `bsonic.ttl(default=None)` with
   `Attr[datetime | None]` for documents that may never expire). Reading one before the first
   write raises `FieldNotLoadedError` (an `AttributeError`).
-- `ValidationError.errors` lists every problem as `FieldError(path, message, value)`; messages
-  never quote values.
+- `ValidationError.errors` lists every problem as `FieldError(path, message, value)`, on every
+  `ValidationError` (an `InvalidDocumentError` or a `DocumentTooLargeError` lists the one it names,
+  at `"__model__"` when it is the whole document's); messages never quote values.
 - Class attributes that are not fields are `ClassVar[...]`; other instance attributes need a slot
   (`__slots__ = ("_cache",)`). Field names cannot start with `_` or be a method of the model
   (`save`, `find`, `copy`, ...).
@@ -1093,6 +1094,7 @@ server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never q
 | Error | Raised when | What to do |
 | --- | --- | --- |
 | `ValidationError` | A value or request is invalid, before it is sent (`.errors`); a `PydanticModel`'s constructor (also through `create(**values)`), `model_validate()` and assignments raise pydantic's own `pydantic.ValidationError` instead, a class of its own | Fix the input |
+| `InvalidDocumentError` | A `ValidationError`: a value BSON cannot store or MongoDB would misread, such as a `dict` key that starts with `$` or holds `.`, documents nested over 100 levels, an integer over 64 bits; met by every write of user input into a `dict`, `JsonValue` or `Any` field (`.errors` names the path) | 422; fix or refuse the input |
 | `DocumentTooLargeError` | A `ValidationError`: a document or update over MongoDB's 16 MiB limit (before it is sent, or the server's `BSONObjectTooLarge`) | 413, or store the large value elsewhere and keep a reference |
 | `DocumentNotFoundError` | `get_or_raise()`, `one()`, `refresh()`, a write of a missing document (`.id`); `GridFSFileNotFoundError`, a GridFS file by id or name | 404, or create it |
 | `GridFSCorruptFileError` | A GridFS file's chunk is missing or of the wrong size (`.id`, `.n`) | Upload it again, or read from the primary |

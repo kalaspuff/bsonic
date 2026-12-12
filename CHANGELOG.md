@@ -28,6 +28,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the members that answered, the new primary among them, suited the operation because "a read of
   the primary needs a primary". It now says that a cursor reads its next batch only from the
   server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
+- **Every `ValidationError` lists its problem in `.errors`**: an `InvalidDocumentError` (a `dict`
+  key that starts with `$` or holds `.`, documents nested too deep, an integer over 64 bits), a
+  `DocumentTooLargeError` and the refusals of arguments had an empty `.errors`, so a handler that
+  answers with it (the web applications guide's 422 handler) answered `{"detail": []}`. Such an
+  error now lists the one problem it names as a `FieldError`: at its path within the document
+  (`metadata`, `metadata[…]`, without the model's name), or at `"__model__"` when it is the whole
+  document's or request's; values stay out, as in the messages. The web applications guide answers
+  a `DocumentTooLargeError` with a 413 ([#600](https://github.com/kalaspuff/bsonic/issues/600)).
 - **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
   decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
   1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:

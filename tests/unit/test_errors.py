@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import pickle
+from typing import Any
 
 import pytest
 
@@ -118,3 +119,69 @@ def test_subclasses_with_their_own_constructor_pickle() -> None:
 def test_errors_are_raised_and_caught_by_their_base_classes() -> None:
     with pytest.raises(errors.ServerError):
         raise make_duplicate()
+
+
+# ---- .errors of every ValidationError (#600) -----------------------------------------------------
+
+
+class Order(bsonic.PydanticModel, collection="orders"):
+    metadata: dict[str, bsonic.JsonValue] = {}  # noqa: RUF012 - pydantic copies the default
+
+
+class Note(bsonic.Model, collection="notes"):
+    tags: bsonic.Attr[list[str]] = bsonic.field(default_factory=list)
+
+
+def _nested(levels: int) -> object:
+    value: object = "secret"
+    for _ in range(levels):
+        value = {"k": value}
+    return value
+
+
+@pytest.mark.parametrize(
+    ("metadata", "path", "problem"),
+    [
+        ({"$set": "secret"}, "metadata", "keys must not start with '$' (MongoDB reads them as operators)"),
+        ({"a.b": "secret"}, "metadata", "keys must not contain '.' (MongoDB reads them as paths)"),
+        ({"k": _nested(120)}, "metadata[…][…][…][…][…]…(89 more levels)…[…][…][…][…][…]", "documents and arrays"),
+        ({"k": 2**70}, "metadata[…]", "integers must fit in 64 bits"),
+    ],
+)
+def test_an_invalid_document_lists_its_problem_in_errors(metadata: dict[str, Any], path: str, problem: str) -> None:
+    with pytest.raises(errors.InvalidDocumentError) as caught:
+        Order.model_construct(metadata=metadata).to_document()  # (pydantic itself refuses deep ones on Windows)
+    (found,) = caught.value.errors
+    assert found.path == path
+    assert found.message.startswith(problem)
+    assert str(caught.value) == f"Order.{found}"  # the message, without the model's name
+    assert "secret" not in repr(caught.value.errors)
+    assert found.value is None
+    assert pickle.loads(pickle.dumps(caught.value)).errors == caught.value.errors
+
+
+def test_an_invalid_value_of_a_native_model_lists_its_problem_at_its_path() -> None:
+    note = Note()
+    note.tags.append(1)  # type: ignore[arg-type]  # a list appended to after it was checked
+    with pytest.raises(errors.InvalidDocumentError) as caught:
+        note.to_document()
+    assert [(problem.path, str(problem)) for problem in caught.value.errors] == [
+        ("tags[0]", str(caught.value).removeprefix("Note."))
+    ]
+
+
+def test_validation_errors_that_name_one_problem_list_it_at_the_whole_document() -> None:
+    too_large = errors.DocumentTooLargeError("insert_one: the document is too large")
+    assert too_large.errors == (errors.FieldError("__model__", "insert_one: the document is too large"),)
+    too_large.message = "the document is too large"  # (what the core sets: the text after the operation)
+    assert too_large.errors == (errors.FieldError("__model__", "the document is too large"),)
+    assert errors.ValidationError("the session has ended").errors == (
+        errors.FieldError("__model__", "the session has ended"),
+    )
+    # Errors that set their field errors keep them, none included.
+    assert errors.validation_error("Order is invalid", []).errors == ()
+    assert errors.DocumentDecodeError("a document of Order does not fit").errors == ()
+    listed = errors.validation_error("x", [errors.FieldError("email", "must be an email")])
+    assert listed.errors == (errors.FieldError("email", "must be an email"),)
+    assert copy.copy(listed).errors == listed.errors
+    assert errors.ValidationError.errors == ()
