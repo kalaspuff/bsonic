@@ -15,10 +15,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   guarded by `{"$type": "object"}`, which an array of documents matches by its elements, and
   `each()` and `where()` paths had no guard: MongoDB read a key of digits (`"1000000"`, which a
   request may choose) as an index, overwriting an element or padding the array with nulls up to
-  it (a document of megabytes from one small request). Such an action now needs a document that
-  is not an array (an update of one document raises `ValidationError` where the value is an
-  array), and through `each()` or `where()` it changes only the elements whose value is not an
-  array.
+  it (a document of megabytes from one small request). Such an action now needs every value of
+  any type on its path that holds a key to be a document that is not an array (an update of one
+  document raises `ValidationError` where one is an array), and through `each()` or `where()` it
+  changes only the elements whose such values are not arrays. `F()` paths are as before.
 
 ## [0.7.1] - 2026-12-11
 

@@ -1340,6 +1340,24 @@ def test_keys_of_values_of_any_type_never_name_elements_of_an_array() -> None:
     assert plain(compiled.array_filters) == [{"l0": {"$not": {"$type": "array"}}}]
     # A field of the elements is as before.
     assert plain(compile_update([Profile.items.each().extra.set(1)]).update) == {"$set": {"items.$[].extra": 1}}
+    # Every value of any type on the way holds a key, which an array would read as an index too.
+    assert guards(Profile.settings["5"]["b"].set(1)) == [
+        ({"$and": [{"settings": document}, {"settings.5": document}]}, "settings['5']['b']", message)
+    ]
+    compiled = compile_update([Profile.items.each().extra["5"]["b"].set(1)])
+    assert plain(compiled.update) == {"$set": {"items.$[l0].extra.5.b": 1}}
+    assert plain(compiled.array_filters) == [
+        {"l0.extra": {"$not": {"$type": "array"}}, "l0.extra.5": {"$not": {"$type": "array"}}}
+    ]
+    compiled = compile_update([Profile.settings["5"].each()["b"].set(1)])
+    assert plain(compiled.update) == {"$set": {"settings.5.$[l0].b": 1}}
+    assert plain(compiled.array_filters) == [{"l0": {"$not": {"$type": "array"}}}]
+    assert [condition.to_filter() for condition, _ in compiled.guards] == [{"settings": document}]
+    # F() names keys that no field declares, whose values bsonic knows nothing of: as before.
+    compiled = compile_update([bsonic.F("legacy").each().qty.set(1)])
+    assert plain(compiled.update) == {"$set": {"legacy.$[].qty": 1}}
+    assert compiled.array_filters == []
+    assert compiled.guards == []
 
 
 class Wallet(bsonic.Model, collection="wallets"):

@@ -498,11 +498,17 @@ async def test_keys_of_values_of_any_type_never_name_elements_of_an_array(models
         await settings.update(listed.id, Settings.values["1000"].set("x"))
     result = await settings.update_many(Settings.id == listed.id, Settings.values["0"].set("x"))
     assert result.modified_count == 0
+    # Also a key further up the path, which an element's key of that name would let through.
+    keyed_elements = await settings.create(Settings(values=[{"1000": {"a": 1}}]))
+    with pytest.raises(bsonic.ValidationError, match="the value that holds the key is missing"):
+        await settings.update(keyed_elements.id, Settings.values["1000"]["b"].set("x"))
+    assert (await stored(models, Settings, keyed_elements.id))["values"] == [{"1000": {"a": 1}}]
     # each() changes the elements whose value is a document, and leaves the arrays as they are.
     await settings.update(listed.id, Settings.holders.each().extra["1000"].set("x"), returning=False)
+    await settings.update(listed.id, Settings.holders.each().extra["2000"]["b"].set("y"), returning=False)
     document = await stored(models, Settings, listed.id)
     assert document["values"] == [{"theme": "dark"}]
-    assert document["holders"] == [{"extra": [1]}, {"extra": {"1000": "x"}}]
+    assert document["holders"] == [{"extra": [1]}, {"extra": {"1000": "x", "2000": {"b": "y"}}}]
     # A document takes the key.
     keyed = await settings.create(Settings(values={"theme": "dark"}))
     await settings.update(keyed.id, Settings.values["1000"].set("x"), returning=False)
