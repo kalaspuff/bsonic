@@ -625,7 +625,17 @@ fn server_event(events: &EventBus, deployment: &DeploymentState, event: SdamEven
 
 /// The driver's `Document` of raw BSON (filters, updates and pipelines; the driver's API takes
 /// no raw BSON for them).
+///
+/// The conversion recurses once per level, so a document nested deeper than any server reads is
+/// refused first, by a walk that goes no deeper than that: thousands of levels in a few kilobytes
+/// would overflow the stack of the thread that converts them.
 fn document(raw: &RawDocument) -> Result<Document> {
+    if crate::mql::depth::check(raw.into(), "").is_err() {
+        return Err(Error::invalid_argument(format!(
+            "a document nests documents and arrays more than {} levels deep, which a server refuses",
+            crate::mql::depth::MAX_DEPTH
+        )));
+    }
     Document::try_from(raw).map_err(|error| Error::invalid_argument(format!("invalid BSON document: {error}")))
 }
 
@@ -1396,6 +1406,21 @@ impl Backend for DriverBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documents_too_deep_for_a_server_are_refused_before_they_are_converted() {
+        // The conversion recurses once per level: a deep document must be refused by the walk
+        // that stops at the server's limit, whatever its depth, never overflow the stack.
+        let levels = |count: usize| vec![("a", 0x03); count];
+        assert!(document(&crate::mql::depth::nest(&levels(200))).is_ok());
+        for deep in [201, 100_000] {
+            let error = document(&crate::mql::depth::nest(&levels(deep))).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert!(error.message.contains("more than 200 levels deep"), "{}", error.message);
+        }
+        let arrays = crate::mql::depth::nest(&[("a", 0x04); 100_000]);
+        assert_eq!(document(&arrays).unwrap_err().kind, ErrorKind::InvalidArgument);
+    }
 
     fn state(set_name: Option<&str>, servers: Vec<(&str, ServerType, Option<&str>)>) -> DeploymentState {
         let state = DeploymentState::default();

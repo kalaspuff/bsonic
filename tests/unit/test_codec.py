@@ -275,9 +275,45 @@ def test_arrays_nested_deeper_than_bson_allows_are_refused_when_read(levels: int
             for _ in range(levels - 1):
                 (value,) = value
             assert value == []
+        elif decode is decoders[1]:  # a raw document refuses such bytes when it is made
+            with pytest.raises(InvalidDocumentError, match="nest more than 200 levels deep"):
+                decode(data)
         else:
             with pytest.raises(InvalidResponseError, match="nest too deep"):
                 decode(data)
+
+
+def nested_documents(levels: int, key: bytes = b"a") -> bytes:
+    """``{"a": {"a": ... {}}}`` with ``levels`` documents below the root, built without recursion."""
+    inner = b"\x05\x00\x00\x00\x00"
+    prefix = b"\x03" + key + b"\x00"
+    lengths = [len(inner)]
+    for _ in range(levels - 1):
+        lengths.append(lengths[-1] + 4 + len(prefix) + 1)
+    body = b"".join(struct.pack("<i", length) + prefix for length in reversed(lengths[1:]))
+    return element(0x03, body + inner + b"\x00" * (levels - 1), key=key)
+
+
+@pytest.mark.parametrize("levels", [201, 3_000, 100_000])
+def test_raw_documents_nested_deeper_than_a_server_reads_are_refused_when_made(levels: int) -> None:
+    # Such a document took a few kilobytes and crashed the process (a stack overflow) when the
+    # driver converted it for a command; a server refuses more than 200 levels anyway.
+    with pytest.raises(InvalidDocumentError, match="nest more than 200 levels deep"):
+        _core.RawDocument(nested_documents(levels))
+    raw = _core.RawDocument(nested_documents(200))
+    assert bytes(raw) == nested_documents(200)
+
+
+def test_raw_documents_inside_documents_count_their_levels() -> None:
+    # A raw document is written as its bytes: its levels add to those of what holds it, and the
+    # whole may not nest deeper than a server reads.
+    raw = _core.RawDocument(nested_documents(198))
+    assert len(_core.encode({"filter": {"x": raw}})) > raw.nbytes  # 200 levels: written as it is
+    for document in ({"filter": {"x": {"$eq": raw}}}, {"filter": {"$and": [{"x": raw}]}}):
+        with pytest.raises(InvalidDocumentError, match="nest more than 200 levels deep"):
+            _core.encode(document)
+    with pytest.raises(InvalidDocumentError, match="nest more than 200 levels deep"):
+        _core.encode([{"a": {"b": {"c": raw}}}][0])
 
 
 def test_resume_tokens_from_text_nested_too_deep_are_refused() -> None:

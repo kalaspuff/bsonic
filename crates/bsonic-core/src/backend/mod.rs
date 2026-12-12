@@ -312,6 +312,9 @@ pub struct IndexSpec {
 /// driver leaves them out.
 pub(crate) fn parse_collation(raw: Option<&RawDocumentBuf>) -> Result<Option<mongodb::options::Collation>> {
     raw.map(|raw| {
+        if crate::mql::depth::check(raw.as_ref().into(), "").is_err() {
+            return Err(Error::invalid_argument("invalid collation: it nests documents too deep"));
+        }
         let document = bson::Document::try_from(raw.as_ref())
             .map_err(|error| Error::invalid_argument(format!("invalid BSON document: {error}")))?;
         bson::deserialize_from_document(document).map_err(|error| {

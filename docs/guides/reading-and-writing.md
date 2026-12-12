@@ -80,7 +80,10 @@ async for batch in events.find_raw_batches({"day": {"$eq": day}}, batch_size=10_
 A `bsonic.RawDocument` is a read-only mapping over one document's BSON: indexing, `get()`, `in`,
 `len()` and iteration read the BSON as they go, `items()` and `values()` decode it in one pass,
 `raw.decode()` gives a dict (faster than `dict(raw)`, which looks up each key), and `bytes(raw)`
-is the BSON.
+is the BSON. `bsonic.RawDocument(data)` makes one of BSON bytes, which must be one valid document
+that nests documents and arrays no more than 200 levels deep, as a server reads them
+(`InvalidDocumentError` otherwise); it is written as it is wherever it goes, and the levels of
+what holds it count with its own.
 Queries of models read them with `raw()` ([partial and shaped reads](repositories.md#partial-and-shaped-reads)).
 
 `sort` takes a mapping (`{"age": -1, "name": 1}`) or `(field, direction)` pairs, in order of

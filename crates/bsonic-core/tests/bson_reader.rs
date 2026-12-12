@@ -248,6 +248,18 @@ proptest! {
     }
 
     #[test]
+    fn the_depth_of_any_bytes_is_read_or_refused(
+        data in document(),
+        mutations in prop::collection::vec(mutation(), 1..5),
+        fix_length in any::<bool>(),
+    ) {
+        let data = mutate(data, &mutations, fix_length);
+        if reader::check_document(&data).is_ok() {
+            let _ = reader::depth(&data, 200);
+        }
+    }
+
+    #[test]
     fn valid_documents_walk_as_the_bson_crate_reads_them(data in document()) {
         let document = RawDocument::from_bytes(&data).expect("a valid document");
         let expected = walk_bson(document).expect("the bson crate reads what it wrote");
@@ -284,4 +296,47 @@ fn element_types_agree_with_the_bson_crate() {
     ] {
         assert_eq!(tag, kind as u8);
     }
+}
+
+/// `{"a": {"a": ... {"z": 1}}}` (or arrays, `kind` `0x04`) with `levels` levels below the root,
+/// built without recursion.
+fn nested(levels: usize, kind: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut starts = Vec::with_capacity(levels + 1);
+    for level in 0..levels {
+        starts.push(bytes.len());
+        bytes.extend_from_slice(&[0, 0, 0, 0, if level == 0 { 0x03 } else { kind }]);
+        bytes.extend_from_slice(if level > 0 && kind == 0x04 { b"0\0" } else { b"a\0" });
+    }
+    starts.push(bytes.len());
+    bytes.extend_from_slice(&[0, 0, 0, 0, 0x10, b'z', 0, 1, 0, 0, 0]);
+    for start in starts.into_iter().rev() {
+        bytes.push(0);
+        let length = u32::try_from(bytes.len() - start).expect("under 4 GiB").to_le_bytes();
+        bytes[start..start + 4].copy_from_slice(&length);
+    }
+    bytes
+}
+
+#[test]
+fn depth_counts_the_levels_below_the_root_without_recursion() {
+    for kind in [0x03, 0x04] {
+        for levels in [0, 1, 2, 199, 200] {
+            let data = nested(levels, kind);
+            assert!(RawDocument::from_bytes(&data).is_ok());
+            assert_eq!(reader::depth(&data, 200).expect("a valid document"), levels);
+            assert!(data.len() >= reader::least_bytes(levels));
+        }
+        // Past the limit, reading stops: a document far deeper than any stack could recurse.
+        assert_eq!(reader::depth(&nested(201, kind), 200).expect("a valid document"), 201);
+        assert_eq!(reader::depth(&nested(1_000_000, kind), 200).expect("a valid document"), 201);
+    }
+    let scoped = bson::rawdoc! {
+        "f": bson::RawJavaScriptCodeWithScope { code: "x".into(), scope: bson::rawdoc! {"s": {"t": 1}} },
+    };
+    assert_eq!(reader::depth(scoped.as_bytes(), 200).expect("a valid document"), 2);
+    let mut broken = nested(3, 0x03);
+    let inner = broken.len() - 20;
+    broken[inner] = 0x7E; // an unknown type deep inside
+    assert!(reader::depth(&broken, 200).is_err());
 }

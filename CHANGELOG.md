@@ -8,6 +8,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Security
+
+- **A raw document nested thousands of levels deep is refused, never a crash**: a
+  `bsonic.RawDocument` made of a few kilobytes of BSON nested a thousand levels or more, given to
+  a command sent to a server (a filter, an update, a sort or a pipeline of `Collection`'s
+  methods, `raw_filter()`, or inside a dict there), crashed the process with a stack overflow as
+  the driver converted it. `RawDocument(data)` refuses bytes that nest documents and arrays more
+  than 200 levels below their root (servers refuse them anyway), with `InvalidDocumentError`; a
+  raw document inside a document counts its levels with those that hold it; and every document
+  the driver converts is checked first, without recursion.
+
 ### Bug fixes
 
 - **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
