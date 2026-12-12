@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A cursor whose server is gone is no longer said to need a primary**: when the member that
+  opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
+  read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
+  the members that answered, the new primary among them, suited the operation because "a read of
+  the primary needs a primary". It now says that a cursor reads its next batch only from the
+  server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
+
 ## [0.7.2] - 2026-12-12
 
 bsonic 0.7.2 is a release of fixes and no feature, from a security review of the library's own
