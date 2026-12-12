@@ -385,3 +385,13 @@ def test_invalid_bson_is_refused() -> None:
         _core.decode(b"\x05\x00\x00\x00")
     with pytest.raises((InvalidDocumentError, InvalidResponseError)):
         _core.decode(element(0x02, struct.pack("<i", 100) + b"short\x00"))
+
+
+def test_a_stored_datetime_python_cannot_hold_is_not_quoted() -> None:
+    # A stored value: the message says what is wrong without its instant.
+    millis = 2**62 + 572
+    element = b"\x09at\x00" + struct.pack("<q", millis)
+    data = struct.pack("<i", 4 + len(element) + 1) + element + b"\x00"
+    with pytest.raises(InvalidResponseError, match="a datetime outside the years 1 to 9999") as caught:
+        _core.decode(data)
+    assert str(millis) not in str(caught.value)

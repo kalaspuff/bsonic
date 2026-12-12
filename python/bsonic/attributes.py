@@ -1023,7 +1023,12 @@ class ChosenBy:
             # An int or a str outside the mapping (a Literal's or an enum's values all choose): the
             # union would take whichever member the dict fits.
             values = " or ".join(repr(key) for key in self.members)
-            raise ValueError(f"{self.field} is {chosen!r}, which chooses no member: set {self.field} to {values}")
+            # The value may come from a request: its type only (pydantic's error holds the input).
+            kind = type(chosen).__name__
+            raise ValueError(
+                f"{self.field} is {'an' if kind[:1].lower() in 'aeiou' else 'a'} {kind} that chooses no member: set "
+                f"{self.field} to {values}"
+            )
         validate = getattr(member, "model_validate", None)
         return value if validate is None else validate(value)
 

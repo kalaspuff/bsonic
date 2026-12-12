@@ -50,7 +50,7 @@ async def test_reads_writes_and_updates_keep_the_member_the_field_chooses(models
     result = await repository.update_many(Page.id == page.id, Page.layout.set("stack"))
     assert result.modified_count == 0
     read.layout = "stack"
-    with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout is 'stack'"):
+    with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout chooses Stack"):
         await read.save()
 
 
@@ -84,7 +84,7 @@ async def test_a_pipeline_update_keeps_the_guard_of_one_set_alone(models: bsonic
     repository = models.model(Board)
     board = await Board.create(models, layout="grid", content=Grid(size=2))
     # The sibling set alone, beside a computed value: the stored Grid does not read as a Stack.
-    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's content is a member that 'stack'"):
+    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's content is a member that the value set"):
         await repository.update(board, Board.layout.set("stack"), Board.views.set(Board.views + 1))
     stored = await models.collection("chosen_boards").find_one({"_id": board.id})
     assert stored is not None
@@ -124,7 +124,7 @@ async def test_the_field_that_chooses_set_alone_where_it_is_missing(models: bson
     result = await repository.update_many(Board.id == oid, Board.layout.set("grid"))
     assert result.modified_count == 1
     await models.collection("chosen_boards").update_one({"_id": oid}, {"$unset": {"layout": ""}})
-    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's content is a member that 'stack'"):
+    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's content is a member that the value set"):
         await repository.update(board, Board.layout.set("stack"))
 
 
@@ -148,7 +148,7 @@ async def test_an_upsert_whose_filter_gives_the_field_that_chooses(models: bsoni
     with pytest.raises(ValueError, match=r"update_many\(upsert=True\) of Board: layout: .* would insert another"):
         await repository.update_many(Board.content == Stack(size=7), Board.layout.set("stack"), upsert=True)
     assert await repository.find(Board.content == Stack(size=7)).count() == 1  # the grid board alone
-    with pytest.raises(ValueError, match=r"gives Board.content a Stack, and Board.layout is set to 'grid'"):
+    with pytest.raises(ValueError, match=r"Board.content a Stack, and Board.layout is set to a str that chooses Grid"):
         await repository.update_many(Board.content == Stack(size=7), Board.layout.set("grid"), upsert=True)
 
 
@@ -196,7 +196,7 @@ async def test_the_field_that_chooses_set_alone_where_the_union_has_an_old_name(
     await collection.insert_one({"_id": oid, "layout": "stack", "old_body": {"size": 2}, "back": None})
     card = await repository.get_or_raise(oid)
     assert (card.body, card.back) == (Stack(size=2), None)
-    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's body is a member that 'grid'"):
+    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's body is a member that the value set"):
         await repository.update(card, Card.layout.set("grid"))
     assert (await repository.get_or_raise(oid)).body == Stack(size=2)
     # None under the key itself, or under the old name, or no body at all: any layout takes it.
@@ -208,7 +208,7 @@ async def test_the_field_that_chooses_set_alone_where_the_union_has_an_old_name(
     await collection.replace_one({"_id": oid}, {"layout": "stack"})
     card = await repository.get_or_raise(oid)
     assert card.back == Stack()
-    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's back is a member that 'grid'"):
+    with pytest.raises(bsonic.ValidationError, match=r"layout: the document's back is a member that the value set"):
         await repository.update(card, Card.layout.set("grid"))
 
 

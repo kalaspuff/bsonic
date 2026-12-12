@@ -82,8 +82,8 @@ def test_the_name_of_a_polymorphic_subclass_is_its_entity() -> None:
         (ObjectId(), r"an id alone does not say which model it is of"),
         (3, r"an id alone does not say which model it is of"),
         ({"model": "Video", "id": 1}, r"the model is one of 'Post', 'Photo', got str"),
-        ({"model": "Photo"}, r"got a document of the keys 'model'"),
-        ({"model": "Photo", "id": 1, "x": 2}, r"got a document of the keys 'id', 'model', 'x'"),
+        ({"model": "Photo"}, r"got a document of other keys"),
+        ({"model": "Photo", "id": 1, "x": 2}, r"got a document of other keys"),
         ({"model": "Photo", "id": "seven"}, r"Ref\[Photo\]"),
         (Ref(Animal, ObjectId()), r"expected Ref\[Post\] \| Ref\[Photo\], got a reference to Animal"),
         (Animal(), r"expected Ref\[Post\] \| Ref\[Photo\] \(an instance of Post or Photo\), got"),
@@ -97,9 +97,9 @@ def test_what_a_field_refuses(value: object, message: str) -> None:
 def test_the_stored_form_must_be_exact() -> None:
     post_id = ObjectId()
     for stored, message in [
-        ({"id": post_id, "model": "Post"}, r"in that order, got a document of the keys \"id\" and \"model\""),
+        ({"id": post_id, "model": "Post"}, r"in that order, got a document of two other keys, or of these in another"),
         ({"model": "Post"}, r"stored as \{\"model\": name, \"id\": id\}, got a document of other keys"),
-        ({"model": "Video", "id": post_id}, r"a reference to \"Video\", a model that Ref\[Post\] \| Ref\[Photo\]"),
+        ({"model": "Video", "id": post_id}, r"a reference to a model that Ref\[Post\] \| Ref\[Photo\] does not"),
         ({"model": 1, "id": post_id}, r"names its model with a string, got int"),
         ({"model": "Photo", "id": "x"}, r"target"),
         (post_id, r"target"),
@@ -681,3 +681,12 @@ def test_an_alias_that_names_itself_is_left_as_it_is() -> None:
 
     held = Holder(value={"a": [1, None]}, inner=EmbeddedJson(value=["x", {"b": 2}]))
     assert Holder.from_document(held.to_document()) == held
+
+
+def test_a_stored_reference_to_an_undeclared_model_is_not_quoted() -> None:
+    # The stored name is another writer's: in the FieldError's value, not in the message.
+    stored = {"model": "s3ntinel-572", "id": ObjectId()}
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
+        Comment.from_document({"_id": ObjectId(), "target": stored})
+    assert "s3ntinel-572" not in str(caught.value)
+    assert [error.value for error in caught.value.errors] == ["s3ntinel-572"]

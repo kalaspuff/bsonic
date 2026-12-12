@@ -247,7 +247,14 @@ def _info(value: object) -> _Info | None:
 
 
 def _shown(value: object) -> str:
-    return repr(value) if isinstance(value, (Path, Expression)) else f"{type(value).__name__} {value!r}"
+    """An operand as messages show it: a path or an expression (code) as written, a constant by its type.
+
+    A constant may come from a request, and messages end up in logs.
+    """
+    if isinstance(value, (Path, Expression)):
+        return repr(value)
+    name = type(value).__name__
+    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
 
 
 class _Text:

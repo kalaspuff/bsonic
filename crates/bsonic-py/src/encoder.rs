@@ -649,7 +649,8 @@ impl<'py> Encoder<'py> {
         let class = |plan: &Bound<'py, DocumentPlan>| {
             plan.get().cls.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
         };
-        let shown = found.repr().map_or_else(|_| "?".to_owned(), |shown| shown.to_string());
+        // The value of the field that chooses may be data (a free `str` from a request): messages
+        // name the field and the value's type, never the value.
         let Some(own) = plan_of(value).map_err(python)? else {
             return Ok(()); // refused already, as a value of another type
         };
@@ -665,15 +666,20 @@ impl<'py> Encoder<'py> {
                     .collect();
                 values.sort();
                 Err(refuse(format!(
-                    "a {given}, but {} is {shown}, which chooses {chosen}: it would read back as {chosen}; set {} to \
-                     {}, or {} to a {chosen}",
+                    "a {given}, but {} chooses {chosen}: it would read back as {chosen}; set {} to {}, or {} to a \
+                     {chosen}",
                     sibling.label,
                     sibling.label,
                     values.join(" or "),
                     field.label
                 )))
             }
-            None => Err(refuse(format!("{} is {shown}, which chooses no member of {}", sibling.label, tagged.name))),
+            None => Err(refuse(format!(
+                "{} is {} that chooses no member of {}",
+                sibling.label,
+                crate::codec::described(&found),
+                tagged.name
+            ))),
         }
     }
 
@@ -707,28 +713,29 @@ impl<'py> Encoder<'py> {
                 if error.is_instance_of::<pyo3::exceptions::PyException>(py)
                     && !error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) =>
             {
+                // Its text may quote the document: the exception is the error's `__cause__`.
                 let kind =
                     error.get_type(py).qualname().map_or_else(|_| "an exception".to_owned(), |name| name.to_string());
-                let detail = error.value(py).str().map(|text| text.to_string()).unwrap_or_default();
-                return Err(refuse(format!(
-                    "the discriminator function of {} cannot read the document this {} is stored as: {kind}{}",
-                    tagged.name,
-                    class(own),
-                    if detail.is_empty() { String::new() } else { format!(": {detail}") }
-                )));
+                return Err(crate::codec::refuse_because(
+                    format!(
+                        "the discriminator function of {} cannot read the document this {} is stored as: it raised \
+                         {kind}",
+                        tagged.name,
+                        class(own)
+                    ),
+                    error,
+                ));
             }
             Err(error) => return Err(python(error)),
         };
-        let shown = || chosen.repr().map_or_else(|_| "?".to_owned(), |shown| shown.to_string());
         match Tag::of(&chosen).map_err(python)?.and_then(|found| tagged.plans.get(&found)) {
             Some(plan) if plan.bind(py).is(own) => Ok(()),
             Some(plan) => {
                 let other = class(plan.bind(py));
                 Err(refuse(format!(
-                    "the discriminator function of {} gives {} ({other}) for the document this {} is stored as: it \
-                     would read back as {other}; have the function tell apart every document the members store",
+                    "the discriminator function of {} gives the tag of {other} for the document this {} is stored \
+                     as: it would read back as {other}; have the function tell apart every document the members store",
                     tagged.name,
-                    shown(),
                     class(own)
                 )))
             }
@@ -736,7 +743,7 @@ impl<'py> Encoder<'py> {
                 "the discriminator function of {} gives {}, a tag that {} does not declare, for the document this {} is \
                  stored as: it would not read back; have the function tell apart every document the members store",
                 tagged.name,
-                shown(),
+                crate::codec::described(&chosen),
                 tagged.name,
                 class(own)
             ))),

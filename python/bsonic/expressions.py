@@ -2408,7 +2408,7 @@ def _distance(path: Path[Any], method: str, name: str, value: object) -> float |
         # more than 4,300 digits).
         raise ValueError(f"{refused} an int too large for a float") from None
     if not math.isfinite(meters) or meters < 0:
-        raise ValueError(f"{refused} {value!r}")
+        raise ValueError(f"{refused} {'a negative number' if meters < 0 else 'a number that is not finite'}")
     return meters
 
 
@@ -2962,8 +2962,8 @@ def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:
         if found is None and candidate._python == name:
             found = candidate
     if found is None:
-        shown = name if len(name) <= 64 else f"{name[:64]}…"
-        raise ValueError(f"{shown!r} is not one of the allowed paths of {model.__name__} ({', '.join(names)})")
+        # The name comes from a request: left out of the message, which ends up in logs.
+        raise ValueError(f"path(): the name is not one of the allowed paths of {model.__name__} ({', '.join(names)})")
     return found
 
 
@@ -4919,8 +4919,8 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
                 continue
             choosing = " or ".join(repr(value) for value in chosen.values.values())
             raise ValueError(
-                f"{path!r}.set() of a dict, and {sibling.name} is set to {given!r}, which chooses no member of "
-                f"{field.type.name}: set {sibling.name} to {choosing}"
+                f"{path!r}.set() of a dict, and {sibling.name} is set to {_described(given)} that chooses no member "
+                f"of {field.type.name}: set {sibling.name} to {choosing}"
             )
         validate = getattr(member, "model_validate", None)  # dicts are pydantic's: native members refuse them
         assert validate is not None
@@ -4933,6 +4933,14 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
             raise _invalid(path, Invalid(problems_without_input(error)), value.given) from None
         built[index] = path.set(instance) if action.operator == "$set" else path.set_on_insert(instance)
     return built
+
+
+def _described(value: object) -> str:
+    """A value that chooses the member of a union, as messages name it: by its type (it may be data)."""
+    if value is None:
+        return "None"
+    name = type(value).__name__
+    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
 
 
 def _chosen_guards(
@@ -5003,8 +5011,8 @@ def _chosen_guards(
             if chosen_member is not type(member):
                 given = type(member).__name__
                 raise ValueError(
-                    f"{union_action.path!r} is set to a {given}, and {sibling_action.path!r} to {value!r}, which "
-                    f"chooses {chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
+                    f"{union_action.path!r} is set to a {given}, and {sibling_action.path!r} to {_described(value)} "
+                    f"that chooses {chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
                     f"{' or '.join(repr(value) for value in chosen.values_of(type(member)))}"
                 )
             continue
@@ -5023,7 +5031,8 @@ def _chosen_guards(
                 if member is not None and chosen_member is not type(member):
                     raise ValueError(
                         f"{path!r} is set to a {type(member).__name__}, and the filter's equality gives {sibling.name} "
-                        f"{value!r}, which chooses {chosen_member.__name__ if chosen_member else 'no member'}: set "
+                        f"{_described(value)} that chooses {chosen_member.__name__ if chosen_member else 'no member'}: "
+                        "set "
                         f"{union.name} to a {chosen_member.__name__ if chosen_member else 'member it chooses'}, or "
                         f"put {sibling.name} == "
                         f"{' or '.join(repr(value) for value in chosen.values_of(type(member)))} in the filter"
@@ -5036,7 +5045,7 @@ def _chosen_guards(
             if given is not None and chosen_member is not type(given):
                 raise ValueError(
                     f"the filter's equality gives {path._owner()}{union.name} a {type(given).__name__}, and {path!r} "
-                    f"is set to {value!r}, which chooses "
+                    f"is set to {_described(value)} that chooses "
                     f"{chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
                     f"{' or '.join(repr(value) for value in chosen.values_of(type(given)))}"
                 )
@@ -5079,8 +5088,8 @@ def _chosen_guards(
             member = chosen.member(value)
             if member is None:  # an int or a str that chooses (a Literal's or an enum's values all do)
                 raise ValueError(
-                    f"{path!r} is set to {value!r}, which chooses no member of {union.name} ({union.type.name}): set "
-                    f"it to {' or '.join(repr(value) for value in chosen.values.values())}"
+                    f"{path!r} is set to {_described(value)} that chooses no member of {union.name} "
+                    f"({union.type.name}): set it to {' or '.join(repr(value) for value in chosen.values.values())}"
                 )
             values = chosen.values_of(member)
             condition = _read_as(
@@ -5098,8 +5107,8 @@ def _chosen_guards(
                 condition = condition | none
             error = FieldError(
                 path._python,
-                f"the document's {union.name} is a member that {value!r} does not choose ({member.__name__}): set "
-                f"{union.name} with it",
+                f"the document's {union.name} is a member that the value set does not choose ({member.__name__}): "
+                f"set {union.name} with it",
                 value,
             )
         guards.append((condition, error))

@@ -1845,7 +1845,7 @@ def _decode_batch(
         try:
             instances: list[Any] = _core.decode_models(plan, batch, keep_raw=False)
         except DocumentDecodeError as error:
-            raise words(error) from None
+            raise words(error) from error.__cause__
     else:
         failures: list[tuple[int, BaseException]] = []
         instances = _core.decode_models(plan, batch, keep_raw=False, errors=failures)
@@ -1872,7 +1872,9 @@ def _of_result(error: BaseException) -> BaseException:
     message = str(error).replace(
         ": a stored document does not fit the model: ", ": a result of the aggregation does not fit the model: ", 1
     )
-    return DocumentDecodeError(message, model=error.model, id=error.id, errors=error.errors)
+    worded = DocumentDecodeError(message, model=error.model, id=error.id, errors=error.errors)
+    worded.__cause__ = error.__cause__
+    return worded
 
 
 def _recover(

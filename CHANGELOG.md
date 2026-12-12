@@ -97,6 +97,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **Error messages no longer quote an undeclared key, the value that chooses a union's member, a
+  discriminator function's error or a few other values of data**: as `bsonic.errors` promises,
+  since messages end up in logs. A model with `undeclared="forbid"` named the stored key it
+  refused (now `[…]: a key that no field declares`; the `FieldError`'s path holds it); the
+  refusals of a union chosen by another field (`chosen_by=`) quoted that field's value on reads,
+  writes, update actions, upserts and pydantic input (now its type: `the document's kind is a str
+  that chooses no member of Box | Crate`; a read's `FieldError` holds the value); a discriminator
+  function that raised had its exception's text in the message, which now names its class, the
+  exception being the error's `__cause__` (on reads too, through every read path), and the tag it
+  gave is named by its type; and a stored datetime Python cannot hold quoted its milliseconds, a
+  stored reference quoted its model name and keys, a reference given as a dict of other keys
+  quoted them, `bsonic.path()` quoted the name it refused (a request's sort field), a refused
+  distance quoted it, and `bsonic.expr` refusals quoted their constants (now `Order.qty + a str`)
+  ([#572](https://github.com/kalaspuff/bsonic/issues/572)).
+
 - **A resume token without MongoDB's shape is refused before anything is sent**:
   `ResumeToken.from_text()` and `resume_after=` or `start_after=` of every `watch()` took any
   document, which the server refused with a `CommandError`, so a web API that hands tokens to its
