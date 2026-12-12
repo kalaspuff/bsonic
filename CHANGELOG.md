@@ -87,6 +87,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
   keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
 
+- **The in-memory MongoDB bounds what `$concat` and `$concatArrays` make**: an aggregation or a
+  pipeline update whose stages each doubled a string or an array grew it without bound, until the
+  process ran out of memory. `$concat` now refuses a string of 16 MiB or more with `16493`, as
+  servers do (8.0's slot-based engine, which servers do not bound, refuses past 64 MiB), and
+  `$concatArrays` refuses arrays past 64 MiB with `UnsupportedFeatureError` (servers take up to
+  2 GiB).
+
 - **`bsonic.strawberry` refuses a `Literal` beside a `datetime` again**: since the `datetime` fix of
   0.7.1 ([#524](https://github.com/kalaspuff/bsonic/pull/524)), a `strawberry.auto` field whose type
   holds a pydantic datetime and a `Literal` (`datetime | Literal["never"]`, alone, optional or in a

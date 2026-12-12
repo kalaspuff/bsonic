@@ -840,7 +840,16 @@ fn keys() -> Vec<Document> {
 pub fn groups() -> Vec<Case> {
     let docs = people();
     let sorted = doc! {"$sort": {"_id": 1}};
+    let long = crate::expressions::long_string();
+    let length = doc! {"$strLenBytes": {"$concat": ["$s", "$s", "x", "x"]}};
     vec![
+        // MongoDB 8.0's slot-based engine makes a string of 16 MiB, which 7.0's group refuses.
+        group("expression/a-string-of-16-mib-in-a-key", &long, vec![doc! {"$group": {"_id": length.clone()}}]),
+        group(
+            "expression/a-string-of-16-mib-in-an-accumulator",
+            &long,
+            vec![doc! {"$group": {"_id": null, "n": {"$max": length}}}],
+        ),
         group("parse/not-an-object", &docs, vec![doc! {"$group": 1}]),
         group("parse/without-id", &docs, vec![doc! {"$group": {"n": {"$sum": 1}}}]),
         group("parse/inclusion-style-id", &docs, vec![doc! {"$group": {"_id": {"a": 1}}}]),

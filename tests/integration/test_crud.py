@@ -467,3 +467,19 @@ async def test_a_pipeline_update_that_nests_too_deep_is_refused(collection: bson
             await collection.aggregate(groups).to_list()
         groups = [{"$group": {"_id": "$_id", "x": {"$first": "$x"}}} for _ in range(1000)]
         assert await collection.aggregate(groups).to_list() == [{"_id": 1, "x": 1}]
+
+
+async def test_strings_and_arrays_that_double_with_each_stage_are_refused(
+    collection: bsonic.Collection, backend: str
+) -> None:
+    await collection.insert_one({"_id": 1, "s": "ab", "a": [1]})
+    doubled = [{"$set": {"s": {"$concat": ["$s", "$s"]}}} for _ in range(40)]
+    with pytest.raises(bsonic.CommandError) as refused:
+        await collection.aggregate([*doubled, {"$project": {"n": {"$strLenBytes": "$s"}}}]).to_list()
+    assert refused.value.code in (16493, 10334)  # a string of 16 MiB (MongoDB 9.0: BSONObjectTooLarge)
+    if backend == "memory":  # servers take arrays of up to 2 GiB, which the in-memory MongoDB refuses
+        doubled = [{"$set": {"a": {"$concatArrays": ["$a", "$a"]}}} for _ in range(40)]
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$concatArrays of arrays that take more than"):
+            await collection.aggregate([*doubled, {"$project": {"n": {"$size": "$a"}}}]).to_list()
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$concatArrays of arrays that take more than"):
+            await collection.update_one({"_id": 1}, doubled)
