@@ -95,7 +95,9 @@ the cursor of `find()` (and of `find_raw_batches()`) takes `sort()`, `skip()` an
 is first read, each replacing what `find()` was given: `sort("age", -1)`, `sort("name")`
 (ascending), `sort([("age", -1), ("name", 1)])` or `sort(["name", "age"])` (names alone are
 ascending). `cursor.sort()` takes field names and `1` or `-1`
-only, so that a field or a direction a request chose is never read as an operator; `find(sort=...)`
+only, so that a field or a direction a request chose is never read as an operator (the order still
+tells the values of the field it sorts by: take a name from a request from an allowlist of the
+fields clients may sort by); `find(sort=...)`
 takes the rest (`{"score": {"$meta": "textScore"}}`, `$natural`). Setting them once the cursor has
 been read raises `RuntimeError`, and an aggregation's cursor refuses them (its pipeline has stages
 for them).
@@ -228,5 +230,7 @@ stats = await client["app"].command({"dbStats": 1})
 ```
 
 `Database.command` sends a command document as given and returns the reply; `"ok": 0` raises
-`CommandError`. `list_collection_names()`, `Collection.drop()`, `Database.drop()` and
+`CommandError`. None of bsonic's checks apply to it: values from user input go in `{"$eq": value}`
+in its filters and in `{"$literal": value}` in its expressions, as in [any raw
+filter](#values-from-user-input). `list_collection_names()`, `Collection.drop()`, `Database.drop()` and
 `Client.drop_database(name)` cover the usual administration.
