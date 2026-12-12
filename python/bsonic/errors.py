@@ -56,7 +56,10 @@ Validation errors of models carry ``.errors``, a :class:`FieldError` for each fi
 path, such as ``"address.city"`` or ``"tags[2]"``, and what is wrong). bsonic's messages never quote
 document values or ids other than an ``ObjectId`` ``_id`` (never personal data), and show the keys of
 dicts as ``[…]`` (``labels[…]``): errors carry them as attributes (``.id``, ``.document``,
-``.errors``). Errors the server
+``.errors``). An exception that the application's own code raised (a discriminator function's, or a
+codec's other than a ``ValueError`` or a ``TypeError``) is named by its class, and is the error's
+``__cause__``: a traceback (``logger.exception()``, an error tracker) prints it, text and all, so
+keep values out of the text of such exceptions, or log these errors without their chain. Errors the server
 returned keep its message, which may quote them (the ``_id`` of a document an update cannot apply
 to). :class:`DuplicateKeyError` names the index and its fields; the duplicated key is in ``.key_value``
 (when the server's reply reaches bsonic: updates and replacements; for inserts and the writes of a

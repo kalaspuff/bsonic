@@ -1002,7 +1002,7 @@ class Query[M: _Persistence]:
             try:
                 return self._repository._load(data)
             except DocumentDecodeError as error:
-                raise self._repository._located(error) from None
+                raise self._repository._located(error) from error.__cause__
         return self._load_batch(_core.RawBatch.from_documents([data]), "raise")[0]
 
     def _filter(self, conditions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
