@@ -163,6 +163,19 @@ async def test_the_message_of_a_document_too_large_never_holds_its_values(collec
     assert secret not in repr(caught.value)
 
 
+async def test_a_document_too_large_lists_its_problem_in_errors(collection: bsonic.Collection) -> None:
+    # A handler that answers with .errors has a reason (#600): the whole document's.
+    with pytest.raises(bsonic.DocumentTooLargeError) as caught:
+        await collection.insert_one({"blob": b"x" * MAX_DOCUMENT})
+    (problem,) = caught.value.errors
+    assert problem == bsonic.FieldError("__model__", str(caught.value).removeprefix("insert_one: "))
+    assert problem.message.startswith("insert document must be within 16777216 bytes")
+    with pytest.raises(bsonic.ValidationError) as refused:
+        await collection.update_one({}, {"name": "x"})
+    assert [problem.path for problem in refused.value.errors] == ["__model__"]
+    assert refused.value.errors[0].message.startswith("an update must contain only update operators")
+
+
 async def test_a_document_too_large_error_pickles_like_the_other_errors(collection: bsonic.Collection) -> None:
     with pytest.raises(bsonic.DocumentTooLargeError) as caught:
         await collection.insert_one({"blob": b"x" * MAX_DOCUMENT})
