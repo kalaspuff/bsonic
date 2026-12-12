@@ -224,14 +224,25 @@ async def test_a_document_too_large_cancels_the_transaction_with_its_error(ready
     (error,) = caught.value.errors
     assert isinstance(error, bsonic.DocumentTooLargeError)
     assert caught.value.__cause__ is error
-    # A document that bsonic or the driver refuses before sending raises it directly (nothing was sent).
-    tx = ready.transaction()
-    tx.create(Blob(content=large))
-    with pytest.raises((bsonic.DocumentTooLargeError, bsonic.TransactionCanceledError)) as refused:
-        await tx.commit()
-    assert isinstance(refused.value, bsonic.DocumentTooLargeError) or isinstance(
-        refused.value.errors[0], bsonic.DocumentTooLargeError
-    )
+    # bsonic refuses a document too large before it sends it, on a server as on the in-memory
+    # MongoDB, alone or after other writes, and whether or not it is larger than a server takes
+    # in a request (#601).
+    for content in (large, b"x" * 17_000_000):
+        for others in (0, 1):
+            tx = ready.transaction()
+            if others:
+                tx.update(blob, Blob.content.set(b"changed"))
+            tx.create(Blob(content=content))
+            with pytest.raises(bsonic.TransactionCanceledError) as refused:
+                await tx.commit()
+            (error,) = refused.value.errors
+            assert type(error) is bsonic.DocumentTooLargeError
+            assert error.code is None
+            assert "insert document must be within 16777216 bytes" in str(error)
+            assert [reason.code for reason in refused.value.cancellation_reasons] == [
+                *["None"] * others,
+                "DocumentTooLargeError",
+            ]
     assert (await blobs.get_or_raise(blob.id)).content == b"small"
     assert await blobs.find().count() == 1
 
