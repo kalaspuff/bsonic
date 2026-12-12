@@ -9,6 +9,7 @@ import dataclasses
 import datetime
 import functools
 import inspect
+import itertools
 import typing
 from typing import Any, Literal
 
@@ -285,6 +286,30 @@ def test_a_literal_field_as_auto_is_refused_with_what_to_write_instead(name: str
     shown = {"status": "Status", "several": "Statuses", "options": "list[typing.Literal['x', 'y']]"}.get(name)
     if shown:  # the annotation as written (an alias by its name), not the name of the type that holds it
         assert f"is a Literal ({shown})" in str(caught.value)
+
+
+class Deadline(bsonic.PydanticModel, collection="gql_deadlines"):
+    title: str = ""
+    due: datetime.datetime | Literal["never"] = "never"
+    dues: list[datetime.datetime | Literal["never"]] = pydantic.Field(default_factory=list)
+    maybe: Status | datetime.datetime | None = None
+
+
+@pytest.mark.parametrize("name", ["due", "dues", "maybe"])
+@pytest.mark.parametrize("decorator", [bsonic_strawberry.type, bsonic_strawberry.input])
+def test_a_literal_beside_a_datetime_as_auto_is_refused(name: str, decorator: Any) -> None:
+    # A datetime field's pydantic type is made a plain datetime (#524); a Literal beside it is still
+    # refused when the type is declared, not when the schema is built.
+    class Declared:
+        __annotations__ = {"title": strawberry.auto, name: strawberry.auto}
+
+    with pytest.raises(TypeError, match=rf"Deadline\.{name} is a Literal") as caught:
+        decorator(model=Deadline)(Declared)
+    # Not `str` or an enum: a GraphQL union holds object types only, and Strawberry refuses a datetime beside them.
+    assert "a resolver of its own" in str(caught.value)
+    assert "split the model's field in two" in str(caught.value)
+    assert "`str`" not in str(caught.value)
+    assert "enum.Enum" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -1194,3 +1219,73 @@ async def test_a_datetime_field_reads_and_writes_through_graphql_and_an_input_re
     assert naive.errors is not None
     assert "timezone" in naive.errors[0].message
     assert await Meeting.find().count() == 1
+
+
+_SERIALS = itertools.count()
+
+
+class Draft(bsonic.PydanticModel, collection="gql_drafts"):
+    title: str
+    serial: int = pydantic.Field(default_factory=lambda: next(_SERIALS))  # a new value each call, as a timestamp's
+    labels: list[str] = pydantic.Field(default_factory=list)
+
+
+@bsonic_strawberry.input(model=Draft, all_fields=True)
+class DraftIn:
+    pass
+
+
+@bsonic_strawberry.input(model=Draft, name="DraftIdIn")
+class DraftIdIn:
+    id: strawberry.auto
+    title: strawberry.auto
+
+
+@strawberry.type
+class DraftMutation:
+    @strawberry.mutation
+    async def add_draft(self, data: DraftIn) -> str:
+        return str((await data.to_pydantic().put()).id)
+
+    @strawberry.mutation
+    async def add_draft_by_id(self, data: DraftIdIn) -> str:
+        return str((await data.to_pydantic().put()).id)
+
+
+def test_an_input_shows_no_default_that_a_factory_made_once_for_the_schema() -> None:
+    # Strawberry calls a field's default_factory once, for the schema's default, which GraphQL
+    # then fills in for every request that leaves the field out: one id for every new document.
+    printed = str(strawberry.Schema(MeetingQuery, mutation=DraftMutation))
+    assert "input DraftIn {\n  id: ID\n  title: String!\n  serial: Int\n  labels: [String!]! = []\n}" in printed
+    assert "input DraftIdIn {\n  id: ID\n  title: String!\n}" in printed
+
+
+@in_memory_client
+async def test_each_input_without_an_id_makes_a_new_document(client: bsonic.Client) -> None:
+    del client
+    draft_schema = strawberry.Schema(MeetingQuery, mutation=DraftMutation)
+    ids = []
+    for mutation in ["addDraft", "addDraft", "addDraftById", "addDraftById"]:
+        result = await draft_schema.execute(f'mutation {{ {mutation}(data: {{title: "t"}}) }}')
+        assert result.errors is None
+        assert result.data is not None
+        ids.append(result.data[mutation])
+    # An explicit null takes the model's default too.
+    result = await draft_schema.execute('mutation { addDraft(data: {title: "t", id: null, serial: null}) }')
+    assert result.errors is None
+    assert result.data is not None
+    ids.append(result.data["addDraft"])
+    assert len(set(ids)) == 5
+    assert await Draft.find().count() == 5
+    serials = {draft.serial for draft in await Draft.find().all()}
+    assert len(serials) == 5  # each made when its request came
+
+
+@in_memory_client
+async def test_an_input_keeps_an_id_it_is_given(client: bsonic.Client) -> None:
+    del client
+    given = bsonic.ObjectId()
+    draft_schema = strawberry.Schema(MeetingQuery, mutation=DraftMutation)
+    result = await draft_schema.execute(f'mutation {{ addDraftById(data: {{title: "t", id: "{given}"}}) }}')
+    assert result.errors is None
+    assert result.data == {"addDraftById": str(given)}

@@ -260,7 +260,12 @@ target's id here, as it is in JSON; the object it points to is a resolver, below
 lists and optional ones of them need no annotation, and `from_pydantic()` fills them with the ids.
 A `datetime` field is a GraphQL `DateTime` too: a `PydanticModel` declares its plain `datetime`
 fields pydantic's `AwareDatetime` (naive values are refused), which Strawberry alone does not know,
-and an input's `to_pydantic()` still refuses a naive one.
+and an input's `to_pydantic()` still refuses a naive one. A field of an input type whose model
+default comes from a factory (the id, a timestamp of `datetime.now`) is optional in the schema
+(`id: ID`), with no default shown: each input left without one (or given `null`) takes a new value
+from the factory. Strawberry alone shows the factory's value of when the schema was built, which
+GraphQL then gives every request, so that every new document got the same id. A factory of an
+empty container (`list`) keeps its default (`tags: [String!]! = []`).
 
 <!-- check -->
 ```python
@@ -317,8 +322,11 @@ for (checked with Strawberry 0.345 on a model that has all of them):
 - **GraphQL has no `Literal`**: declare a `Literal["draft", "sent"]` field as `str` (or make the
   model's field an `enum.Enum`, which becomes a GraphQL enum), and the `kind` tag of an embedded
   model as `str`. A `strawberry.auto` field of a `Literal`, written in the model or behind a
-  `type Status = Literal[...]` alias, alone or in an optional or a list, is refused by
-  `bsonic.strawberry.type()` and `input()` when the class is declared, with this advice.
+  `type Status = Literal[...]` alias, alone, in an optional or a list, or beside another type
+  (`datetime | Literal["never"]`), is refused by `bsonic.strawberry.type()` and `input()` when the
+  class is declared, with this advice. Beside another type, the advice differs: a GraphQL union holds
+  object types only, so neither `str` nor an enum can stand beside a `datetime`. Declare such a field
+  with a resolver of its own, or split the model's field in two.
 - **Types GraphQL has no scalar of**: a `timedelta`, `bytes`, `set[...]`, `dict[...]`, `Any` or
   `bsonic.JsonValue` field as `strawberry.auto` fails when the schema is built (`Unexpected type`).
   Declare such a field yourself: `tags: list[str]` for a set, `strawberry.scalars.JSON` for a dict,

@@ -324,6 +324,22 @@ impl Check {
     }
 }
 
+/// Refuses a raw document written `below` levels below the root of what is encoded when its
+/// documents and arrays would nest more than a server reads ([`MAX_READ_DEPTH`] levels, which
+/// a document that bsonic read never passes). A raw document is written as its bytes, unwalked,
+/// so its levels are counted here, without recursion.
+fn raw_fits(bytes: &[u8], below: usize) -> Encoded {
+    let allowed = MAX_READ_DEPTH.saturating_sub(below);
+    if bytes.len() < crate::reader::least_bytes(allowed + 1) {
+        return Ok(());
+    }
+    match crate::reader::depth(bytes, allowed) {
+        Ok(levels) if levels <= allowed => Ok(()),
+        Ok(_) => Err(refuse(format!("documents and arrays nest more than {MAX_READ_DEPTH} levels deep"))),
+        Err(error) => Err(refuse(format!("invalid BSON: {error}"))),
+    }
+}
+
 /// Encodes `value` (a mapping) as a BSON document; `what` names it in messages (`"filter"`).
 /// With `add_id`, a document without `_id` gets a new ObjectId first.
 pub fn encode(value: &Bound<'_, PyAny>, what: &str, add_id: bool) -> PyResult<RawDocumentBuf> {
@@ -374,6 +390,7 @@ impl<'py> Encoder<'py> {
         if !self.strict
             && let Ok(raw) = value.cast::<PyRawDocument>()
         {
+            raw_fits(raw.get().as_bytes(), depth - 1)?;
             self.buffer.extend_from_slice(&raw.get().with_id(add_id));
             return Ok(());
         }
@@ -765,6 +782,7 @@ impl<'py> Encoder<'py> {
         if !self.strict
             && let Ok(raw) = value.cast::<PyRawDocument>()
         {
+            raw_fits(raw.get().as_bytes(), depth)?;
             self.buffer.extend_from_slice(raw.get().as_bytes());
             return Ok(0x03);
         }

@@ -748,7 +748,8 @@ def watch(
 
     Raises:
         TypeError: An argument of the wrong type, or models whose documents overlap.
-        ValueError: An unknown operation, or more than one start.
+        ValueError: An unknown operation, more than one start, or a resume token without its
+            ``_data`` text or with a key that starts with ``$``.
         ConfigurationError: Images asked of a model without ``change_stream_images=True``, or
             a subclass's watch whose operations would not tell their entity.
     """

@@ -900,6 +900,87 @@ def test_raw_bytes_that_are_not_bson_are_refused() -> None:
         _core.decode_model(plan, struct.pack("<i", 4))
 
 
+class Nested(bsonic.Document):
+    data: Attr[Any] = field(default=None)
+    items: Attr[list[Any]] = field(default_factory=list)
+
+
+class Shelf(bsonic.Model, collection="shelves"):
+    top: Attr[Any] = field(default=None)
+    nested: Attr[Nested | None] = field(default=None)
+    rows: Attr[list[Nested]] = field(default_factory=list)
+    grid: Attr[list[list[Any]]] = field(default_factory=list)
+    labels: Attr[dict[str, Any]] = field(default_factory=dict)
+
+
+def _levels(count: int) -> dict[str, Any]:
+    value: dict[str, Any] = {"a": 1}
+    for _ in range(count - 1):
+        value = {"a": value}
+    return value
+
+
+def _deepest(write: Any) -> int:
+    """The most levels of ``_levels()`` that ``write`` takes."""
+    taken = 0
+    for count in range(90, 105):
+        try:
+            write(_levels(count))
+        except InvalidDocumentError as error:
+            if "nest more than 100 levels deep" not in str(error):
+                raise
+            return taken
+        taken = count
+    raise AssertionError("no limit")
+
+
+def test_an_update_never_stores_a_value_nested_deeper_than_a_write_of_the_document_would() -> None:
+    # An update action's value is stored at its path's level: its nesting is limited as a write
+    # of the whole document limits it, or it would store a document that no model read takes
+    # (from one request's value).
+    def update(action: bsonic.UpdateAction) -> None:
+        compile_update([action], Shelf)
+
+    cases = [
+        (lambda v: Shelf(top=v).to_document(), lambda v: update(Shelf.top.set(v))),
+        (lambda v: Shelf(nested=Nested(data=v)).to_document(), lambda v: update(Shelf.nested.data.set(v))),
+        (lambda v: Shelf(labels={"k": v}).to_document(), lambda v: update(Shelf.labels["k"].set(v))),
+        (lambda v: Shelf(top={"k": v}).to_document(), lambda v: update(Shelf.top["k"].set(v))),
+        (lambda v: Shelf(rows=[Nested(data=v)]).to_document(), lambda v: update(Shelf.rows[0].data.set(v))),
+        (lambda v: Shelf(rows=[Nested(data=v)]).to_document(), lambda v: update(Shelf.rows.each().data.set(v))),
+        (
+            lambda v: Shelf(rows=[Nested(data=v)]).to_document(),
+            lambda v: update(Shelf.rows.where(Nested.data == 1).data.set(v)),
+        ),
+        (lambda v: Shelf(rows=[Nested(data=v)]).to_document(), lambda v: update(Shelf.rows[0].data.set_on_insert(v))),
+        (lambda v: Shelf(nested=Nested(items=[v])).to_document(), lambda v: update(Shelf.nested.items.append([v]))),
+        (lambda v: Shelf(grid=[[v]]).to_document(), lambda v: update(Shelf.grid.each().append([v]))),
+        (lambda v: Shelf(grid=[[v]]).to_document(), lambda v: update(Shelf.grid.append([[v]]))),
+        (lambda v: Shelf(top=[v]).to_document(), lambda v: update(Shelf.top.append([v]))),
+        (
+            lambda v: Shelf(nested=Nested(data=v)).to_document(),
+            lambda v: update(Shelf.nested.data.set(Shelf.top.if_null(v))),
+        ),
+    ]
+    for create, write in cases:
+        assert _deepest(write) == _deepest(create) < 100
+
+
+def test_a_stored_document_nested_deeper_than_models_read_is_that_documents_decode_error() -> None:
+    # Another writer's document (a raw update of a dotted path, say) too deep for a model read:
+    # a DocumentDecodeError of that document, which on_decode_error() applies to, rather than an
+    # error of the whole read.
+    def document(element: bytes) -> bytes:
+        return struct.pack("<i", len(element) + 5) + element + b"\0"
+
+    value = document(b"\x10a\0" + struct.pack("<i", 1))
+    for _ in range(110):
+        value = document(b"\x03a\0" + value)
+    data = document(b"\x07_id\0" + ObjectId().binary + b"\x03nested\0" + document(b"\x03data\0" + value))
+    with pytest.raises(DocumentDecodeError, match=r"nested\.data.*nest more than 100 levels deep"):
+        _core.decode_model(Shelf.__bsonic_plan__, data)
+
+
 class Deep(bsonic.Document):
     count: Attr[int] = field(default=0)
     children: Attr[list[Deep]] = field(default_factory=list)

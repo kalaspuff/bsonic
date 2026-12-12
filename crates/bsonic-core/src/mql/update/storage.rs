@@ -2,7 +2,7 @@
 //! field at the top level (or anywhere in `_id`) may start with `$` unless it is part of a DBRef,
 //! `_id` may not be an array, a regex or undefined, and documents nest at most 180 levels deep.
 
-use bson::{Bson, Document};
+use bson::{Bson, Document, RawBsonRef, RawDocument};
 
 use crate::mql::display::{self, Length};
 use crate::mql::error::{Error, Result, codes};
@@ -174,6 +174,29 @@ fn validate_dollar_prefixed(parent: &Document, field: &str, name: &Name<'_>) -> 
     ))
 }
 
+/// `fixDocumentForInsert`'s check of how deep an inserted document nests: no element more than
+/// [`MAX_DEPTH`] levels deep, its top-level fields being at level 1 (as [`scan`] counts them for
+/// an updated document). The walk goes no deeper than that, whatever the document.
+pub(crate) fn check_insert_depth(document: &RawDocument) -> Result<()> {
+    fn too_deep(value: RawBsonRef<'_>, level: u32) -> bool {
+        if level > MAX_DEPTH {
+            return true;
+        }
+        match value {
+            RawBsonRef::Document(document) => document.iter().flatten().any(|(_, child)| too_deep(child, level + 1)),
+            RawBsonRef::Array(array) => array.into_iter().flatten().any(|child| too_deep(child, level + 1)),
+            _ => false,
+        }
+    }
+    if document.iter().flatten().any(|(_, value)| too_deep(value, 1)) {
+        return Err(Error::server(
+            codes::OVERFLOW,
+            format!("cannot insert document because it exceeds {MAX_DEPTH} levels of nesting"),
+        ));
+    }
+    Ok(())
+}
+
 /// `fixDocumentForInsert`'s checks of an inserted document's `_id`: not an array, a regular
 /// expression or undefined, and, when it is a document, valid for storage at every depth
 /// (`storageValidEmbedded`).
@@ -243,4 +266,22 @@ pub(crate) fn element_string(name: &str, value: &Bson) -> String {
 /// The size of a document in BSON.
 pub(crate) fn size(document: &Document) -> usize {
     document.to_vec().map_or(usize::MAX, |bytes| bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mql::depth;
+
+    #[test]
+    fn an_inserted_document_nests_its_elements_at_most_180_levels_deep() {
+        // `nest(levels)` holds `x: 1` in its innermost document, one level below the last.
+        assert!(check_insert_depth(&depth::nest(&[("a", 0x03)].repeat(179))).is_ok());
+        let error = check_insert_depth(&depth::nest(&[("a", 0x03)].repeat(180))).unwrap_err();
+        assert_eq!(error.code(), Some(codes::OVERFLOW));
+        assert_eq!(error.message(), "cannot insert document because it exceeds 180 levels of nesting");
+        assert!(check_insert_depth(&depth::nest(&[("a", 0x04)].repeat(180))).is_err());
+        // However deep, without overflowing.
+        assert!(check_insert_depth(&depth::nest(&[("a", 0x03)].repeat(100_000))).is_err());
+    }
 }

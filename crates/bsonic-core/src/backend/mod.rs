@@ -312,6 +312,9 @@ pub struct IndexSpec {
 /// driver leaves them out.
 pub(crate) fn parse_collation(raw: Option<&RawDocumentBuf>) -> Result<Option<mongodb::options::Collation>> {
     raw.map(|raw| {
+        if crate::mql::depth::check(raw.as_ref().into(), "").is_err() {
+            return Err(Error::invalid_argument("invalid collation: it nests documents too deep"));
+        }
         let document = bson::Document::try_from(raw.as_ref())
             .map_err(|error| Error::invalid_argument(format!("invalid BSON document: {error}")))?;
         bson::deserialize_from_document(document).map_err(|error| {
@@ -878,6 +881,20 @@ mod tests {
     use bson::rawdoc;
 
     use super::*;
+
+    #[test]
+    fn collations_too_deep_for_a_server_are_refused_before_they_are_converted() {
+        // The conversion recurses once per level: the bounded walk refuses a deep collation
+        // first, whatever its depth, rather than overflow the stack.
+        for deep in [201, 100_000] {
+            let collation = crate::mql::depth::nest(&vec![("locale", 0x03); deep]);
+            let error = parse_collation(Some(&collation)).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert!(error.message.contains("nests documents too deep"), "{}", error.message);
+        }
+        let collation = rawdoc! {"locale": "en", "strength": 2};
+        assert!(parse_collation(Some(&collation)).expect("a collation").is_some());
+    }
 
     #[test]
     fn versions_come_from_build_info() {
