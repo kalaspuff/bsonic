@@ -9,6 +9,7 @@ import dataclasses
 import datetime
 import functools
 import inspect
+import itertools
 import typing
 from typing import Any, Literal
 
@@ -1196,9 +1197,12 @@ async def test_a_datetime_field_reads_and_writes_through_graphql_and_an_input_re
     assert await Meeting.find().count() == 1
 
 
+_SERIALS = itertools.count()
+
+
 class Draft(bsonic.PydanticModel, collection="gql_drafts"):
     title: str
-    opened: datetime.datetime = pydantic.Field(default_factory=lambda: datetime.datetime.now(datetime.UTC))
+    serial: int = pydantic.Field(default_factory=lambda: next(_SERIALS))  # a new value each call, as a timestamp's
     labels: list[str] = pydantic.Field(default_factory=list)
 
 
@@ -1228,7 +1232,7 @@ def test_an_input_shows_no_default_that_a_factory_made_once_for_the_schema() -> 
     # Strawberry calls a field's default_factory once, for the schema's default, which GraphQL
     # then fills in for every request that leaves the field out: one id for every new document.
     printed = str(strawberry.Schema(MeetingQuery, mutation=DraftMutation))
-    assert "input DraftIn {\n  id: ID\n  title: String!\n  opened: DateTime\n  labels: [String!]! = []\n}" in printed
+    assert "input DraftIn {\n  id: ID\n  title: String!\n  serial: Int\n  labels: [String!]! = []\n}" in printed
     assert "input DraftIdIn {\n  id: ID\n  title: String!\n}" in printed
 
 
@@ -1243,14 +1247,14 @@ async def test_each_input_without_an_id_makes_a_new_document(client: bsonic.Clie
         assert result.data is not None
         ids.append(result.data[mutation])
     # An explicit null takes the model's default too.
-    result = await draft_schema.execute('mutation { addDraft(data: {title: "t", id: null, opened: null}) }')
+    result = await draft_schema.execute('mutation { addDraft(data: {title: "t", id: null, serial: null}) }')
     assert result.errors is None
     assert result.data is not None
     ids.append(result.data["addDraft"])
     assert len(set(ids)) == 5
     assert await Draft.find().count() == 5
-    openings = {draft.opened for draft in await Draft.find().all()}
-    assert len(openings) == 5  # each made when its request came
+    serials = {draft.serial for draft in await Draft.find().all()}
+    assert len(serials) == 5  # each made when its request came
 
 
 @in_memory_client
