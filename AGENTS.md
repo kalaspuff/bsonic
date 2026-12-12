@@ -135,7 +135,8 @@ refuse in `python/bsonic/indexes.py` (`_resolve`, `_check_index`, and `differenc
 
 **New condition or update action** (a method of `Path`): the method in
 `python/bsonic/expressions.py` (check values with the path's field, and refuse misuse when the
-condition or action is built, never when it is sent), its compiled form and refusals in
+condition or action is built, never when it is sent; an update action's method goes in `_ACTIONS`, so
+that updates can build it again through the path of a model that narrows the field), its compiled form and refusals in
 `tests/unit/test_expressions.py`, what it matches or changes on a real server in
 `tests/integration/test_expressions.py`, the typing suite (`tests/typecheck/check_expressions.py`)
 and the tables in `docs/guides/queries.md` and `docs/design/api.md`.

@@ -2381,6 +2381,7 @@ class Schema:
         "owned_files",
         "plan",
         "pydantic",
+        "reached",
         "redeclared",
         "scopes",
         "upgrades",
@@ -2428,6 +2429,14 @@ class Schema:
         #: base and stored key: the field's name and how it differs, or ``None`` where it is alike
         #: (``bsonic.expressions.check_redeclared``).
         self.redeclared: dict[tuple[type, object], tuple[str, str] | None] = {}
+        #: What updates of this class check against the types of the models they reach, and the token
+        #: of the model classes it was found with (``bsonic.expressions.check_reached``): by whether
+        #: the update is of one instance, whether some of those models (or a base) declare a field
+        #: with types that differ; by a path's model, stored key and that, the models to build its
+        #: actions again through, with the field's name.
+        self.reached: tuple[
+            object, dict[bool, bool], dict[tuple[type | None, object, bool], tuple[tuple[type, str], ...]]
+        ] = (None, {}, {})
 
     @property
     def forms(self) -> tuple[tuple[str, Any], ...]:
