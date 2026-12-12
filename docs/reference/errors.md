@@ -109,15 +109,19 @@ BsonicError
 | `ShutdownError` | The client is closed, it (or the `bsonic.testing.MemoryStore` it uses) was created before `fork()`, or the interpreter is exiting | Create a new `Client` (and store) |
 | `UnsupportedFeatureError` | The in-memory MongoDB of `bsonic.testing` does not implement what the call asks for (a query operator, a pipeline stage, an expression operator, an option such as a collation, or a command such as `renameCollection`); the message names it. It is a `NotImplementedError` too | Run the test against a MongoDB server (see [Testing](../guides/testing.md)) |
 
-Validation errors of models list their problems in `.errors`, one `FieldError` each:
+Validation errors list their problems in `.errors`, one `FieldError` each: those of a model's
+validation, each field that failed; an error that names one problem (an `InvalidDocumentError`, a
+`DocumentTooLargeError`, a refused argument), that problem alone:
 
 | `FieldError` | |
 | --- | --- |
-| `.path` | Where: a field (`"email"`), a path into it (`"address.city"`, `"tags[2]"`, `"labels['de']"`), or `"__model__"` for a `@bsonic.validator` |
-| `.message` | What is wrong and what is allowed |
+| `.path` | Where: a field (`"email"`), a path into it (`"address.city"`, `"tags[2]"`, `"labels['de']"`, `"metadata[…]"`), or `"__model__"` for a `@bsonic.validator` and for a problem of the whole document or request (a document too large, a refused argument) |
+| `.message` | What is wrong and what is allowed (without the model's name) |
 | `.value` | The offending value, when known (left out of `str()` and `repr()`) |
 
-Messages mask the keys of dicts (`labels[…]`), which may be data; `.path` keeps them.
+Messages mask the keys of dicts (`labels[…]`), which may be data. The `.path` of a model's
+validation keeps them; that of an `InvalidDocumentError`, which bsonic finds as it encodes the
+document, masks them as its message does (`metadata[…]`).
 
 `BatchWriteError` lists the writes of the batch as `BatchWrite` records (`.unsent`), and the
 failed ones as `FailedWrite`, a `BatchWrite` with its error (`.failed`), in the order of the
