@@ -328,8 +328,16 @@ impl EncodeError {
                 error.set_cause(py, Some(cause));
                 error
             }
-            // Errors of bsonic's own checks (a nested ObjectId(...) call, ...) keep their class.
-            Some(cause) if cause.is_instance_of::<InvalidDocumentError>(py) => cause,
+            // Errors of bsonic's own checks (a nested ObjectId(...) call, ...) keep their class, and
+            // `MemoryError` and what is not an `Exception` (`KeyboardInterrupt`) propagate as they
+            // are: they say nothing of the value.
+            Some(cause)
+                if cause.is_instance_of::<InvalidDocumentError>(py)
+                    || cause.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+                    || !cause.is_instance_of::<pyo3::exceptions::PyException>(py) =>
+            {
+                cause
+            }
             Some(cause) => {
                 let error = InvalidDocumentError::new_err(format!("{location}: {}", cause.value(py)));
                 error.set_cause(py, Some(cause));

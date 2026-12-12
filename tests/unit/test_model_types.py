@@ -553,6 +553,74 @@ async def test_memory_errors_and_what_is_not_an_exception_stop_a_read_whatever_o
             await failing.find().on_decode_error("skip").all()
 
 
+class FailingEncodeCodec(MoneyCodec):
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    @override
+    def encode(self, value: Money) -> dict[str, object]:
+        raise self.error
+
+
+@pytest.mark.parametrize("error", [MemoryError(), Stop()], ids=["MemoryError", "BaseException"])
+def test_memory_errors_and_what_is_not_an_exception_stop_a_write_as_they_are(error: BaseException) -> None:
+    class Failing(bsonic.Model, collection="failing_writes"):
+        total: Attr[Money] = field(codec=FailingEncodeCodec(error))
+
+    with pytest.raises(type(error)) as caught:
+        Failing(total=Money(1, "SEK")).to_document()
+    assert caught.value is error
+
+
+class Sealed:
+    """A class whose codec (``__bsonic_codec__``) raises what each instance says."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+
+class SealedCodec(bsonic.Codec[Sealed]):
+    @override
+    def validate(self, value: Any) -> Sealed:
+        if isinstance(value.error, KeyError):
+            raise value.error
+        return value
+
+    @override
+    def encode(self, value: Sealed) -> Any:
+        raise value.error
+
+    @override
+    def decode(self, value: Any) -> Sealed:
+        return Sealed(ValueError())
+
+
+Sealed.__bsonic_codec__ = SealedCodec()  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (KeyError("s3ntinel-572"), r"document\.v: its codec raised KeyError$"),
+        (AttributeError("s3ntinel-572"), r"document\.v: its codec raised AttributeError$"),
+        (ValueError("expected a sealed value"), r"document\.v: Sealed: expected a sealed value$"),
+    ],
+)
+def test_a_type_codec_that_raises_is_named_by_its_class_unless_it_says_what_is_wrong(
+    error: BaseException, message: str
+) -> None:
+    # validate() raises the KeyError, encode() the others: either way, the incidental text of
+    # what is not a ValueError or a TypeError stays out of the message, in __cause__.
+    with pytest.raises(InvalidDocumentError, match=message) as caught:
+        _core.encode({"v": Sealed(error)})
+    assert "s3ntinel-572" not in str(caught.value)
+    if not isinstance(error, ValueError):
+        assert caught.value.__cause__ is error
+    for stop in (MemoryError(), Stop()):
+        with pytest.raises(type(stop)):
+            _core.encode({"v": Sealed(stop)})
+
+
 def test_uuid_codec_reads_both_representations() -> None:
     codec = bsonic.UUIDCodec(legacy="csharp")
     key = uuid.uuid4()
