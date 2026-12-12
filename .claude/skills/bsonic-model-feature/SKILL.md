@@ -26,10 +26,10 @@ description: Change how bsonic models are declared, validated, encoded, decoded 
 6. **Rust changes**: nothing a forked child does may wait for a lock or a value another thread
    held or was making at `fork()` (`crate::once::{Cache, intern}` instead of PyO3's `PyOnceLock`
    and `intern!`; architecture invariant 9). No `unsafe` (ADR 0018).
-7. **Typing**: field specifiers stay functions (`dataclass_transform`); pyright, mypy and
-   pyrefly differ, so pin what applications see in `tests/typecheck/check_models.py` and run
+7. **Typing**: field specifiers stay functions (`dataclass_transform`); pyright, mypy,
+   pyrefly and ty differ, so pin what applications see in `tests/typecheck/check_models.py` and run
    `uv run python scripts/check_typing.py`. Overloading `Attr.__set__` breaks constructor typing
-   in all three.
+   in all of them.
 8. **Speed**: decoding, encoding and the repositories' hot paths can move the numbers: measure
    with `scripts/benchmark.py` on a `--profile dist` wheel before and after (AGENTS.md).
 9. Update `docs/guides/modeling.md` (or the relevant guide), `python/bsonic/AGENT_GUIDE.md`, then

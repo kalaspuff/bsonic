@@ -25,6 +25,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the primary needs a primary". It now says that a cursor reads its next batch only from the
   server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
 
+### Tests
+
+- **bsonic is checked with ty** (Astral's type checker, 1.4) beside pyright, mypy and pyrefly: the
+  typing suite and the examples (`scripts/check_typing.py`: each `assert_type` holds and refusals
+  fall on exactly the marked lines) and the guides' code (`scripts/check_guides.py`), in CI. Where
+  ty reads code differently from the others, the suite records it: ty keeps literal types in an
+  inferred type variable (`expr.cond(..., then="bulk", otherwise="single")` is an
+  `Expression[Literal["bulk", "single"]]`, still an `Expression[str]` where one is wanted), does not
+  refuse a keyword that a `**kwargs: Unpack[TypedDict]` leaves undeclared
+  (`client.watch(Order, pipeline=[])`), and, as pyright does, checks a model's class keywords.
+
 ## [0.7.2] - 2026-12-12
 
 bsonic 0.7.2 is a release of fixes and no feature, from a security review of the library's own

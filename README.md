@@ -51,7 +51,7 @@ asyncio.run(main())
 ## Highlights
 
 - **Typed end to end.** Fields are values on instances and typed paths on the class
-  (`User.visits >= 1`). pyright, mypy and pyrefly catch `User(visits="3")` and
+  (`User.visits >= 1`). pyright, mypy, pyrefly and ty catch `User(visits="3")` and
   `User.visits > "3"`, and so does bsonic at runtime.
 - **Values never become operators.** Conditions and updates check each value by its field and
   compare with `$eq`, so a request body's `{"$ne": None}` is refused rather than run:

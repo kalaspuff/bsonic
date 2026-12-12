@@ -74,7 +74,8 @@ def arithmetic() -> None:
 
 
 def functions() -> None:
-    assert_type(expr.cond(Order.qty >= 100, then="bulk", otherwise="single"), Expression[str])
+    # ty keeps the literals: Expression[Literal["bulk", "single"]], which is still an Expression[str].
+    assert_type(expr.cond(Order.qty >= 100, then="bulk", otherwise="single"), Expression[str])  # ty: ignore[type-assertion-failure]
     assert_type(expr.cond(Order.qty >= 100, then=Order.price * 0.9, otherwise=Order.price), Expression[float])
     assert_type(expr.cond(Order.qty >= 100, then=0.0, otherwise=Order.price), Expression[float])
     assert_type(expr.cond(Order.qty >= 100, then=Order.note, otherwise=None), Expression[str | None])

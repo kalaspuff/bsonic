@@ -49,7 +49,8 @@ async def model_streams(client: bsonic.Client, at: bsonic.Timestamp) -> None:
                 assert_type(change.update.get(Order.status), str | None)
                 assert_type(change.update.get(Order.total, 0), int)
                 assert_type(f"{change.update.get(Order.status)}", str)  # no context to infer from
-                assert_type(change.update.get(Order.status) or "", str)
+                # ty narrows `x or ""` to an intersection that assert_type cannot spell.
+                assert_type(change.update.get(Order.status) or "", str)  # ty: ignore[assert-type-unspellable-subtype]
                 assert_type(change.update.updated, Mapping[str, Any])
                 assert_type(change.update.removed, tuple[str, ...])
                 assert_type(change.update.truncated, Mapping[str, int])
@@ -86,4 +87,5 @@ async def client_streams(client: bsonic.Client) -> None:
                 assert_type(change.new, Order)
 
     client.watch(Order, comment=3)  # type: ignore[call-overload]
-    client.watch(Order, pipeline=[])  # type: ignore[call-overload]
+    # ty does not refuse a keyword that an Unpack[TypedDict] does not declare.
+    client.watch(Order, pipeline=[])  # type: ignore[call-overload]  # mypy, pyright, pyrefly only

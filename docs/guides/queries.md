@@ -268,7 +268,7 @@ the forms for user input: `User.email.starts_with("a.b")` is `{"email": {"$regex
 which `"axb"` does not match. `ends_with()` anchors at the very end (`\z`), not before a final
 newline as `$` does. Each takes `ignore_case=True`.
 
-`regex(pattern)` takes its pattern as a `LiteralString`, so pyright and pyrefly flag a pattern
+`regex(pattern)` takes its pattern as a `LiteralString`, so pyright, pyrefly and ty flag a pattern
 built from user input, which could match more than intended or take long to run (mypy does not
 check `LiteralString`). It takes `ignore_case`, `multiline`, `dot_all` and `verbose`. A regular
 expression is never a value: `User.email == re.compile("^a")` raises `ValidationError`.
@@ -435,9 +435,9 @@ expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
   a string that may be null (give it `if_null("")`). A value below a document that may be `None`
   (`Order.address.zip` of an `Address | None`) or below a dict may be missing, so bsonic counts it
   as one that may be null.
-* **Type checkers follow the values.** pyright, mypy and pyrefly refuse `Order.name + 1`,
+* **Type checkers follow the values.** pyright, mypy, pyrefly and ty refuse `Order.name + 1`,
   `Order.name * 2` and `expr.year(Order.name)`; bsonic refuses the same, and arithmetic of bools,
-  of `None` and of fields with a codec, when the expression is built. (pyrefly accepts an
+  of `None` and of fields with a codec, when the expression is built. (pyrefly and ty accept an
   `if_null()` default of another type, which bsonic refuses when it is built.) Paths of embedded
   documents are `Path[Any]` to type checkers, so their expressions are `Expression[Any]`.
 * **A divisor of zero fails the command.** `$divide` by zero (error 2) and `$mod` (16610) fail the
@@ -676,7 +676,7 @@ assert (item.total, item.sku) == (10.0, "AB-1")  # the instance holds the stored
 await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
 ```
 
-* **The field's type holds the values.** pyright, mypy and pyrefly refuse `Item.qty.set(Item.price)`
+* **The field's type holds the values.** pyright, mypy, pyrefly and ty refuse `Item.qty.set(Item.price)`
   (a float into an `int` field) and `Order.price.set(Order.discount)` (a value that may be `None`
   into a field that takes none), and so does bsonic when the action is built; give such a value a
   default with `if_null()`. An `int` result in a `float` or `Decimal` field stays an int, as MongoDB
