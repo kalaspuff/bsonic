@@ -924,7 +924,7 @@ def test_sum_of_refuses_what_it_cannot_read_when_it_is_built() -> None:
         TypeError, match=r"expr.sum_of\(\) takes the path of a list or a set \(Order.lines\); Basket.fee is float"
     ):
         expr.sum_of(Basket.fee)  # type: ignore[call-overload]
-    with pytest.raises(TypeError, match=r"takes the path of a list or a set \(Order.lines\), got int 3"):
+    with pytest.raises(TypeError, match=r"takes the path of a list or a set \(Order.lines\), got an int"):
         expr.sum_of(3)  # type: ignore[call-overload]
     with pytest.raises(TypeError, match=r"sums numbers \(int, float, Decimal\); the elements of Basket.tags are str"):
         expr.sum_of(Basket.tags)  # type: ignore[arg-type]
@@ -1037,3 +1037,17 @@ def test_sum_of_in_set_takes_the_fields_type_and_bounds() -> None:
 def test_a_sum_of_secret_fields_hides_its_constants() -> None:
     assert "<secret>" in repr(expr.sum_of(Basket.lines, Priced.secret * 2))
     assert "<secret>" in repr(expr.sum_of(Basket.lines, lambda line: line.secret * 2))
+
+
+def test_refusals_never_quote_a_constant() -> None:
+    # A constant may come from a request: messages name its type (they end up in logs).
+    for refused in (
+        lambda: Order.qty + "s3ntinel-572",  # type: ignore[operator]
+        lambda: (Order.qty + 1) > "s3ntinel-572",
+        lambda: expr.concat(Order.name, "s3ntinel-572", 5),  # type: ignore[call-overload]
+    ):
+        with pytest.raises(TypeError) as caught:
+            refused()
+        assert "s3ntinel-572" not in str(caught.value), str(caught.value)
+    with pytest.raises(TypeError, match=r"Order.qty \+ a str: "):
+        Order.qty + "s3ntinel-572"  # type: ignore[operator]

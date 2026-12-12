@@ -25,6 +25,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload, override
 
 from bsonic._schema import FieldSpec, Invalid, TypeSpec, resolve_type, schema_of
+from bsonic._utils import described
 from bsonic.errors import FieldError
 from bsonic.expressions import (
     _ANY,
@@ -247,7 +248,11 @@ def _info(value: object) -> _Info | None:
 
 
 def _shown(value: object) -> str:
-    return repr(value) if isinstance(value, (Path, Expression)) else f"{type(value).__name__} {value!r}"
+    """An operand as messages show it: a path or an expression (code) as written, a constant by its type.
+
+    A constant may come from a request, and messages end up in logs.
+    """
+    return repr(value) if isinstance(value, (Path, Expression)) else described(value)
 
 
 class _Text:

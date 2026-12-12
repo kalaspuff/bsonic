@@ -56,7 +56,7 @@ async def test_a_document_whose_field_chooses_no_member_fails_to_read() -> None:
             await client.model(Page).get(key)
         await collection.replace_one({"_id": key}, {"layout": "list", "content": {"size": 1}})
         with pytest.raises(
-            bsonic.DocumentDecodeError, match=r"content: the document's layout is 'list', which chooses no member of"
+            bsonic.DocumentDecodeError, match=r"content: the document's layout is a str that chooses no member of"
         ):
             await client.model(Page).get(key)
         assert await Page.find(client).on_decode_error("skip").all() == []
@@ -102,19 +102,19 @@ async def test_a_write_refuses_a_member_that_the_field_does_not_choose() -> None
     async with memory_client() as client:
         with pytest.raises(
             bsonic.ValidationError,
-            match=r"content: a Stack, but layout is 'grid', which chooses Grid: it would read back as Grid; set "
+            match=r"content: a Stack, but layout chooses Grid: it would read back as Grid; set "
             r"layout to 'stack', or content to a Grid",
         ):
             await Page.create(client, layout="grid", content=Stack())
         page = await Page.create(client, layout="grid", content=Grid())
         page.layout = "stack"  # the union stays a Grid
-        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout is 'stack'"):
+        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout chooses Stack"):
             await page.save()
-        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout is 'stack'"):
+        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout chooses Stack"):
             await client.model(Page).put(page)
         batch = client.batch_writer()
         batch.save(page)
-        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout is 'stack'"):
+        with pytest.raises(bsonic.ValidationError, match=r"content: a Grid, but layout chooses Stack"):
             await batch.flush()
         page.content = Stack(size=4)  # both changed: they agree again
         await page.save()
@@ -128,7 +128,7 @@ async def test_update_actions_keep_the_field_and_the_union_in_agreement() -> Non
         repository = client.model(Page)
         page = await Page.create(client, layout="grid", content=Grid())
         # Both at once: checked when the update is compiled.
-        with pytest.raises(ValueError, match=r"Page.content is set to a Stack, and Page.layout to 'grid'"):
+        with pytest.raises(ValueError, match=r"to a Stack, and Page.layout to a str that chooses Grid"):
             await repository.update(page, Page.layout.set("grid"), Page.content.set(Stack()))
         page = await repository.update(page, Page.layout.set("stack"), Page.content.set(Stack(size=2)))
         assert type(page.content) is Stack
@@ -137,7 +137,7 @@ async def test_update_actions_keep_the_field_and_the_union_in_agreement() -> Non
             await repository.update(page, Page.content.set(Grid()))
         page = await repository.update(page, Page.content.set(Stack(size=3)))
         assert page.content == Stack(size=3)
-        with pytest.raises(bsonic.ValidationError, match=r"layout: the document's content is a member that 'grid'"):
+        with pytest.raises(bsonic.ValidationError, match=r"the document.s content is a member that the value set"):
             await repository.update(page, Page.layout.set("grid"))
         page = await repository.update(page, Page.layout.set("stack"))
         result = await repository.update_many(Page.id == page.id, Page.content.set(Grid()))
@@ -172,7 +172,7 @@ async def test_an_upserts_insert_sets_both() -> None:
             await repository.update(page, Page.layout.set("stack"), upsert=True)
         # Neither: the instance's values are inserted, and checked.
         page.layout = "stack"
-        with pytest.raises(ValueError, match=r"would hold a Grid as content, and layout 'stack', which chooses Stack"):
+        with pytest.raises(ValueError, match=r"would hold a Grid as content, and a layout that chooses Stack"):
             await repository.update(page, Page.title.set("x"), upsert=True)
         page.content = Stack()
         await repository.update(page, Page.title.set("x"), upsert=True)
@@ -186,7 +186,7 @@ async def test_an_upsert_checks_what_its_filter_gives_against_its_actions() -> N
         # The filter's equality gives layout: it chooses the member that content is set to, or the
         # upsert is refused; no guard repeats the equality, which MongoDB would refuse (54).
         with pytest.raises(
-            ValueError, match=r"Page.content is set to a Stack, and the filter's equality gives layout 'grid'"
+            ValueError, match=r"set to a Stack, and the filter's equality gives layout a str that chooses Grid"
         ):
             await repository.update_many(Page.layout == "grid", Page.content.set(Stack()), upsert=True)
         for action in (Page.content.set(Stack(size=2)), Page.content.set_on_insert(Stack(size=2))):
@@ -202,16 +202,16 @@ async def test_an_upsert_checks_what_its_filter_gives_against_its_actions() -> N
         # The filter's equality gives content: layout must choose its member.
         await collection.delete_many({})
         with pytest.raises(
-            ValueError, match=r"the filter's equality gives Page.content a Stack, and Page.layout is set to 'grid'"
+            ValueError, match=r"equality gives Page.content a Stack, and Page.layout is set to a str that chooses Grid"
         ):
             await repository.update_many(Page.content == Stack(size=2), Page.layout.set("grid"), upsert=True)
-        with pytest.raises(ValueError, match=r"gives Page.content a Stack, and Page.layout is set to 'grid'"):
+        with pytest.raises(ValueError, match=r"a Stack, and Page.layout is set to a str that chooses Grid"):
             await repository.find_one_and_update(Page.content == Stack(), Page.layout.set("grid"), upsert=True)
         await repository.update_many(Page.content == Stack(size=2), Page.layout.set_on_insert("stack"), upsert=True)
         assert (await Page.find(client).one()).content == Stack(size=2)
         # Both from the filter.
         await collection.delete_many({})
-        with pytest.raises(ValueError, match=r"gives Page.content a Stack, and Page.layout 'grid'"):
+        with pytest.raises(ValueError, match=r"gives Page.content a Stack, and Page.layout a str that chooses Grid"):
             await repository.update_many(
                 (Page.layout == "grid") & (Page.content == Stack()), Page.title.set("x"), upsert=True
             )
@@ -248,18 +248,18 @@ async def test_the_field_and_the_union_in_an_embedded_document() -> None:
         board = await Board.create(client, panels=[Panel(), Panel(layout="stack", content=Stack(size=2))])
         read = await client.model(Board).get_or_raise(board.id)
         assert [type(panel.content) for panel in read.panels] == [Grid, Stack]
-        with pytest.raises(bsonic.ValidationError, match=r"panels\[1\]\.content: a Grid, but layout is 'stack'"):
+        with pytest.raises(bsonic.ValidationError, match=r"panels\[1\]\.content: a Grid, but layout chooses Stack"):
             await Board.create(client, panels=[Panel(), Panel(layout="stack")])
         read.main.layout = "stack"
-        with pytest.raises(bsonic.ValidationError, match=r"main\.content: a Grid, but layout is 'stack'"):
+        with pytest.raises(bsonic.ValidationError, match=r"main\.content: a Grid, but layout chooses Stack"):
             await read.save()
         read.main.content = Stack()
         await read.save()
         repository = client.model(Board)
         # A value an update stores whole is checked as a write of an instance is.
-        with pytest.raises(bsonic.ValidationError, match=r"main\.content: a Grid, but layout is 'stack'"):
+        with pytest.raises(bsonic.ValidationError, match=r"main\.content: a Grid, but layout chooses Stack"):
             Board.main.set(Panel(layout="stack"))
-        with pytest.raises(bsonic.ValidationError, match=r"panels\[\*\]\.content: a Grid, but layout is 'stack'"):
+        with pytest.raises(bsonic.ValidationError, match=r"panels\[\*\]\.content: a Grid, but layout chooses Stack"):
             Board.panels.push(Panel(layout="stack"))
         board = await repository.update(read, Board.main.content.set(Stack(size=7)))
         assert board.main.content == Stack(size=7)
@@ -384,7 +384,7 @@ async def test_a_pydantic_union_chosen_by_a_field() -> None:
         read = await client.model(Sheet).get_or_raise(sheet.id)
         assert read == sheet
         assert type(read.body) is Rows
-        with pytest.raises(bsonic.ValidationError, match=r"body: a Columns, but layout is 'rows', which chooses Rows"):
+        with pytest.raises(bsonic.ValidationError, match=r"body: a Columns, but layout chooses Rows"):
             await Sheet.create(client, layout="rows", body=Columns())
         repository = client.model(Sheet)
         with pytest.raises(bsonic.ValidationError, match=r"body: the document's layout chooses another member"):
@@ -582,7 +582,7 @@ async def test_the_marker_in_a_type_alias_that_the_field_names() -> None:
         read = await client.model(Aliased).get_or_raise(aliased.id)
         assert type(read.body) is Rows
         assert type(read.extra) is Rows
-        with pytest.raises(bsonic.ValidationError, match=r"body: a Columns, but layout is 'rows', which chooses Rows"):
+        with pytest.raises(bsonic.ValidationError, match=r"body: a Columns, but layout chooses Rows"):
             await Aliased.create(client, layout="rows", body=Columns(), extra=Rows())
 
 
@@ -631,7 +631,7 @@ async def test_partial_reads_read_the_field_that_chooses_with_the_union() -> Non
         partial = await Page.find(client).only(Page.layout).one()
         assert type(partial.content) is Stack
         partial.layout = "grid"
-        with pytest.raises(bsonic.ValidationError, match=r"content: a Stack, but layout is 'grid'"):
+        with pytest.raises(bsonic.ValidationError, match=r"content: a Stack, but layout chooses Grid"):
             await partial.save()
         with pytest.raises(ValueError, match=r"cannot leave out Page.content, whose member Page.layout chooses"):
             Page.find(client).exclude(Page.content)
@@ -661,7 +661,7 @@ async def test_partial_reads_of_one_union_read_every_union_the_field_chooses() -
         assert partial.right == Grid(size=2)  # read with it
         partial.layout = "stack"
         partial.left = Stack()
-        with pytest.raises(bsonic.ValidationError, match=r"right: a Grid, but layout is 'stack'"):
+        with pytest.raises(bsonic.ValidationError, match=r"right: a Grid, but layout chooses Stack"):
             await partial.save()
         stored = await client.collection("chosen_spreads").find_one({})
         assert stored is not None
@@ -919,16 +919,16 @@ async def test_an_int_chooses_the_member_by_the_mappings_keys() -> None:
         # Another value chooses no member: the document does not fit, as an unknown tag.
         await client.collection("chosen_versioned").replace_one({"_id": key}, {"version": 3, "content": {"size": 1}})
         with pytest.raises(
-            bsonic.DocumentDecodeError, match=r"content: the document's version is 3, which chooses no member of"
+            bsonic.DocumentDecodeError, match=r"content: the document's version is an int that chooses no member of"
         ):
             await client.model(Versioned).get(key)
         await client.collection("chosen_versioned").delete_one({"_id": key})
         # A write of an instance whose version chooses no member, or another one, is refused.
         read[old.id].version = 3
-        with pytest.raises(bsonic.ValidationError, match=r"version is 3, which chooses no member of Grid \| Stack"):
+        with pytest.raises(bsonic.ValidationError, match=r"version is an int that chooses no member of Grid \| Stack"):
             await read[old.id].save()
         read[old.id].version = 2
-        with pytest.raises(bsonic.ValidationError, match=r"a Grid, but version is 2, which chooses Stack"):
+        with pytest.raises(bsonic.ValidationError, match=r"a Grid, but version chooses Stack"):
             await read[old.id].save()
 
 
@@ -937,10 +937,10 @@ async def test_update_actions_on_an_int_that_chooses() -> None:
         versioned = client.model(Versioned)
         item = await Versioned.create(client, version=1, content=Grid())
         with pytest.raises(
-            ValueError, match=r"is set to 3, which chooses no member of content \(Grid \| Stack\): set it to 1 or 2"
+            ValueError, match=r"is set to an int that chooses no member of content \(Grid \| Stack\): set it to 1 or 2"
         ):
             await versioned.update(item.id, Versioned.version.set(3))
-        with pytest.raises(ValueError, match=r"set to a Grid, and .* to 2, which chooses Stack: set version to 1"):
+        with pytest.raises(ValueError, match=r"set to a Grid, and .* to an int that chooses Stack: set version to 1"):
             await versioned.update(item.id, Versioned.version.set(2), Versioned.content.set(Grid()))
         await versioned.update(item.id, Versioned.version.set(2), Versioned.content.set(Stack(size=5)))
         assert type((await versioned.get_or_raise(item.id)).content) is Stack
@@ -983,7 +983,7 @@ async def test_a_pydantic_int_or_str_that_chooses() -> None:
         assert isinstance(read[upgraded.id].address, ShippingV2)
         assert (read[upgraded.id].box, read[shipment.id].box) == (Rows(count=2), Columns())
         read[shipment.id].schema_version = 3
-        with pytest.raises(bsonic.ValidationError, match=r"schema_version is 3, which chooses no member"):
+        with pytest.raises(bsonic.ValidationError, match=r"schema_version is an int that chooses no member"):
             await read[shipment.id].save()
         await client.collection("chosen_shipments").insert_one(
             {
@@ -994,7 +994,7 @@ async def test_a_pydantic_int_or_str_that_chooses() -> None:
                 "box": {},
             }
         )
-        with pytest.raises(bsonic.DocumentDecodeError, match=r"box: the document's kind is 'crate', which chooses no"):
+        with pytest.raises(bsonic.DocumentDecodeError, match=r"box: the document's kind is a str that chooses no"):
             await client.model(Shipment).get(key)
 
 
@@ -1019,7 +1019,7 @@ async def test_an_upserts_filter_on_an_int_that_chooses_gives_the_insert_its_val
         stored = await client.collection("chosen_versioned").find_one({"_id": key})
         assert stored == {"_id": key, "version": 1, "content": {"size": 2}}
         with pytest.raises(
-            ValueError, match=r"gives version 1, which chooses Grid: set content to a Grid, or put version == 2"
+            ValueError, match=r"gives version an int that chooses Grid: set content to a Grid, or put version == 2"
         ):
             await versioned.update_many(
                 (Versioned.id == bsonic.ObjectId()) & (Versioned.version == 1),
@@ -1044,7 +1044,7 @@ async def test_a_dict_set_with_an_int_that_chooses_no_member_is_refused() -> Non
     async with memory_client() as client:
         shipment = await Shipment.create(client, address=ShippingV1(street="Old Rd"))
         with pytest.raises(
-            ValueError, match=r"schema_version is set to 3, which chooses no member of .*: set schema_version to 1 or 2"
+            ValueError, match=r"schema_version is set to an int that chooses no member of .*: set schema_version to 1"
         ):
             await client.model(Shipment).update(
                 shipment, A(Shipment.schema_version).set(3), A(Shipment.address).set(_input(street="x"))
@@ -1068,11 +1068,11 @@ def test_a_default_that_chooses_no_member_is_refused_when_the_class_is_created()
 def test_input_of_a_dict_with_an_int_that_chooses_no_member_is_refused() -> None:
     with pytest.raises(
         pydantic.ValidationError,
-        match=r"address\n  Value error, schema_version is 3, which chooses no member: set "
+        match=r"address\n  Value error, schema_version is an int that chooses no member: set "
         r"schema_version to 1 or 2",
     ):
         Shipment(schema_version=3, address={"street": "x"})  # type: ignore[arg-type]
-    with pytest.raises(pydantic.ValidationError, match=r"kind is 'crate', which chooses no member"):
+    with pytest.raises(pydantic.ValidationError, match=r"kind is a str that chooses no member"):
         Shipment.model_validate_json('{"address": {"street": "x"}, "kind": "crate", "box": {"count": 2}}')
     # An instance is the write's to check, as for a Literal.
     assert Shipment(schema_version=2, address={"street": "x"}).address == ShippingV2(street="x")  # type: ignore[arg-type]
@@ -1205,3 +1205,92 @@ def test_an_enum_field_that_refuses_a_member_refuses_its_key() -> None:
         class Refusing(bsonic.PydanticModel, collection="chosen_refusing_sheets"):
             layout: Annotated[SheetLayout, pydantic.AfterValidator(_only_columns)]
             content: Annotated[Columns | Rows, bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})]
+
+
+# ---- refusals never quote the value that chooses (it may come from a request) ----------------------
+
+SENTINEL = "s3ntinel-572"
+
+
+class Parcel(bsonic.Model, collection="chosen_parcels"):
+    kind: Attr[str] = field(default="box")
+    content: Attr[Grid | Stack] = field(chosen_by=("kind", {"box": Grid, "bag": Stack}))
+    note: Attr[str] = field(default="")
+
+
+def _refused[E: BaseException](kind: type[E], run: Any) -> E:
+    with pytest.raises(kind) as caught:
+        run()
+    assert SENTINEL not in str(caught.value), str(caught.value)
+    return caught.value
+
+
+async def _refused_async[E: BaseException](kind: type[E], run: Any) -> E:
+    with pytest.raises(kind) as caught:
+        await run()
+    assert SENTINEL not in str(caught.value), str(caught.value)
+    return caught.value
+
+
+async def test_refusals_never_quote_the_value_that_chooses() -> None:
+    async with memory_client() as client:
+        collection = client.collection("chosen_parcels")
+        repository = client.model(Parcel)
+        # A read of a stored value that chooses no member: its type, the value in .errors.
+        await collection.insert_one({"_id": (key := bsonic.ObjectId()), "kind": SENTINEL, "content": {"size": 1}})
+        error = await _refused_async(bsonic.DocumentDecodeError, lambda: repository.get(key))
+        assert "content: the document's kind is a str that chooses no member of Grid | Stack" in str(error)
+        assert [item.value for item in error.errors] == [SENTINEL]
+        # A write of an instance.
+        parcel = Parcel(kind=SENTINEL, content=Grid())
+        error = await _refused_async(bsonic.ValidationError, lambda: repository.create(parcel))
+        assert "kind is a str that chooses no member of Grid | Stack" in str(error)
+        parcel = Parcel(kind="bag", content=Grid())
+        error = await _refused_async(bsonic.ValidationError, lambda: repository.create(parcel))
+        assert "content: a Grid, but kind chooses Stack: it would read back as Stack; set kind to 'box'" in str(error)
+        # Update actions, and an upsert's filter.
+        item = await Parcel.create(client, content=Grid())
+        error = await _refused_async(ValueError, lambda: repository.update(item.id, Parcel.kind.set(SENTINEL)))
+        assert "is set to a str that chooses no member of content (Grid | Stack): set it to 'box' or 'bag'" in str(
+            error
+        )
+        await _refused_async(
+            ValueError, lambda: repository.update(item.id, Parcel.kind.set(SENTINEL), Parcel.content.set(Grid()))
+        )
+        await _refused_async(
+            ValueError,
+            lambda: repository.update_many(
+                (Parcel.id == bsonic.ObjectId()) & (Parcel.kind == SENTINEL),
+                Parcel.content.set_on_insert(Stack()),
+                upsert=True,
+            ),
+        )
+        await _refused_async(
+            ValueError,
+            lambda: repository.update_many(
+                (Parcel.id == bsonic.ObjectId()) & (Parcel.content == Grid()),
+                Parcel.kind.set(SENTINEL),
+                upsert=True,
+            ),
+        )
+        # An upsert whose insert takes the instance's values.
+        parcel = Parcel(kind="box", content=Grid())
+        parcel.kind = SENTINEL
+        await _refused_async(ValueError, lambda: repository.update(parcel, Parcel.content.set(Stack()), upsert=True))
+        await _refused_async(ValueError, lambda: repository.update(parcel, Parcel.note.set("x"), upsert=True))
+
+
+async def test_pydantic_refusals_never_quote_the_value_that_chooses() -> None:
+    async with memory_client() as client:
+        shipment = await Shipment.create(client, address=ShippingV1(street="Old Rd"))
+        repository = client.model(Shipment)
+        await _refused_async(
+            ValueError,
+            lambda: repository.update(shipment, A(Shipment.kind).set(SENTINEL), A(Shipment.box).set(_input(count=1))),
+        )
+        shipment.kind = SENTINEL
+        await _refused_async(bsonic.ValidationError, shipment.save)
+    # bsonic's own text of pydantic's error (pydantic adds the input to it, as it always does).
+    with pytest.raises(pydantic.ValidationError) as caught:
+        Shipment.model_validate({"address": {"street": "x"}, "kind": SENTINEL, "box": {"count": 2}})
+    assert SENTINEL not in caught.value.errors()[0]["msg"]

@@ -1413,7 +1413,7 @@ def _refs_spec(members: list[TypeSpec], where: str) -> TypeSpec:
             if keys != {"model", "id"}:
                 raise ValueError(
                     f'expected {name}: a reference, an instance of {shown}, or {{"model": name, "id": id}}, got a '
-                    f"document of the keys {', '.join(sorted(map(repr, keys))) or 'none'}"
+                    "document of other keys"  # (the keys may be a request's: left out of the message)
                 )
             model = value["model"]
             found = by_name.get(model) if isinstance(model, str) else None

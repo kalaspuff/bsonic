@@ -1289,11 +1289,13 @@ def test_chosen_paths_go_through_an_allowlist() -> None:
     assert bsonic.path(User, "age", allow=allow) is User.age
     assert str(bsonic.path(User, "address.city", allow=allow)) == "address.city"
     with pytest.raises(
-        ValueError, match=r"'email' is not one of the allowed paths of User \(name, age, address\.city\)"
+        ValueError, match=r"path\(\): the name is not one of the allowed paths of User \(name, age, address\.city\)"
     ):
         bsonic.path(User, "email", allow=allow)
-    with pytest.raises(ValueError, match="…' is not one of"):
-        bsonic.path(User, "x" * 100, allow=allow)
+    # The name comes from a request: never in the message, which ends up in logs.
+    with pytest.raises(ValueError, match="the name is not one of") as caught:
+        bsonic.path(User, "s3ntinel-572", allow=allow)
+    assert "s3ntinel-572" not in str(caught.value)
     with pytest.raises(ValueError, match="secret field"):
         bsonic.path(User, "age", allow=(User.age, User.secret_hash))
     with pytest.raises(TypeError, match="is not a path of User"):
@@ -2196,7 +2198,7 @@ def test_geo_conditions_compile_to_geojson_operands() -> None:
         (lambda: Venue.location.intersects({"type": "Point"}), TypeError, "takes a bsonic.geo geometry, got dict"),  # type: ignore[arg-type]
         (lambda: Venue.location.within_distance((1, 2), 5), TypeError, "takes a geo.Point, got tuple"),  # type: ignore[arg-type]
         (lambda: Venue.location.near(CENTER, max_distance=-1), ValueError, "max_distance= is a distance in meters"),
-        (lambda: Venue.location.near(CENTER, min_distance=float("inf")), ValueError, "0 or more, got inf"),
+        (lambda: Venue.location.near(CENTER, min_distance=float("inf")), ValueError, "got a number that is not finite"),
         (lambda: Venue.location.near(CENTER, max_distance=True), TypeError, "takes a number of meters, got bool"),
         (lambda: Venue.location.near(CENTER, min_distance=5, max_distance=1), ValueError, "is above max_distance"),
         (lambda: Venue.location.within_distance(CENTER, float("nan")), ValueError, "distance= is a distance"),
@@ -2310,3 +2312,9 @@ class UnscopedAdmin(UnscopedUser):  # no entity=: its documents carry no type at
 
 def test_a_subclass_without_entities_is_not_scoped() -> None:
     assert plain(compile_filter(UnscopedAdmin.perms == 1, UnscopedUser)) == {"perms": {"$eq": 1}}
+
+
+def test_a_refused_distance_is_never_quoted() -> None:
+    for meters, said in ((-7.25, "a negative number"), (float("nan"), "a number that is not finite")):
+        with pytest.raises(ValueError, match=f"max_distance= is a distance in meters, 0 or more, got {said}$"):
+            Venue.location.near(CENTER, max_distance=meters)

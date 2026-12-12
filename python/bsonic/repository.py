@@ -36,6 +36,7 @@ from bsonic import _core
 from bsonic import _delete_rules as _rules
 from bsonic._normalize import stored_forms
 from bsonic._schema import Invalid, epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
+from bsonic._utils import described
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -1174,12 +1175,14 @@ class Repository[M: _Persistence]:
         else:
             where = f"a document of {self.collection.full_name}"
         how = 'read past such documents with .on_decode_error("skip"), or repair them' if policy else "repair it"
-        return DocumentDecodeError(
+        located = DocumentDecodeError(
             f"{error.message} ({where}; {how})",
             model=error.model,
             id=error.id,
             errors=error.errors,
         )
+        located.__cause__ = error.__cause__  # a discriminator function's exception, kept out of the message
+        return located
 
     def _deleted(self, data: bytes) -> M:
         """A document a delete returned, as an unbound instance that is not loaded (upgraded if it must be)."""
@@ -1222,7 +1225,7 @@ class Repository[M: _Persistence]:
             else:
                 instance = _core.decode_model(self._plan, upgraded, bind=self._binding)
         except DocumentDecodeError:
-            raise error from None
+            raise error from error.__cause__
         object.__setattr__(instance, "_bsonic_raw", None if read & _READ_ONLY else data)
         return instance
 
@@ -1252,7 +1255,7 @@ class Repository[M: _Persistence]:
             try:
                 instances: list[M] = _core.decode_models(self._plan, batch, **options)
             except DocumentDecodeError as error:
-                raise self._located(error) from None
+                raise self._located(error) from error.__cause__
         else:
             failures: list[tuple[int, BaseException]] = []
             instances = _core.decode_models(self._plan, batch, errors=failures, **options)
@@ -1364,7 +1367,7 @@ class Repository[M: _Persistence]:
         try:
             return self._load(data)
         except DocumentDecodeError as error:
-            raise self._located(error, policy=False) from None
+            raise self._located(error, policy=False) from error.__cause__
 
     async def get_or_raise(self, id: Any, /, **shard_key: Any) -> M:
         """The document with this id (``shard_key`` as in :meth:`get`).
@@ -4562,7 +4565,7 @@ def _check_chosen_inserts(
             if value is not None and member is not type(value):
                 raise ValueError(
                     f"upsert of {name}: the new document would hold a {type(value).__name__} as "
-                    f"{spec.name}, and {sibling.name} {chooser!r}, which chooses "
+                    f"{spec.name}, and a {sibling.name} that chooses "
                     f"{member.__name__ if member is not None else 'no member'}"
                 )
             continue
@@ -4585,7 +4588,7 @@ def _check_chosen_inserts(
         if value is not None and member is not type(value):
             raise ValueError(
                 f"upsert of {name}: the filter's equality gives {name}.{spec.name} a {type(value).__name__}, and "
-                f"{name}.{sibling.name} {chooser!r}, which chooses "
+                f"{name}.{sibling.name} {described(chooser)} that chooses "
                 f"{member.__name__ if member is not None else 'no member'}: put {name}.{sibling.name} == "
                 f"{' or '.join(repr(value) for value in chosen.values_of(type(value)))} in the filter"
             )

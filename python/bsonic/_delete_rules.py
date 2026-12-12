@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
 from bsonic._core import ObjectId, Ref
+from bsonic._utils import with_article
 from bsonic.errors import (
     BsonicError,
     ReferencedError,
@@ -1805,8 +1806,7 @@ def _files_left(
 
 
 def _a(model: type) -> str:
-    name = model.__name__
-    return f"an {name}" if name[:1].lower() in "aeiou" else f"a {name}"
+    return with_article(model.__name__)
 
 
 # ---- the deletes -------------------------------------------------------------------------------

@@ -581,8 +581,10 @@ takes the elements that are such a member. Fields that every member declares tak
 Documents stored without such a field (written by another application, or before the union
 existed) are told apart by a function: `discriminator=` takes one that returns the class of a stored
 document, given it as a dict of its stored names and values. Nothing is stored to tell the members
-apart, a document the function gives no member of fails to read with `DocumentDecodeError`, and a
-write calls the function too, with the document it is about to store, and refuses an instance that
+apart, a document the function gives no member of fails to read with `DocumentDecodeError` (as
+does one the function raises on, an `Exception` other than `MemoryError`: the error's message names
+its class, and the exception itself is the error's `__cause__`, since its text may quote the
+document), and a write calls the function too, with the document it is about to store, and refuses an instance that
 would read back as another member (a `ValidationError` naming the field), as an update action does
 with the value it stores when it is built (`Sketch.marks.push(...)`; conditions are not checked, so
 a filter still finds documents stored in a form to repair). An update action of a part of a member
@@ -672,7 +674,7 @@ async def main() -> None:
         try:
             await page.save()
         except bsonic.ValidationError as error:
-            print(error)  # content: a Stack, but layout is 'grid', which chooses Grid: ...
+            print(error)  # content: a Stack, but layout chooses Grid: ...
         page.content = Grid(size=2)
         await page.save()
 
@@ -687,7 +689,8 @@ asyncio.run(main())
 - **Reads** take the field's stored value wherever it is in the document (before or after the
   union; an old name in `read_names` too), and its default where a document lacks it. A document
   whose value chooses no member, or that has none and no default, fails to read with
-  `DocumentDecodeError` naming both fields.
+  `DocumentDecodeError` naming both fields and the value's type (the value, which may come from a
+  request, is in the `FieldError`'s `.value`; messages never quote it).
 - **Writes** of an instance (`create()`, `put()`, `save()` where it changes either field, in
   repositories, batches and transactions) and update actions that store a whole holder
   (`Board.main.set(Panel(...))`) refuse a member that the field's value does not choose, with a
@@ -763,7 +766,7 @@ old.schema_version = 3  # chooses no member
 try:
     await old.save()
 except bsonic.ValidationError as error:
-    print(error)  # ... schema_version is 3, which chooses no member of ShippingV1 | ShippingV2
+    print(error)  # ... schema_version is an int that chooses no member of ShippingV1 | ShippingV2
 ```
 
 ## References between models
@@ -1357,7 +1360,8 @@ Stored documents outlive the code that wrote them. bsonic reads them as follows:
 
 * **Keys that no field declares** are kept: `bsonic.undeclared(instance)` returns them, and
   writing the whole document back keeps them. `undeclared="forbid"` (a class keyword) makes
-  reading a document with one raise `DocumentDecodeError` instead. A document given to
+  reading a document with one raise `DocumentDecodeError` instead (its message shows the key as
+  `[…]`, which another writer chose; its `FieldError`'s path holds it). A document given to
   `from_document()` rather than read may come from a cache or an export, so a key in it that is
   empty, starts with `$` or contains `.`, at any level, raises `InvalidDocumentError` (also one
   that an upgrade made): MongoDB would read it as an operator or a path. `from_document()` takes
@@ -2010,9 +2014,12 @@ reads, and the codecs of this page pass strict mode as they are.
 
 A stored value that `decode()` cannot read, whatever it raises (the `KeyError` of a document
 without `cents` here, or a `ValueError`), is a document that does not fit its field: the read
-raises `DocumentDecodeError`, naming the field, the codec and the exception (with its type, unless
-it is a `ValueError` or a `TypeError`: `total: Money cannot read the stored value: KeyError: 'cents'`),
-or does what its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+raises `DocumentDecodeError`, or does what its `on_decode_error` says ([Documents that do not
+fit](repositories.md#documents-that-do-not-fit)). The error names the field and the codec, with the
+message of a `ValueError` or a `TypeError` (which, as `validate()`'s, says what is wrong without
+quoting the value); any other exception's text is incidental (a `KeyError` quotes the key), so the
+message names its class (`total: Money cannot read the stored value: it raised KeyError`), and the
+exception is the error's `__cause__`.
 `MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
 
 `None` never reaches the codec of an optional field (`Attr[Money | None]`), which stores `None` as

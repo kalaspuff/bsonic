@@ -1758,7 +1758,7 @@ def _decode(cls: type, schema: Schema, data: bytes) -> Any:
     try:
         return _core.decode_model(plan, upgraded, keep_raw=keep_raw)
     except DocumentDecodeError:
-        raise failure from None
+        raise failure from failure.__cause__
 
 
 def undeclared(instance: Document | _Persistence | Any) -> dict[str, Any]:

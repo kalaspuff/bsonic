@@ -55,6 +55,12 @@ pub struct FieldProblem {
     pub path: Vec<Segment>,
     /// What is wrong, without the value.
     pub message: String,
+    /// The value, when one is at hand (the `FieldError`'s `.value`; never in the message).
+    pub value: Option<Py<PyAny>>,
+    /// The exception of the application's code that found it (a discriminator function's), which
+    /// becomes the error's `__cause__` rather than a part of its message: its text may quote the
+    /// document.
+    pub cause: Option<PyErr>,
 }
 
 impl FieldProblem {
@@ -109,7 +115,12 @@ impl From<Invalid> for Problem {
 pub type Decoded<T> = Result<T, Problem>;
 
 fn problem<T>(message: impl Into<String>) -> Decoded<T> {
-    Err(Problem::Fields(vec![FieldProblem { path: Vec::new(), message: message.into() }]))
+    Err(Problem::Fields(vec![FieldProblem { path: Vec::new(), message: message.into(), value: None, cause: None }]))
+}
+
+/// A problem with the value it is about (kept out of the message) and the exception that found it.
+fn problem_of<T>(message: impl Into<String>, value: Option<Py<PyAny>>, cause: Option<PyErr>) -> Decoded<T> {
+    Err(Problem::Fields(vec![FieldProblem { path: Vec::new(), message: message.into(), value, cause }]))
 }
 
 /// A document nested deeper than a model reads (another writer stored it, or a raw update): that
@@ -154,7 +165,7 @@ fn problems_of(found: &Bound<'_, PyAny>) -> PyResult<Vec<FieldProblem>> {
             }
         }
         segments.reverse();
-        problems.push(FieldProblem { path: segments, message });
+        problems.push(FieldProblem { path: segments, message, value: None, cause: None });
     }
     Ok(problems)
 }
@@ -188,13 +199,15 @@ pub fn decode_error(py: Python<'_>, plan: &DocumentPlan, doc: &[u8], problems: V
         let (error_class, field_error) = error_classes(py)?;
         let errors = PyList::empty(py);
         let mut summary = Vec::with_capacity(problems.len());
+        let mut cause = None;
         // Keys as Python writes them (`labels['de']`), as in validation errors.
         let repr =
             |key: &str| PyString::new(py, key).repr().map_or_else(|_| format!("{key:?}"), |text| text.to_string());
-        for problem in &problems {
+        for problem in problems {
             let path = problem.render(repr);
             summary.push(problem_text(&problem.render_short(), &problem.message));
-            errors.append(field_error.bind(py).call1((path, problem.message.as_str()))?)?;
+            errors.append(field_error.bind(py).call1((path, problem.message.as_str(), problem.value))?)?;
+            cause = cause.or(problem.cause);
         }
         let id = match reader::find(doc, b"_id") {
             Ok(Some(element)) => Decoder::new(py)?.any(element.tag, element.value, 1).ok(),
@@ -205,8 +218,9 @@ pub fn decode_error(py: Python<'_>, plan: &DocumentPlan, doc: &[u8], problems: V
         kwargs.set_item(intern!(py, "model"), plan.cls.bind(py))?;
         kwargs.set_item(intern!(py, "id"), id)?;
         kwargs.set_item(intern!(py, "errors"), PyTuple::new(py, errors)?)?;
-        let error = error_class.bind(py).call((message,), Some(&kwargs))?;
-        Ok(PyErr::from_value(error))
+        let error = PyErr::from_value(error_class.bind(py).call((message,), Some(&kwargs))?);
+        error.set_cause(py, cause);
+        Ok(error)
     };
     build().unwrap_or_else(|error| error)
 }
@@ -417,9 +431,10 @@ impl<'py> Decoder<'py> {
                 match self.datetime(millis) {
                     Ok(datetime) => datetime,
                     Err(_) => {
-                        return Err(Problem::Fatal(InvalidResponseError::new_err(format!(
-                            "a datetime outside the years 1 to 9999 that Python supports ({millis} ms since 1970-01-01)"
-                        ))));
+                        // (Its instant is a stored value: left out of the message.)
+                        return Err(Problem::Fatal(InvalidResponseError::new_err(
+                            "a datetime outside the years 1 to 9999 that Python supports",
+                        )));
                     }
                 }
             }
@@ -703,12 +718,18 @@ impl<'py> Decoder<'py> {
                     let plan = match std::mem::replace(&mut self.sibling, Sibling::Unknown) {
                         Sibling::Found(Some(found)) => match tagged.plans.get(&found) {
                             Some(plan) => plan,
+                            // The value may be data (a free `str` from a request): its type only,
+                            // and the value in the `FieldError`'s `.value`.
                             None => {
-                                return problem(format!(
-                                    "the document's {name} is {}, which chooses no member of {}",
-                                    found.shown(),
-                                    tagged.name
-                                ));
+                                return problem_of(
+                                    format!(
+                                        "the document's {name} is {} that chooses no member of {}",
+                                        crate::codec::with_article(found.type_name()),
+                                        tagged.name
+                                    ),
+                                    Some(found.to_python(py)?),
+                                    None,
+                                );
                             }
                         },
                         Sibling::Found(None) => {
@@ -747,13 +768,18 @@ impl<'py> Decoder<'py> {
                             if error.is_instance_of::<pyo3::exceptions::PyException>(py)
                                 && !error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) =>
                         {
+                            // Its text may quote the document: the exception is the error's
+                            // `__cause__`, the message names its class.
                             let kind = error.get_type(py).qualname().map(|name| name.to_string());
                             let kind = kind.unwrap_or_else(|_| "an exception".to_owned());
-                            return problem(format!(
-                                "the discriminator function of {} cannot read the stored document: {kind}: {}",
-                                tagged.name,
-                                error.value(py)
-                            ));
+                            return problem_of(
+                                format!(
+                                    "the discriminator function of {} cannot read the stored document: it raised {kind}",
+                                    tagged.name
+                                ),
+                                None,
+                                Some(error),
+                            );
                         }
                         Err(error) => return Err(Problem::Fatal(error)),
                     };
@@ -764,11 +790,15 @@ impl<'py> Decoder<'py> {
                             }
                             self.instance(plan.bind(py), value, None, depth + 1, false)
                         }
-                        None => problem(format!(
-                            "a document whose discriminator function gave {}, a tag that {} does not declare",
-                            chosen.repr().map_or_else(|_| "?".to_owned(), |shown| shown.to_string()),
-                            tagged.name
-                        )),
+                        None => problem_of(
+                            format!(
+                                "a document whose discriminator function gave {}, a tag that {} does not declare",
+                                crate::codec::described(&chosen),
+                                tagged.name
+                            ),
+                            Some(crate::codec::unwrapped_choice(&chosen).unbind()),
+                            None,
+                        ),
                     };
                 }
                 let Some(element) = reader::find(value, &tagged.key)? else {
@@ -804,12 +834,11 @@ impl<'py> Decoder<'py> {
                     ));
                 };
                 if model.key != b"model" || id.key != b"id" {
+                    // (The keys are another writer's: left out of the message.)
                     return problem(format!(
-                        "{} is stored as {{\"model\": name, \"id\": id}}, in that order, got a document of the keys {:?} \
-                         and {:?}",
+                        "{} is stored as {{\"model\": name, \"id\": id}}, in that order, got a document of two other \
+                         keys, or of these in another order",
                         references.name,
-                        String::from_utf8_lossy(model.key),
-                        String::from_utf8_lossy(id.key)
                     ));
                 }
                 if model.tag != reader::STRING {
@@ -822,11 +851,12 @@ impl<'py> Decoder<'py> {
                 let name = reader::string_value(model.value);
                 match references.members.iter().find(|(stored, _)| **stored == *name) {
                     Some((_, reference)) => self.reference(reference, id.tag, id.value, depth),
-                    None => problem(format!(
-                        "a reference to {:?}, a model that {} does not declare",
-                        String::from_utf8_lossy(name),
-                        references.name
-                    )),
+                    // The stored name is the document's (another writer's): its `.value`, not the message.
+                    None => problem_of(
+                        format!("a reference to a model that {} does not declare", references.name),
+                        Some(PyString::new(py, &String::from_utf8_lossy(name)).into_any().unbind()),
+                        None,
+                    ),
                 }
             }
             Kind::Codec(codec) => {
@@ -849,15 +879,21 @@ impl<'py> Decoder<'py> {
                     }
                     // Any other exception of a codec's `decode()` (a `KeyError` of a document that
                     // lacks a key, an `AttributeError`, ...) is a value it cannot read too, which
-                    // `on_decode_error` decides about, named with its type. Not `MemoryError`, nor
-                    // what is not an `Exception` (`KeyboardInterrupt`, `SystemExit`): those stop the read.
+                    // `on_decode_error` decides about, named by its class: its text is incidental and
+                    // may quote the stored value (a `KeyError` quotes a key of the document), so the
+                    // exception is the error's `__cause__`. Not `MemoryError`, nor what is not an
+                    // `Exception` (`KeyboardInterrupt`, `SystemExit`): those stop the read.
                     Err(error)
                         if error.is_instance_of::<pyo3::exceptions::PyException>(py)
                             && !error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) =>
                     {
                         let kind = error.get_type(py).qualname().map(|name| name.to_string());
                         let kind = kind.unwrap_or_else(|_| "an exception".to_owned());
-                        problem(format!("{} cannot read the stored value: {kind}: {}", codec.name, error.value(py)))
+                        problem_of(
+                            format!("{} cannot read the stored value: it raised {kind}", codec.name),
+                            None,
+                            Some(error),
+                        )
                     }
                     Err(error) => Err(Problem::Fatal(error)),
                 }
@@ -952,12 +988,13 @@ impl<'py> Decoder<'py> {
                                 Err(fatal) => return Err(fatal),
                             }
                         }
+                        // The key, a stored name that another writer chose, is data: messages
+                        // mask it (`[…]`), and the `FieldError`'s path holds it.
                         Undeclared::Forbid => problems.push(FieldProblem {
-                            path: Vec::new(),
-                            message: format!(
-                                "the key {:?} that no field declares (the model is undeclared=\"forbid\")",
-                                String::from_utf8_lossy(key)
-                            ),
+                            path: vec![Segment::Key(String::from_utf8_lossy(key).into_owned())],
+                            message: "a key that no field declares (the model is undeclared=\"forbid\")".to_owned(),
+                            value: None,
+                            cause: None,
                         }),
                     }
                     continue;
@@ -1013,6 +1050,8 @@ impl<'py> Decoder<'py> {
                         problems.push(FieldProblem {
                             path: vec![Segment::Field(field.label.clone())],
                             message: "a required field is missing".to_owned(),
+                            value: None,
+                            cause: None,
                         })
                     }
                     Missing::Required => {}
