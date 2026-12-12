@@ -41,6 +41,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   an update of one instance checks its own class only
   ([#553](https://github.com/kalaspuff/bsonic/issues/553)).
 
+- **A model names its unions and `Literal`s in the order it wrote them, and `ChosenBy` markers keep
+  their own keys**: typing caches subscripted aliases and compares their arguments by equality, so
+  a model that declares `Attr[int | str]` got the `Attr[str | int]` of a module imported before it,
+  and its messages and `bsonic.schema_of()` named `str | int` (unions inside `Optional[...]`,
+  `Annotated[...]`, `dict[...]` and `Literal` values too). bsonic now reads the order from the
+  class's annotation text (with `from __future__ import annotations`, or on Python 3.14 and later).
+  `bsonic.ChosenBy` markers that compared equal, such as one keyed by a `StrEnum`'s members named
+  as their values and one keyed by those strings, or by `1` and `True`, could share one
+  `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
+  keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
+
 - **`bsonic.strawberry` refuses a `Literal` beside a `datetime` again**: since the `datetime` fix of
   0.7.1 ([#524](https://github.com/kalaspuff/bsonic/pull/524)), a `strawberry.auto` field whose type
   holds a pydantic datetime and a `Literal` (`datetime | Literal["never"]`, alone, optional or in a
