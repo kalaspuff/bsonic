@@ -8,6 +8,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Security
+
+- **An update action never stores a value nested deeper than a write of the document would**: the
+  value of `set()`, `set_on_insert()`, `min()`, `max()` and the elements of `append()` and its
+  kin were checked for nesting from their own top, whatever the level of their path, so one value
+  from a request (`Item.box.data.set(value)` of an `Any` field inside an embedded document, or
+  `Item.boxes.each().data.set(value)`) could store a document nested deeper than models read, and
+  every model read of the collection then failed with `InvalidResponseError`, which
+  `on_decode_error("skip")` did not catch. The value (and the constants of a computed value) is
+  limited at its path's level, as `create()` and `save()` limit it, and raises
+  `InvalidDocumentError`. A stored document nested deeper than models read is a
+  `DocumentDecodeError` of that document, which `on_decode_error()` applies to.
+
 ### Bug fixes
 
 - **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`

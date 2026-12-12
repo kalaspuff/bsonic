@@ -519,8 +519,11 @@ Pydantic models mark a `@computed_field` the same way ([pydantic models](pydanti
 ## Embedded documents, lists and dicts
 
 A `bsonic.Document` class is stored as an embedded document. Documents nest, in lists and in
-dicts, up to MongoDB's 100 levels (a deeper write raises `InvalidDocumentError`), and have the same
-fields, validation and methods as models, without a collection or an id.
+dicts, up to MongoDB's 100 levels (a deeper write raises `InvalidDocumentError`, and so does an
+update action whose value would nest deeper at its path: `Order.lines.each().meta.set(value)`
+counts the levels above `meta`), and have the same fields, validation and methods as models,
+without a collection or an id. A stored document nested deeper than that (another writer's) is a
+`DocumentDecodeError` of its own when a model reads it, which `on_decode_error()` applies to.
 
 ### Unions
 
