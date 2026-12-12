@@ -653,6 +653,48 @@ def test_children_forked_while_cancelled_writes_end_start() -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_children_forked_while_threads_register_event_loops_start() -> None:
+    """Children forked while other threads register their event loops all start: the registry of
+    event loops is a Python object, which each registration locks, and on free-threaded Python a
+    fork() could leave it locked (#586: 89 of 2,000 children hung on their first call, on 3.14t
+    with 16 threads). A child has a registry of its own."""
+    source = """
+        import asyncio, threading
+        from bsonic import _core
+
+        stop = threading.Event()
+
+        async def ended():
+            async with asyncio.timeout(2):
+                await _core.cancelled_writes_ended()
+
+        def register():
+            while not stop.is_set():
+                run(ended())  # a new event loop, registered by its first call
+
+        threads = [threading.Thread(target=register) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        try:
+            # 200 forks, or fewer on a slow machine (at least 50), as above.
+            forks, deadline = 0, time.monotonic() + 4.0
+            while forks < 200 and (forks < 50 or time.monotonic() < deadline):
+                forks += 1
+                pid = os.fork()
+                if pid == 0:
+                    run(ended())
+                    os._exit(0)
+                assert wait_for_child(pid) == 0
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        print("started", flush=True)
+    """
+    assert run_forking(source) == ["started"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 def test_a_memory_store_made_before_fork_refuses_in_the_child() -> None:
     """A thread of the parent may have been running a command on the store (holding its locks) at
     fork(): the child refuses the store, which it would otherwise wait for forever, and makes its own."""

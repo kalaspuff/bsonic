@@ -13,6 +13,9 @@
 //! which only threads attached to Python take, and fork() runs while the thread that forks holds
 //! the GIL, or, without one, once every other thread has stopped at a safe point, so after
 //! releasing it. What the runtime's threads lock, a child replaces instead ([`reset_after_fork`]).
+//! So it does the registry of event loops ([`PORTS`]), a Python object: on free-threaded Python a
+//! thread that waits for an object's lock is handed it as another releases it, and may still be
+//! stopped, not yet awake, when fork() comes, which leaves the child the object locked for good.
 //!
 //! The runtime is shut down by an `atexit` hook ([`shutdown`]), before the interpreter
 //! starts finalizing; afterwards every awaitable raises `ShutdownError`.
@@ -203,12 +206,14 @@ fn handle_here() -> Handle {
 }
 
 /// Gives a child process forked with `fork()` its own trackers of cancelled calls and detached
-/// writes: those of the parent never end in the child, and a thread of the parent may have held
-/// their locks at the moment of fork(), which would then stay held for good. Called in the child
-/// (an `os.register_at_fork` hook), it locks nothing; the first call made there forgets the
-/// inherited runtime ([`handle_for`]).
+/// writes, and its own registry of event loops ([`PORTS`]): those of the parent never end in the
+/// child (its loops are the parent's), and a thread of the parent may have held their locks at the
+/// moment of fork(), which would then stay held for good. Called in the child (an
+/// `os.register_at_fork` hook), it locks nothing; the first call made there forgets the inherited
+/// runtime ([`handle_for`]).
 pub fn reset_after_fork() {
     ABORTED.after_fork();
+    PORTS.after_fork();
     tracker::reset_after_fork();
 }
 
@@ -602,11 +607,14 @@ thread_local! {
 }
 
 static GET_RUNNING_LOOP: Cache<Py<PyAny>> = Cache::new();
-/// Ports by event loop (a `weakref.WeakKeyDictionary`), for threads switching between loops.
-static PORTS: Cache<Py<PyAny>> = Cache::new();
+/// Ports by event loop (a `weakref.WeakKeyDictionary`), for threads switching between loops. Each
+/// process has its own: every thread that registers a loop locks the dict, and a child that used
+/// its parent's waited forever for a lock that a thread of the parent held at fork() (#586).
+static PORTS: PerProcess<Cache<Py<PyAny>>> = PerProcess::new(Cache::new());
 
 fn ports(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     PORTS
+        .get()
         .get_or_try_init(py, || Ok::<_, PyErr>(py.import("weakref")?.getattr("WeakKeyDictionary")?.call0()?.unbind()))
         .map(|registry| registry.bind(py))
 }
