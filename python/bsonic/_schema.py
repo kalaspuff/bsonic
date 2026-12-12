@@ -2579,11 +2579,102 @@ def _own_hints(cls: type, names: Iterable[str]) -> dict[str, Any]:
             raw = annotationlib.get_annotations(cls, format=annotationlib.Format.VALUE)
         except NameError:
             raw = annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
+        texts = annotationlib.get_annotations(cls, format=annotationlib.Format.STRING)
     else:
         raw = namespace.get("__annotations__", {})
+        texts = raw
     carrier = _Annotations()
     carrier.__annotations__ = {name: raw[name] for name in names}
-    return typing.get_type_hints(carrier, globalns=globalns, localns=localns, include_extras=True)
+    hints = typing.get_type_hints(carrier, globalns=globalns, localns=localns, include_extras=True)
+    for name in names:
+        text = texts.get(name)
+        if isinstance(text, str) and ("|" in text or "Union" in text or "Optional" in text or "Literal" in text):
+            hints[name] = _as_written(hints[name], text, globalns, localns)
+    return hints
+
+
+def _as_written(hint: Any, text: str, globalns: dict[str, Any], localns: dict[str, Any]) -> Any:
+    """``hint``, the evaluated annotation ``text``, with its unions and ``Literal`` values in ``text``'s order.
+
+    typing caches its subscripted aliases and compares their arguments by equality, which ignores
+    the order of a union's members and of a ``Literal``'s values: ``Attr[int | str]`` evaluates to
+    the ``Attr[str | int]`` that another module made first, and messages and ``bsonic.schema_of()``
+    would name its order (issue #554). The class's own text says what it wrote. Without that text
+    (an annotation evaluated as the class was made, on Python 3.12 and 3.13 without ``from
+    __future__ import annotations``), or where it cannot tell, ``hint`` is taken as it is.
+    """
+    import ast
+
+    try:
+        node = ast.parse(text, mode="eval").body
+    except SyntaxError:
+        return hint
+
+    def evaluate(node: ast.expr) -> Any:
+        return eval(compile(ast.Expression(node), "<annotation>", "eval"), globalns, localns)  # noqa: S307 - as get_type_hints()
+
+    try:
+        written = _written(hint, node, evaluate)
+    except Exception:  # noqa: BLE001 - the order is for messages: any doubt keeps the hint
+        return hint
+    return written if written == hint else hint
+
+
+def _written(hint: Any, node: Any, evaluate: Callable[[Any], Any]) -> Any:
+    """``hint`` rebuilt where an alias in it holds a union or a ``Literal`` in another order than ``node``'s."""
+    import ast
+
+    origin = typing.get_origin(hint)
+    if origin is typing.Union or origin is types.UnionType:
+        members: list[Any] | None = None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            members = []
+            pending: list[ast.expr] = [node]
+            while pending:
+                each = pending.pop()
+                if isinstance(each, ast.BinOp) and isinstance(each.op, ast.BitOr):
+                    pending.extend((each.right, each.left))
+                else:
+                    members.append(each)
+        elif isinstance(node, ast.Subscript):
+            special = evaluate(node.value)
+            if special is typing.Optional:
+                members = [node.slice, ast.copy_location(ast.Constant(None), node)]  # (compile() needs its place)
+            elif special is typing.Union:
+                members = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if members is None:
+            return hint
+        values = [_written(evaluate(member), member, evaluate) for member in members]
+        if sys.version_info >= (3, 14) or isinstance(hint, types.UnionType):
+            return functools.reduce(lambda left, right: left | right, values)  # (Python flattens and deduplicates)
+        # A typing.Union before 3.14: `|` and Union[...] go through typing's cache, which would hand back
+        # the alias another module made (Annotated[int | str, ...] | None). Flattened and deduplicated
+        # as Union[...] does, and made by the uncached copy_with() of typing's aliases.
+        flat: list[Any] = []
+        for value in values:
+            if value is None:
+                value = type(None)
+            inner = typing.get_args(value) if typing.get_origin(value) in (typing.Union, types.UnionType) else (value,)
+            flat.extend(item for item in inner if item not in flat)
+        return typing._GenericAlias.copy_with(hint, tuple(flat))  # type: ignore[attr-defined]
+    if origin is Literal:
+        return evaluate(node)  # (its values, as a tuple, are a key of typing's cache in their order)
+    arguments = typing.get_args(hint)
+    if not arguments or not isinstance(node, ast.Subscript):
+        return hint
+    nodes = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+    if origin is typing.Annotated:
+        inner = typing.get_args(hint)[0]
+        written = _written(inner, nodes[0], evaluate)
+        return hint if written is inner else hint.copy_with((written,))
+    if len(nodes) != len(arguments):
+        return hint
+    rebuilt = tuple(_written(argument, each, evaluate) for argument, each in zip(arguments, nodes, strict=True))
+    if all(new is old for new, old in zip(rebuilt, arguments, strict=True)):
+        return hint
+    if isinstance(hint, types.GenericAlias):
+        return types.GenericAlias(origin, rebuilt)
+    return hint.copy_with(rebuilt)
 
 
 def stored_values(

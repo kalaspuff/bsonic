@@ -407,6 +407,10 @@ class _Each:
 
 
 _EACH: Final = _Each()
+#: The operator that refuses an array (where a key of a value of any type is set: MongoDB would read
+#: a key of digits as an index of the array, and pad it up to that index).
+_NOT_AN_ARRAY: Final = ("$not", {"$type": "array"})
+_NOT_A_DOCUMENT: Final = "the value that holds the key is missing, null or not a document (an array, say)"
 
 
 class _Matching:
@@ -1856,7 +1860,9 @@ class Path[T](_Operand[T]):
 
         The new key is a stored name that no field declares (``User.nick.rename_to("legacy_nick")``);
         documents without this field are left alone. It is refused for a required field (documents
-        without it could not be read), and for the key of another field. See :meth:`rename_from`
+        without it could not be read), and for the key of another field (of a subclass too: of the
+        model, whose documents an update through it writes, or of an embedded document, whose
+        instances the field may hold). See :meth:`rename_from`
         for the other direction.
         """
         path = _path(self)
@@ -1869,7 +1875,8 @@ class Path[T](_Operand[T]):
     def rename_from(self, key: str, /) -> UpdateAction:
         """``$rename``: moves the value of the stored key ``key``, next to this field, to this field.
 
-        The old key is a stored name that no field declares (``User.nick.rename_from("old_nick")``):
+        The old key is a stored name that no field declares, nor a subclass's field
+        (``User.nick.rename_from("old_nick")``):
         the way to move data written under an old name into a declared field. Documents without
         the key are left alone; one that has both gets the old key's value, and bsonic does not
         check that value against the field (a read that finds one of another type raises
@@ -1898,10 +1905,12 @@ class Path[T](_Operand[T]):
             if holder is not None and holder.form in _ARRAYS:
                 raise TypeError(f"{self!r}.{what}(): MongoDB cannot rename a field of an array element")
         if self._model is not None and self._root == _ABSOLUTE:
-            if len(stored) == 1:
-                classes: tuple[type, ...] = (self._model,)
-            else:
-                classes = _documents_of(_walk(self, stored[:-1])[1])
+            # The documents of subclasses too: an update through the model writes those of its own
+            # subclasses, and a field of an embedded document may hold an instance of a subclass.
+            holders = (self._model,) if len(stored) == 1 else _documents_of(_walk(self, stored[:-1])[1])
+            classes: tuple[type, ...] = tuple(
+                dict.fromkeys(klass for holder in holders for klass in (holder, *subclasses(holder)))
+            )
             for cls in classes:
                 declared = schema_of(cls).by_stored.get(key)
                 if declared is not None or (len(stored) == 1 and key == "_id"):
@@ -2073,8 +2082,12 @@ class Path[T](_Operand[T]):
         ``$set`` of ``address.city`` on a document without ``address`` would store an ``address``
         of one field, and of ``tags.5`` on a shorter array would pad it with nulls.
         """
-        if len(self._stored) < 2 or self._root == _FREE or self._positional():
-            return None  # $[] and $[x] name elements that exist, and filters cannot name them
+        if len(self._stored) < 2 or self._root == _FREE:
+            return None
+        if self._positional():
+            # $[] and $[x] name elements that exist, and filters cannot name them; the values of
+            # any type before them that hold keys are documents still.
+            return self._documents_guard(self._untyped_holders())
         parent = self._stored[:-1]
         last = self._stored[-1]
         parent_type = _unwrap(_type_at(self, parent))
@@ -2082,12 +2095,47 @@ class Path[T](_Operand[T]):
             guard_path = Path._make(self._model, self._root, self._python, self._stored, None, None, False)
             return _Guard(guard_path.exists(), FieldError(self._python, "the array has no such element"))
         if isinstance(last, str):
+            if parent_type is None or parent_type.form == "any":
+                # Keys of values of any type: on an array (also one of documents, which $type
+                # "object" matches by its elements), MongoDB would read a key of digits as an
+                # index, at every level of the path that such a value holds.
+                return self._documents_guard(self._untyped_holders())
             parent_path = Path._make(self._model, self._root, self._python, parent, None, None, False)
             return _Guard(
                 _Field(parent_path, (("$type", "object"),)),
                 FieldError(self._python, "the document that holds the field is missing or null"),
             )
         return None
+
+    def _untyped_holders(self) -> list[int]:
+        """The positions of the keys of this path that a value of any type holds (none for ``F()`` paths).
+
+        Below such a value every value is of any type: the walk stops at the first.
+        """
+        stored = self._stored
+        if self._root in (_FREE, _ELEMENT) or self._model is None:
+            return []
+        for index in range(1, len(stored)):
+            if not isinstance(stored[index], str):
+                continue
+            holder = _unwrap(_type_at(self, stored[:index]))
+            if holder is None or holder.form == "any":
+                return [later for later in range(index, len(stored)) if isinstance(stored[later], str)]
+        return []
+
+    def _documents_guard(self, holders: list[int]) -> _Guard | None:
+        """A guard that the values holding the keys at ``holders`` (before any element) are documents, not arrays."""
+        stored = self._stored
+        conditions: list[Condition] = []
+        for index in holders:
+            if any(not isinstance(segment, str) for segment in stored[:index]):
+                break  # an element's: its array filter tests it (_elements_holding_keys())
+            holder = Path._make(self._model, self._root, self._python, stored[:index], None, None, False)
+            conditions.append(_Field(holder, (("$type", "object"), _NOT_AN_ARRAY)))
+        if not conditions:
+            return None
+        condition = conditions[0] if len(conditions) == 1 else _And(conditions)
+        return _Guard(condition, FieldError(self._python, _NOT_A_DOCUMENT))
 
     def _key_room(self, guard: _Guard | None, what: str) -> _Guard | tuple[_Guard, ...] | None:
         """``guard``, and the guard that a dict with ``max_length=`` has room for the key the action may add.
@@ -2358,6 +2406,49 @@ def _path(value: object) -> Path[Any]:
 def _bounds(field: FieldSpec) -> tuple[Any, Any, Any, Any]:
     info = field.info
     return (info.ge, info.gt, info.le, info.lt)
+
+
+def _elements_holding_keys(path: Path[Any]) -> Path[Any]:
+    """``path`` changing only the elements of its ``each()`` and ``where()`` whose values holding keys are no arrays.
+
+    Where a value of any type holds a key of ``path`` after elements (``Order.items.each().extra["5"]``),
+    MongoDB would read a key of digits as an index of an array, and pad the array up to it. No filter
+    names the elements that the update changes, so their array filter keeps out those in which such a
+    value is an array (``_parent_guard()`` guards the values before the first element).
+    """
+    stored = path._stored
+    if not path._positional():
+        return path
+    holders = path._untyped_holders()
+    if not holders:
+        return path
+    segments = list(stored)
+    changed = False
+    for position, segment in enumerate(stored):
+        if isinstance(segment, str):
+            continue
+        later = (index for index in range(position + 1, len(stored)) if not isinstance(stored[index], str))
+        following = next(later, None)
+        tests: list[Condition] = []
+        for index in holders:
+            if index > position and (following is None or index <= following):
+                relative = stored[position + 1 : index]
+                holder = Path._make(path._model, _ELEMENT, path._python, relative, None, None, False)
+                tests.append(_Field(holder, (_NOT_AN_ARRAY,)))
+        if not tests:
+            continue
+        if isinstance(segment, _Matching):
+            segments[position] = _Matching(_And((segment.condition, *tests)), segment.element)
+        else:
+            test = tests[0] if len(tests) == 1 else _And(tests)
+            segments[position] = _Matching(test, _type_at(path, stored[: position + 1]))
+        changed = True
+    if not changed:
+        return path
+    result = Path._make(path._model, path._root, path._python, tuple(segments), path._field, path._spec, path._array)
+    result._chooser = path._chooser
+    result._members = path._members
+    return result
 
 
 def _type_at(path: Path[Any], stored: tuple[_Segment, ...]) -> TypeSpec | None:
@@ -4493,7 +4584,11 @@ class _RawUpdate(UpdateAction):
 def raw_update(document: Mapping[str, Mapping[str, Any]]) -> UpdateAction:
     """Update operators in MongoDB's own language (``{"$currentDate": {"seen": True}}``), sent as given.
 
-    It combines with typed actions; none of bsonic's checks apply to its values.
+    It combines with typed actions; none of bsonic's checks apply to it. Its keys are field paths:
+    never build them from user input. A value of ``$set`` or ``$push`` is stored as given, so check
+    a value from user input with the type you expect first (a dict of it could hold keys that
+    start with ``$``), and ``$pull`` takes a condition: put such a value in ``{"$eq": value}``
+    there. A typed action (``User.email.set(value)``) does both for you.
     """
     if not isinstance(document, Mapping) or not document:
         raise TypeError("raw_update() takes a non-empty mapping of update operators")
@@ -4507,6 +4602,11 @@ def raw_update(document: Mapping[str, Mapping[str, Any]]) -> UpdateAction:
 
 class RawPipeline:
     """An aggregation pipeline in MongoDB's own language, sent as given (``bsonic.raw_pipeline([...])``).
+
+    None of bsonic's checks apply to it: in expressions a string that starts with ``$`` is a field
+    path and a dict with ``$`` keys an operator, so a value from user input goes in
+    ``{"$literal": value}`` there (or in the variables of ``let()``), and in ``{"$eq": value}`` in
+    a ``$match``.
 
     Attributes:
         stages: The stages, each a mapping of one ``$stage`` key.
@@ -4533,7 +4633,11 @@ class RawPipeline:
 
 
 def raw_pipeline(stages: Sequence[Mapping[str, Any]]) -> RawPipeline:
-    """An aggregation pipeline in MongoDB's own language, sent as given."""
+    """An aggregation pipeline in MongoDB's own language, sent as given.
+
+    None of bsonic's checks apply to it: a value from user input goes in ``{"$literal": value}`` in
+    expressions (or in the variables of ``let()``), and in ``{"$eq": value}`` in a ``$match``.
+    """
     return RawPipeline(stages)
 
 
@@ -4632,6 +4736,7 @@ def compile_update(
             continue
         path = action.path
         assert path is not None
+        path = _elements_holding_keys(path)
         field = path._field
         if field is not None and (field is _UNRESOLVED or field.paired):
             paired = True

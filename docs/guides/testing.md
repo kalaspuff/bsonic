@@ -377,8 +377,11 @@ What bsonic sends, the way a server answers it:
   `listCollections`, `ping` and the like, 263), `create` and `createIndexes` in a transaction
   whose read concern is not `"local"` (72, which aborts it: bsonic's default, `"snapshot"`,
   refuses them), the read concerns `linearizable` and `snapshot` on a standalone topology
-  (123), and results nested deeper than the 200 levels a server returns (15), each with the
-  error class of a server's refusal.
+  (123), documents to insert nested deeper than the 200 levels a server parses (the whole
+  command, 15) or with elements deeper than the 180 levels it stores (a write error, 15), and
+  results of an aggregation or a pipeline update nested deeper than the 200 levels a server
+  returns (15; what a stage builds past 500 levels is refused before the next stage reads it),
+  each with the error class of a server's refusal.
 - **Write concerns**: as a replica set of one member answers them (`w` above 1 is applied, then
   reported as `UnsatisfiableWriteConcern`; an unknown tag as `UnknownReplWriteConcern`), or as a
   standalone server refuses them.

@@ -1478,6 +1478,64 @@ def test_guards_keep_embedded_documents_whole() -> None:
     assert guards(User.lines.each().qty.set(1)) == []
 
 
+class Extra(bsonic.Document):
+    extra: Attr[Any] = field(default=None)
+
+
+class Profile(bsonic.Model, collection="profiles"):
+    settings: Attr[Any] = field(default=None)
+    data: Attr[dict[str, Any]] = field(default_factory=dict)
+    items: Attr[list[Extra]] = field(default_factory=list)
+
+
+def test_keys_of_values_of_any_type_never_name_elements_of_an_array() -> None:
+    # A key of a value of any type ("5", which a request may choose) is a key of a document: on an
+    # array, MongoDB would read it as an index (and pad the array up to it). The guard takes only a
+    # document, which an array of documents also matches by its elements unless it says it is not one.
+    document = {"$type": "object", "$not": {"$type": "array"}}
+    message = "the value that holds the key is missing, null or not a document (an array, say)"
+    assert guards(Profile.settings["5"].set(1)) == [({"settings": document}, "settings['5']", message)]
+    assert guards(Profile.data["k"]["5"].increment()) == [({"data.k": document}, "data['k']['5']", message)]
+    assert guards(Profile.items[0].extra["5"].remove()) == [
+        ({"items.0.extra": document}, "items[0].extra['5']", message)
+    ]
+    # A document that a field declares holds its fields as before.
+    assert guards(Profile.data["k"].set(1)) == [
+        ({"data": {"$type": "object"}}, "data['k']", "the document that holds the field is missing or null")
+    ]
+    # each() and where() change the elements whose value is not an array.
+    compiled = compile_update([Profile.items.each().extra["5"].set(1)])
+    assert plain(compiled.update) == {"$set": {"items.$[l0].extra.5": 1}}
+    assert plain(compiled.array_filters) == [{"l0.extra": {"$not": {"$type": "array"}}}]
+    assert compiled.guards == []
+    compiled = compile_update([Profile.items.where(Extra.extra == 1).extra["5"].set(1)])
+    assert plain(compiled.update) == {"$set": {"items.$[l0].extra.5": 1}}
+    assert plain(compiled.array_filters) == [{"l0.extra": {"$eq": 1, "$not": {"$type": "array"}}}]
+    compiled = compile_update([Profile.settings.each()["5"].set(1)])
+    assert plain(compiled.update) == {"$set": {"settings.$[l0].5": 1}}
+    assert plain(compiled.array_filters) == [{"l0": {"$not": {"$type": "array"}}}]
+    # A field of the elements is as before.
+    assert plain(compile_update([Profile.items.each().extra.set(1)]).update) == {"$set": {"items.$[].extra": 1}}
+    # Every value of any type on the way holds a key, which an array would read as an index too.
+    assert guards(Profile.settings["5"]["b"].set(1)) == [
+        ({"$and": [{"settings": document}, {"settings.5": document}]}, "settings['5']['b']", message)
+    ]
+    compiled = compile_update([Profile.items.each().extra["5"]["b"].set(1)])
+    assert plain(compiled.update) == {"$set": {"items.$[l0].extra.5.b": 1}}
+    assert plain(compiled.array_filters) == [
+        {"l0.extra": {"$not": {"$type": "array"}}, "l0.extra.5": {"$not": {"$type": "array"}}}
+    ]
+    compiled = compile_update([Profile.settings["5"].each()["b"].set(1)])
+    assert plain(compiled.update) == {"$set": {"settings.5.$[l0].b": 1}}
+    assert plain(compiled.array_filters) == [{"l0": {"$not": {"$type": "array"}}}]
+    assert [condition.to_filter() for condition, _ in compiled.guards] == [{"settings": document}]
+    # F() names keys that no field declares, whose values bsonic knows nothing of: as before.
+    compiled = compile_update([bsonic.F("legacy").each().qty.set(1)])
+    assert plain(compiled.update) == {"$set": {"legacy.$[].qty": 1}}
+    assert compiled.array_filters == []
+    assert compiled.guards == []
+
+
 class Wallet(bsonic.Model, collection="wallets"):
     payments: Attr[list[Card | Invoice]] = field(default_factory=list)  # the discriminator kind, inferred
     by_name: Attr[dict[str, Card | Invoice]] = field(default_factory=dict)
@@ -1730,8 +1788,17 @@ def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
     assert updated(User.email.rename_from("mail")) == {"$rename": {"mail": "email"}}
 
 
+class RenamedTown(bsonic.Document):
+    name: Attr[str] = field(default="")
+
+
+class SecretTown(RenamedTown):
+    pin: Attr[str] = field(default="", secret=True)
+
+
 class RenamedPet(bsonic.Model, collection="unit_renamed_pets", type_attribute="kind"):
     nick: Attr[str]
+    town: Attr[RenamedTown | None] = field(default=None)
 
 
 class RenamedDog(RenamedPet, entity="dog"):
@@ -1746,6 +1813,26 @@ def test_rename_refuses_the_type_attribute_of_a_polymorphic_model() -> None:
         RenamedPet.nick.rename_from("kind")
     renamed = compile_update([RenamedPet.nick.rename_from("_type")], RenamedPet)  # not this model's
     assert renamed.update == {"$rename": {"_type": "nick"}}
+
+
+class RenamedAdmin(RenamedPet, entity="admin"):
+    token: Attr[str] = field(default="", secret=True, stored_name="tok")
+
+
+def test_rename_refuses_the_keys_that_subclasses_declare() -> None:
+    # An update through the base writes the documents of its subclasses too, where the key is a
+    # field (a secret one, say): renaming into it or out of it would move a value it holds.
+    with pytest.raises(ValueError, match=r"'tok' is the stored name of RenamedAdmin\.token"):
+        RenamedPet.nick.rename_from("tok")
+    with pytest.raises(ValueError, match=r"'tok' is the stored name of RenamedAdmin\.token"):
+        RenamedPet.nick.rename_to("tok")
+    # A sibling's documents are not the subclass's: its updates never write them.
+    assert compile_update([RenamedDog.nick.rename_from("tok")], RenamedDog).update == {"$rename": {"tok": "nick"}}
+    # An embedded document's field may hold an instance of a subclass, which stores its own fields beside.
+    with pytest.raises(ValueError, match=r"'pin' is the stored name of SecretTown\.pin"):
+        RenamedPet.town.name.rename_from("pin")
+    with pytest.raises(ValueError, match=r"'pin' is the stored name of SecretTown\.pin"):
+        RenamedPet.town.name.rename_to("pin")
 
 
 class Town(bsonic.Document):

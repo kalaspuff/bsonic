@@ -561,7 +561,9 @@ when the action is built, before any I/O:
   key is (not empty, no `$` first, no `.`, no NUL: a name never becomes an operator or a path),
   next to the field's own key (so `User.address.city.rename_from("town")` renames
   `address.town`); they refuse the id, a key that another field declares (its data would be
-  overwritten or taken: also inside an embedded document), the type attribute of a polymorphic
+  overwritten or taken: also inside an embedded document, and a field of a subclass, of a
+  polymorphic model, whose documents an update through the base writes, or of an embedded
+  document, whose instances the field may hold), the type attribute of a polymorphic
   model (`_type`, or its `type_attribute=`: the documents would read as another class),
   `rename_to()` of a required field
   (documents without it could not be read), a field of an array element (`lines[0].qty`,
@@ -588,7 +590,12 @@ when the action is built, before any I/O:
   left out where it would not (`increment(1)` of a field with `default=5, ge=5`, or `append()` of
   one element under `min_length=2`, needs `{"$exists": true}`).
   Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
-  and setting an element needs the element. An action that may add a key to a dict with
+  and setting an element needs the element. An action on a key of a value of any type
+  (`Profile.settings[key]` of an `Any` field, or of a `dict[str, Any]`'s value) needs a document
+  that is not an array, as does each value of any type above it on the path that holds a key (`{"settings": {"$type": "object", "$not": {"$type": "array"}}}`), since
+  MongoDB reads a key of digits (`"1000"`, which a request may choose) as an index of an array, and
+  pads the array up to it; through `each()` or `where()`, the array filter leaves out the elements
+  whose value is an array. An action that may add a key to a dict with
   `max_length=` (`set()`, `increment()`, `max()`, `append()`, ... of `User.labels["de"]`) needs
   the dict to hold the key already or to have room for it (counted by `$expr` with
   `$objectToArray`), and is refused when an array holds the dict, where `$expr` cannot count it,
