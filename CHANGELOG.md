@@ -170,6 +170,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
   keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
 
+- **A field that the documents of a union declare with its union written in another order has a
+  path again**: since the fix above, two embedded documents of one union (`box: Attr[A | B]`) that
+  declare a field as `int | str` and `str | int` (or `Literal["a", "b"]` and `Literal["b", "a"]`)
+  had their types named apart, and `Item.box.x`, its updates, `each()` paths and `expr.sum_of()`
+  raised `TypeError` ("declare 'x' differently"), where 0.7.1 took them. Types that differ only in
+  the order of their members or values are one type again.
+
 - **The in-memory MongoDB bounds what `$concat` and `$concatArrays` make**: an aggregation or a
   pipeline update whose stages each doubled a string or an array grew it without bound, until the
   process ran out of memory. `$concat` now refuses a string of 16 MiB or more with `16493`, as

@@ -1021,6 +1021,41 @@ def test_a_base_path_of_a_field_the_model_declares_again_differently_is_refused(
     assert plain(compile_filter(RedeclaredPet.age > 1, RedeclaredDog)) == {"age": {"$gt": 1}}
 
 
+class WrittenOneWay(bsonic.Document):
+    # (a union and a Literal that no other test declares: typing's cache of aliases is per process)
+    kind: Attr[Literal["one-way"]] = field(default="one-way")
+    either: Attr[bytes | Decimal] = field(default=b"")
+    letter: Attr[Literal["m", "n"]] = field(default="m")
+    amount: Attr[int | Decimal] = field(default=0)
+
+
+class WrittenOtherWay(bsonic.Document):
+    kind: Attr[Literal["other-way"]] = field(default="other-way")
+    either: Attr[Decimal | bytes] = field(default=b"")
+    letter: Attr[Literal["n", "m"]] = field(default="m")
+    amount: Attr[Decimal | int] = field(default=0)
+
+
+class WrittenBothWays(bsonic.Model, collection="unit_written_both_ways"):
+    box: Attr[WrittenOneWay | WrittenOtherWay | None] = field(default=None)
+    boxes: Attr[list[WrittenOneWay | WrittenOtherWay]] = field(default_factory=list)
+
+
+def test_a_field_whose_union_the_documents_of_a_union_write_in_another_order_has_a_path() -> None:
+    # One type, its members or values written in another order: the path reads both, as in 0.7.1,
+    # where typing's cache handed both classes one order.
+    assert plain(compile_filter(WrittenBothWays.box.either == b"x", WrittenBothWays)) == {"box.either": {"$eq": b"x"}}
+    assert plain(compile_filter(WrittenBothWays.box.letter == "n", WrittenBothWays)) == {"box.letter": {"$eq": "n"}}
+    assert plain(compile_update([WrittenBothWays.boxes.each().either.set(b"y")], WrittenBothWays).update) == {
+        "$set": {"boxes.$[].either": b"y"}
+    }
+    counted = expr.sum_of(WrittenBothWays.boxes, expr.cond(WrittenOneWay.letter == "n", then=1, otherwise=0))
+    assert counted.to_expression()["$sum"]["$map"]["in"]["$cond"]["if"] == {"$eq": ["$$this.letter", {"$literal": "n"}]}
+    # Types that differ are still refused.
+    with pytest.raises(TypeError, match=r"declare 'kind' differently"):
+        _ = WrittenBothWays.box.kind
+
+
 def test_a_base_path_of_a_field_the_model_narrows_is_taken() -> None:
     # A narrower type stores only values the base's type stores: the base's path reads them, as in 0.7.0.
     assert plain(compile_filter(NarrowedBase.kind == "a", NarrowedPost)) == {"kind": {"$eq": "a"}}

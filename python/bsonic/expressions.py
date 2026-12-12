@@ -968,7 +968,7 @@ class Path[T](_Operand[T]):
             raise AttributeError(f"{owners} has no field {name!r} ({self!r}.{name}){hint}")
         field = found[0]
         for other in found[1:]:
-            if other.stored != field.stored or other.type.name != field.type.name:
+            if other.stored != field.stored or not _same_type(other.type, field.type):
                 raise TypeError(
                     f"{self!r}.{name}: the documents of {spec.name} declare {name!r} differently; "
                     f'name it with bsonic.F("{".".join(map(str, self._stored))}.{other.stored}")'
@@ -3488,6 +3488,17 @@ def _path_in(path: Path[Any], model: type, name: str) -> Path[Any]:
                     raise AttributeError(f"{found!r} has no field stored as {segment!r} ({path!r})")
                 found = found._attribute(field.name)
     return found
+
+
+def _same_type(one: TypeSpec, other: TypeSpec) -> bool:
+    """Whether two declarations of a field are one type, perhaps written in another order.
+
+    ``int | str`` and ``str | int``, or ``Literal["a", "b"]`` and ``Literal["b", "a"]``: each
+    class names its unions in the order it wrote them, and a path reads the field of both alike.
+    """
+    if one.name == other.name and one.documents == other.documents:
+        return True
+    return one.nullable == other.nullable and _narrows(one, other) and _narrows(other, one)
 
 
 def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:
