@@ -81,9 +81,23 @@ pub(crate) struct Types {
     pub(crate) max_key: Py<PyType>,
     /// `bsonic.codecs.encoding_codec`: the codec of a class (`__bsonic_codec__`, `register_codec()`).
     pub(crate) type_codec: Py<PyAny>,
-    /// Whether the interpreter ran without the GIL when the codec started: other threads may then
-    /// change a dict while it is encoded, which is walked from a copy of its items ([`for_each_item`]).
-    pub(crate) without_gil: bool,
+    /// How the encoder walks the items of a dict ([`for_each_item`]), decided by whether the
+    /// interpreter ran without the GIL when the codec started.
+    pub(crate) dicts: DictWalk,
+}
+
+/// How [`for_each_item`] walks a dict, safe from pyo3's panic when the dict changes meanwhile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DictWalk {
+    /// With the GIL: only the encoder's own calls into Python can change the dict, and its size is
+    /// compared after each item.
+    Plain,
+    /// Without the GIL, on Python 3.14 and later: as [`DictWalk::Plain`], in a critical section on
+    /// the dict, so that each comparison and pyo3's step after it see the dict as one.
+    Locked,
+    /// Without the GIL, on Python 3.13: from a copy of the items (its critical sections are not
+    /// reentrant, so that pyo3's step would release the dict before it reads it).
+    Copied,
 }
 
 static TYPES: Cache<Types> = Cache::new();
@@ -115,11 +129,16 @@ pub(crate) fn types(py: Python<'_>) -> PyResult<&'static Types> {
             min_key: class("MinKey")?,
             max_key: class("MaxKey")?,
             type_codec: py.import("bsonic.codecs")?.getattr("encoding_codec")?.unbind(),
-            without_gil: !py
+            dicts: match py
                 .import("sys")?
                 .getattr("_is_gil_enabled")
                 .and_then(|enabled| enabled.call0()?.is_truthy())
-                .unwrap_or(true),
+                .unwrap_or(true)
+            {
+                true => DictWalk::Plain,
+                false if py.version_info() >= (3, 14) => DictWalk::Locked,
+                false => DictWalk::Copied,
+            },
         })
     })
 }
@@ -165,22 +184,37 @@ pub(crate) fn python(error: PyErr) -> Box<EncodeError> {
 /// another thread.
 ///
 /// pyo3's iterator panics when a dict changes size during iteration, or yields more items than it
-/// held. With the GIL, only the encoder's own calls into Python (in `write`) can change the dict:
-/// this compares its size after each item, which costs a read of a field (pyo3's own iterator reads
-/// the same), and refuses an item past the dict's length, as Python's own iteration of a dict raises
-/// `RuntimeError` there. Without the GIL, another thread could change it between that check and
-/// pyo3's: the items are then copied first (`PyDict_Items`, under the dict's lock) and written as
-/// they were, and a change of the dict's size before the last of them is written is refused all the
-/// same.
+/// held. This compares the dict's size after each item, which costs a read of a field (pyo3's own
+/// iterator reads the same), and refuses an item past the dict's length, as Python's own iteration
+/// of a dict raises `RuntimeError` there. With the GIL, only the encoder's own calls into Python (in
+/// `write`) can change the dict between that comparison and pyo3's.
+///
+/// Without the GIL, another thread could: the walk then holds a critical section on the dict
+/// ([`DictWalk::Locked`]), which pyo3's own steps enter again without releasing it, so that no
+/// thread changes the dict between a comparison and the step after it. The section is released
+/// only while `write` blocks (on another object's lock, or in Python code that waits), and a
+/// change of the dict's size made meanwhile is refused at the next comparison. On Python 3.13,
+/// whose critical sections cannot be entered again, the items are copied first (`PyDict_Items`,
+/// under the dict's lock) and written as they were ([`DictWalk::Copied`]).
 #[inline]
 pub(crate) fn for_each_item<'py>(
     dict: &Bound<'py, PyDict>,
     types: &Types,
+    write: impl FnMut(Bound<'py, PyAny>, Bound<'py, PyAny>) -> Encoded,
+) -> Encoded {
+    match types.dicts {
+        DictWalk::Plain => walk(dict, write),
+        DictWalk::Locked => walk_locked(dict, write),
+        DictWalk::Copied => walk_copied(dict, write),
+    }
+}
+
+/// [`for_each_item`]'s walk, comparing the dict's size after each item.
+#[inline(always)]
+fn walk<'py>(
+    dict: &Bound<'py, PyDict>,
     mut write: impl FnMut(Bound<'py, PyAny>, Bound<'py, PyAny>) -> Encoded,
 ) -> Encoded {
-    if types.without_gil {
-        return for_each_copied(dict, write);
-    }
     let len = dict.len();
     let mut items = dict.iter();
     for _ in 0..len {
@@ -199,10 +233,19 @@ pub(crate) fn for_each_item<'py>(
     }
 }
 
-/// [`for_each_item`] without the GIL: the items of a copy, refused when the dict's size changes
-/// before the last of them is written, or as it is.
+/// [`walk`] in a critical section on the dict ([`DictWalk::Locked`]).
 #[inline(never)]
-fn for_each_copied<'py>(
+fn walk_locked<'py>(
+    dict: &Bound<'py, PyDict>,
+    write: impl FnMut(Bound<'py, PyAny>, Bound<'py, PyAny>) -> Encoded,
+) -> Encoded {
+    pyo3::sync::critical_section::with_critical_section(dict.as_any(), || walk(dict, write))
+}
+
+/// [`for_each_item`] from a copy of the items ([`DictWalk::Copied`]), refused when the dict's size
+/// changes before the last of them is written, or as it is.
+#[inline(never)]
+fn walk_copied<'py>(
     dict: &Bound<'py, PyDict>,
     mut write: impl FnMut(Bound<'py, PyAny>, Bound<'py, PyAny>) -> Encoded,
 ) -> Encoded {
