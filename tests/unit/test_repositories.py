@@ -359,16 +359,25 @@ def test_cursors_continue_the_order_they_were_made_for(client: bsonic.Client) ->
 def test_a_cursor_too_deep_for_the_filter_is_refused_as_a_cursor(client: bsonic.Client) -> None:
     # A crafted cursor's document nested so deep that the filter it goes in could not be sent:
     # InvalidCursorError (which a web API answers with 400), never an error of the read.
-    query = client.model(User).find().sort(User.address)
-    fingerprint = _fingerprint(query._keyset())
-    deep: dict[str, Any] = {"city": "x"}
-    for _ in range(94):
-        deep = {"city": deep}
-    data = base64.urlsafe_b64encode(encode({"f": fingerprint, "v": [deep, ObjectId()]})).decode().rstrip("=")
+    users = client.model(User)
+    fingerprint = _fingerprint(users.find().sort(User.address)._keyset())
+
+    def cursor(levels: int) -> str:
+        deep: dict[str, Any] = {"city": "x"}
+        for _ in range(levels):
+            deep = {"city": deep}
+        return base64.urlsafe_b64encode(encode({"f": fingerprint, "v": [deep, ObjectId()]})).decode().rstrip("=")
+
+    # Too deep for any read: after() refuses it.
     with pytest.raises(bsonic.InvalidCursorError, match="not a page cursor"):
-        query.after(data)
-    shallow = base64.urlsafe_b64encode(encode({"f": fingerprint, "v": [{"city": "x"}, ObjectId()]}))
-    assert query.after(shallow.decode().rstrip("="))._after is not None
+        users.find().sort(User.address).after(cursor(96))
+    # Too deep for the filter of this query only (its conditions nest it): the read refuses it.
+    query = users.find(User.age >= 18, User.name == "Ada").sort(User.address).after(cursor(94))
+    with pytest.raises(bsonic.InvalidCursorError, match="not a page cursor"):
+        query._filter()
+    # As deep a cursor as a page of a query without conditions writes, read as in 0.7.1.
+    assert users.find().sort(User.address).after(cursor(95))._filter()["$or"]
+    assert users.find().sort(User.address).after(cursor(0))._after is not None
 
 
 async def test_ids_takes_only_the_path_of_the_id(client: bsonic.Client) -> None:
