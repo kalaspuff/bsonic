@@ -1542,8 +1542,9 @@ class Repository[M: _Persistence]:
             start_after: As ``resume_after``, and also after an invalidation (the token of a
                 :class:`~bsonic.errors.ChangeStreamInvalidatedError`).
             start_at: Start at this cluster time (``change.cluster_time``).
-            raw_pipeline: Stages added after bsonic's ``$match`` (raw MongoDB: values from user
-                input go in ``{"$eq": value}``); they must keep the event's ``_id``.
+            raw_pipeline: Stages added after bsonic's ``$match`` (raw MongoDB, sent as given:
+                values from user input go in ``{"$eq": value}`` in a ``$match`` and in
+                ``{"$literal": value}`` in expressions); they must keep the event's ``_id``.
             batch_size: Changes per batch from the server.
             max_await_time: How long the server waits for changes before it answers a batch
                 with none (seconds or ``timedelta``; the server's default is 1 s).

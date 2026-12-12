@@ -1478,7 +1478,9 @@ class Client:
                 <bsonic.Repository.watch>`; else those below.
             pipeline: Stages after ``$changeStream`` that filter or reshape the events
                 (``$match``, ``$project``, ``$addFields``, ...); they must keep ``_id``, the
-                resume token. Values from user input go in ``{"$eq": value}``.
+                resume token. They are sent as given: values from user input go in
+                ``{"$eq": value}`` in a ``$match``, and in ``{"$literal": value}`` in the
+                expressions of ``$project`` and ``$addFields``.
             full_document: What update events carry as ``fullDocument``: ``"update_lookup"``
                 (the document as it is when the event is read), ``"when_available"`` or
                 ``"required"`` (the post-image, which the collection must keep:

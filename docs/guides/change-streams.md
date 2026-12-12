@@ -180,8 +180,9 @@ so a loop that catches the error and continues loses nothing else. A model's str
 ## Choosing what is reported
 
 A pipeline after the change stream stage filters and reshapes the events: `$match`, `$project`,
-`$addFields`, `$replaceRoot`, `$set`, `$unset`. It must keep `_id`, the resume token. Values from
-user input go in `{"$eq": value}`, as in any filter:
+`$addFields`, `$replaceRoot`, `$set`, `$unset`. It must keep `_id`, the resume token. It is sent
+as given: values from user input go in `{"$eq": value}` in a `$match`, as in any filter, and in
+`{"$literal": value}` in the expressions of the other stages:
 
 <!-- check -->
 ```python
