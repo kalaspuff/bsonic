@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import collections
 import copy
 import dataclasses
 import enum
@@ -1522,6 +1523,12 @@ def test_the_fields_bsonic_sets_are_refused_under_a_path_alias(data: dict[str, A
     # The path holding None, another value beside it, or no value is taken.
     assert PathStamped.model_validate({"name": "a", "meta": {"created": None, "other": 1}}).created is None
     assert PathStamped.model_validate({"name": "a", "meta": "x", "m": []}).version is None
+    # A mapping's missing key is never read through __missing__ (which would add it, or give a value).
+    given: Any
+    for given in (collections.defaultdict(list, name="a"), collections.Counter(name="a")):
+        data: Any = given
+        assert Stamped.model_validate(data).name == "a"
+        assert dict(data) == {"name": "a"}
 
 
 def test_the_fields_bsonic_sets_are_refused_from_attributes() -> None:

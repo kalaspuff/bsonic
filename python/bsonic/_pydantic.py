@@ -896,6 +896,8 @@ def _given(data: Any, key: str, path: AliasPath | None, *, attributes: bool) -> 
     for part in path.path if path is not None else (key,):
         if isinstance(value, str | bytes):  # pydantic never indexes into text
             return None
+        if isinstance(value, collections.abc.Mapping) and part not in value:  # (never a __missing__ value)
+            return None
         try:
             if isinstance(part, str) and attributes and not isinstance(value, collections.abc.Mapping):
                 value = getattr(value, part)
@@ -2002,7 +2004,13 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                 {"field": name, "model": cls.__name__},
             )
         for key, path, name in _automatic_inputs(cls):
-            if _given(data, key, path, attributes=attributes) is not None:
+            # A key of a mapping, the usual case, is a lookup; a path or an attribute is a walk.
+            given = (
+                key in data and data[key] is not None
+                if path is None and not attributes
+                else _given(data, key, path, attributes=attributes) is not None
+            )
+            if given:
                 raise PydanticCustomError(
                     "automatic_field",
                     "`{key}` is not input: bsonic sets {model}.{name} when it writes the document. Leave it out "
