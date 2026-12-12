@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -423,3 +424,35 @@ def test_literal_values_are_the_stored_values_as_enum_values_are() -> None:
     shade = bsonic.schema_of(Mutable).fields["shade"].type
     assert shade.kind == "literal"
     assert shade.values == ("dark", "plain")
+
+
+class WrittenFirst(bsonic.Document):
+    # (unions and Literals that no other test declares: typing's cache of aliases is per process)
+    either: Attr[bytes | float] = field(default=0.0)
+    maybe: Attr[Annotated[bytes | float, "note"] | None] = field(default=None)
+    letter: Attr[Literal["p", "q"]] = field(default="p")
+    labels: Attr[dict[str, bytes | float]] = field(default_factory=dict)
+
+
+class WrittenSecond(bsonic.Document):
+    either: Attr[float | bytes] = field(default=0.0)
+    maybe: Attr[Annotated[float | bytes, "note"] | None] = field(default=None)
+    letter: Attr[Literal["q", "p"]] = field(default="q")
+    labels: Attr[dict[str, float | bytes]] = field(default_factory=dict)
+
+
+def test_types_keep_the_order_their_class_wrote() -> None:
+    # typing hands WrittenSecond's aliases those of WrittenFirst, which compare equal (#554): each
+    # class names its unions and Literals as it wrote them, in schema_of() and in messages.
+    for model, either, letter in (
+        (WrittenFirst, "bytes | float", ("p", "q")),
+        (WrittenSecond, "float | bytes", ("q", "p")),
+    ):
+        fields = bsonic.schema_of(model).fields
+        assert fields["either"].type.name == either
+        assert [member.name for member in fields["either"].type.members] == either.split(" | ")
+        assert fields["maybe"].type.name == f"{either} | None"
+        assert fields["letter"].type.values == letter
+        assert fields["labels"].type.name == f"dict[str, {either}]"
+        with pytest.raises(bsonic.ValidationError, match=rf"either: expected {re.escape(either)}, got str$"):
+            model(either="x")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]

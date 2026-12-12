@@ -8,6 +8,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A model names its unions and `Literal`s in the order it wrote them, and `ChosenBy` markers keep
+  their own keys**: typing caches subscripted aliases and compares their arguments by equality, so
+  a model that declares `Attr[int | str]` got the `Attr[str | int]` of a module imported before it,
+  and its messages and `bsonic.schema_of()` named `str | int` (unions inside `Optional[...]`,
+  `Annotated[...]`, `dict[...]` and `Literal` values too). bsonic now reads the order from the
+  class's annotation text (with `from __future__ import annotations`, or on Python 3.14 and later).
+  `bsonic.ChosenBy` markers that compared equal, such as one keyed by a `StrEnum`'s members named
+  as their values and one keyed by those strings, or by `1` and `True`, could share one
+  `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
+  keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
