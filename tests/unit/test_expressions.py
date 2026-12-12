@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import inspect
 import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -1042,6 +1043,122 @@ async def test_an_update_through_a_base_path_checks_values_with_the_type_of_the_
         assert found is not None
         assert (found.kind, found.tags, found.count, found.status) == ("b", ["x"], 2, NarrowedStatus.SHUT)
         assert found.home == NarrowedTown(city="y")
+
+
+def test_every_update_action_of_paths_records_how_it_was_built() -> None:
+    # An update builds an action again through the path of a model that narrows its field (#553):
+    # a method of Path that builds actions and is not recorded would raise there.
+    from bsonic.expressions import _ACTIONS, Path
+
+    built = {
+        name
+        for name, method in vars(Path).items()
+        if not name.startswith("_")
+        and callable(method)
+        and "UpdateAction" in str(inspect.signature(getattr(method, "__wrapped__", method)).return_annotation)
+    }
+    assert built == set(_ACTIONS)
+    assert all(hasattr(vars(Path)[name], "__wrapped__") for name in _ACTIONS)
+    assert NarrowedBase.kind.set("a")._call[1] == ("a",)
+
+
+class WideLine(bsonic.Document):
+    sku: Attr[str] = field(default="")
+    qty: Attr[int] = field(default=1)
+
+
+class NarrowLine(WideLine):
+    qty: Attr[Literal[1, 2]] = field(default=1)  # pyrefly: ignore[bad-override]
+
+
+class LinesBase(bsonic.Model, abstract=True):
+    lines: Attr[list[WideLine]] = field(default_factory=list)
+    note: Attr[str] = field(default="")
+
+
+class NarrowLines(LinesBase, collection="unit_narrow_lines"):
+    lines: Attr[list[NarrowLine]] = field(default_factory=list)  # pyrefly: ignore[bad-override]
+    note: Attr[Literal["", "x"]] = field(default="")  # pyrefly: ignore[bad-override]
+
+
+async def test_actions_into_a_narrowed_field_are_built_again_through_the_models_path() -> None:
+    # Paths into the field (where(), each(), an index), and the actions that take conditions,
+    # sorts or keys, as NarrowLines's own paths build them (#553).
+    from bsonic.testing import memory_client
+
+    async with memory_client() as client:
+        doc = await NarrowLines.create(client, lines=[NarrowLine(sku="a"), NarrowLine(sku="b")])
+        many = client.model(NarrowLines)
+        refused = re.escape("expected Literal[1, 2]")
+        for action in (
+            lambda: LinesBase.lines.where(WideLine.sku == "a").qty.set(3),
+            lambda: LinesBase.lines.each().qty.set(3),
+            lambda: LinesBase.lines[0].qty.set(3),
+        ):
+            with pytest.raises(ValidationError, match=refused):
+                await many.update(doc, action())
+        for action in (
+            lambda: LinesBase.lines.append([WideLine(sku="d")]),
+            lambda: LinesBase.lines.push(NarrowLine(sku="c"), WideLine(sku="d"), slice=-5),
+        ):
+            with pytest.raises(ValidationError, match=r"NarrowLines\.lines\[\*\]: expected NarrowLine, got WideLine"):
+                await many.update(doc, action())
+        await many.update(doc, LinesBase.lines.where(WideLine.sku == "a").qty.set(2))
+        await many.update(doc, LinesBase.lines.pull(WideLine.sku == "b"))
+        await many.update(doc, LinesBase.lines.push(NarrowLine(sku="c"), slice=-5, sort=WideLine.qty.desc()))
+        await many.update(doc, LinesBase.note.rename_to("old_note"))
+        found = await NarrowLines.get(client, doc.id)
+        assert found is not None
+        assert [(line.sku, line.qty) for line in found.lines] == [("a", 2), ("c", 1)]
+
+
+class PurrPet(bsonic.Document):
+    kind: Attr[Literal["cat"]] = field(default="cat")
+    purr: Attr[int] = field(default=0)
+
+
+class BarkPet(bsonic.Document):
+    kind: Attr[Literal["dog"]] = field(default="dog")
+    bark: Attr[int] = field(default=0)
+
+
+class PetHome(bsonic.Model, collection="unit_pet_homes"):
+    pet: Attr[PurrPet | BarkPet | None] = field(default=None, discriminator="kind")
+
+
+class CatHome(PetHome, entity="cat_home"):
+    pet: Attr[PurrPet | None] = field(default=None)  # pyrefly: ignore[bad-override]
+
+
+def test_a_path_into_a_member_that_a_subclass_reached_leaves_out_is_refused() -> None:
+    # CatHome's documents hold no BarkPet: the base's update would write a key their pet never reads.
+    client = bsonic.Client("mongodb://127.0.0.1:1/app")
+    with pytest.raises(AttributeError) as caught:
+        client.model(PetHome)._plan_update_many(PetHome.id == ObjectId(), (PetHome.pet.bark.set(1),), False, "update")
+    assert str(caught.value) == (
+        "update() of PetHome: PetHome.pet.bark writes the documents of CatHome too, whose pet is PurrPet | None "
+        "(CatHome.pet has no field stored as 'bark' (PetHome.pet.bark)): update them through client.model(CatHome), "
+        "and the others through the model of each"
+    )
+    plan = client.model(PetHome)._plan_update_many(PetHome.id == ObjectId(), (PetHome.pet.purr.set(1),), False, "x")
+    assert plan is not None
+
+
+async def test_an_update_of_a_pydantic_model_checks_values_with_its_type() -> None:
+    from bsonic.testing import memory_client
+
+    class PKindBase(bsonic.PydanticModel, abstract=True):
+        kind: str = "a"
+
+    class PKinds(PKindBase, collection="unit_p_kinds"):
+        kind: Literal["a", "b"] = "a"  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    async with memory_client() as client:
+        doc = await PKinds.create(client)
+        with pytest.raises(ValidationError, match=r"PKinds\.kind: Input should be 'a' or 'b'"):
+            await PKinds.find(client, bsonic.attr(PKinds.id) == doc.id).update(bsonic.attr(PKindBase.kind).set("z"))
+        await client.model(PKinds).update(doc, bsonic.attr(PKindBase.kind).set("b"))
+        assert (await PKinds.get(client, doc.id)) == PKinds(id=doc.id, kind="b")
 
 
 def test_a_pydantic_model_names_its_own_path_of_a_field_it_declares_again() -> None:
