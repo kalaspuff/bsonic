@@ -904,7 +904,8 @@ A cursor is text bsonic wrote that holds the sort values of the page's last docu
 page, never change the filter, but it is **not signed**: do not use one to authorize anything, and
 do not give one to a client that may not see the sort field's values (it shows them). A cursor that
 bsonic did not write, or one of another order, raises `bsonic.InvalidCursorError` (a `ValueError`; the message never holds the
-cursor), which a handler answers with a 400 or a 422:
+cursor), from `after()` or from the read (a crafted cursor too deep for the query's filter), which a handler answers with a 400
+or a 422:
 
 <!-- check -->
 ```python

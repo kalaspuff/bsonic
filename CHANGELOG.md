@@ -126,6 +126,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
 
+- **A page cursor nested as deep as its query can read is taken again**: since the fix above,
+  `after()` checked a cursor's values under the most that any read nests them, so the cursor of a
+  real page sorted by a document nested 92 to 96 levels deep (which 0.7.1 read) raised
+  `InvalidCursorError`. `after()` now refuses only a cursor too deep for any read, and the read
+  checks the filter where it sends it: a cursor too deep for this query's conditions and scope,
+  for the `$match` of a query with `join()` or for `explain()` raises `InvalidCursorError` there,
+  where 0.7.1 raised `InvalidDocumentError`.
+
 - **Combining conditions one at a time takes linear time, and nesting them too deep is refused**:
   `&` and `|` copied every part of the condition before them, so a loop such as
   `condition = condition & part` over the words of a search box took quadratic time (31 s for
@@ -169,6 +177,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   as their values and one keyed by those strings, or by `1` and `True`, could share one
   `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
   keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
+
+- **A field that the documents of a union declare with its union written in another order has a
+  path again**: since the fix above, two embedded documents of one union (`box: Attr[A | B]`) that
+  declare a field as `int | str` and `str | int` (or `Literal["a", "b"]` and `Literal["b", "a"]`,
+  or `P | Q` and `Q | P` of embedded documents, alone, optional, in lists and dicts too) had their
+  types named apart, and `Item.box.x`, its updates, `each()` paths and `expr.sum_of()`
+  raised `TypeError` ("declare 'x' differently"), where 0.7.1 took them. Types that differ only in
+  the order of their members or values are one type again.
 
 - **The in-memory MongoDB bounds what `$concat` and `$concatArrays` make**: an aggregation or a
   pipeline update whose stages each doubled a string or an array grew it without bound, until the
