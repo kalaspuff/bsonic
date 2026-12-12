@@ -30,6 +30,14 @@ const CANNOT_BACKFILL_ARRAY: i32 = 34;
 /// The array filters of an update, by identifier.
 pub(crate) type ArrayFilters = BTreeMap<String, Filter>;
 
+/// The elements an update padded arrays with to reach an index: the ranges of indexes, by the
+/// path of the array (each array index in it as a number). The server makes them as nulls with
+/// an empty field name (`maybePadTo`), which they keep for the rest of the update, and its
+/// messages print them so (`{: null}`). One range per padding, however many elements it made
+/// (up to [`MAX_PADDING`]), kept by its start (start to end): paddings of one array never
+/// overlap, so the one that starts at or before an index is the only one that may hold it.
+pub(crate) type Padded = BTreeMap<Vec<String>, BTreeMap<usize, usize>>;
+
 /// A node of the tree.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
@@ -290,12 +298,41 @@ fn lost() -> Error {
     Error::server(1, "the update lost track of a field it had found")
 }
 
-/// The name an element has in its parent: array elements are named by their index.
-fn element_name(root: &Bson, path: &[String]) -> String {
+/// The name an element has in its parent: array elements are named by their index, but those
+/// the update padded an array with, which have none ([`Padded`]).
+fn element_name(root: &Bson, path: &[String], padded: &Padded) -> String {
     let Some((last, parents)) = path.split_last() else { return String::new() };
+    if !padded.is_empty()
+        && let Some(index) = parse_index(last)
+        && let Some(ranges) = padded.get(&canonical(root, parents))
+        && ranges.range(..=index).next_back().is_some_and(|(_, end)| index < *end)
+    {
+        return String::new();
+    }
     match resolve(root, parents) {
         Some(Bson::Array(_)) => parse_index(last).map_or_else(|| last.clone(), |index| index.to_string()),
         _ => last.clone(),
+    }
+}
+
+/// `path` with each part that indexes an array written as its number (`"01"` is `"1"`).
+fn canonical(root: &Bson, path: &[String]) -> Vec<String> {
+    let mut parts = Vec::with_capacity(path.len());
+    let mut element = Some(root);
+    for part in path {
+        match (element, parse_index(part)) {
+            (Some(Bson::Array(_)), Some(index)) => parts.push(index.to_string()),
+            _ => parts.push(part.clone()),
+        }
+        element = element.and_then(|element| child(element, part));
+    }
+    parts
+}
+
+/// Records the elements that [`create_path_at`] padded the array at `path` with.
+fn record_padding(root: &Bson, path: &[String], range: std::ops::Range<usize>, padded: &mut Padded) {
+    if !range.is_empty() {
+        padded.entry(canonical(root, path)).or_default().insert(range.start, range.end);
     }
 }
 
@@ -322,6 +359,8 @@ pub(crate) struct Apply<'a, 'e> {
     pub(crate) id_built: bool,
     /// What the oplog records of the changes, when it is kept.
     pub(crate) log: Option<UpdateLog>,
+    /// The elements the update padded arrays with.
+    padded: Padded,
 }
 
 impl<'a, 'e> Apply<'a, 'e> {
@@ -343,6 +382,7 @@ impl<'a, 'e> Apply<'a, 'e> {
             mutated: false,
             id_built: false,
             log: None,
+            padded: Padded::new(),
         }
     }
 
@@ -424,7 +464,7 @@ impl<'a, 'e> Apply<'a, 'e> {
                 path.join(".")
             )));
         }
-        let name = element_name(self.root, &self.taken);
+        let name = element_name(self.root, &self.taken, &self.padded);
         let element = resolve_mut(self.root, &self.taken).ok_or_else(lost)?;
         let Bson::Array(array) = element else {
             return Err(Error::bad_value(format!(
@@ -498,7 +538,7 @@ impl<'a, 'e> Apply<'a, 'e> {
     /// `applyToExistingElement`.
     fn change(&mut self, modifier: &Modifier, moved: Option<Bson>) -> Result<bool> {
         let path = self.taken.join(".");
-        let name = element_name(self.root, &self.taken);
+        let name = element_name(self.root, &self.taken, &self.padded);
         let mut how = Modified::Value;
         if let Some(value) = moved {
             // `$rename` sets the destination even to an identical value.
@@ -597,11 +637,12 @@ impl<'a, 'e> Apply<'a, 'e> {
             Some(value) => value,
             None => modifier.new_value(&mut self.env),
         };
-        let name = element_name(self.root, &self.taken);
+        let name = element_name(self.root, &self.taken, &self.padded);
         let element = resolve_mut(self.root, &self.taken).ok_or_else(lost)?;
         let in_array = matches!(element, Bson::Array(_));
         let logged = self.log.is_some().then(|| bson::RawBson::try_from(value.clone()).unwrap_or(bson::RawBson::Null));
-        create_path_at(element, &name, &self.to_create, value)?;
+        let padding = create_path_at(element, &name, &self.to_create, value)?;
+        record_padding(self.root, &self.taken, padding, &mut self.padded);
         self.mutated = true;
         if let Some(value) = logged {
             // The new parts are field names, but the first of them in an array, which is an index.
@@ -655,7 +696,7 @@ impl<'a, 'e> Apply<'a, 'e> {
                 "Cannot use the part ({first}) of ({}.{}) to traverse the element ({{{}}})",
                 self.taken.join("."),
                 self.to_create.join("."),
-                element_string(&element_name(self.root, &self.taken), element)
+                element_string(&element_name(self.root, &self.taken, &self.padded), element)
             ),
         ))
     }
@@ -665,7 +706,7 @@ impl<'a, 'e> Apply<'a, 'e> {
         let Some((last, parents)) = path.split_last() else { return Ok(()) };
         let parent = resolve(self.root, parents).ok_or_else(lost)?;
         let element = child(parent, last).ok_or_else(lost)?;
-        let name = element_name(self.root, path);
+        let name = element_name(self.root, path, &self.padded);
         storage::scan(
             &Name::root(&name),
             element,
@@ -684,7 +725,7 @@ impl<'a, 'e> Apply<'a, 'e> {
     /// `RenameNode::apply`, at the destination.
     fn rename(&mut self, from: &[String], to: &str) -> Result<bool> {
         let from_path = from.join(".");
-        if !find_source(self.root, from, &from_path)? {
+        if !find_source(self.root, from, &from_path, &self.padded)? {
             return Ok(false);
         }
         let id = || match &*self.root {
@@ -697,7 +738,7 @@ impl<'a, 'e> Apply<'a, 'e> {
                     "The source field cannot be an array element, '{from_path}' in doc with {} has an array field called \
                      '{}'",
                     id().as_deref().unwrap_or("no id"),
-                    element_name(self.root, &from[..end])
+                    element_name(self.root, &from[..end], &self.padded)
                 )));
             }
         }
@@ -708,7 +749,7 @@ impl<'a, 'e> Apply<'a, 'e> {
                     "The destination field cannot be an array element, '{to}' in doc with {} has an array field called \
                      '{}'",
                     id().as_deref().unwrap_or("no id"),
-                    element_name(self.root, &self.taken[..end])
+                    element_name(self.root, &self.taken[..end], &self.padded)
                 )));
             }
         }
@@ -774,7 +815,8 @@ fn merge(left: &Node, right: &Node, path: &mut Vec<String>) -> Result<Node> {
 }
 
 /// `pathsupport::createPathAt`: creates `parts` under `element`, padding arrays with nulls.
-fn create_path_at(element: &mut Bson, name: &str, parts: &[String], value: Bson) -> Result<()> {
+/// Returns the indexes of the elements it padded an array with.
+fn create_path_at(element: &mut Bson, name: &str, parts: &[String], value: Bson) -> Result<std::ops::Range<usize>> {
     let nested = |rest: &[String], value: Bson| {
         rest.iter().rev().fold(value, |value, part| {
             let mut document = Document::new();
@@ -784,7 +826,7 @@ fn create_path_at(element: &mut Bson, name: &str, parts: &[String], value: Bson)
     };
     if let Bson::Document(document) = element {
         document.insert(parts[0].clone(), nested(&parts[1..], value));
-        return Ok(());
+        return Ok(0..0);
     }
     let index = match element {
         Bson::Array(_) => parse_index(&parts[0]),
@@ -797,8 +839,9 @@ fn create_path_at(element: &mut Bson, name: &str, parts: &[String], value: Bson)
         ));
     };
     let Bson::Array(array) = element else { return Err(lost()) };
-    if index > array.len() {
-        if index - array.len() > MAX_PADDING {
+    let length = array.len();
+    if index > length {
+        if index - length > MAX_PADDING {
             return Err(Error::server(
                 CANNOT_BACKFILL_ARRAY,
                 format!("can't backfill more than {MAX_PADDING} elements"),
@@ -807,12 +850,14 @@ fn create_path_at(element: &mut Bson, name: &str, parts: &[String], value: Bson)
         array.resize(index, Bson::Null);
     }
     array.push(nested(&parts[1..], value));
-    Ok(())
+    Ok(length..index.max(length))
 }
 
 /// `pathsupport::setElementAtPath`: sets a value at a path, creating what is missing (the
-/// equalities an upsert copies from its filter).
+/// equalities an upsert copies from its filter). They start from an empty document, so they
+/// create documents and never pad an array.
 pub(crate) fn set_element_at_path(root: &mut Bson, parts: &[String], value: Bson) -> Result<()> {
+    let padded = &Padded::new();
     let dotted = parts.join(".");
     let mut depth = 0;
     let mut current: &Bson = root;
@@ -821,9 +866,9 @@ pub(crate) fn set_element_at_path(root: &mut Bson, parts: &[String], value: Bson
             Bson::Document(document) => document.get(part),
             Bson::Array(array) => match parse_index(part) {
                 Some(position) => array.get(position),
-                None => return Err(not_viable(root, parts, index, &dotted, current)),
+                None => return Err(not_viable(root, parts, index, &dotted, current, padded)),
             },
-            _ => return Err(not_viable(root, parts, index, &dotted, current)),
+            _ => return Err(not_viable(root, parts, index, &dotted, current, padded)),
         };
         let Some(next) = next else { break };
         current = next;
@@ -833,9 +878,9 @@ pub(crate) fn set_element_at_path(root: &mut Bson, parts: &[String], value: Bson
         *resolve_mut(root, parts).ok_or_else(lost)? = value;
         return Ok(());
     }
-    let name = element_name(root, &parts[..depth]);
+    let name = element_name(root, &parts[..depth], padded);
     let element = resolve_mut(root, &parts[..depth]).ok_or_else(lost)?;
-    create_path_at(element, &name, &parts[depth..], value)
+    create_path_at(element, &name, &parts[depth..], value).map(drop)
 }
 
 /// Removes a field, or sets an array element to null (`$unset`).
@@ -857,16 +902,16 @@ fn remove(root: &mut Bson, path: &[String]) -> Result<()> {
 
 /// `pathsupport::findLongestPrefix` for the source of `$rename`: whether the whole path exists;
 /// a path through a value that cannot hold fields is an error.
-fn find_source(root: &Bson, parts: &[String], path: &str) -> Result<bool> {
+fn find_source(root: &Bson, parts: &[String], path: &str, padded: &Padded) -> Result<bool> {
     let mut current = root;
     for (index, part) in parts.iter().enumerate() {
         let next = match current {
             Bson::Document(document) => document.get(part),
             Bson::Array(array) => match parse_index(part) {
                 Some(position) => array.get(position),
-                None => return Err(not_viable(root, parts, index, path, current)),
+                None => return Err(not_viable(root, parts, index, path, current, padded)),
             },
-            _ => return Err(not_viable(root, parts, index, path, current)),
+            _ => return Err(not_viable(root, parts, index, path, current, padded)),
         };
         match next {
             Some(value) => current = value,
@@ -876,13 +921,13 @@ fn find_source(root: &Bson, parts: &[String], path: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn not_viable(root: &Bson, parts: &[String], index: usize, path: &str, element: &Bson) -> Error {
+fn not_viable(root: &Bson, parts: &[String], index: usize, path: &str, element: &Bson, padded: &Padded) -> Error {
     Error::server(
         codes::PATH_NOT_VIABLE,
         format!(
             "cannot use the part ({} of {path}) to traverse the element ({{{}}})",
             parts[index - 1],
-            element_string(&element_name(root, &parts[..index]), element)
+            element_string(&element_name(root, &parts[..index], padded), element)
         ),
     )
 }
@@ -896,6 +941,23 @@ mod tests {
         let mut names = vec!["b", "10", "9", "a", "09", "", "1a", "100"];
         names.sort_by(|a, b| field_order(a, b));
         assert_eq!(names, vec!["", "09", "9", "10", "1a", "100", "a", "b"]);
+    }
+
+    #[test]
+    fn padding_records_one_range_per_array() {
+        let mut root = Bson::Document(bson::doc! {"a": []});
+        let mut padded = Padded::new();
+        let parts = vec!["1500000".to_owned()];
+        let element = resolve_mut(&mut root, &["a".to_owned()]).unwrap();
+        let range = create_path_at(element, "a", &parts, Bson::Int32(1)).unwrap();
+        record_padding(&root, &["a".to_owned()], range, &mut padded);
+        assert_eq!(padded.len(), 1);
+        assert_eq!(padded[&vec!["a".to_owned()]], BTreeMap::from([(0, 1_500_000)]));
+        let name = |index: &str| element_name(&root, &["a".to_owned(), index.to_owned()], &padded);
+        assert_eq!(name("0"), "");
+        assert_eq!(name("01"), "");
+        assert_eq!(name("1499999"), "");
+        assert_eq!(name("1500000"), "1500000");
     }
 
     #[test]

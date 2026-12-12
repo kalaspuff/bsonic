@@ -425,6 +425,23 @@ pub fn cases() -> Vec<Case> {
         ],
     ));
 
+    // The elements an update pads an array with have no name: messages print them `{: null}`
+    // (#543, found by the generated cases).
+    cases.extend(on(
+        "padded",
+        doc! {"_id": 1, "a": [], "n": [null]},
+        vec![
+            ("rename-through-an-element-inc-padded", ops(doc! {"$inc": {"a.1": 0}, "$rename": {"a.0.b": "b"}})),
+            ("rename-through-an-element-max-padded", ops(doc! {"$rename": {"a.0.b": "b"}, "$max": {"a.1": 0}})),
+            ("rename-through-an-element-min-padded", ops(doc! {"$min": {"a.1": 0}, "$rename": {"a.0.b": "b"}})),
+            ("rename-through-an-element-push-padded", ops(doc! {"$rename": {"a.0.b": "b"}, "$push": {"a.1": 0}})),
+            ("rename-through-one-of-several-padded", ops(doc! {"$set": {"a.3": 1}, "$rename": {"a.1.b": "b"}})),
+            ("padded-by-an-index-with-a-leading-zero", ops(doc! {"$set": {"a.02": 1}, "$rename": {"a.1.b": "b"}})),
+            ("rename-through-a-null-of-the-document", ops(doc! {"$rename": {"n.0.b": "b"}})),
+            ("rename-through-the-element-the-update-set", ops(doc! {"$set": {"a.1": 1}, "$rename": {"a.1.b": "b"}})),
+        ],
+    ));
+
     cases.extend(on(
         "all-elements",
         doc! {"_id": 1, "a": [1, 2, 3], "docs": [{"b": 1}, {"b": 2}, {"c": 1}], "s": 5, "e": [], "m": [1, "x"]},
