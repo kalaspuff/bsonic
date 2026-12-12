@@ -18,7 +18,7 @@ python/bsonic/_docs.py, _docs/  `bsonic guide <page>`: the guides, reference, sk
                                  _docs/ is staged at build time by scripts/stage_docs.py (git ignores it; ADR 0044)
 python/bsonic/_core.pyi          Type stubs of the native module - keep in sync with crates/bsonic-py
 tests/unit|integration|e2e       pytest suites
-tests/typecheck/                 Typing suite: what pyright, mypy and pyrefly infer and refuse (scripts/check_typing.py)
+tests/typecheck/                 Typing suite: what pyright, mypy, pyrefly and ty infer and refuse (scripts/check_typing.py)
 examples/                        Runnable examples
 docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
@@ -56,10 +56,10 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Regenerate the reference docs derived from code | `uv run python scripts/generate_reference.py` |
 | Lint/format Python | `uv run ruff check --fix python tests examples scripts && uv run ruff format python tests examples scripts` |
 | Type check Python | `uv run pyrefly check` |
-| Typing suite and examples with pyright, mypy and pyrefly | `uv run python scripts/check_typing.py` |
+| Typing suite and examples with pyright, mypy, pyrefly and ty | `uv run python scripts/check_typing.py` |
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
-| The guides' code: run on the in-memory MongoDB, and type-checked with pyright and mypy | `uv run python scripts/check_guides.py` (pages as arguments check only them; `--keep DIR` keeps the programs it builds; `python scripts/mongodb.py run --topology replset -- uv run python scripts/check_guides.py --server` runs the blocks that need a server) |
+| The guides' code: run on the in-memory MongoDB, and type-checked with pyright, mypy and ty | `uv run python scripts/check_guides.py` (pages as arguments check only them; `--keep DIR` keeps the programs it builds; `python scripts/mongodb.py run --topology replset -- uv run python scripts/check_guides.py --server` runs the blocks that need a server) |
 | Stage the documentation that wheels and the sdist ship (`python/bsonic/_docs/`; the release workflows and `make wheels`/`make sdist` do it before `maturin build`/`sdist`) | `python3 scripts/stage_docs.py` |
 | Release wheels for all Linux targets | `make wheels` (`make sdist check-dist` adds the sdist and checks what they hold, as the release does) |
 | Soak test: about a million mixed operations, then RSS, objects, fds and the client's gauges hold steady | `uv run python scripts/soak.py` (the in-memory MongoDB, ~2 minutes; `python scripts/mongodb.py run --topology replset -- uv run python scripts/soak.py` on a replica set; CI runs `--operations 50000 --checkpoints 10` in memory and `--operations 20000 --checkpoints 8` on a replica set) |
@@ -80,7 +80,7 @@ volume.
    asyncio bridge only.
 2. **Never break the invariants** in docs/architecture.md.
 3. **Every behaviour change ships with tests, docs and a changelog-worthy commit message.** CI
-   enforces formatting, lint, types (pyrefly; `tests/typecheck` with pyright and mypy too),
+   enforces formatting, lint, types (pyrefly; `tests/typecheck` with pyright, mypy and ty too),
    clippy `-D warnings`, tests on Python 3.12-3.15, and `scripts/check_consistency.py`.
 4. **Errors are actionable.** Messages say what to change; server errors keep their code.
 5. **The public API is typed and documented.** Google-style docstrings, PEP 695 generics,

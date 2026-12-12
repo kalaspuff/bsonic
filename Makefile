@@ -23,7 +23,7 @@ fmt:  ## Format and auto-fix
 	uv run ruff format python tests examples scripts
 	uv run ruff check --fix python tests examples scripts
 
-typecheck:  ## Python type checking (pyrefly; the typing suite and examples with pyright and mypy too)
+typecheck:  ## Python type checking (pyrefly; the typing suite and examples with pyright, mypy and ty too)
 	uv run pyrefly check
 	uv run python scripts/check_typing.py
 
@@ -69,7 +69,7 @@ test-versions:  ## Integration and Rust driver tests on a standalone server and 
 		done; \
 	done
 
-docs-check:  ## Code/docs consistency checks, and the code of the guides (run on the in-memory MongoDB; pyright, mypy)
+docs-check:  ## Code/docs consistency checks, and the code of the guides (run on the in-memory MongoDB; pyright, mypy, ty)
 	uv run python scripts/check_consistency.py
 	uv run python scripts/check_guides.py
 

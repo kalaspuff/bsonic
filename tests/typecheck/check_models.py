@@ -6,7 +6,7 @@ import enum
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, ClassVar, Literal, assert_type
+from typing import Any, ClassVar, Literal, assert_type, override
 
 import bsonic
 from bsonic import Attr, ObjectId, field
@@ -198,6 +198,7 @@ class Money:
 
 
 class MoneyCodec(bsonic.Codec[Money]):
+    @override
     def validate(self, value: object) -> Money:
         if not isinstance(value, Money):
             raise ValueError("expected Money")
@@ -225,9 +226,11 @@ class Stamp:
 
 
 class StampCodec(bsonic.Codec[Stamp]):
+    @override
     def encode(self, value: Stamp) -> int:
         return value.ms
 
+    @override
     def decode(self, value: object) -> Stamp:
         assert isinstance(value, int)
         return Stamp(value)

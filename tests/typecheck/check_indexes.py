@@ -173,16 +173,16 @@ async def deployment(client: bsonic.Client) -> None:
 
 
 def view_keywords() -> None:
-    # pyright checks a model's class keywords (against its metaclass's __new__), and types a
-    # pipeline function's parameter: mypy checks no class keywords of a class whose metaclass is not
-    # type's, and pyrefly none at all (pyright only).
-    class Embedded(bsonic.Model, collection="a", view_on=Probe):  # pyright: ignore[reportArgumentType]  # pyright only
+    # pyright and ty check a model's class keywords (against its metaclass's __new__), and pyright
+    # types a pipeline function's parameter: mypy checks no class keywords of a class whose metaclass
+    # is not type's, pyrefly none at all, and ty leaves a lambda's parameters untyped there.
+    class Embedded(bsonic.Model, collection="a", view_on=Probe):  # pyright: ignore[reportArgumentType]  # pyright, ty only
         email: Attr[str]
 
-    class Named(bsonic.Model, collection="b", view_on="Member"):  # pyright: ignore[reportArgumentType]  # pyright only
+    class Named(bsonic.Model, collection="b", view_on="Member"):  # pyright: ignore[reportArgumentType]  # pyright, ty only
         email: Attr[str]
 
-    class Listed(bsonic.Model, collection="c", view_on=Member, pipeline=[{"$match": {}}]):  # pyright: ignore[reportArgumentType]  # pyright only
+    class Listed(bsonic.Model, collection="c", view_on=Member, pipeline=[{"$match": {}}]):  # pyright: ignore[reportArgumentType]  # pyright, ty only
         email: Attr[str]
 
     class Stages(bsonic.Model, collection="d", view_on=Member, pipeline=lambda m: m.to_pipeline()):  # pyright: ignore[reportArgumentType]  # pyright only
