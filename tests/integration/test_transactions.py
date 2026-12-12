@@ -749,6 +749,17 @@ async def test_concerns_and_cursors_of_commands_in_a_transaction_are_refused_as_
         async with client.start_session() as session:
             await session.start_transaction(read_concern="local")
             await _refused_and_aborted(items, session, database.command(command, session=session), code, message)
+    # A getMore in a transaction that was aborted answers for the transaction first.
+    get_more = {"getMore": 2**40, "collection": "items"}
+    async with client.start_session() as session:
+        await session.start_transaction(read_concern="local")
+        await items.insert_one({"x": 0}, session=session)
+        with pytest.raises(bsonic.CommandError) as caught:
+            await database.command({"create": "items"}, session=session)
+        assert caught.value.code == 48
+        with pytest.raises(bsonic.CommandError) as caught:
+            await database.command(get_more, session=session)
+        assert caught.value.code == 251  # NoSuchTransaction
     # The driver refuses a read concern before anything else: the transaction starts with the next
     # command. It refuses killCursors with a session once it has counted the transaction as started,
     # which the server never started.

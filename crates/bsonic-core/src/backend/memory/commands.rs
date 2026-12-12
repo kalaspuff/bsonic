@@ -497,9 +497,15 @@ pub(super) async fn run(
                 Ok(Some(RawBsonRef::Int64(id))) => id,
                 _ => return Err(type_mismatch("getMore's cursor id must be a 64-bit integer")),
             };
-            // An error of the command, which aborts the transaction it runs in.
+            // An error of the command, which aborts the transaction it runs in, once the
+            // transaction answered for itself (251 when it was aborted).
             let error = Error::server(43, Some("CursorNotFound".to_owned()), format!("cursor id {id} not found"));
-            backend.run(call(Retry::Never), session, |_, _| Step::Done(Err(error.clone()))).await
+            backend
+                .run(call(Retry::Never), session, |state, session| match super::reader_of(state, session) {
+                    Ok(_) => Step::Done(Err(error.clone())),
+                    Err(error) => Step::Done(Err(error)),
+                })
+                .await
         }
         _ if NOT_IMPLEMENTED.contains(&name) => {
             if name == "renameCollection" && database != "admin" && backend.engine().version < mql::Version::V8_0 {
