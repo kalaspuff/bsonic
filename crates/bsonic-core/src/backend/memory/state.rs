@@ -1039,13 +1039,13 @@ fn dedup(writes: Vec<(Namespace, u64)>) -> Vec<(Namespace, u64)> {
         .collect()
 }
 
-/// MongoDB's answer to an operation or a commit of a transaction it aborted (251,
-/// `NoSuchTransaction`, labelled `TransientTransactionError`: run the transaction again).
 /// The indexes of `indexed` (a transaction's) on `namespace`.
 fn own_indexes(indexed: &[(Namespace, String)], namespace: &Namespace) -> Vec<(Namespace, String)> {
     indexed.iter().filter(|(on, _)| on == namespace).cloned().collect()
 }
 
+/// MongoDB's answer to an operation or a commit of a transaction it aborted (251,
+/// `NoSuchTransaction`, labelled `TransientTransactionError`: run the transaction again).
 pub(super) fn no_such_transaction(number: u64) -> Error {
     Error::server(
         251,
