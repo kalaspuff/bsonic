@@ -88,6 +88,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   raw document inside a document counts its levels with those that hold it; and every document
   the driver converts is checked first, without recursion.
 
+- **A `save()` no longer walks the changes it sends to count their levels**: since the fix above,
+  every raw document written inside another was walked to count its levels when it was larger
+  than about 1.4 KB, the changes `save()` sends among them (bsonic's own encoding, which never
+  nests past its limit), so a save cost more with every byte it changed (a list of 2,000 strings:
+  663 µs a save, 641 µs in 0.7.1, on the in-memory MongoDB). A raw document keeps the depth it is
+  known to have (one that bsonic encoded, or that `RawDocument(data)` walked) and is walked only
+  when that is not known (a document read) or would not fit; the save is as fast as in 0.7.1.
+
 - **`hook.failed` and a middleware's `Response` no longer carry payloads**: the event of a hook
   that raised, and its log line, held the exception's `repr()` and its traceback, whose message can
   quote a document or the server's error message (a hook that ran a query, say); they now name the
