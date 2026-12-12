@@ -198,6 +198,12 @@ conditions one at a time takes linear time.
   clients could not tell a client's bad token from a failure of the server. A token without its
   `_data` text, or with a key that starts with `$`, raises `ValueError` ([#563](https://github.com/kalaspuff/bsonic/pull/563)).
 
+- **A child forked while other threads start event loops never hangs on its first call**: on
+  free-threaded Python, bsonic's registry of event loops (a Python dict that each thread locks as
+  its loop makes its first call) could be left locked by a thread that `fork()` did not copy, and
+  the child then waited forever as it made its first call. A forked child now has a registry of
+  its own ([#592](https://github.com/kalaspuff/bsonic/pull/592), [#586](https://github.com/kalaspuff/bsonic/issues/586)).
+
 - **Error messages no longer quote an undeclared key, the value that chooses a union's member, a
   discriminator function's error or a few other values of data**: as `bsonic.errors` promises,
   since messages end up in logs. A model with `undeclared="forbid"` named the stored key it
