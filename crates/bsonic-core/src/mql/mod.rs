@@ -9,6 +9,7 @@
 pub mod accumulator;
 pub mod collation;
 pub mod compare;
+pub mod deadline;
 pub mod decimal;
 pub mod dependencies;
 pub mod depth;

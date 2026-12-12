@@ -9,8 +9,10 @@
 //! later) are refused with [`Error::NotImplemented`], so that no pattern is answered with a
 //! guess; so is a match that takes more backtracking steps than [`BACKTRACK_LIMIT`].
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
+use super::deadline;
 use super::error::{Error, Result};
 
 /// The longest pattern, in bytes, that MongoDB 7.0 and 8.0 accept (measured: docs/parity).
@@ -38,12 +40,50 @@ const HSPACE: &str = r"\t \xA0\x{1680}\x{180E}\x{2000}-\x{200A}\x{202F}\x{205F}\
 /// The vertical white space of `\v`.
 const VSPACE: &str = r"\n\x0B\x0C\r\x{85}\x{2028}\x{2029}";
 
+/// The sizes each automaton of a pattern may take compiled, tried in turn: a pattern is charged
+/// the first it compiles within, for each automaton it may compile to ([`pieces`]). The last is
+/// the most one automaton may take.
+const COMPILED_SIZES: [usize; 4] = [16 << 10, 256 << 10, 4 << 20, 64 << 20];
+/// The most the compiled patterns that exist at once may take together, as [`COMPILED_SIZES`]
+/// charges them: a command whose patterns would take more (an `$in` or `$or` of many large
+/// ones, which a server compiles in far less) is refused rather than let it exhaust the memory
+/// of the process.
+pub const COMPILED_LIMIT: usize = 512 << 20;
+
+/// What the compiled patterns that exist take, as [`COMPILED_SIZES`] charges them.
+static COMPILED: AtomicUsize = AtomicUsize::new(0);
+
+/// The share of [`COMPILED_LIMIT`] a compiled pattern holds, given back when the last copy of
+/// the pattern is dropped.
+#[derive(Debug)]
+struct Reserved(usize);
+
+impl Reserved {
+    /// Reserves `size`, or refuses when the patterns that exist would take more than
+    /// [`COMPILED_LIMIT`] with it.
+    fn take(size: usize) -> Option<Self> {
+        COMPILED
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+                taken.checked_add(size).filter(|total| *total <= COMPILED_LIMIT)
+            })
+            .ok()
+            .map(|_| Reserved(size))
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        COMPILED.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
 /// A compiled `$regex`.
 #[derive(Clone, Debug)]
 pub struct Regex {
     pattern: String,
     options: String,
     compiled: fancy_regex::Regex,
+    _reserved: Arc<Reserved>,
 }
 
 impl Regex {
@@ -69,12 +109,31 @@ impl Regex {
             return Err(invalid("pattern string is longer than the limit set by the application"));
         }
         let translated = Translator::new(pattern, flags).translate()?;
-        let compiled = fancy_regex::RegexBuilder::new(&translated)
-            .backtrack_limit(BACKTRACK_LIMIT)
-            .delegate_size_limit(64 << 20)
-            .build()
-            .map_err(|error| Error::not_implemented(format!("the regular expression /{pattern}/ ({error})")))?;
-        Ok(Regex { pattern: pattern.to_owned(), options: options.to_owned(), compiled })
+        let pieces = pieces(&translated);
+        let mut failure = None;
+        for size in COMPILED_SIZES {
+            let Some(reserved) = Reserved::take(size.saturating_mul(pieces)) else {
+                return Err(Error::not_implemented(format!(
+                    "the regular expression /{pattern}/ past the {} MiB that the compiled patterns of \
+                     the commands that run may take",
+                    COMPILED_LIMIT >> 20
+                )));
+            };
+            match fancy_regex::RegexBuilder::new(&translated)
+                .backtrack_limit(BACKTRACK_LIMIT)
+                .delegate_size_limit(size)
+                .build()
+            {
+                Ok(compiled) => {
+                    let (pattern, options) = (pattern.to_owned(), options.to_owned());
+                    return Ok(Regex { pattern, options, compiled, _reserved: Arc::new(reserved) });
+                }
+                // Too large for this size, or refused whatever the size: the next size tells.
+                Err(error) => failure = Some(error),
+            }
+        }
+        let error = failure.map(|error| error.to_string()).unwrap_or_default();
+        Err(Error::not_implemented(format!("the regular expression /{pattern}/ ({error})")))
     }
 
     /// The pattern as given.
@@ -88,9 +147,12 @@ impl Regex {
     }
 
     /// Whether the pattern matches somewhere in the text. A match that takes more than
-    /// [`BACKTRACK_LIMIT`] steps is refused: the server's PCRE2 might still find one.
+    /// [`BACKTRACK_LIMIT`] steps is refused: the server's PCRE2 might still find one. A match
+    /// that ends past the command's time limit fails with `MaxTimeMSExpired` ([`deadline`]).
     pub fn is_match(&self, text: &str) -> Result<bool> {
-        self.compiled.is_match(text).map_err(|_| self.exhausted())
+        let found = self.compiled.is_match(text);
+        deadline::check()?;
+        found.map_err(|_| self.exhausted())
     }
 
     /// The refusal of a match that took more than [`BACKTRACK_LIMIT`] steps.
@@ -100,6 +162,71 @@ impl Regex {
             self.pattern
         ))
     }
+}
+
+/// How many automata a translated pattern may compile to, at most. Without lookarounds, atomic
+/// groups, backreferences or possessive quantifiers, it compiles to one, and so it does with
+/// only a positive lookahead that ends it (what `$` becomes), which `fancy_regex` keeps with
+/// the rest unless the pattern is an alternation at its top. With any other, `fancy_regex` may hand each part between (and within) them, and
+/// each branch of an alternation, to the `regex` crate as an automaton of its own, each within
+/// the size limit: each such construct and each `|` may add two. (An escaped character that
+/// looks like one only makes the count larger.)
+fn pieces(translated: &str) -> usize {
+    let bytes = translated.as_bytes();
+    let (mut constructs, mut branches) = (0usize, 0usize);
+    // The groups open, each with whether it is a positive lookahead.
+    let mut groups: Vec<bool> = Vec::new();
+    let mut trailing = false;
+    // A `|` outside every group makes the pattern an alternation, whose branches stay apart
+    // whatever ends the last one.
+    let mut alternation = false;
+    let mut class = 0usize;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let next = bytes.get(index + 1).copied();
+        match byte {
+            b'\\' => {
+                if class == 0 && next.is_some_and(|next| next.is_ascii_digit() || next == b'k') {
+                    constructs += 1;
+                }
+                index += 2;
+                continue;
+            }
+            b'[' => class += 1,
+            b']' if class > 0 => class -= 1,
+            _ if class > 0 => {}
+            b'(' => {
+                let rest = &translated[index..];
+                if ["(?=", "(?!", "(?<=", "(?<!", "(?>"].iter().any(|start| rest.starts_with(start)) {
+                    constructs += 1;
+                }
+                groups.push(rest.starts_with("(?="));
+            }
+            b')' => {
+                let lookahead = groups.pop().unwrap_or(false);
+                trailing = lookahead && groups.is_empty() && index + 1 == bytes.len();
+            }
+            b'|' => {
+                branches += 1;
+                alternation |= groups.is_empty();
+            }
+            b'*' | b'+' | b'?' | b'}' if next == Some(b'+') => {
+                constructs += 1;
+                index += 2;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if trailing && constructs == 1 && !alternation {
+        return 3;
+    }
+    if constructs == 0 {
+        return 1;
+    }
+    constructs.saturating_add(branches).saturating_mul(2).saturating_add(1)
 }
 
 /// Refuses the counts of a `{n,m}` quantifier as PCRE2 does: too big, or out of order.
@@ -1203,6 +1330,26 @@ mod tests {
 
     fn matches(pattern: &str, options: &str, text: &str) -> bool {
         Regex::new(pattern, options).unwrap().is_match(text).unwrap()
+    }
+
+    #[test]
+    fn a_pattern_counts_each_automaton_it_may_compile_to() {
+        assert_eq!(pieces("abc"), 1);
+        assert_eq!(pieces("a|b|c"), 1);
+        assert_eq!(pieces("a(?=b)c(?!d)"), 5);
+        // Each branch of an alternation may be an automaton of its own beside a lookaround, but
+        // not beside only a positive lookahead that ends the pattern (what `$` becomes).
+        assert_eq!(pieces("(?:a|b|(?=c))"), 7);
+        assert_eq!(pieces("(?:a|b)(?!x)"), 5);
+        assert_eq!(pieces("^(?:a|b|c)(?=\\n?\\z)"), 3);
+        assert_eq!(pieces("^(?:a|b|c)(?=\\n|\\z)"), 3);
+        // An alternation at the top keeps its branches apart, whatever ends the last.
+        assert_eq!(pieces("a|b|c(?=\\n?\\z)"), 7);
+        assert_eq!(pieces("(?=a)(?:a|b|c)(?=\\n?\\z)"), 9);
+        // What only looks like one: escaped, or in a class.
+        assert_eq!(pieces(r"\(?=a\|b[|(?=]"), 1);
+        assert_eq!(pieces(r"(a)\1(?>b)c++"), 7);
+        assert_eq!(pieces(r"(?<n>a)\k<n>(?<=a)(?<!b)"), 7);
     }
 
     #[test]

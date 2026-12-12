@@ -213,9 +213,13 @@ impl Find {
         report: &dyn Fn(Error) -> Error,
     ) -> Result<Vec<usize>> {
         let mut found = Vec::new();
-        for position in positions {
+        for (read, position) in positions.enumerate() {
             if keep.is_some_and(|keep| found.len() >= keep) {
                 break;
+            }
+            // The clock, every few documents (a regular expression reads it after each match).
+            if read % 16 == 0 {
+                super::deadline::check()?;
             }
             if self.filter.matches(documents[position]).map_err(report)? {
                 found.push(position);
