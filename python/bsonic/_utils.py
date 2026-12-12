@@ -167,6 +167,8 @@ def count(value: int | None, name: str, *, minimum: int = 1, maximum: int = MAX_
 
 #: The capital letters whose names start with a vowel sound ("an SKU", "an HTTPError").
 _VOWEL_LETTERS = frozenset("AEFHILMNORSX")
+#: The starts of words read "you-" that look like the prefix un- before a vowel.
+_UNI_WORDS = ("unary", "unanim", "unidirection", "unimod", "unimolecular")
 
 
 def with_article(name: str) -> str:
@@ -180,8 +182,13 @@ def with_article(name: str) -> str:
         vowel = first in _VOWEL_LETTERS
     elif first.lower() == "u":  # "you" before a consonant and a vowel: User, Unit, Usage; Update, Upload
         lower = name.lower()
-        # The prefix un- before a vowel: Unauthorized, Unexpected, Uninitialized, Unimplemented.
-        negated = lower.startswith("un") and (lower[2:3] in ("a", "e", "o", "u") or lower[2:4] in ("in", "im", "id"))
+        # The prefix un- before a vowel: Unauthorized, Unexpected, Uninitialized, Unimplemented; but
+        # not the words that start "you-" all the same (Unary, Unanimous, Unidirectional, Unimodal).
+        negated = (
+            lower.startswith("un")
+            and (lower[2:3] in ("a", "e", "o", "u") or lower[2:4] in ("in", "im", "id"))
+            and not lower.startswith(_UNI_WORDS)
+        )
         vowel = negated or not (len(name) > 2 and name[1].lower() not in "aeiou" and name[2].lower() in "aeiouy")
     else:
         vowel = first.lower() in "aeio"
