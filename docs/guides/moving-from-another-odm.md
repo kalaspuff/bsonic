@@ -13,7 +13,7 @@ The snippets share one program (the models of the page), and run on the in-memor
 import hashlib
 import json
 from datetime import datetime
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, cast, override
 
 import bsonic
 from bsonic import Attr, field
@@ -26,14 +26,17 @@ class Money(BaseModel):  # a type of the application that bsonic does not know
 
 
 class MoneyCodec(bsonic.Codec[Money]):
+    @override
     def validate(self, value: object) -> Money:
         if not isinstance(value, Money):
             raise ValueError(f"expected Money, got {type(value).__name__}")
         return value
 
+    @override
     def encode(self, value: Money) -> dict[str, object]:
         return {"cents": value.cents, "currency": value.currency}
 
+    @override
     def decode(self, value: object) -> Money:
         if not isinstance(value, dict):
             raise ValueError("expected a document")
@@ -161,7 +164,8 @@ bsonic.set_default_client(None)  # before the client closes
 A `with bsonic.use(client):` block scopes a client to a context instead: use it per request or per
 test. Create the client in the application's start-up (a lifespan, a `main()`), **not at import**:
 creating it sends nothing, but a client made at import is made before a pre-fork server forks, and
-cannot be used by the workers ([Deployment](deployment.md#servers-that-fork)). The calls without a
+the workers cannot use it once the parent has (a call at import time is enough:
+[Deployment](deployment.md#servers-that-fork)). The calls without a
 client are the ones of [Without passing the client](repositories.md#without-passing-the-client).
 
 ## Settings of a model in its class

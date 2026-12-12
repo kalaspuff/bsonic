@@ -185,3 +185,44 @@ def test_validation_errors_that_name_one_problem_list_it_at_the_whole_document()
     assert listed.errors == (errors.FieldError("email", "must be an email"),)
     assert copy.copy(listed).errors == listed.errors
     assert errors.ValidationError.errors == ()
+
+
+def test_messages_name_a_class_with_the_article_it_is_read_with() -> None:
+    # (#604: "create() of a Order")
+    from bsonic._utils import with_article
+
+    cases = {
+        "Order": "an Order",
+        "AuditEntry": "an AuditEntry",
+        "Invoice": "an Invoice",
+        "User": "a User",
+        "Unit": "a Unit",
+        "Update": "an Update",
+        "Unique": "a Unique",
+        "Union": "a Union",
+        "Universe": "a Universe",
+        "UnauthorizedError": "an UnauthorizedError",
+        "Unexpected": "an Unexpected",
+        "Unavailable": "an Unavailable",
+        "Uninitialized": "an Uninitialized",
+        "Unimplemented": "an Unimplemented",
+        "Unordered": "an Unordered",
+        "Unary": "a Unary",
+        "UnaryOp": "a UnaryOp",
+        "Unanimous": "a Unanimous",
+        "Unidirectional": "a Unidirectional",
+        "Unimodal": "a Unimodal",
+        "int": "an int",
+        "str": "a str",
+        "ObjectId": "an ObjectId",
+        "SKU": "an SKU",
+        "URL": "a URL",
+        "HTTPError": "an HTTPError",
+    }
+    assert {name: with_article(name) for name in cases} == cases
+
+    class Order(bsonic.Model, collection="orders"):
+        total: bsonic.Attr[int] = bsonic.field(default=0)
+
+    with pytest.raises(TypeError, match=r"^copy.replace\(\) of an Order got unexpected field\(s\) bogus$"):
+        Order().__replace__(bogus=1)  # pyrefly: ignore[unexpected-keyword]

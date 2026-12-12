@@ -39,7 +39,7 @@ from bsonic import _core
 from bsonic._joins import found_by_entities, found_kept
 from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_keys, plan_of, raise_invalid, schema_of
 from bsonic._utils import count as _count
-from bsonic._utils import seconds, slot_copier
+from bsonic._utils import seconds, slot_copier, with_article
 from bsonic.concerns import read_concern_argument, read_preference_argument
 from bsonic.errors import DocumentDecodeError, DocumentNotFoundError, InvalidResponseError
 from bsonic.events import EventKind
@@ -1784,7 +1784,7 @@ def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type, preserve
     if isinstance(value, Expression):
         return _projected_expression(spec, value, context, cls, preserved, what)
     if isinstance(value, (Condition, SortKey, Accumulator)):
-        raise TypeError(f"{what} takes a path, an expression or a value, got a {type(value).__name__}")
+        raise TypeError(f"{what} takes a path, an expression or a value, got {with_article(type(value).__name__)}")
     try:
         checked = spec.check(value)
     except (ValueError, Invalid) as error:
@@ -1908,7 +1908,8 @@ def _recover(
             instances.append(replacement)
         else:
             raise TypeError(
-                f"on_decode_error: the function returned a {type(replacement).__name__}; it returns a {cls.__name__} "
+                f"on_decode_error: the function returned {with_article(type(replacement).__name__)}; it returns "
+                f"{with_article(cls.__name__)} "
                 "or None"
             )
     return instances
@@ -1937,7 +1938,8 @@ def _skipped(repository: Repository[Any], cls: type, error: DocumentDecodeError)
     collection = repository.collection.full_name
     events.emit(
         EventKind.DOCUMENT_SKIPPED,
-        f"a {model} result of an aggregation of {collection} was skipped: {', '.join(paths) or 'it'} does not fit",
+        f"{with_article(model)} result of an aggregation of {collection} was skipped: {', '.join(paths) or 'it'} "
+        f"does not fit",
         {"model": model, "collection": collection, "fields": paths},
     )
 

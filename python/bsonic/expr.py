@@ -25,7 +25,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload, override
 
 from bsonic._schema import FieldSpec, Invalid, TypeSpec, resolve_type, schema_of
-from bsonic._utils import described
+from bsonic._utils import described, with_article
 from bsonic.errors import FieldError
 from bsonic.expressions import (
     _ANY,
@@ -1209,7 +1209,7 @@ def _dated(value: object, what: str, forms: frozenset[str] = _DATES) -> tuple[Pa
     _refuse_forms(info, operand, what)
     if info.form != "any" and info.form not in forms:
         kinds = " or ".join(sorted(forms))
-        raise TypeError(f"{what} takes a path or an expression of a {kinds}; {operand!r} is {info.form}")
+        raise TypeError(f"{what} takes a path or an expression of {with_article(kinds)}; {operand!r} is {info.form}")
     return operand, info
 
 

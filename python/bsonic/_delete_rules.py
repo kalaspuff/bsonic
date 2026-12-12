@@ -1492,7 +1492,10 @@ class Applying:
                         found = _core.decode_fields(data, lambda name: kind if name == "_id" else None, errors)
                         if errors:
                             raise _not_fitting(
-                                model, repository._id_name, f"the _id of a {model.__name__} document", errors
+                                model,
+                                repository._id_name,
+                                f"the _id of {with_article(model.__name__)} document",
+                                errors,
                             )
                         ids.append(found.get("_id"))
                         documents.append(data)
@@ -1688,7 +1691,7 @@ class Applying:
                 query = query.read_preference("primary")
             refers = await (self._refers_besides(query, excluded) if excluded and not few else query.exists())
             if refers:
-                via = "it" if deny.depth == 0 else f"a {deny.deleted.__name__} that it deletes in cascade"
+                via = "it" if deny.depth == 0 else f"{with_article(deny.deleted.__name__)} that it deletes in cascade"
                 holder = rule.holder()
                 self.refused = deny.tag
                 raise ReferencedError(
@@ -2298,5 +2301,5 @@ def _id_of(repository: Repository[Any], data: bytes) -> Any:
     only = _core.encode({"_id": _core.RawDocument(data)["_id"]})  # the id alone: the other fields stay unread
     found = _core.decode_fields(only, lambda _: kind, errors)
     if errors:
-        raise _not_fitting(model, repository._id_name, f"the _id of a {model.__name__} document", errors)
+        raise _not_fitting(model, repository._id_name, f"the _id of {with_article(model.__name__)} document", errors)
     return found.get("_id")

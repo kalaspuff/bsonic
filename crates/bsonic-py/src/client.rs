@@ -558,7 +558,7 @@ impl PyCoreClient {
     pub(crate) fn client(&self) -> PyResult<Client> {
         if std::process::id() != self.pid {
             return Err(ShutdownError::new_err(
-                "this bsonic client was created before fork(); create a new Client in the child process",
+                "this bsonic client was used before fork() (it connected in the parent process); create a new Client in the child process",
             ));
         }
         Ok(self.client.clone())

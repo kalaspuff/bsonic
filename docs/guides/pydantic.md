@@ -355,7 +355,7 @@ stored as a number, and sent as its 13 digits.
 <!-- check: script, strict -->
 ```python
 import asyncio
-from typing import Any, ClassVar
+from typing import Any, ClassVar, override
 
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import core_schema
@@ -398,14 +398,17 @@ class Isbn:
 
 
 class IsbnCodec(bsonic.Codec[Isbn]):
+    @override
     def validate(self, value: object) -> Isbn:
         if not isinstance(value, Isbn):
             raise ValueError(f"expected Isbn, got {type(value).__name__}")
         return value
 
+    @override
     def encode(self, value: Isbn) -> bsonic.Int64:
         return bsonic.Int64(int(value.digits))
 
+    @override
     def decode(self, value: object) -> Isbn:
         if not isinstance(value, int):
             raise ValueError("expected an integer")

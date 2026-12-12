@@ -893,6 +893,27 @@ def test_the_json_schema_of_an_object_id_is_a_string() -> None:
     )
 
 
+def test_a_value_that_is_no_object_id_is_one_error_at_its_location() -> None:
+    # A path or a query parameter (FastAPI validates them in Python mode) gets one error, not one for
+    # each of the schema's choices with pydantic's names of them in its location (#604).
+    adapter = pydantic.TypeAdapter(ObjectId)
+    for value in ("not-an-id", "6b128bbc264bb777b0b8f18", 5, None):
+        with pytest.raises(pydantic.ValidationError) as caught:
+            adapter.validate_python(value)
+        assert caught.value.errors(include_url=False, include_input=False) == [
+            {"type": "object_id", "loc": (), "msg": "Input should be an ObjectId: 24 hexadecimal digits"}
+        ]
+    with pytest.raises(pydantic.ValidationError) as caught:
+        Customer.model_validate({"id": "not-an-id", "email": "a@b.c", "name": "A"})
+    assert [(error["loc"], error["type"]) for error in caught.value.errors()] == [(("id",), "object_id")]
+    with pytest.raises(pydantic.ValidationError) as caught:  # JSON (a body): one error too
+        adapter.validate_json('"not-an-id"')
+    assert [(error["loc"], error["type"]) for error in caught.value.errors()] == [((), "string_pattern_mismatch")]
+    assert adapter.validate_python("6b128bbc264bb777b0b8f184") == ObjectId("6b128bbc264bb777b0b8f184")
+    oid = ObjectId()
+    assert adapter.validate_python(oid) is oid
+
+
 # ---- models and their bases ---------------------------------------------------------------------
 
 

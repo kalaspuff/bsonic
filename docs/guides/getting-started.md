@@ -156,7 +156,7 @@ the client closes:
 
 ```python
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with bsonic.Client(settings.mongodb_uri) as client:
         bsonic.set_default_client(client)
         try:

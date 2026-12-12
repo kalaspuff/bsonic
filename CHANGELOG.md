@@ -22,6 +22,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`batch_create()` included, which used to raise `DocumentTooLargeError` and create none), and a
   transaction raises `TransactionCanceledError` with it in `.errors`. `update()` and
   `find_one_and_update()` refuse an update document over 16 MiB the same way ([#601](https://github.com/kalaspuff/bsonic/issues/601)).
+- **Papercuts of a web backend**: an invalid `bsonic.ObjectId` path or query parameter (which
+  FastAPI validates in pydantic's Python mode) gave two 422 errors, one for each choice of its
+  schema, at locations that named pydantic's internals; it is now one error at the parameter's
+  location (`"type": "object_id"`, "Input should be an ObjectId: 24 hexadecimal digits"). Messages
+  put "an" before a name that takes it ("create() of an Order", "an int") rather than "a Order". A
+  transaction that conflicted on its only attempt says "on its only attempt" rather than "on each of
+  1 attempts". A client used in a parent process says in the child that it "was used before
+  fork()", and the deployment guide says that a client the parent created and never used is not
+  refused. The guides' FastAPI lifespans are annotated `AsyncGenerator[None]` (pyright's strict
+  mode refuses `AsyncIterator` with `@asynccontextmanager`), and their codec recipes mark their
+  methods `@override` ([#604](https://github.com/kalaspuff/bsonic/issues/604)).
 - **A cursor whose server is gone is no longer said to need a primary**: when the member that
   opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
   read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of

@@ -498,8 +498,10 @@ These are relied upon across layers; tests cover each of them.
    An operation nothing observes gathers no statistics and builds no record or span (`_call`),
    and without an OpenTelemetry SDK bsonic builds nothing for it.
 9. **Fork safety.** One Tokio runtime per process; a forked child gets a fresh runtime and new
-   ObjectId randomness, and clients, cursors and in-memory stores created before the fork refuse
-   to work in the child (closing them there closes nothing: the connections are the parent's). A
+   ObjectId randomness, and clients that connected before the fork (a client connects on its
+   first use: one the parent created and never used connects in the child), cursors opened
+   before it and in-memory stores created before it refuse to work in the child (closing them
+   there closes nothing: the connections are the parent's). A
    child never waits for a lock that a thread of the parent may have held at the moment of fork():
    that thread is not in the child, and the lock stays held for good. What the runtime's threads
    lock, the child replaces instead of resetting (`bsonic_core::fork::PerProcess`: the trackers of

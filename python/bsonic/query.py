@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload, ove
 from bsonic import _core, _joins
 from bsonic._delete_rules import MAX_CASCADE, check_max_cascade
 from bsonic._schema import epoch_millis, is_pydantic, schema_of, subclasses
-from bsonic._utils import count, seconds, slot_copier
+from bsonic._utils import count, seconds, slot_copier, with_article
 from bsonic.concerns import read_preference_argument
 from bsonic.errors import (
     BsonicError,
@@ -1563,7 +1563,10 @@ class Query[M: _Persistence]:
                         found = _core.decode_fields(data, lambda _: kind, errors)
                         if errors:
                             raise _not_fitting(
-                                model, repository._id_name, f"the _id of a {model.__name__} document", errors
+                                model,
+                                repository._id_name,
+                                f"the _id of {with_article(model.__name__)} document",
+                                errors,
                             )
                         ids.append(found.get("_id"))
         return ids

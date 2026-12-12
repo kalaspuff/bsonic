@@ -77,6 +77,7 @@ try:
 except ImportError as error:  # pragma: no cover - exercised by installing without the extra
     raise ImportError("bsonic.strawberry needs Strawberry: install it with `uv add 'bsonic[strawberry]'`") from error
 
+from bsonic._utils import with_article
 from bsonic.models import Model
 from bsonic.refs import Ref, fetch_refs
 from bsonic.types import ObjectId
@@ -545,7 +546,7 @@ def _entry(model: builtins.type[Any], name: str, target: Any, given: object, sho
         raise TypeError(
             f"{shown}: {target.__name__} is a native model (bsonic.Model), which has no type of "
             f"bsonic.strawberry.type(): give refs= a Strawberry type of it written by hand and the function that "
-            f"builds one from a {target.__name__}, refs={{{name!r}: ({target.__name__}Type, convert)}}, or "
+            f"builds one from {with_article(target.__name__)}, refs={{{name!r}: ({target.__name__}Type, convert)}}, or "
             f"declare {target.__name__} a bsonic.PydanticModel (bsonic guide web-applications#with-references)"
         )
     if not isinstance(target_type, builtins.type) or not isinstance(behind, builtins.type):
@@ -579,7 +580,8 @@ def _converted_target(given: tuple[Any, ...], shown: str) -> tuple[builtins.type
         raise TypeError(f"{shown}: {target_type.__name__} is an input type: refs= makes fields object types")
     if not callable(convert) or isinstance(convert, builtins.type) or not isinstance(convert, collections.abc.Hashable):
         raise TypeError(
-            f"{shown}: ({target_type.__name__}, convert) takes a function that builds a {target_type.__name__} from "
+            f"{shown}: ({target_type.__name__}, convert) takes a function that builds "
+            f"{with_article(target_type.__name__)} from "
             f"the referenced document (hashable: the request's loaders are kept by it), got {convert!r}"
         )
     return target_type, convert

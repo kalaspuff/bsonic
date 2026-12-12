@@ -695,6 +695,49 @@ def test_children_forked_while_threads_register_event_loops_start() -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_client_used_before_fork_refuses_in_the_child_and_one_never_used_connects() -> None:
+    """What the deployment guide says of servers that fork (#604): a client connects on its first
+    use, so the parent's use of it is what the child refuses."""
+    source = """
+        import bsonic
+
+        never = bsonic.Client("mongodb://127.0.0.1:9/", server_selection_timeout=0.2)
+        used = bsonic.Client("mongodb://127.0.0.1:9/", server_selection_timeout=0.2)
+
+
+        async def connect():
+            await used.__aenter__()  # connects (no server needed)
+
+
+        run(connect())
+
+
+        async def child():
+            for name, client in (("never", never), ("used", used)):
+                try:
+                    await client.ping()
+                except bsonic.ShutdownError as error:
+                    print(name, error, flush=True)
+                except bsonic.ServerSelectionError:
+                    print(name, "connects in the child", flush=True)
+
+
+        pid = os.fork()
+        if pid == 0:
+            run(child())
+            os._exit(0)
+        print("child exit", wait_for_child(pid), flush=True)
+        run(used.close())
+    """
+    assert run_forking(source) == [
+        "never connects in the child",
+        "used this bsonic client was used before fork() (it connected in the parent process); "
+        "create a new Client in the child process",
+        "child exit 0",
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 def test_a_memory_store_made_before_fork_refuses_in_the_child() -> None:
     """A thread of the parent may have been running a command on the store (holding its locks) at
     fork(): the child refuses the store, which it would otherwise wait for forever, and makes its own."""
