@@ -164,7 +164,8 @@ bsonic.set_default_client(None)  # before the client closes
 A `with bsonic.use(client):` block scopes a client to a context instead: use it per request or per
 test. Create the client in the application's start-up (a lifespan, a `main()`), **not at import**:
 creating it sends nothing, but a client made at import is made before a pre-fork server forks, and
-cannot be used by the workers ([Deployment](deployment.md#servers-that-fork)). The calls without a
+the workers cannot use it once the parent has (a call at import time is enough:
+[Deployment](deployment.md#servers-that-fork)). The calls without a
 client are the ones of [Without passing the client](repositories.md#without-passing-the-client).
 
 ## Settings of a model in its class

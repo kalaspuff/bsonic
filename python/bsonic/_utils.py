@@ -179,7 +179,10 @@ def with_article(name: str) -> str:
     if name[:2].isalpha() and name[:2].isupper():  # an acronym
         vowel = first in _VOWEL_LETTERS
     elif first.lower() == "u":  # "you" before a consonant and a vowel: User, Unit, Usage; Update, Upload
-        vowel = not (len(name) > 2 and name[1].lower() not in "aeiou" and name[2].lower() in "aeiouy")
+        lower = name.lower()
+        # The prefix un- before a vowel: Unauthorized, Unexpected, Uninitialized, Unimplemented.
+        negated = lower.startswith("un") and (lower[2:3] in ("a", "e", "o", "u") or lower[2:4] in ("in", "im", "id"))
+        vowel = negated or not (len(name) > 2 and name[1].lower() not in "aeiou" and name[2].lower() in "aeiouy")
     else:
         vowel = first.lower() in "aeio"
     return f"{'an' if vowel else 'a'} {name}"
