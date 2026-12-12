@@ -289,7 +289,7 @@ conditions one at a time takes linear time.
   read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
   the members that answered, the new primary among them, suited the operation because "a read of
   the primary needs a primary". It now says that a cursor reads its next batch only from the
-  server that opened it, and to read again from the start (PRNUM).
+  server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
 
 ### Documentation
 
