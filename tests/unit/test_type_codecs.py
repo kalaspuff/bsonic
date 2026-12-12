@@ -1329,10 +1329,9 @@ def _swaps(values: dict[str, Any]) -> Meddler:
     return Meddler(swap)
 
 
-#: Without the GIL on Python 3.13, a dict is written from a copy of its items: keys swapped for
-#: others (the same size) and values changed as it is written are not seen. From 3.14 on, it is
-#: walked in a critical section, and these are seen as with the GIL.
-_COPIED = not getattr(sys, "_is_gil_enabled", lambda: True)() and sys.version_info < (3, 14)
+#: Without the GIL, a dict is written from a copy of its items: keys swapped for others (the same
+#: size) and values changed as it is written are not seen.
+_COPIED = not getattr(sys, "_is_gil_enabled", lambda: True)()
 
 
 @pytest.mark.parametrize(
@@ -1340,7 +1339,7 @@ _COPIED = not getattr(sys, "_is_gil_enabled", lambda: True)() and sys.version_in
     [
         _adds,
         _removes,
-        pytest.param(_swaps, marks=pytest.mark.skipif(_COPIED, reason="written from a copy without the GIL on 3.13")),
+        pytest.param(_swaps, marks=pytest.mark.skipif(_COPIED, reason="written from a copy without the GIL")),
     ],
 )
 def test_a_dict_changed_while_it_is_encoded_is_refused_not_a_panic(change: Any) -> None:
@@ -1380,7 +1379,7 @@ def test_a_dict_changed_as_its_last_item_is_encoded_is_refused(change: str) -> N
         _core.encode({"value": only})
 
 
-@pytest.mark.skipif(_COPIED, reason="written from a copy without the GIL on 3.13")
+@pytest.mark.skipif(_COPIED, reason="written from a copy without the GIL")
 def test_a_dict_whose_values_change_while_it_is_encoded_is_written_as_it_is_then() -> None:
     values: dict[str, Any] = {}
     values.update(first=Meddler(lambda: values.update(last=5)), last=1)
@@ -1426,9 +1425,8 @@ def test_a_dict_another_thread_changes_while_it_is_encoded_is_refused_or_written
 
 
 def test_dicts_other_threads_change_while_codecs_wait_are_refused_or_written_never_a_panic() -> None:
-    # Without the GIL, a dict is walked in a critical section, which is released while an item's
-    # encoding waits (a codec that sleeps, or the lock of a nested dict that another thread holds):
-    # another thread may then change the dict, and the walk goes on with what it finds.
+    # Without the GIL, a dict is written from a copy of its items while other threads change it
+    # (and the nested dicts it holds), as codecs wait: refused or written, never a panic.
     inner = [{f"i{index}": index for index in range(20)} for _ in range(4)]
     values: dict[str, Any] = {f"k{index}": inner[index % 4] for index in range(40)}
     for index in range(0, 40, 8):
