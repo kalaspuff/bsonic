@@ -101,6 +101,7 @@ def test_a_connection_string_without_its_scheme_is_refused_without_its_password(
     ],
 )
 def test_invalid_settings_are_refused_at_once(arguments: dict[str, Any], error: type[Exception], message: str) -> None:
+    arguments = dict(arguments)  # the parameter's own dict is the same object in every run of the test
     uri = arguments.pop("uri", UNREACHABLE)
     with pytest.raises(error, match=message):
         bsonic.Client(uri, **arguments)

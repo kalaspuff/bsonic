@@ -111,6 +111,7 @@ def test_the_fields_of_references_take_the_rules_they_can_apply() -> None:
 def test_rules_that_a_field_cannot_apply_are_refused_when_the_class_is_created(
     annotation: str, options: dict[str, Any], message: str
 ) -> None:
+    options = dict(options)  # the parameter's own dict is the same object in every run of the test
     rule = options.pop("_rule", "nullify")
     namespace: dict[str, Any] = {"Attr": Attr, "Ref": Ref, "Writer": Writer, "bsonic": bsonic, "field": field}
     source = textwrap.dedent(
