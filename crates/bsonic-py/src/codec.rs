@@ -409,8 +409,8 @@ pub(crate) struct Encoder<'py> {
     /// The keys of the documents being encoded down to the value being encoded (kept only for
     /// `Check::Paths`); an array's elements add [`ELEMENTS`].
     pub(crate) path: Vec<String>,
-    /// Whether it wrote bytes it did not walk (a raw document, an encoded value), whose depth its
-    /// own limit of `MAX_DEPTH` levels does not bound.
+    /// Whether it wrote what its own limit of `MAX_DEPTH` levels does not bound: bytes it did not
+    /// walk (a raw document, an encoded value), or a code with scope (two levels to a server).
     pub(crate) opaque: bool,
 }
 
@@ -882,6 +882,9 @@ impl<'py> Encoder<'py> {
                 self.cstring_or_string(&code);
                 return Ok(0x0D);
             }
+            // A server counts a code with scope two levels and its own limit one: a chain of them
+            // nests past what it bounds.
+            self.opaque = true;
             let start = self.buffer.len();
             self.buffer.extend_from_slice(&[0; 4]);
             self.cstring_or_string(&code);

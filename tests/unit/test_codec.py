@@ -14,7 +14,9 @@ from typing import Any
 
 import pytest
 
+import bsonic
 from bsonic import (
+    Attr,
     Binary,
     Code,
     Int64,
@@ -26,6 +28,7 @@ from bsonic import (
     ResumeToken,
     Timestamp,
     _core,
+    field,
 )
 from bsonic.errors import InvalidResponseError, ValidationError
 
@@ -379,6 +382,19 @@ def test_raw_documents_of_any_origin_count_their_levels() -> None:
         assert len(_core.encode({"filter": {"x": raw}})) > raw.nbytes
         with pytest.raises(InvalidDocumentError, match="nest more than 200 levels deep"):
             _core.encode({"filter": {"$and": [{"x": raw}]}})
+
+    # A model's document: bounded by the encoder's own limit (which walks a raw document it holds),
+    # unless it holds what that does not bound: codes with scope, two levels each to a server.
+    class Holder(bsonic.Model, collection="unit_depth_holders"):
+        value: Attr[Any] = field(default=None)
+
+    scoped: Any = 1
+    for _ in range(98):
+        scoped = Code("x", {"s": scoped})
+    encoded = _core.encode_model(Holder.__bsonic_plan__, Holder(value=scoped))  # 196 levels
+    assert _core.encode({"filter": {"a": encoded}})
+    with pytest.raises(InvalidDocumentError, match="nest more than 200 levels deep"):
+        _core.encode({"a": {"b": {"c": {"d": {"e": encoded}}}}})
     # Its known depth counts with the levels of the dicts that hold it.
     for levels, fits in ((101, True), (102, False)):
         holder: dict[str, Any] = {"x": _core.RawDocument(nested_documents(levels))}

@@ -1274,9 +1274,9 @@ pub fn encode_model<'py>(
     };
     encoder.instance(plan, instance, 1, overrides).map_err(|error| error.into_py(py, &plan.get().name))?;
     // The encoder refuses documents and arrays past MAX_DEPTH levels, the root's being the first,
-    // so that the depth is known unless it wrote bytes it did not walk (one level more: a server
-    // counts the scope of a code with scope two levels below what holds it).
-    let levels = (!encoder.opaque).then_some(MAX_DEPTH + 1);
+    // so that the depth is known unless it wrote what that does not bound (`Encoder::opaque`: bytes
+    // it did not walk, or a code with scope, which a server counts as two levels).
+    let levels = (!encoder.opaque).then_some(MAX_DEPTH);
     Ok(PyRawDocument::of_depth(encoder.buffer, levels))
 }
 
