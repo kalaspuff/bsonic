@@ -22,7 +22,9 @@ refuses aborts the transaction, and nothing is applied: :class:`~bsonic.errors.T
 says what each write did (``.cancellation_reasons``), with the error the same write of one
 document raises (``.errors``). Once the transaction committed, every instance it wrote is bound
 and holds what the write left it (an updated instance is read in the transaction, after its
-writes), and its ``after_*`` hooks run.
+writes), and its ``after_*`` hooks run: outside the transaction, with no session in their context,
+so that a hook's own write (an audit entry) is a write of its own, and an error a hook raises comes
+after the commit. A write that must commit with the others is registered in the block.
 
 The writes go in as few requests as MongoDB allows: on MongoDB 8.0 and later one ``bulkWrite``
 command for the writes to each database, before 8.0 the inserts into each collection as one
