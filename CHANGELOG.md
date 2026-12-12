@@ -10,20 +10,55 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
-- **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
-  decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
-  1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
-  `invalid-type-form`), and pyright read the name as Strawberry's protocol, without the class's
-  own fields. They now return the class they are given, which pyright, mypy, pyrefly and ty all
-  see as the class you wrote. No checker sees the `from_pydantic()` and `to_pydantic()` that the
-  decorator adds when the class is created: pyright users mark the calls as the guides do
-  (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
+- **A document too large is refused before a batch or a transaction sends it**: bsonic refused an
+  insert or a replacement over 16 MiB before sending it only in single writes and `insert_many()`.
+  In a batch on MongoDB 8.0 and later, a write over 16 MiB and 16 KiB made the server refuse the
+  whole `bulkWrite` request, and bsonic reported every write of the batch as
+  `WriteOutcomeUnknownError` although none was applied, leaving each instance with a write to
+  settle; a transaction raised a bare `DocumentTooLargeError` on a server and
+  `TransactionCanceledError` on the in-memory MongoDB. bsonic now refuses each insert, replacement
+  and update whose document is over 16 MiB before anything is sent, on every write path and
+  backend: a batch reports it alone in `BatchWriteError.failed` and sends its other writes
+  (`batch_create()` included, which used to raise `DocumentTooLargeError` and create none), and a
+  transaction raises `TransactionCanceledError` with it in `.errors`. `update()` and
+  `find_one_and_update()` refuse an update document over 16 MiB the same way ([#601](https://github.com/kalaspuff/bsonic/issues/601)).
 - **A cursor whose server is gone is no longer said to need a primary**: when the member that
   opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
   read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
   the members that answered, the new primary among them, suited the operation because "a read of
   the primary needs a primary". It now says that a cursor reads its next batch only from the
   server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
+- **Every `ValidationError` lists its problem in `.errors`**: an `InvalidDocumentError` (a `dict`
+  key that starts with `$` or holds `.`, documents nested too deep, an integer over 64 bits), a
+  `DocumentTooLargeError` and the refusals of arguments had an empty `.errors`, so a handler that
+  answers with it (the web applications guide's 422 handler) answered `{"detail": []}`. Such an
+  error now lists the one problem it names as a `FieldError`: at its path within the document
+  (`metadata`, `metadata[…]`, without the model's name), or at `"__model__"` when it is the whole
+  document's or request's; values stay out, as in the messages. The web applications guide answers
+  a `DocumentTooLargeError` with a 413 ([#600](https://github.com/kalaspuff/bsonic/issues/600)).
+- **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
+  decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
+  1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
+  `invalid-type-form`), and pyright read the name as Strawberry's protocol, without the class's
+  own fields. They now return the class they are given, which pyright, mypy, pyrefly and ty all
+  see as the class you wrote, with a keyword-only `__init__` of the fields it declares
+  (`dataclass_transform`, as `strawberry.type` has; mypy and pyrefly took no arguments before, and
+  a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
+  decorator adds when the class is created: pyright users mark the calls as the guides do
+  (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
+
+### Documentation
+
+- **Hooks of `client.transaction()` writes run after the commit, outside the transaction**: the
+  usage guide's audit-log recipe and the outbox of the repositories guide wrote their entry with
+  `(context.session or context.client)`, "in the write's transaction, if any", but the writes of a
+  `client.transaction()` block and of a batch writer give their hooks no session, and their
+  `after_*` hooks run once the transaction committed: the entry was a write of its own, which a
+  cancelled request or a failure lost, and an error of the hook came after the commit. The guides
+  (usage, repositories, transactions) now say so, and show how to keep the entry in the
+  transaction: register it in the block with the hook skipped for that write
+  (`tx.without_hooks("audit")`), or write through `session.run_transaction()` and
+  `session.model()` ([#602](https://github.com/kalaspuff/bsonic/issues/602)).
 
 ### Tests
 

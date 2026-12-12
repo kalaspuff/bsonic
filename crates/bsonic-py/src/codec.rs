@@ -348,10 +348,21 @@ impl EncodeError {
             Segment::Masked => "[…]".to_owned(),
             Segment::Index(index) => format!("[{index}]"),
         });
-        let location = format!("{what}{}", elide_path(parts.collect()));
+        let path = elide_path(parts.collect());
+        let location = format!("{what}{path}");
+        // The problem at its path within `what`, which the error's `.errors` lists
+        // (`ValidationError.errors` in Python).
+        let refused = |problem: String| {
+            let error = InvalidDocumentError::new_err(format!("{location}: {problem}"));
+            let field = path.strip_prefix('.').unwrap_or(&path);
+            let field = if field.is_empty() { "__model__" } else { field };
+            let marked = error.value(py).setattr(intern!(py, "_field"), (field, problem));
+            debug_assert!(marked.is_ok(), "{marked:?}");
+            error
+        };
         match self.cause {
             Some(cause) if !self.message.is_empty() => {
-                let error = InvalidDocumentError::new_err(format!("{location}: {}", self.message));
+                let error = refused(self.message);
                 error.set_cause(py, Some(cause));
                 error
             }
@@ -366,11 +377,11 @@ impl EncodeError {
                 cause
             }
             Some(cause) => {
-                let error = InvalidDocumentError::new_err(format!("{location}: {}", cause.value(py)));
+                let error = refused(cause.value(py).to_string());
                 error.set_cause(py, Some(cause));
                 error
             }
-            None => InvalidDocumentError::new_err(format!("{location}: {}", self.message)),
+            None => refused(self.message),
         }
     }
 }

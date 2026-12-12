@@ -217,11 +217,17 @@ def article_out(article: Article) -> ArticleOut:
 ```
 
 Errors map to responses in one place: `app.exception_handler`. A `bsonic.UniqueConstraintError` is a
-409, a `bsonic.ValidationError` (a write's check) or a `pydantic.ValidationError` (constructing or
-assigning a `PydanticModel`) a 422, `bsonic.DocumentNotFoundError` a 404, and a
+409, a `bsonic.ValidationError` (a write's check, a value the document cannot store) or a
+`pydantic.ValidationError` (constructing or assigning a `PydanticModel`) a 422, a
+`bsonic.DocumentTooLargeError` (a `bsonic.ValidationError` too, which FastAPI hands to its own,
+more specific handler) a 413, `bsonic.DocumentNotFoundError` a 404, and a
 `bsonic.VersionConflictError` or `ConditionalCheckFailedError` a 409 or 412 (see [Constraints and
 concurrency](constraints-and-concurrency.md)). bsonic's messages never quote values; pydantic's `str(error)` does (`input_value=`), so
-the handler builds the answer from `error.errors()` and leaves `input` out.
+the handler builds the answer from `error.errors()` and leaves `input` out. Every `bsonic.ValidationError`
+lists its problems in `.errors`, one `FieldError` (a path and a message, no value) for each: the
+fields of a model that failed its checks, or the one problem an `InvalidDocumentError` (a `dict`
+key that starts with `$`, documents nested too deep, an integer over 64 bits) or a
+`DocumentTooLargeError` names, at `"__model__"` when it is the whole document's.
 
 ```python
 import pydantic
@@ -243,6 +249,11 @@ async def invalid_model(request: Request, error: pydantic.ValidationError) -> JS
 async def invalid(request: Request, error: bsonic.ValidationError) -> JSONResponse:
     problems = [{"path": e.path, "message": e.message} for e in error.errors]  # never the values
     return JSONResponse({"detail": problems}, status_code=422)
+
+
+@app.exception_handler(bsonic.DocumentTooLargeError)  # over 16 MiB: store the large value elsewhere
+async def too_large(request: Request, error: bsonic.DocumentTooLargeError) -> JSONResponse:
+    return JSONResponse({"detail": "the request is too large to store"}, status_code=413)
 ```
 
 ## GraphQL with Strawberry
@@ -362,12 +373,14 @@ for (checked with Strawberry 0.345 on a model that has all of them):
   Strawberry's own `strawberry.experimental.pydantic.type` does not read text: use bsonic's.
 - **Type checkers** see a class that `bsonic.strawberry.type()` or `input()` decorates as the class
   you wrote, so its name works in annotations (a resolver's `-> AuthorType | None`) with pyright,
-  mypy, pyrefly and ty alike, but none of them sees the `from_pydantic()` and `to_pydantic()` that
-  the decorator adds when the class is created (Strawberry's mypy plugin,
+  mypy, pyrefly and ty alike, and `AuthorType(name=...)` takes the fields the class declares, by
+  keyword (to them, a declared field stays required where the model gives it a default, and a class
+  of `all_fields=True` takes no arguments). None of them sees the `from_pydantic()` and
+  `to_pydantic()` that the decorator adds when the class is created (Strawberry's mypy plugin,
   `plugins = ["strawberry.ext.mypy_plugin"]`, knows only Strawberry's own decorators): the blocks
   here mark `from_pydantic` `# type: ignore[attr-defined]` (mypy's code, which pyright and pyrefly
-  honour too) and `# ty: ignore[missing-attribute]` (ty honours only its own codes). What it
-  returns is then untyped, so `to_pydantic()` on it needs no mark.
+  honour too) and `# ty: ignore[missing-attribute]` (ty honours only its own codes). What it returns
+  is then untyped, so `to_pydantic()` on it needs no mark.
 
 The resolvers call models without a client (the default client of the lifespan, or a request's
 `use()` block): Strawberry runs resolvers in the task of the request, so both reach them. To pass

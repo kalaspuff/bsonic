@@ -86,3 +86,11 @@ def shown(customer: CustomerType, order: OrderType, board: BoardType) -> None:
     assert_type(order, OrderType)
     assert_type(board, BoardType)
     assert_type(customer.name, Any)
+
+
+def made() -> None:
+    # Strawberry gives the class a keyword-only __init__ of its fields (dataclass_transform, as strawberry.type).
+    assert_type(CustomerType(name="Ada"), CustomerType)
+    assert_type(CustomerInput(name="Ada"), CustomerInput)
+    CustomerType(nam="Ada")  # type: ignore[call-arg]
+    CustomerType("Ada")  # type: ignore[call-arg]

@@ -224,14 +224,25 @@ async def test_a_document_too_large_cancels_the_transaction_with_its_error(ready
     (error,) = caught.value.errors
     assert isinstance(error, bsonic.DocumentTooLargeError)
     assert caught.value.__cause__ is error
-    # A document that bsonic or the driver refuses before sending raises it directly (nothing was sent).
-    tx = ready.transaction()
-    tx.create(Blob(content=large))
-    with pytest.raises((bsonic.DocumentTooLargeError, bsonic.TransactionCanceledError)) as refused:
-        await tx.commit()
-    assert isinstance(refused.value, bsonic.DocumentTooLargeError) or isinstance(
-        refused.value.errors[0], bsonic.DocumentTooLargeError
-    )
+    # bsonic refuses a document too large before it sends it, on a server as on the in-memory
+    # MongoDB, alone or after other writes, and whether or not it is larger than a server takes
+    # in a request (#601).
+    for content in (large, b"x" * 17_000_000):
+        for others in (0, 1):
+            tx = ready.transaction()
+            if others:
+                tx.update(blob, Blob.content.set(b"changed"))
+            tx.create(Blob(content=content))
+            with pytest.raises(bsonic.TransactionCanceledError) as refused:
+                await tx.commit()
+            (error,) = refused.value.errors
+            assert type(error) is bsonic.DocumentTooLargeError
+            assert error.code is None
+            assert "insert document must be within 16777216 bytes" in str(error)
+            assert [reason.code for reason in refused.value.cancellation_reasons] == [
+                *["None"] * others,
+                "DocumentTooLargeError",
+            ]
     assert (await blobs.get_or_raise(blob.id)).content == b"small"
     assert await blobs.find().count() == 1
 
@@ -617,3 +628,35 @@ async def test_instances_read_outside_write_in_the_session_passed_to_them(ready:
     with pytest.raises(RuntimeError, match="abort"):
         await ready.run_transaction(aborted)
     assert (await stored(ready, Account, bob.id) or {})["balance"] == 8
+
+
+async def test_hooks_of_the_client_run_after_the_commit_outside_the_transaction(ready: bsonic.Client) -> None:
+    # What the guides' audit recipe relies on (#602): a hook of a client.transaction() write has no
+    # session, and runs once the transaction committed; an entry registered in the block commits with it.
+    seen: list[tuple[str, bsonic.Session | None, int]] = []
+
+    async def audit(transfer: Transfer, context: bsonic.HookContext) -> None:
+        committed = await context.client.model(Transfer).find(Transfer.id == transfer.id).count()
+        seen.append((context.operation, context.session, committed))
+        await (context.session or context.client).model(Log).create(Log(text=f"{context.operation} transfer"))
+
+    remove = ready.hook("after_save", Transfer, audit, name="audit")
+    try:
+        first, second = Transfer(reference="t1", amount=1), Transfer(reference="t2", amount=2)
+        async with ready.transaction() as tx:
+            tx.create(first)
+            with tx.without_hooks("audit"):
+                tx.create(second)
+            tx.create(Log(text="create transfer"))
+        assert seen == [("create", None, 1)]  # after the commit, without a session
+        assert await ready.model(Log).find().count() == 2
+
+        async def create(session: bsonic.Session) -> None:
+            await session.model(Transfer).create(Transfer(reference="t3", amount=3))
+
+        async with ready.start_session() as session:
+            await session.run_transaction(create)
+        assert seen[1][1] is session  # in the session's transaction
+        assert await ready.model(Log).find().count() == 3
+    finally:
+        remove()

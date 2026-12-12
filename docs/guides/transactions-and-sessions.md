@@ -97,7 +97,14 @@ unless they are all inserts. Inserts alone (on every version), and every write b
 commands of their kinds: consecutive inserts into one collection as one `insert` command, and every
 other write as a command of its own. Once the transaction committed, every instance it wrote is
 bound and holds what its write left it (an updated instance is read again in the transaction, after
-its writes: one read per collection), and its `after_*` hooks run. Writes registered inside
+its writes: one read per collection), and its `after_*` hooks run: after the commit, outside the
+transaction, with no session in their `context` (`context.session` is `None`). A hook's own write
+(an audit entry, an outbox event) is therefore a write of its own, which a cancelled task, a
+failure or a crash between the commit and the hook loses, and an error an `after_*` hook raises
+comes after the commit: the transaction's writes were applied. A write that must commit with them
+goes in the block (`tx.create(AuditEntry(...))`, with the hook skipped for its write by
+`tx.without_hooks("audit")`); or write through `session.run_transaction()` and `session.model()`,
+whose hooks get the session ([hooks of the client](repositories.md#hooks-of-the-client)). Writes registered inside
 `with tx.without_hooks():` (or `tx.without_hooks("name", ...)`) skip their instances' hooks, as
 [`repository.without_hooks()`](repositories.md#writes-without-hooks) does; validators, checks and
 errors still apply.

@@ -65,7 +65,7 @@ import operator
 import sys
 import types
 import typing
-from typing import TYPE_CHECKING, Any, Final, Union
+from typing import TYPE_CHECKING, Any, Final, Union, dataclass_transform
 
 try:
     import pydantic
@@ -73,6 +73,7 @@ try:
     from strawberry.dataloader import DataLoader
     from strawberry.experimental.pydantic import input as _strawberry_input
     from strawberry.experimental.pydantic import type as _strawberry_type
+    from strawberry.types.field import StrawberryField
 except ImportError as error:  # pragma: no cover - exercised by installing without the extra
     raise ImportError("bsonic.strawberry needs Strawberry: install it with `uv add 'bsonic[strawberry]'`") from error
 
@@ -924,6 +925,8 @@ def _convert_ids(cls: builtins.type[Any], annotations: dict[str, Any]) -> None:
     cls.to_pydantic = to_pydantic
 
 
+# Strawberry makes the class a dataclass with a keyword-only __init__ of its fields, as strawberry.type does.
+@dataclass_transform(order_default=False, kw_only_default=True, field_specifiers=(strawberry.field, StrawberryField))
 def type[T](
     model: builtins.type[PydanticModel],
     *,
@@ -946,9 +949,11 @@ def type[T](
     declared it.
 
     Type checkers see the decorated class as the class you wrote, so its name works in
-    annotations; none sees the ``from_pydantic()`` and ``to_pydantic()`` that the decorator adds
-    (mark their calls ``# type: ignore[attr-defined]``, and ``# ty: ignore[missing-attribute]``
-    for ty).
+    annotations, with a keyword-only ``__init__`` of the fields it declares, as Strawberry makes it
+    (to them, a declared field stays required where the model gives it a default, and a class of
+    ``all_fields=True`` takes no arguments). None sees the ``from_pydantic()`` and
+    ``to_pydantic()`` that the decorator adds (mark their calls ``# type: ignore[attr-defined]``,
+    and ``# ty: ignore[missing-attribute]`` for ty).
 
     ``refs`` makes reference fields the object types of their targets instead
     (``refs={"customer": CustomerType}``): the field is then a resolver that reads the documents
@@ -1000,6 +1005,8 @@ def type[T](
     )
 
 
+# Strawberry makes the class a dataclass with a keyword-only __init__ of its fields, as strawberry.type does.
+@dataclass_transform(order_default=False, kw_only_default=True, field_specifiers=(strawberry.field, StrawberryField))
 def input[T](
     model: builtins.type[PydanticModel],
     *,

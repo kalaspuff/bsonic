@@ -120,14 +120,17 @@ the key: it may be personal data.
 
 A document over MongoDB's 16 MiB limit (`maxBsonObjectSize`) raises `DocumentTooLargeError`, a
 `ValidationError` (so handlers of that still catch it) that is not a `WriteError`. bsonic refuses
-the insert or replacement of one document (and an `insert_many()`) as soon as it is encoded, before
-anything is sent, with the sizes in the message and never the values; the writes of a batch and a
-transaction go to the deployment, which refuses a too-large one itself (or the driver does, as
-before: `.code` tells); the server's refusals (`BSONObjectTooLarge`, code 10334, and 17419
-and 17420 for the document an update or an upsert would store) become it too, with their `.code`.
-In a batch it is the `.error` of the `FailedWrite`, in a transaction one of
-`TransactionCanceledError.errors`. It is not retryable: store the large value elsewhere (a
-[GridFS bucket](gridfs.md) or object storage) and keep a reference to it in the document.
+the insert or replacement of a document over the limit, and an update whose own document (its
+operators, or its pipeline) is, as soon as it is encoded, before anything is sent, with the sizes in
+the message and never the values: on a server as on the in-memory MongoDB, in every write
+(`create()`, `save()`, `insert_many()`, batches and transactions alike), and without a `.code`. A
+batch refuses such a write alone, as a write MongoDB refused, and sends its other writes: it is the
+`.error` of the `FailedWrite` (an ordered batch stops there). A transaction does not commit: it is
+one of `TransactionCanceledError.errors`. An update that fits but would grow the document past the
+limit is refused by the deployment (`BSONObjectTooLarge`, code 10334, and 17419 and 17420 for the
+document an update or an upsert would store), which raises it too, with its `.code`. It is not
+retryable: store the large value elsewhere (a [GridFS bucket](gridfs.md) or object storage) and
+keep a reference to it in the document.
 
 <!-- check-setup
 orders = client["app"]["orders"]
