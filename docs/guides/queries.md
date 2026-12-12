@@ -554,8 +554,9 @@ when the action is built, before any I/O:
   key is (not empty, no `$` first, no `.`, no NUL: a name never becomes an operator or a path),
   next to the field's own key (so `User.address.city.rename_from("town")` renames
   `address.town`); they refuse the id, a key that another field declares (its data would be
-  overwritten or taken: also inside an embedded document, and a field of a subclass of a
-  polymorphic model, whose documents an update through the base writes), the type attribute of a polymorphic
+  overwritten or taken: also inside an embedded document, and a field of a subclass, of a
+  polymorphic model, whose documents an update through the base writes, or of an embedded
+  document, whose instances the field may hold), the type attribute of a polymorphic
   model (`_type`, or its `type_attribute=`: the documents would read as another class),
   `rename_to()` of a required field
   (documents without it could not be read), a field of an array element (`lines[0].qty`,

@@ -1854,8 +1854,9 @@ class Path[T](_Operand[T]):
 
         The new key is a stored name that no field declares (``User.nick.rename_to("legacy_nick")``);
         documents without this field are left alone. It is refused for a required field (documents
-        without it could not be read), and for the key of another field (of a subclass too, whose
-        documents an update through the model writes). See :meth:`rename_from`
+        without it could not be read), and for the key of another field (of a subclass too: of the
+        model, whose documents an update through it writes, or of an embedded document, whose
+        instances the field may hold). See :meth:`rename_from`
         for the other direction.
         """
         path = _path(self)
@@ -1898,11 +1899,12 @@ class Path[T](_Operand[T]):
             if holder is not None and holder.form in _ARRAYS:
                 raise TypeError(f"{self!r}.{what}(): MongoDB cannot rename a field of an array element")
         if self._model is not None and self._root == _ABSOLUTE:
-            if len(stored) == 1:
-                # The documents of its subclasses too, which an update through the model writes.
-                classes: tuple[type, ...] = (self._model, *subclasses(self._model))
-            else:
-                classes = _documents_of(_walk(self, stored[:-1])[1])
+            # The documents of subclasses too: an update through the model writes those of its own
+            # subclasses, and a field of an embedded document may hold an instance of a subclass.
+            holders = (self._model,) if len(stored) == 1 else _documents_of(_walk(self, stored[:-1])[1])
+            classes: tuple[type, ...] = tuple(
+                dict.fromkeys(klass for holder in holders for klass in (holder, *subclasses(holder)))
+            )
             for cls in classes:
                 declared = schema_of(cls).by_stored.get(key)
                 if declared is not None or (len(stored) == 1 and key == "_id"):
