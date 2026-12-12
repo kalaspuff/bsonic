@@ -150,7 +150,7 @@ def _nested(levels: int) -> object:
 )
 def test_an_invalid_document_lists_its_problem_in_errors(metadata: dict[str, Any], path: str, problem: str) -> None:
     with pytest.raises(errors.InvalidDocumentError) as caught:
-        Order(metadata=metadata).to_document()
+        Order.model_construct(metadata=metadata).to_document()  # (pydantic itself refuses deep ones on Windows)
     (found,) = caught.value.errors
     assert found.path == path
     assert found.message.startswith(problem)
