@@ -29,6 +29,14 @@ class Writer(bsonic.Model, collection="dr_unit_writers"):
     name: Attr[str] = field(default="")
 
 
+class Handle(bsonic.Model, collection="dr_unit_handles"):
+    id: Attr[str] = bsonic.id_field()
+
+
+class HandleNote(bsonic.Model, collection="dr_unit_handle_notes"):
+    handle: Attr[Ref[Handle] | None] = field(default=None, on_delete="nullify")
+
+
 class Novel(bsonic.Model, collection="dr_unit_novels"):
     writer: Attr[Ref[Writer]] = field(on_delete="cascade", index=True)
 
@@ -776,6 +784,21 @@ async def test_an_atomic_false_delete_by_filter_whose_answer_was_lost_says_its_r
         "is unknown), and its delete rules were not applied" in note
         for note in notes
     ), notes
+    # An id the application chose may be data (an email address): the note never quotes it.
+    bsonic.testing.clear_faults(client)
+    handles = client.model(Handle)
+    email = "-".join(("ada", "example", "com"))
+    await client.model(HandleNote).create(HandleNote(handle=Ref(await handles.create(Handle(id=email)))))
+    bsonic.testing.inject_fault(client, commands="findAndModify", lose_response=True, times=None)
+    with pytest.raises(bsonic.WriteOutcomeUnknownError) as chosen:
+        await handles.find_one_and_delete(Handle.id == email, atomic=False)
+    notes = getattr(chosen.value, "__notes__", [])
+    assert any(
+        "atomic=False: the delete of the Handle document that the filter and sort selected may have been applied"
+        in note
+        for note in notes
+    ), notes
+    assert not any(email in note for note in notes), notes
 
 
 async def test_an_atomic_false_delete_by_filter_applied_or_cancelled_after_other_chunks_says_so(

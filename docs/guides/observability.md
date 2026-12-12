@@ -95,7 +95,9 @@ async def alert(event: bsonic.Event) -> None:  # async hooks run as tasks
 
 `client.on(pattern, hook)` takes a kind or a glob (a typo raises `ValueError`) and returns a
 function that unsubscribes the hook; as a decorator it returns the hook. A hook that raises emits
-`hook.failed` and never breaks an operation. A call's events reach hooks before the call returns;
+`hook.failed` and never breaks an operation: its message and log line name the exception's class
+and the frames it was raised in, never the exception's own message, which may quote a document or
+the server's error message. A call's events reach hooks before the call returns;
 events of the connection pool and server monitoring arrive in the background while the client is
 in `async with` (otherwise with the next call). Hooks registered before the client connects see
 its first events too, such as each server's discovery (`server.changed` from `Unknown`).

@@ -325,7 +325,7 @@ impl<'py> Encoder<'py> {
             if tracking {
                 encoder.path.push(text.to_owned());
             }
-            let tag = encoder.typed(kind, item, depth).at(|| Segment::Key(text.to_owned()));
+            let tag = encoder.typed(kind, item, depth).at(|| Segment::Masked);
             if tracking {
                 encoder.path.pop();
             }

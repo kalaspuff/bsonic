@@ -1600,8 +1600,11 @@ class Document(metaclass=ModelMeta, abstract=True):
         """An instance of a stored document (the inverse of :meth:`to_document`), unbound.
 
         Polymorphic models return an instance of the class the document's entity names. The
-        document may come from anywhere (a request, a cache), so its keys are checked at every level
-        as those of a ``dict`` field are; keys that a read finds are kept whatever they are.
+        document may come from outside MongoDB (a cache, an export), so its keys are checked at
+        every level as those of a ``dict`` field are, also after an upgrade; keys that a read finds
+        are kept whatever they are. It takes the id, the version, the timestamps and the type
+        attribute as stored, so it is not for request bodies: validate those with the constructor
+        (or ``model_validate()``), which refuses them.
 
         Raises:
             InvalidDocumentError: A key is empty, starts with ``$`` or contains ``.``: MongoDB would
@@ -1732,7 +1735,7 @@ def _slots(instance: object) -> list[tuple[str, Any]]:
 
 
 def _decode(cls: type, schema: Schema, data: bytes) -> Any:
-    """Decodes a document as an instance of ``cls`` (the upgrades get a chance after a failure)."""
+    """A document given to ``from_document()``, as an instance of ``cls`` (upgraded after a failure)."""
     plan = schema.plan
     keep_raw = type.__getattribute__(cls, "__bsonic_options__").is_model
     try:
@@ -1745,9 +1748,13 @@ def _decode(cls: type, schema: Schema, data: bytes) -> Any:
     try:
         for step in schema.upgrades:
             document = step(document)
-        upgraded = _core.encode(document)
     except (ValueError, TypeError, KeyError) as error:  # the upgrade cannot read the document either
         raise failure from error
+    if not isinstance(document, Mapping):
+        raise failure
+    # Checked as the given document was: an upgrade may make keys of its values (from_document()'s
+    # document may come from outside MongoDB), and the instance keeps these bytes as what is stored.
+    upgraded = _core.encode(document, strict=True)
     try:
         return _core.decode_model(plan, upgraded, keep_raw=keep_raw)
     except DocumentDecodeError:

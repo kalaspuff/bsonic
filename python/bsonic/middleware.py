@@ -63,11 +63,11 @@ class Response:
 
     Attributes:
         output: What the operation returned (the native result, before the method that called it
-            builds its own result).
+            builds its own result). It holds documents, so the response's ``repr()`` leaves it out.
         record: What it did: its duration, attempts, documents and bytes.
     """
 
-    output: Any
+    output: Any = field(repr=False)
     record: OperationRecord
 
 

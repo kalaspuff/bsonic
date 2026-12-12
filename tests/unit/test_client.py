@@ -417,6 +417,41 @@ async def test_failing_hooks_never_break_calls(caplog: pytest.LogCaptureFixture)
     assert [event.kind for event in failures] == [EventKind.HOOK_FAILED]
 
 
+async def test_a_failing_hook_is_reported_by_its_class_and_frames_never_its_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The exception of a hook may quote a document or the server's error message.
+    failures: list[bsonic.Event] = []
+    client = bsonic.Client(UNREACHABLE)
+    email = "-".join(("ada", "example.com"))  # a value of the program's data, not of its code
+
+    def broken(event: bsonic.Event) -> None:
+        raise LookupError(f"no user {email!r}")
+
+    def broken_too(event: bsonic.Event) -> None:
+        raise LookupError(f"no user {email!r}")
+
+    async def broken_later(event: bsonic.Event) -> None:  # fails in a task of its own
+        raise LookupError(f"no user {email!r}")
+
+    client.on("client.connected", broken)
+    client.on("hook.failed", failures.append)
+    client.on("hook.failed", broken_too)
+    client.on("hook.failed", broken_later)
+    with caplog.at_level(logging.ERROR, logger="bsonic"):
+        await client.connect()
+    await client.close()
+    [failure] = failures
+    assert failure.message.endswith("broken failed for client.connected: LookupError")
+    assert failure.fields["error"] == "LookupError"
+    logged = [record.getMessage() for record in caplog.records]
+    assert all(record.exc_info is None for record in caplog.records)
+    assert not any(email in text for text in logged)
+    assert any("in broken\n" in text and text.endswith("LookupError") for text in logged)
+    assert any("broken_too failed for hook.failed: LookupError" in text for text in logged)
+    assert any("broken_later failed while handling hook.failed: LookupError" in text for text in logged)
+
+
 def test_unknown_event_patterns_are_refused() -> None:
     client = bsonic.Client(UNREACHABLE)
     with pytest.raises(ValueError, match="matches no event kind"):

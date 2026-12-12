@@ -50,7 +50,13 @@ impl PyObjectId {
             let text = text.to_str()?;
             return parse_hex(text)
                 .map(|bytes| Self { bytes })
-                .ok_or_else(|| PyValueError::new_err(format!("an ObjectId is 24 hexadecimal digits, got {text:?}")));
+                // Never the text, which is often a request's (a path parameter).
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "an ObjectId is 24 hexadecimal digits, got a str of {} characters that is not one",
+                        text.chars().count()
+                    ))
+                });
         }
         if let Ok(bytes) = value.cast::<PyBytes>() {
             let bytes: [u8; 12] = bytes.as_bytes().try_into().map_err(|_| {

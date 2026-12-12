@@ -1358,9 +1358,11 @@ Stored documents outlive the code that wrote them. bsonic reads them as follows:
 * **Keys that no field declares** are kept: `bsonic.undeclared(instance)` returns them, and
   writing the whole document back keeps them. `undeclared="forbid"` (a class keyword) makes
   reading a document with one raise `DocumentDecodeError` instead. A document given to
-  `from_document()` rather than read may come from a request, so a key in it that is empty,
-  starts with `$` or contains `.`, at any level, raises `InvalidDocumentError`: MongoDB would
-  read it as an operator or a path.
+  `from_document()` rather than read may come from a cache or an export, so a key in it that is
+  empty, starts with `$` or contains `.`, at any level, raises `InvalidDocumentError` (also one
+  that an upgrade made): MongoDB would read it as an operator or a path. `from_document()` takes
+  the id, the version, the timestamps and the type attribute as stored, so it is not for request
+  bodies: validate those with the constructor or `model_validate()`, which refuse them.
 * **Renamed fields** read their old keys with `read_names=`: a document without the field's
   key reads it from the first old one it has (`name: Attr[str] = field(stored_name="n",
   read_names=("full_name",))`), and `save()` moves it to the new key. Conditions, sorts and

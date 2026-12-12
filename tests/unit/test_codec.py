@@ -236,8 +236,46 @@ def test_refusals_name_the_path_of_the_value() -> None:
 
 
 def test_keys_must_be_strings() -> None:
-    with pytest.raises(InvalidDocumentError, match="keys must be str, got int 1"):
+    with pytest.raises(InvalidDocumentError, match=r"keys must be str, got int$"):
         _core.encode({1: "one"})  # type: ignore[dict-item]
+
+
+SENTINEL = "s3ntinel-9c1f"
+
+
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        ({"a": {SENTINEL + "\0": 1}}, "document.a: keys must not contain NUL characters"),
+        ({"a": {(SENTINEL,): 1}}, "document.a: document keys must be str, got tuple"),
+        ({"a": Decimal("4" * 40 + ".1")}, "document.a: the Decimal cannot be stored exactly"),
+    ],
+)
+def test_refusals_never_quote_the_value_or_the_key(document: dict[str, Any], message: str) -> None:
+    # Keys and values may be personal data, and messages end up in logs.
+    with pytest.raises(InvalidDocumentError) as caught:
+        _core.encode(document)
+    assert str(caught.value).startswith(message)
+    assert SENTINEL not in str(caught.value)
+    assert "4444" not in str(caught.value)
+
+
+def test_the_keys_of_a_document_a_model_writes_are_masked_in_paths() -> None:
+    # A strict document (what models write, what from_document() is given) holds data in its keys;
+    # one sent as it is (a raw document) shows them, as the application wrote it.
+    document = {"scores": {SENTINEL: {"ok": {"$where": 1}}}}
+    with pytest.raises(InvalidDocumentError) as caught:
+        _core.encode(document, strict=True)
+    assert str(caught.value) == "document.scores[…][…]: keys must not start with '$' (MongoDB reads them as operators)"
+    with pytest.raises(InvalidDocumentError) as caught:
+        _core.encode({"scores": {SENTINEL: {1, 2}}})
+    assert str(caught.value).startswith(f"document.scores.{SENTINEL}: ")
+
+
+def test_an_object_id_refused_never_quotes_the_text() -> None:
+    with pytest.raises(ValueError, match="an ObjectId is 24 hexadecimal digits, got a str of 13 characters") as caught:
+        ObjectId(SENTINEL)
+    assert SENTINEL not in str(caught.value)
 
 
 def test_nesting_is_limited() -> None:
