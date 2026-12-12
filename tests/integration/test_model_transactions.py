@@ -628,3 +628,35 @@ async def test_instances_read_outside_write_in_the_session_passed_to_them(ready:
     with pytest.raises(RuntimeError, match="abort"):
         await ready.run_transaction(aborted)
     assert (await stored(ready, Account, bob.id) or {})["balance"] == 8
+
+
+async def test_hooks_of_the_client_run_after_the_commit_outside_the_transaction(ready: bsonic.Client) -> None:
+    # What the guides' audit recipe relies on (#602): a hook of a client.transaction() write has no
+    # session, and runs once the transaction committed; an entry registered in the block commits with it.
+    seen: list[tuple[str, bsonic.Session | None, int]] = []
+
+    async def audit(transfer: Transfer, context: bsonic.HookContext) -> None:
+        committed = await context.client.model(Transfer).find(Transfer.id == transfer.id).count()
+        seen.append((context.operation, context.session, committed))
+        await (context.session or context.client).model(Log).create(Log(text=f"{context.operation} transfer"))
+
+    remove = ready.hook("after_save", Transfer, audit, name="audit")
+    try:
+        first, second = Transfer(reference="t1", amount=1), Transfer(reference="t2", amount=2)
+        async with ready.transaction() as tx:
+            tx.create(first)
+            with tx.without_hooks("audit"):
+                tx.create(second)
+            tx.create(Log(text="create transfer"))
+        assert seen == [("create", None, 1)]  # after the commit, without a session
+        assert await ready.model(Log).find().count() == 2
+
+        async def create(session: bsonic.Session) -> None:
+            await session.model(Transfer).create(Transfer(reference="t3", amount=3))
+
+        async with ready.start_session() as session:
+            await session.run_transaction(create)
+        assert seen[1][1] is session  # in the session's transaction
+        assert await ready.model(Log).find().count() == 3
+    finally:
+        remove()
