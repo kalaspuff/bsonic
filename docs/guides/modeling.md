@@ -1482,7 +1482,10 @@ That a `Draft` is not an `Article` is the point of the pattern: a reference `Ref
 A query of one refuses the other's paths (`Draft.find(client, Article.title == "x")`); the base's
 path, `ArticleBase.title`, is a path of both, and the refusal says so. A model that declares a
 base's field again under another stored name or type has a field of its own: queries and updates
-of it refuse the base's path of that field and name the model's (`Draft.title`). Shared behaviour that does
+of it refuse the base's path of that field and name the model's (`Draft.title`). A model that only
+narrows the base's type (`Literal["a", "b"]` of the base's `str`) keeps the base's path, and an update
+of the model through it checks its value against the model's type, refusing what the model's own path
+refuses. Shared behaviour that does
 not need a collection (a method, a validator, a Protocol) goes on the abstract base too. A pydantic model does the same with `bsonic.PydanticModel` and `abstract=True`.
 Polymorphic subclasses of either model (`entity=`) stay in the collection of the model they extend. [ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md) has the reasons for not letting a subclass name another collection.
 

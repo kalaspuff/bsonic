@@ -4500,8 +4500,18 @@ documents: as above
 find: { filter: {}, projection: { r: { $switch: { branches: [], x: 1 } } } }
 answer: error 40067: $switch found an unknown argument: x
 
-### expression/concat
+### expression/concat-of-16-mib-is-refused
+documents: [ { _id: 1, s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (8388607 bytes) } ]
+find: { filter: {}, projection: { r: { $strLenBytes: { $concat: [ "$s", "$s", "x", "x" ] } } } }
+answer: error 16493: Executor error during find command: <namespace> :: caused by :: RCString too large. Requires size=16777216 < limit=16777216
+
+### expression/concat-of-a-byte-less-is-made
 documents: as above
+find: { filter: {}, projection: { r: { $strLenBytes: { $concat: [ "$s", "$s", "x" ] } } } }
+answer: [ { _id: 1, r: 16777215 } ]
+
+### expression/concat
+documents: [ { _id: 1, a: 1, b: 2.5, s: "Hello", arr: [ 1, 2, 3 ], o: { x: 1 } }, { _id: 2, a: Long(5), b: Decimal128('1.5'), s: "ÄÖ ü", arr: [], o: {} }, { _id: 3, a: null, b: -0.0, s: "", arr: [ [ 1 ], { x: 2 }, null ], o: null }, { _id: 4 }, { _id: 5, a: 2147483647, b: NaN, s: "x", arr: [ "b", "a" ], o: { x: { y: [ 1, 2 ] } } } ]
 find: { filter: {}, projection: { r: { $concat: [ "$s", "-", "$s" ] } } }
 answer: [ { _id: 1, r: "Hello-Hello" }, { _id: 2, r: "ÄÖ ü-ÄÖ ü" }, { _id: 3, r: "-" }, { _id: 4, r: null }, { _id: 5, r: "x-x" } ]
 
@@ -7415,6 +7425,26 @@ documents: as above
 update: { q: { _id: 8 }, u: [ { $set: { _id: 9 } } ], upsert: true }
 answer: error 66: After applying the update, the (immutable) field '_id' was found to have been altered to _id: 9; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
 
+### update/pipeline/result-may-nest-180-levels
+documents: [ { _id: 1 } ]
+update: { q: {}, u: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: {  ... (6289 characters in all)
+answer: matched 1, modified 1; documents: [ { _id: 1, a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { _id: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } ]
+
+### update/pipeline/result-past-180-levels-cannot-be-stored
+documents: as above
+update: { q: {}, u: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: {  ... (6324 characters in all)
+answer: error 15: Document exceeds maximum nesting depth of 180; documents: [ { _id: 1 } ]
+
+### update/pipeline/result-past-200-levels-cannot-be-converted
+documents: as above
+update: { q: {}, u: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: {  ... (7024 characters in all)
+answer: error 15: cannot convert document to BSON because it exceeds the limit of 200 levels of nesting; documents: [ { _id: 1 } ]
+
+### update/pipeline/a-later-stage-may-remove-what-nests-too-deep
+documents: as above
+update: { q: {}, u: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: {  ... (8802 characters in all)
+answer: matched 1, modified 1; documents: [ { _id: 1, b: 1 } ]
+
 ### update/pipeline/a-stage-that-is-not-a-document
 documents: [ { _id: 1, a: 1, b: { c: 2, d: "y" }, s: "x", n: null } ]
 update: { q: {}, u: [ 1 ] }
@@ -7793,6 +7823,21 @@ answer: [ { _id: 1, n: 1 } ]
 documents: as above
 aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 3 } ]
 answer: error 17124: PlanExecutor error during aggregation :: caused by :: The argument to $size must be an array, but was of type: string
+
+### pipeline/optimize/a-skip-past-the-limit-never-reads-a-document-that-fails
+documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 3 }, { $skip: 5 } ]
+answer: []
+
+### pipeline/optimize/a-skip-past-the-limit-reads-no-further
+documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 2 }, { $skip: 5 } ]
+answer: []
+
+### pipeline/optimize/a-skip-past-a-sorts-limit-still-sorts
+documents: [ { _id: 1, a: [ 1, 2 ], b: [ 3, 4 ] }, { _id: 2, a: 1, b: 1 } ]
+aggregate: [ { $sort: { a: 1, b: 1 } }, { $limit: 2 }, { $skip: 5 } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: cannot sort with keys that are parallel arrays
 
 ### pipeline/optimize/a-thousand-matches-join
 documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
@@ -8457,6 +8502,16 @@ aggregate: [ { $count: "a\u0000b" } ]
 answer: error 40159: the count field cannot contain a null byte
 
 ## group
+
+### group/expression/a-string-of-16-mib-in-a-key
+documents: [ { _id: 1, s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (8388607 bytes) } ]
+aggregate: [ { $group: { _id: { $strLenBytes: { $concat: [ "$s", "$s", "x", "x" ] } } } } ]
+answer: [ { _id: 16777216 } ]
+
+### group/expression/a-string-of-16-mib-in-an-accumulator
+documents: as above
+aggregate: [ { $group: { _id: null, n: { $max: { $strLenBytes: { $concat: [ "$s", "$s", "x", "x" ] } } } } } ]
+answer: [ { _id: null, n: 16777216 } ]
 
 ### group/parse/not-an-object
 documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]

@@ -9,6 +9,7 @@ import dataclasses
 import datetime
 import functools
 import inspect
+import itertools
 import typing
 from typing import Any, Literal
 
@@ -1194,3 +1195,73 @@ async def test_a_datetime_field_reads_and_writes_through_graphql_and_an_input_re
     assert naive.errors is not None
     assert "timezone" in naive.errors[0].message
     assert await Meeting.find().count() == 1
+
+
+_SERIALS = itertools.count()
+
+
+class Draft(bsonic.PydanticModel, collection="gql_drafts"):
+    title: str
+    serial: int = pydantic.Field(default_factory=lambda: next(_SERIALS))  # a new value each call, as a timestamp's
+    labels: list[str] = pydantic.Field(default_factory=list)
+
+
+@bsonic_strawberry.input(model=Draft, all_fields=True)
+class DraftIn:
+    pass
+
+
+@bsonic_strawberry.input(model=Draft, name="DraftIdIn")
+class DraftIdIn:
+    id: strawberry.auto
+    title: strawberry.auto
+
+
+@strawberry.type
+class DraftMutation:
+    @strawberry.mutation
+    async def add_draft(self, data: DraftIn) -> str:
+        return str((await data.to_pydantic().put()).id)
+
+    @strawberry.mutation
+    async def add_draft_by_id(self, data: DraftIdIn) -> str:
+        return str((await data.to_pydantic().put()).id)
+
+
+def test_an_input_shows_no_default_that_a_factory_made_once_for_the_schema() -> None:
+    # Strawberry calls a field's default_factory once, for the schema's default, which GraphQL
+    # then fills in for every request that leaves the field out: one id for every new document.
+    printed = str(strawberry.Schema(MeetingQuery, mutation=DraftMutation))
+    assert "input DraftIn {\n  id: ID\n  title: String!\n  serial: Int\n  labels: [String!]! = []\n}" in printed
+    assert "input DraftIdIn {\n  id: ID\n  title: String!\n}" in printed
+
+
+@in_memory_client
+async def test_each_input_without_an_id_makes_a_new_document(client: bsonic.Client) -> None:
+    del client
+    draft_schema = strawberry.Schema(MeetingQuery, mutation=DraftMutation)
+    ids = []
+    for mutation in ["addDraft", "addDraft", "addDraftById", "addDraftById"]:
+        result = await draft_schema.execute(f'mutation {{ {mutation}(data: {{title: "t"}}) }}')
+        assert result.errors is None
+        assert result.data is not None
+        ids.append(result.data[mutation])
+    # An explicit null takes the model's default too.
+    result = await draft_schema.execute('mutation { addDraft(data: {title: "t", id: null, serial: null}) }')
+    assert result.errors is None
+    assert result.data is not None
+    ids.append(result.data["addDraft"])
+    assert len(set(ids)) == 5
+    assert await Draft.find().count() == 5
+    serials = {draft.serial for draft in await Draft.find().all()}
+    assert len(serials) == 5  # each made when its request came
+
+
+@in_memory_client
+async def test_an_input_keeps_an_id_it_is_given(client: bsonic.Client) -> None:
+    del client
+    given = bsonic.ObjectId()
+    draft_schema = strawberry.Schema(MeetingQuery, mutation=DraftMutation)
+    result = await draft_schema.execute(f'mutation {{ addDraftById(data: {{title: "t", id: "{given}"}}) }}')
+    assert result.errors is None
+    assert result.data == {"addDraftById": str(given)}
