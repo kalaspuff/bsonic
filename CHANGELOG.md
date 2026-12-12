@@ -41,7 +41,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
   `invalid-type-form`), and pyright read the name as Strawberry's protocol, without the class's
   own fields. They now return the class they are given, which pyright, mypy, pyrefly and ty all
-  see as the class you wrote. No checker sees the `from_pydantic()` and `to_pydantic()` that the
+  see as the class you wrote, with a keyword-only `__init__` of the fields it declares
+  (`dataclass_transform`, as `strawberry.type` has; mypy and pyrefly took no arguments before, and
+  a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
   decorator adds when the class is created: pyright users mark the calls as the guides do
   (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
 

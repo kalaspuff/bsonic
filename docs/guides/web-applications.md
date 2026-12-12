@@ -373,12 +373,14 @@ for (checked with Strawberry 0.345 on a model that has all of them):
   Strawberry's own `strawberry.experimental.pydantic.type` does not read text: use bsonic's.
 - **Type checkers** see a class that `bsonic.strawberry.type()` or `input()` decorates as the class
   you wrote, so its name works in annotations (a resolver's `-> AuthorType | None`) with pyright,
-  mypy, pyrefly and ty alike, but none of them sees the `from_pydantic()` and `to_pydantic()` that
-  the decorator adds when the class is created (Strawberry's mypy plugin,
+  mypy, pyrefly and ty alike, and `AuthorType(name=...)` takes the fields the class declares, by
+  keyword (to them, a declared field stays required where the model gives it a default, and a class
+  of `all_fields=True` takes no arguments). None of them sees the `from_pydantic()` and
+  `to_pydantic()` that the decorator adds when the class is created (Strawberry's mypy plugin,
   `plugins = ["strawberry.ext.mypy_plugin"]`, knows only Strawberry's own decorators): the blocks
   here mark `from_pydantic` `# type: ignore[attr-defined]` (mypy's code, which pyright and pyrefly
-  honour too) and `# ty: ignore[missing-attribute]` (ty honours only its own codes). What it
-  returns is then untyped, so `to_pydantic()` on it needs no mark.
+  honour too) and `# ty: ignore[missing-attribute]` (ty honours only its own codes). What it returns
+  is then untyped, so `to_pydantic()` on it needs no mark.
 
 The resolvers call models without a client (the default client of the lifespan, or a request's
 `use()` block): Strawberry runs resolvers in the task of the request, so both reach them. To pass
