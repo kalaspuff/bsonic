@@ -1523,12 +1523,15 @@ def test_the_fields_bsonic_sets_are_refused_under_a_path_alias(data: dict[str, A
     # The path holding None, another value beside it, or no value is taken.
     assert PathStamped.model_validate({"name": "a", "meta": {"created": None, "other": 1}}).created is None
     assert PathStamped.model_validate({"name": "a", "meta": "x", "m": []}).version is None
-    # A mapping's missing key is never read through __missing__ (which would add it, or give a value).
-    given: Any
-    for given in (collections.defaultdict(list, name="a"), collections.Counter(name="a")):
-        data: Any = given
-        assert Stamped.model_validate(data).name == "a"
-        assert dict(data) == {"name": "a"}
+
+
+def test_the_check_of_the_fields_bsonic_sets_never_reads_a_missing_key() -> None:
+    # A mapping's missing key is never read through __missing__, which would add it (a defaultdict)
+    # or give a value that is not None (a Counter's 0), and refuse what holds none of them.
+    for mapping in (collections.defaultdict(list, name="a"), collections.Counter(name="a")):
+        assert Stamped.model_validate(mapping).name == "a"
+        assert PathStamped.model_validate(mapping).name == "a"
+        assert dict(mapping) == {"name": "a"}
 
 
 def test_the_fields_bsonic_sets_are_refused_from_attributes() -> None:
