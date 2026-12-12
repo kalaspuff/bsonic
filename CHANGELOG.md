@@ -10,6 +10,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
+  took a cursor whose sort value was a document nested so deep that the filter it goes in could
+  not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
+  `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
+  500. `after()` refuses such a cursor as one that no page returned.
+
 - **An update through a base's path checks its value against the type of each model it writes**:
   where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
   `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
