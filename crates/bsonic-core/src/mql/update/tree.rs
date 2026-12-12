@@ -34,8 +34,9 @@ pub(crate) type ArrayFilters = BTreeMap<String, Filter>;
 /// path of the array (each array index in it as a number). The server makes them as nulls with
 /// an empty field name (`maybePadTo`), which they keep for the rest of the update, and its
 /// messages print them so (`{: null}`). One range per padding, however many elements it made
-/// (up to [`MAX_PADDING`]).
-pub(crate) type Padded = BTreeMap<Vec<String>, Vec<std::ops::Range<usize>>>;
+/// (up to [`MAX_PADDING`]), kept by its start (start to end): paddings of one array never
+/// overlap, so the one that starts at or before an index is the only one that may hold it.
+pub(crate) type Padded = BTreeMap<Vec<String>, BTreeMap<usize, usize>>;
 
 /// A node of the tree.
 #[derive(Clone, Debug)]
@@ -304,7 +305,7 @@ fn element_name(root: &Bson, path: &[String], padded: &Padded) -> String {
     if !padded.is_empty()
         && let Some(index) = parse_index(last)
         && let Some(ranges) = padded.get(&canonical(root, parents))
-        && ranges.iter().any(|range| range.contains(&index))
+        && ranges.range(..=index).next_back().is_some_and(|(_, end)| index < *end)
     {
         return String::new();
     }
@@ -331,7 +332,7 @@ fn canonical(root: &Bson, path: &[String]) -> Vec<String> {
 /// Records the elements that [`create_path_at`] padded the array at `path` with.
 fn record_padding(root: &Bson, path: &[String], range: std::ops::Range<usize>, padded: &mut Padded) {
     if !range.is_empty() {
-        padded.entry(canonical(root, path)).or_default().push(range);
+        padded.entry(canonical(root, path)).or_default().insert(range.start, range.end);
     }
 }
 
@@ -951,7 +952,7 @@ mod tests {
         let range = create_path_at(element, "a", &parts, Bson::Int32(1)).unwrap();
         record_padding(&root, &["a".to_owned()], range, &mut padded);
         assert_eq!(padded.len(), 1);
-        assert_eq!(padded[&vec!["a".to_owned()]], vec![0..1_500_000]);
+        assert_eq!(padded[&vec!["a".to_owned()]], BTreeMap::from([(0, 1_500_000)]));
         let name = |index: &str| element_name(&root, &["a".to_owned(), index.to_owned()], &padded);
         assert_eq!(name("0"), "");
         assert_eq!(name("01"), "");
