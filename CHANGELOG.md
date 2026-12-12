@@ -15,6 +15,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
+- **The in-memory MongoDB refuses documents nested too deep, never a crash**: it stored a document
+  of any depth that an insert gave it (a `RawDocument` holds one), and a later sort, group, index
+  or update of the collection overflowed the stack and killed the process; a pipeline update
+  (and an aggregation) whose stages nested a document deeper with each stage did the same. As
+  MongoDB 7.0 and 8.0 do, an insert whose document nests more than 200 levels is refused as a
+  command (`CommandError` 15, naming the document's `_id`), one whose elements stand more than 180
+  levels deep as a write error (15), and a pipeline's result past 200 levels with `cannot convert
+  document to BSON` (15); what a stage builds past 1,000 levels is refused before the next stage
+  reads it.
 
 ## [0.7.1] - 2026-12-11
 

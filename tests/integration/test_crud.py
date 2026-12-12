@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from datetime import UTC, datetime
 from typing import Any
 
@@ -410,3 +411,52 @@ async def test_datetimes_round_trip_through_the_server(collection: bsonic.Collec
     moment = datetime(2026, 12, 3, 10, 30, 0, 123_000, tzinfo=UTC)
     await collection.insert_one({"_id": 1, "at": moment})
     assert await collection.find_one({"at": {"$gte": moment}}) == {"_id": 1, "at": moment}
+
+
+def _nested(levels: int, id_value: int) -> bsonic.RawDocument:
+    """``{_id: id_value, x: {a: ... {z: 1}}}`` with ``levels`` documents below ``x``, built as BSON
+    (bsonic's encoder refuses documents nested past 100 levels)."""
+    inner = struct.pack("<i", 12) + b"\x10z\x00" + struct.pack("<i", 1) + b"\x00"
+    for _ in range(levels):
+        inner = struct.pack("<i", len(inner) + 8) + b"\x03a\x00" + inner + b"\x00"
+    body = b"\x10_id\x00" + struct.pack("<i", id_value) + b"\x03x\x00" + inner
+    return bsonic.RawDocument(struct.pack("<i", len(body) + 5) + body + b"\x00")
+
+
+async def test_inserts_of_documents_nested_too_deep_are_refused(collection: bsonic.Collection, backend: str) -> None:
+    # Elements at most 180 levels deep are stored; deeper, the insert is a write error; and past
+    # 200 levels below the document, the whole command is refused before anything is inserted.
+    await collection.insert_one(_nested(178, 1))
+    with pytest.raises(bsonic.WriteError, match="exceeds 180 levels of nesting") as refused:
+        await collection.insert_one(_nested(179, 2))
+    assert refused.value.code == 15
+    with pytest.raises(bsonic.BulkWriteError) as partly:
+        await collection.insert_many([_nested(1, 3), _nested(179, 4), _nested(1, 5)], ordered=False)
+    assert [error.index for error in partly.value.write_errors] == [1]
+    with pytest.raises(bsonic.CommandError, match="exceeds maximum nested object depth") as command:
+        await collection.insert_many([_nested(1, 6), _nested(200, 7)])
+    assert command.value.code == 15
+    assert "in object with _id: 7" in str(command.value)
+    if backend == "memory":  # far deeper: refused as well, never a crash of a later read
+        with pytest.raises(bsonic.CommandError, match="exceeds maximum nested object depth"):
+            await collection.insert_one(_nested(5_000, 8))
+    assert await collection.distinct("_id") == [1, 3, 5]
+    assert len(await collection.find({}, sort={"x": 1}).to_list()) == 3
+
+
+async def test_a_pipeline_update_that_nests_too_deep_is_refused(collection: bsonic.Collection, backend: str) -> None:
+    await collection.insert_one({"_id": 1, "x": 1})
+
+    def stages(count: int) -> list[dict[str, Any]]:
+        wrapped: Any = "$y"
+        for _ in range(40):
+            wrapped = {"a": wrapped}
+        return [{"$set": {"y": wrapped}} for _ in range(count)]
+
+    await collection.update_one({"_id": 1}, stages(4))
+    for count in (6, 300) if backend == "memory" else (6,):  # servers fail on far deeper pipelines
+        with pytest.raises(bsonic.WriteError, match="exceeds the limit of 200 levels of nesting"):
+            await collection.update_one({"_id": 1}, stages(count))
+    if backend == "memory":
+        with pytest.raises(bsonic.CommandError, match="exceeds the limit of 200 levels of nesting"):
+            await collection.aggregate(stages(300)).to_list()

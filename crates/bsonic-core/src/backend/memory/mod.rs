@@ -1086,6 +1086,12 @@ const MAX_BSON_OBJECT_SIZE: usize = crate::validate::MAX_BSON_OBJECT_SIZE;
 /// The driver's refusal of an insert command whose documents, of these sizes, include one larger
 /// than a server stores: it sends none of them. (A server refuses the larger documents of a
 /// `bulkWrite`, replacements and updated documents itself.)
+/// The refusal of a command whose documents to insert nest more than the server parses
+/// (`depth::check`, before anything is inserted), naming the first such document by its `_id`.
+fn too_deep<'a>(documents: impl IntoIterator<Item = &'a RawDocument>) -> Option<Error> {
+    documents.into_iter().find_map(|document| mql::depth::check_insert(Doc::Raw(document)).err()).map(engine_error)
+}
+
 fn too_large(sizes: impl IntoIterator<Item = usize>) -> Option<Error> {
     let size = sizes.into_iter().find(|size| *size > MAX_BSON_OBJECT_SIZE)?;
     Some(Error::invalid_argument(format!(
@@ -1120,6 +1126,10 @@ fn insert(
     writer: Writer,
     version: mql::Version,
 ) -> Result<u64, Failure> {
+    if let Err(error) = mql::update::check_insert_depth(document) {
+        state.check_writer(writer)?;
+        return Err(Failure::Refused(engine_error(error)));
+    }
     if let Ok(Some(id)) = document.get("_id")
         && matches!(
             id,
@@ -1609,7 +1619,10 @@ impl MemoryBackend {
     fn plan(&self, model: &WriteModel) -> Result<Planned> {
         let engine = self.engine();
         match model {
-            WriteModel::Insert(document) => Ok(Planned::Insert(Arc::new(id_first(document.clone())))),
+            WriteModel::Insert(document) => {
+                mql::depth::check_insert(Doc::Raw(document)).map_err(engine_error)?;
+                Ok(Planned::Insert(Arc::new(id_first(document.clone()))))
+            }
             WriteModel::Update(request) => {
                 check_collation(request.options.collation.as_ref())?;
                 // The server parses the update before the query.
@@ -1816,7 +1829,7 @@ impl Backend for MemoryBackend {
     ) -> Result<()> {
         let session = self.session(session)?;
         let document: Stored = Arc::new(id_first(document));
-        let oversized = too_large([document.as_bytes().len()]);
+        let oversized = too_large([document.as_bytes().len()]).or_else(|| too_deep([&**document]));
         let mut command = self.write_command("insert", Some(namespace), Retry::Write);
         command.refused = oversized.as_ref();
         self.run(command, session, |state, session| {
@@ -1844,7 +1857,8 @@ impl Backend for MemoryBackend {
     ) -> Result<()> {
         let session = self.session(session)?;
         let documents: Vec<Stored> = documents.into_iter().map(|document| Arc::new(id_first(document))).collect();
-        let oversized = too_large(documents.iter().map(|document| document.as_bytes().len()));
+        let oversized = too_large(documents.iter().map(|document| document.as_bytes().len()))
+            .or_else(|| too_deep(documents.iter().map(|document| &***document)));
         let mut command = self.write_command("insert", Some(namespace), Retry::Write);
         command.bulk = true;
         command.refused = oversized.as_ref();

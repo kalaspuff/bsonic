@@ -203,8 +203,11 @@ impl UpdatePipeline {
                 Stage::ReplaceRoot(replace) => replace.apply(item, context)?,
                 _ => unreachable!("an update's pipeline holds the stages an update takes only"),
             };
+            item = within_stage_levels(item)?;
         }
-        Ok(item.into_document())
+        // Converted to BSON as an aggregation's result is (`PipelineExecutor`), and refused the
+        // same way when it nests too deep, before anything reads it whole.
+        into_result(item)
     }
 }
 
@@ -455,38 +458,64 @@ const MAX_RESULT_LEVELS: usize = 200;
 /// it stands, and what nests inside it is not counted.
 fn into_result(item: Item<'_>) -> Result<Document> {
     if let Item::Fields(fields) = &item
-        && fields_too_deep(fields, 1)
+        && fields_too_deep(fields, 1, MAX_RESULT_LEVELS)
     {
-        return Err(Error::server(
-            codes::OVERFLOW,
-            format!(
-                "cannot convert document to BSON because it exceeds the limit of {MAX_RESULT_LEVELS} levels of nesting"
-            ),
-        ));
+        return Err(too_deep_result());
     }
     Ok(item.into_document())
 }
 
-/// Whether a document a stage built, at `level`, nests too deep. The recursion stops past
-/// [`MAX_RESULT_LEVELS`], however deep the value.
-fn fields_too_deep(fields: &Fields, level: usize) -> bool {
-    level > MAX_RESULT_LEVELS || fields.iter().any(|(_, value)| val_too_deep(value, level + 1))
+/// The levels past which a pipeline refuses what a stage built, before the next stage reads
+/// it: far more than a result may have ([`MAX_RESULT_LEVELS`]), and few enough for the engine's
+/// recursive reads and copies.
+const MAX_STAGE_LEVELS: usize = 1000;
+
+/// `item`, built by a stage, unless it nests more than [`MAX_STAGE_LEVELS`] levels.
+///
+/// What a stage built is read by the next one, and copied as deep as it nests, so a document
+/// far deeper than any result may be is refused before it is, with the error of a result that
+/// nests too deep (no server takes such a pipeline either: MongoDB 8.0 stops on one, from a
+/// stack overflow). Past the levels of a result but within these, a later stage may still
+/// remove what nests too deep, as on a server.
+pub(crate) fn within_stage_levels(item: Item<'_>) -> Result<Item<'_>> {
+    if let Item::Fields(fields) = &item
+        && fields_too_deep(fields, 1, MAX_STAGE_LEVELS)
+    {
+        return Err(too_deep_result());
+    }
+    Ok(item)
 }
 
-fn val_too_deep(value: &Val, level: usize) -> bool {
+/// The server's refusal of a result that nests more than [`MAX_RESULT_LEVELS`] levels.
+fn too_deep_result() -> Error {
+    Error::server(
+        codes::OVERFLOW,
+        format!(
+            "cannot convert document to BSON because it exceeds the limit of {MAX_RESULT_LEVELS} levels of nesting"
+        ),
+    )
+}
+
+/// Whether a document a stage built, at `level`, nests more than `max` levels. The recursion
+/// stops past `max`, however deep the value.
+fn fields_too_deep(fields: &Fields, level: usize, max: usize) -> bool {
+    level > max || fields.iter().any(|(_, value)| val_too_deep(value, level + 1, max))
+}
+
+fn val_too_deep(value: &Val, level: usize, max: usize) -> bool {
     match value {
-        Val::Doc(fields) => fields_too_deep(fields, level),
-        Val::Array(items) => level > MAX_RESULT_LEVELS || items.iter().any(|item| val_too_deep(item, level + 1)),
-        Val::Bson(value) => stored_too_deep(value, level),
+        Val::Doc(fields) => fields_too_deep(fields, level, max),
+        Val::Array(items) => level > max || items.iter().any(|item| val_too_deep(item, level + 1, max)),
+        Val::Bson(value) => stored_too_deep(value, level, max),
     }
 }
 
 /// Whether a value as stored, at `level` in a document a stage built, stands too deep: a
 /// document is appended as it is, an array element by element.
-fn stored_too_deep(value: &Bson, level: usize) -> bool {
+fn stored_too_deep(value: &Bson, level: usize, max: usize) -> bool {
     match value {
-        Bson::Document(_) => level > MAX_RESULT_LEVELS,
-        Bson::Array(items) => level > MAX_RESULT_LEVELS || items.iter().any(|item| stored_too_deep(item, level + 1)),
+        Bson::Document(_) => level > max,
+        Bson::Array(items) => level > max || items.iter().any(|item| stored_too_deep(item, level + 1, max)),
         _ => false,
     }
 }
@@ -678,9 +707,11 @@ fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalo
         Stage::Project(projection) | Stage::AddFields(projection) => Box::new(upstream.map(move |item| {
             let item = item?;
             let projected = projection.apply(item.doc(), item.is_stored(), &context)?;
-            Ok(Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new())))
+            within_stage_levels(Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new())))
         })),
-        Stage::ReplaceRoot(replace) => Box::new(upstream.map(move |item| replace.apply(item?, &context))),
+        Stage::ReplaceRoot(replace) => {
+            Box::new(upstream.map(move |item| within_stage_levels(replace.apply(item?, &context)?)))
+        }
         Stage::Unwind(unwind) => Box::new(Expand::new(upstream, move |item, out| {
             unwind.apply(item, out);
             Ok(())
