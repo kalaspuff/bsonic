@@ -22,8 +22,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   MongoDB 7.0 and 8.0 do, an insert whose document nests more than 200 levels is refused as a
   command (`CommandError` 15, naming the document's `_id`), one whose elements stand more than 180
   levels deep as a write error (15), and a pipeline's result past 200 levels with `cannot convert
-  document to BSON` (15); what a stage builds past 1,000 levels is refused before the next stage
-  reads it.
+  document to BSON` (15); what a stage builds past 500 levels is refused before the next stage
+  reads it, and a `$sort` or `$group` runs before the stages after it rather than beneath them,
+  so that a pipeline of 1,000 stages no longer exhausts the stack.
 
 ## [0.7.1] - 2026-12-11
 

@@ -466,9 +466,11 @@ fn into_result(item: Item<'_>) -> Result<Document> {
 }
 
 /// The levels past which a pipeline refuses what a stage built, before the next stage reads
-/// it: far more than a result may have ([`MAX_RESULT_LEVELS`]), and few enough for the engine's
-/// recursive reads and copies.
-const MAX_STAGE_LEVELS: usize = 1000;
+/// it: more than a result may have ([`MAX_RESULT_LEVELS`]), and few enough for the engine's
+/// recursive reads and copies. A release build reads and copies documents of 500 levels below
+/// the frames of 1,000 stages (the most a pipeline has) within half the 2 MiB stack of
+/// a Tokio thread.
+const MAX_STAGE_LEVELS: usize = 500;
 
 /// `item`, built by a stage, unless it nests more than [`MAX_STAGE_LEVELS`] levels.
 ///
@@ -701,7 +703,7 @@ fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalo
             },
             Err(error) => Some(Err(error)),
         })),
-        Stage::Sort(sort) => Box::new(Blocking::new(upstream, move |upstream| sort.run(upstream))),
+        Stage::Sort(sort) => blocking(sort.run(upstream)),
         Stage::Skip(count) => Box::new(Skip { upstream, remaining: *count }),
         Stage::Limit(count) => Box::new(upstream.take(usize::try_from(*count).unwrap_or(usize::MAX))),
         Stage::Project(projection) | Stage::AddFields(projection) => Box::new(upstream.map(move |item| {
@@ -716,7 +718,7 @@ fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalo
             unwind.apply(item, out);
             Ok(())
         })),
-        Stage::Group(group) => Box::new(Blocking::new(upstream, move |upstream| group.run(upstream, &context))),
+        Stage::Group(group) => Box::new(blocking(group.run(upstream, &context)).map(|item| within_stage_levels(item?))),
         Stage::Lookup(lookup) => Box::new(Expand::new(upstream, move |item, out| lookup.apply(item, catalog, out))),
     }
 }
@@ -741,35 +743,18 @@ impl<'a> Iterator for Skip<'a> {
     }
 }
 
-/// A stage that reads all its documents before it passes any on (`$sort`, `$group`).
-struct Blocking<'a, F> {
-    pending: Option<(Stream<'a>, F)>,
-    output: std::vec::IntoIter<Item<'a>>,
-}
-
-impl<'a, F> Blocking<'a, F>
-where
-    F: FnOnce(Stream<'a>) -> Result<Vec<Item<'a>>>,
-{
-    fn new(upstream: Stream<'a>, run: F) -> Self {
-        Blocking { pending: Some((upstream, run)), output: Vec::new().into_iter() }
-    }
-}
-
-impl<'a, F> Iterator for Blocking<'a, F>
-where
-    F: FnOnce(Stream<'a>) -> Result<Vec<Item<'a>>>,
-{
-    type Item = Result<Item<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some((upstream, run)) = self.pending.take() {
-            match run(upstream) {
-                Ok(items) => self.output = items.into_iter(),
-                Err(error) => return Some(Err(error)),
-            }
-        }
-        self.output.next().map(Ok)
+/// What a stage that reads all its documents before it passes any on (`$sort`, `$group`)
+/// passes on.
+///
+/// Such a stage runs as the pipeline's stream is built rather than when the stage after it first
+/// reads, which comes to the same, since the stages after it read nothing before it has run: the
+/// stages before it are then read by its own frame, at the top of the stack, rather than at the
+/// bottom of the stages after it, so that a pipeline's stack holds only the stages since its
+/// last `$sort` or `$group` however many stages it has (up to 1,000 of them).
+fn blocking<'a>(output: Result<Vec<Item<'a>>>) -> Stream<'a> {
+    match output {
+        Ok(items) => Box::new(items.into_iter().map(Ok)),
+        Err(error) => Box::new(std::iter::once(Err(error))),
     }
 }
 
@@ -810,5 +795,78 @@ where
             }
             self.pending = out.into_iter();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::{Bson, Document, doc};
+
+    use super::*;
+
+    /// The documents `stages` return of one stored document, run as the in-memory MongoDB runs
+    /// them on a Tokio thread: with a stack of 2 MiB in a release build, and eight times that in a
+    /// debug build, whose frames are several times larger.
+    fn run(stages: Vec<Bson>) -> Result<Vec<Document>> {
+        let stack = if cfg!(debug_assertions) { 16 << 20 } else { 2 << 20 };
+        let thread = std::thread::Builder::new().stack_size(stack).spawn(move || {
+            let pipeline = Bson::Array(stages);
+            let Value::Array(stages) = Value::from(&pipeline) else { unreachable!() };
+            let stored = doc! {"_id": 1, "x": 1};
+            Pipeline::parse(stages, "db", &Options::default())?.run(
+                &[Doc::Owned(&stored)],
+                &NoCollections,
+                &Context::default(),
+            )
+        });
+        thread.unwrap().join().unwrap()
+    }
+
+    /// `inner` in a document `levels` levels deep.
+    fn nested(levels: usize, inner: &str) -> Bson {
+        (0..levels).fold(Bson::String(inner.to_owned()), |inner, _| Bson::Document(doc! {"a": inner}))
+    }
+
+    #[test]
+    fn stages_that_nest_documents_deeper_are_refused_whichever_stage_builds_them() {
+        let too_deep = |result: Result<Vec<Document>>| {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), Some(codes::OVERFLOW));
+            assert!(error.message().ends_with("exceeds the limit of 200 levels of nesting"), "{}", error.message());
+        };
+        for stage in [
+            doc! {"$group": {"_id": nested(90, "$$ROOT")}},
+            doc! {"$replaceWith": nested(90, "$$ROOT")},
+            doc! {"$set": {"y": nested(90, "$$ROOT")}},
+        ] {
+            for count in [3, 100, 1000] {
+                too_deep(run(vec![Bson::Document(stage.clone()); count]));
+            }
+        }
+        // Past 200 levels and within 500, a later stage may still take away what nests too deep.
+        let mut stages = vec![Bson::Document(doc! {"$group": {"_id": nested(90, "$$ROOT")}}); 5];
+        stages.push(Bson::Document(doc! {"$replaceWith": {"b": 1}}));
+        assert_eq!(run(stages).unwrap(), vec![doc! {"b": 1}]);
+        let mut stages = vec![Bson::Document(doc! {"$group": {"_id": nested(90, "$$ROOT")}}); 6];
+        stages.push(Bson::Document(doc! {"$replaceWith": {"b": 1}}));
+        too_deep(run(stages));
+    }
+
+    #[test]
+    fn a_pipeline_of_1000_stages_runs_within_the_stack_of_a_thread() {
+        // `$sort` and `$group` run before the stages after them rather than beneath them, and a
+        // document of 455 levels is read and copied under the frames of the other stages.
+        let group = Bson::Document(doc! {"$group": {"_id": "$_id", "x": {"$first": "$x"}}});
+        assert_eq!(run(vec![group; 1000]).unwrap(), vec![doc! {"_id": 1, "x": 1}]);
+        let sort = Bson::Document(doc! {"$sort": {"x": 1, "_id": -1}});
+        let unwind = Bson::Document(doc! {"$unwind": {"path": "$u", "preserveNullAndEmptyArrays": true}});
+        let stages = [sort, unwind].into_iter().cycle().take(1000).collect();
+        assert_eq!(run(stages).unwrap(), vec![doc! {"_id": 1, "x": 1}]);
+        let mut stages = vec![Bson::Document(doc! {"$replaceWith": {"a": nested(90, "$$ROOT"), "x": 1}}); 5];
+        let compare = Bson::Document(doc! {"$match": {"$expr": {"$eq": ["$$ROOT", "$$ROOT"]}}});
+        let copy = Bson::Document(doc! {"$set": {"c": "$a"}});
+        stages.extend([compare, copy].into_iter().cycle().take(994));
+        stages.push(Bson::Document(doc! {"$replaceWith": {"b": 1}}));
+        assert_eq!(run(stages).unwrap(), vec![doc! {"b": 1}]);
     }
 }

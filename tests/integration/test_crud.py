@@ -460,3 +460,10 @@ async def test_a_pipeline_update_that_nests_too_deep_is_refused(collection: bson
     if backend == "memory":
         with pytest.raises(bsonic.CommandError, match="exceeds the limit of 200 levels of nesting"):
             await collection.aggregate(stages(300)).to_list()
+        # A `$group` nests what it groups by as deep; the in-memory MongoDB runs 1,000 stages,
+        # the most a pipeline has, without exhausting its stack.
+        groups = [{"$group": {"_id": {"a": {"b": "$$ROOT"}}}} for _ in range(1000)]
+        with pytest.raises(bsonic.CommandError, match="exceeds the limit of 200 levels of nesting"):
+            await collection.aggregate(groups).to_list()
+        groups = [{"$group": {"_id": "$_id", "x": {"$first": "$x"}}} for _ in range(1000)]
+        assert await collection.aggregate(groups).to_list() == [{"_id": 1, "x": 1}]

@@ -1083,15 +1083,15 @@ fn raw(document: &bson::Document) -> Result<RawDocumentBuf> {
 /// document it inserts against.
 const MAX_BSON_OBJECT_SIZE: usize = crate::validate::MAX_BSON_OBJECT_SIZE;
 
-/// The driver's refusal of an insert command whose documents, of these sizes, include one larger
-/// than a server stores: it sends none of them. (A server refuses the larger documents of a
-/// `bulkWrite`, replacements and updated documents itself.)
 /// The refusal of a command whose documents to insert nest more than the server parses
-/// (`depth::check`, before anything is inserted), naming the first such document by its `_id`.
+/// (`depth::check_insert`, before anything is inserted), naming the first such document by its `_id`.
 fn too_deep<'a>(documents: impl IntoIterator<Item = &'a RawDocument>) -> Option<Error> {
     documents.into_iter().find_map(|document| mql::depth::check_insert(Doc::Raw(document)).err()).map(engine_error)
 }
 
+/// The driver's refusal of an insert command whose documents, of these sizes, include one larger
+/// than a server stores: it sends none of them. (A server refuses the larger documents of a
+/// `bulkWrite`, replacements and updated documents itself.)
 fn too_large(sizes: impl IntoIterator<Item = usize>) -> Option<Error> {
     let size = sizes.into_iter().find(|size| *size > MAX_BSON_OBJECT_SIZE)?;
     Some(Error::invalid_argument(format!(
