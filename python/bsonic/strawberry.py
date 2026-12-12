@@ -34,8 +34,8 @@ A ``datetime`` field is a ``DateTime``: bsonic declares a ``PydanticModel``'s pl
 fields pydantic's ``AwareDatetime``, which Strawberry has no scalar of (an input still refuses naive
 values, as the model does).
 
-GraphQL has no ``Literal``: a ``strawberry.auto`` field of one (or of a PEP 695 alias of one, alone or
-in an optional or a list) is refused when the class is declared, with what to write instead (``str``,
+GraphQL has no ``Literal``: a ``strawberry.auto`` field of one (or of a PEP 695 alias of one, alone,
+in an optional or a list, or beside another type) is refused when the class is declared, with what to write instead (``str``,
 or an enum in the model), rather than failing when the schema is built.
 
 A reference is exposed as the id of what it refers to, as it is in JSON; the object itself is a
@@ -169,6 +169,26 @@ def _literal_in(annotation: Any, seen: frozenset[int] = frozenset()) -> Any:
     return next((found for found in (_literal_in(argument, seen) for argument in arguments) if found is not None), None)
 
 
+def _beside_literal(annotation: Any, seen: frozenset[int] = frozenset()) -> bool:
+    """Whether a union in an annotation holds a type but ``None`` beside its ``Literal`` (``datetime | Literal``)."""
+    if id(annotation) in seen:
+        return False
+    seen = seen | {id(annotation)}
+    if isinstance(annotation, typing.TypeAliasType):
+        return _beside_literal(annotation.__value__, seen)
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is Union or origin is types.UnionType:
+        return any(argument is not types.NoneType and _literal_in(argument) is None for argument in arguments) or any(
+            _beside_literal(argument, seen) for argument in arguments
+        )
+    if origin is typing.Annotated:
+        return _beside_literal(arguments[0], seen)
+    if origin in _SEQUENCES or origin is tuple:
+        return any(_beside_literal(argument, seen) for argument in arguments)
+    return False
+
+
 def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> None:
     """Raises when ``strawberry.auto`` would have to give a ``Literal`` a GraphQL type, which Strawberry cannot read."""
     literal = _literal_in(annotation)
@@ -176,7 +196,11 @@ def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> No
         return
     values = typing.get_args(literal)
     kinds = {value.__class__ for value in values}
-    plain = next(iter(kinds)).__name__ if len(kinds) == 1 and kinds <= {str, int, bool} else None
+    plain = (
+        next(iter(kinds)).__name__
+        if len(kinds) == 1 and kinds <= {str, int, bool} and not _beside_literal(annotation)
+        else None
+    )
     declare = (
         f"declare it `{name}: {plain}` (the same shape with {plain} for an optional or a list; to_pydantic() still "
         "refuses the values the model does not allow), or "
@@ -349,11 +373,10 @@ def _decorate(
                 )
             replaced = _graphql(info.annotation)
             if replaced is _MISSING:
+                _refuse_literal(model, name, info.annotation)  # (beside a datetime too: datetime | Literal["never"])
                 plain = _plain_datetimes(info.annotation)
                 if plain is not info.annotation:
                     annotations[name] = plain  # (the model's own validation still refuses a naive datetime)
-                    continue
-                _refuse_literal(model, name, info.annotation)
                 continue
             annotations[name] = _plain_datetimes(replaced)
             changed[name] = info.annotation

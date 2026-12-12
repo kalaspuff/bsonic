@@ -287,6 +287,26 @@ def test_a_literal_field_as_auto_is_refused_with_what_to_write_instead(name: str
         assert f"is a Literal ({shown})" in str(caught.value)
 
 
+class Deadline(bsonic.PydanticModel, collection="gql_deadlines"):
+    title: str = ""
+    due: datetime.datetime | Literal["never"] = "never"
+    dues: list[datetime.datetime | Literal["never"]] = pydantic.Field(default_factory=list)
+    maybe: Status | datetime.datetime | None = None
+
+
+@pytest.mark.parametrize("name", ["due", "dues", "maybe"])
+@pytest.mark.parametrize("decorator", [bsonic_strawberry.type, bsonic_strawberry.input])
+def test_a_literal_beside_a_datetime_as_auto_is_refused(name: str, decorator: Any) -> None:
+    # A datetime field's pydantic type is made a plain datetime (#524); a Literal beside it is still
+    # refused when the type is declared, not when the schema is built.
+    class Declared:
+        __annotations__ = {"title": strawberry.auto, name: strawberry.auto}
+
+    with pytest.raises(TypeError, match=rf"Deadline\.{name} is a Literal") as caught:
+        decorator(model=Deadline)(Declared)
+    assert "declare it with the type of its values" in str(caught.value)  # (not `str`: a datetime is one too)
+
+
 @pytest.mark.parametrize(
     ("name", "advice"),
     [
