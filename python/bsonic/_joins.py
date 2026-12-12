@@ -664,7 +664,7 @@ def _scoped_joins(query: Query[Any], filtering: Sequence[Join]) -> dict[str, Any
     ``Pet.find().join(Dog.toy, Ball.color == "red")`` finds dogs only: a ``Cat`` may store a ``toy``
     of its own, which the lookup of balls would match by id (ADR 0061).
     """
-    document = query._filter()
+    document = query._filter(below=1)  # ({"pipeline": [{"$match": ...}]})
     if not filtering:
         return document
     context = _Context(query._repository.model_class)
@@ -673,7 +673,10 @@ def _scoped_joins(query: Query[Any], filtering: Sequence[Join]) -> dict[str, Any
         scope = context.scope(join.reference.path)
         if scope is not None and scope not in scopes:
             scopes.append(scope)
-    return _scoped_all(dict(document), scopes)  # (a copy: the query keeps its filter's parts)
+    scoped = _scoped_all(dict(document), scopes)  # (a copy: the query keeps its filter's parts)
+    if scoped.keys() != document.keys():  # (nested one level deeper: the cursor's values too)
+        query._fits(scoped, 1, None)
+    return scoped
 
 
 def _filtering(query: Query[Any]) -> list[Lookup]:

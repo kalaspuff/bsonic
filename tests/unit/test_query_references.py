@@ -304,3 +304,30 @@ async def test_fetch_through_refuses_paths_no_level_reaches_and_cycles(client: b
         await bsonic.fetch_refs([], through=(Region.parent,))
     shown = repr(holders.fetch(Holder.region, through=(Region.owner,)))
     assert shown.endswith("fetch(Holder.region, through=(Region.owner,))>")
+
+
+async def test_a_cursor_too_deep_for_the_pipeline_of_a_join_is_refused_as_a_cursor(client: bsonic.Client) -> None:
+    # A join sends the filter in a $match stage, one level deeper than a find: a cursor that fits a
+    # find but not the pipeline raises InvalidCursorError (a web API's 400), never an error of the read.
+    import base64
+
+    from bsonic.query import _fingerprint
+
+    houses = client.model(House)
+    fingerprint = _fingerprint(houses.find().sort(House.address)._keyset())
+
+    def cursor(levels: int) -> str:
+        deep: dict[str, Any] = {"x": 1}
+        for _ in range(levels):
+            deep = {"x": deep}
+        data = _core.encode({"f": fingerprint, "v": [deep, ObjectId()]})
+        return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+    assert await houses.find().sort(House.address).after(cursor(95)).page() is not None
+    assert await houses.find().sort(House.address).join(House.owner).after(cursor(94)).page() is not None
+    for joined in (
+        houses.find().sort(House.address).join(House.owner),
+        houses.find().sort(House.address).join(House.owner, Owner.name == "Ada"),
+    ):
+        with pytest.raises(bsonic.InvalidCursorError, match="not a page cursor"):
+            await joined.after(cursor(95)).page()

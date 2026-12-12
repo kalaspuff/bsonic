@@ -130,8 +130,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `after()` checked a cursor's values under the most that any read nests them, so the cursor of a
   real page sorted by a document nested 92 to 96 levels deep (which 0.7.1 read) raised
   `InvalidCursorError`. `after()` now refuses only a cursor too deep for any read, and the read
-  checks the filter it sends: a cursor too deep for this query's conditions and scope raises
-  `InvalidCursorError` there, where 0.7.1 raised `InvalidDocumentError`.
+  checks the filter where it sends it: a cursor too deep for this query's conditions and scope,
+  for the `$match` of a query with `join()` or for `explain()` raises `InvalidCursorError` there,
+  where 0.7.1 raised `InvalidDocumentError`.
 
 - **Combining conditions one at a time takes linear time, and nesting them too deep is refused**:
   `&` and `|` copied every part of the condition before them, so a loop such as
