@@ -56,7 +56,7 @@ from bsonic._schema import (
     schema_of,
     subclasses,
 )
-from bsonic.errors import FieldError, ValidationError, validation_error
+from bsonic.errors import FieldError, InvalidDocumentError, ValidationError, validation_error
 from bsonic.geo import EARTH_RADIUS, Geometry, GeometryCodec, MultiPolygon, Point, Polygon
 from bsonic.refs import find_unwritten
 from bsonic.types import ObjectId, Regex
@@ -2971,7 +2971,10 @@ def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:
 
 
 class Condition:
-    """A filter: combine with ``&`` (and), ``|`` (or) and ``~`` (not).
+    """A filter: combine with ``&`` (and), ``|`` (or) and ``~`` (not), a list with :func:`and_`.
+
+    Conditions nest at most 100 levels deep (``|`` inside ``&`` inside ``|`` ...): combining
+    them deeper raises ``InvalidDocumentError``.
 
     ``to_filter()`` gives the MongoDB filter. Using a condition as a boolean (``and``, ``or``,
     ``not``, ``if``) raises ``TypeError``: it is always a mistake.
@@ -2979,20 +2982,24 @@ class Condition:
 
     __slots__ = ()
 
+    #: How many conditions nest in this one (``&`` in ``|`` in ``~``), it included: 0 for one
+    #: that holds none, else at most :data:`_MAX_NESTING`.
+    _depth: int = 0
+
     def _compile(self, context: _Context) -> dict[str, Any]:
         raise NotImplementedError
 
     def __and__(self, other: Condition | bool) -> Condition:
-        return _And((self, _condition(other)))
+        return _joined(_And, self, _condition(other))
 
     def __rand__(self, other: Condition | bool) -> Condition:
-        return _And((_condition(other), self))
+        return _joined(_And, _condition(other), self)
 
     def __or__(self, other: Condition | bool) -> Condition:
-        return _Or((self, _condition(other)))
+        return _joined(_Or, self, _condition(other))
 
     def __ror__(self, other: Condition | bool) -> Condition:
-        return _Or((_condition(other), self))
+        return _joined(_Or, _condition(other), self)
 
     def __invert__(self) -> Condition:
         return _Not(self)
@@ -4067,7 +4074,9 @@ def searches(conditions: Iterable[Condition]) -> tuple[bool, bool]:
             texts += 1
         elif isinstance(part, _Near):
             nears += 1
-        elif isinstance(part, (_And, _Or, _ElemMatch)):
+        elif isinstance(part, _Junction):
+            pending.extend(part._flat or part.parts)
+        elif isinstance(part, _ElemMatch):
             pending.extend(part.parts)
         elif isinstance(part, _Not):
             pending.append(part.inner)
@@ -4097,9 +4106,12 @@ class _NonEmpty(Condition):
 
 
 class _ElemMatch(Condition):
-    __slots__ = ("element", "parts", "path")
+    __slots__ = ("_depth", "element", "parts", "path")
 
     def __init__(self, path: Path[Any], parts: tuple[Condition, ...], element: TypeSpec | None) -> None:
+        self._depth = max(part._depth for part in parts) + 1
+        if self._depth > _MAX_NESTING:
+            raise _too_deep()
         self.path = path
         self.parts = parts
         self.element = element
@@ -4115,47 +4127,131 @@ class _ElemMatch(Condition):
         return _scoped({key: document}, context.scope(self.path)) if key else document
 
 
-class _And(Condition):
-    __slots__ = ("parts",)
+#: How deep conditions nest (``|`` inside ``&`` inside ``|`` ...): MongoDB parses a filter at most
+#: 100 levels deep, and each level is at least one level of the filter's documents and arrays, which
+#: bsonic writes at most 100 deep. Deeper conditions are refused as they are combined, so that
+#: compiling them never exhausts Python's stack.
+_MAX_NESTING: Final = 100
+
+
+def _too_deep() -> InvalidDocumentError:
+    return InvalidDocumentError(
+        f"conditions nest more than {_MAX_NESTING} levels deep (| inside & inside | ...), deeper than a filter can "
+        "be: combine a list of conditions with bsonic.and_(*conditions) or bsonic.or_(*conditions)"
+    )
+
+
+#: How many parts a junction copies from one of its own kind that it is made of: up to this many,
+#: its parts are flattened as it is made; past it, when they are first read.
+_COPIED: Final = 16
+
+
+class _Junction(Condition):
+    """``&`` (:class:`_And`) or ``|`` (:class:`_Or`) of conditions: ``parts``, with those of its own kind flattened.
+
+    ``condition = condition & part`` in a loop makes a chain of junctions each holding the one
+    before it: flattening each as it is made would copy every part at each step (quadratic). So
+    a junction copies the parts of one of its kind only while they are few (:data:`_COPIED`), and
+    otherwise holds it, and flattens the chain when ``parts`` is first read (when it compiles).
+    """
+
+    __slots__ = ("_depth", "_flat", "_items")
+
+    #: The parts, once flattened; ``None`` while :attr:`_items` holds junctions of this kind.
+    _flat: tuple[Condition, ...] | None
+    _items: tuple[Condition, ...]
 
     def __init__(self, parts: Iterable[Condition]) -> None:
-        flat: list[Condition] = []
-        for part in parts:
-            flat.extend(part.parts if isinstance(part, _And) else (part,))
-        self.parts = tuple(flat)
+        given = parts if type(parts) is tuple else tuple(parts)
+        kind = type(self)
+        depth = 1
+        for part in given:
+            if isinstance(part, kind):
+                break
+            if part._depth >= depth:
+                depth = part._depth + 1
+        else:  # none of this kind: the parts are as given
+            if depth > _MAX_NESTING:
+                raise _too_deep()
+            self._depth = depth
+            self._items = self._flat = given
+            return
+        items: list[Condition] = []
+        lazy = False
+        depth = 1
+        for part in given:
+            if isinstance(part, kind):
+                flat = part._flat
+                if flat is not None and len(flat) <= _COPIED:
+                    items.extend(flat)
+                else:
+                    items.append(part)
+                    lazy = True
+                if part._depth > depth:
+                    depth = part._depth
+            else:
+                items.append(part)
+                if part._depth >= depth:
+                    depth = part._depth + 1
+        if depth > _MAX_NESTING:
+            raise _too_deep()
+        self._depth = depth
+        self._items = flat = tuple(items)
+        self._flat = None if lazy else flat
+
+    @property
+    def parts(self) -> tuple[Condition, ...]:
+        """The conditions combined, none of them of this one's kind."""
+        flat = self._flat
+        if flat is not None:
+            return flat
+        kind = type(self)
+        found: list[Condition] = []
+        pending = list(reversed(self._items))
+        while pending:  # a loop, not recursion: a chain of junctions is as long as its parts
+            part = pending.pop()
+            if isinstance(part, kind):
+                known = part._flat
+                pending.extend(reversed(part._items if known is None else known))
+            else:
+                found.append(part)
+        flat = tuple(found)
+        # In this order, a thread reading the junction meanwhile finds it either lazy or flat.
+        self._items = flat  # lets go of the chain of the junctions it was made of
+        self._flat = flat
+        return flat
+
+
+class _And(_Junction):
+    __slots__ = ()
 
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
-        parts = [_compile(part, context) for part in self.parts]
+        parts = [_compile(part, context) for part in self._flat or self.parts]
         if context.documents is not None:  # inside elem_match(), pull() and where(): one document
             return _merge(parts, "&")
         return {"$and": parts}
 
 
-class _Or(Condition):
-    __slots__ = ("parts",)
-
-    def __init__(self, parts: Iterable[Condition]) -> None:
-        flat: list[Condition] = []
-        for part in parts:
-            flat.extend(part.parts if isinstance(part, _Or) else (part,))
-        self.parts = tuple(flat)
+class _Or(_Junction):
+    __slots__ = ()
 
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
-        if any(_has(part, _Near) for part in self.parts):
+        given = self._flat or self.parts
+        if any(_has(part, _Near) for part in given):
             raise TypeError(
                 "near() orders a query's documents by distance, and MongoDB takes it at the top of a filter or under "
                 "& only: on a field of points, within_distance() finds the same documents and goes under |"
             )
-        parts = [_compile(part, context) for part in self.parts]
+        parts = [_compile(part, context) for part in given]
         if any(_is_operators(part) for part in parts):
             raise TypeError(
                 "conditions on an element itself combine with & only: for one of several values use is_in() "
                 "(or contains_any() on the array)"
             )
-        if any(_has(part, _TextSearch) for part in self.parts):
-            for part, compiled in zip(self.parts, parts, strict=True):
+        if any(_has(part, _TextSearch) for part in given):
+            for part, compiled in zip(given, parts, strict=True):
                 # a raw_filter() is sent as given: none of bsonic's checks apply to it
                 if not _has(part, (_TextSearch, _Raw)) and _never_indexed(compiled):
                     raise TypeError(
@@ -4168,10 +4264,41 @@ class _Or(Condition):
         return {"$or": parts}
 
 
+def _joined[J: _Junction](kind: type[J], left: Condition, right: Condition) -> J:
+    """``kind((left, right))``, as ``&`` and ``|`` make it: without its loops where ``right`` is not of ``kind``.
+
+    The operators' common case is a few conditions combined one at a time (``a & b & c``).
+    """
+    if isinstance(right, kind):
+        return kind((left, right))
+    if isinstance(left, kind):
+        flat = left._flat
+        if flat is None or len(flat) >= _COPIED:
+            return kind((left, right))
+        items: tuple[Condition, ...] = (*flat, right)
+        depth = left._depth
+        if right._depth >= depth:
+            depth = right._depth + 1
+    else:
+        items = (left, right)
+        depth = left._depth + 1  # (not max(): a call, in the operators' hot path)
+        if right._depth >= depth:
+            depth = right._depth + 1
+    if depth > _MAX_NESTING:
+        raise _too_deep()
+    junction = object.__new__(kind)
+    junction._depth = depth
+    junction._items = junction._flat = items
+    return junction
+
+
 class _Not(Condition):
-    __slots__ = ("inner",)
+    __slots__ = ("_depth", "inner")
 
     def __init__(self, inner: Condition) -> None:
+        if inner._depth >= _MAX_NESTING:
+            raise _too_deep()
+        self._depth = inner._depth + 1
         self.inner = inner
 
     @override
@@ -4297,6 +4424,8 @@ def and_(*conditions: Condition | bool) -> Condition:
 
     Raises:
         ValueError: No condition is given.
+        InvalidDocumentError: The conditions nest more than 100 levels deep (``|`` inside ``&``
+            inside ``|`` ...), deeper than a filter can be.
     """
     if not conditions:
         raise ValueError("and_() needs at least one condition")
@@ -4309,6 +4438,8 @@ def or_(*conditions: Condition | bool) -> Condition:
 
     Raises:
         ValueError: No condition is given.
+        InvalidDocumentError: The conditions nest more than 100 levels deep (``|`` inside ``&``
+            inside ``|`` ...), deeper than a filter can be.
     """
     if not conditions:
         raise ValueError("or_() needs at least one condition")
@@ -4317,7 +4448,11 @@ def or_(*conditions: Condition | bool) -> Condition:
 
 
 def not_(condition: Condition | bool) -> Condition:
-    """The condition does not hold (``~condition``)."""
+    """The condition does not hold (``~condition``).
+
+    Raises:
+        InvalidDocumentError: The condition nests 100 levels deep already.
+    """
     return _Not(_condition(condition))
 
 

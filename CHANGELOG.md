@@ -108,6 +108,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
+
+- **Combining conditions one at a time takes linear time, and nesting them too deep is refused**:
+  `&` and `|` copied every part of the condition before them, so a loop such as
+  `condition = condition & part` over the words of a search box took quadratic time (31 s for
+  100,000 terms, blocking the event loop). It now takes linear time (0.2 s), and the filter is the
+  same; `bsonic.and_(*conditions)` combines a list. Conditions alternated deeper than 100 levels
+  (`|` inside `&` inside `|` ...), which no filter can hold when it is sent, raised a bare
+  `RecursionError` when a few hundred levels or more compiled; they raise `InvalidDocumentError`
+  as they are combined ([#571](https://github.com/kalaspuff/bsonic/issues/571)).
+
 - **An update through a base's path checks its value against the type of each model it writes**:
   where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
   `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
