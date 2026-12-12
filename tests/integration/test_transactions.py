@@ -245,6 +245,262 @@ async def test_a_refusal_as_the_first_operation_of_a_transaction_leaves_none_run
     assert await database.list_collection_names() == ["items"]
 
 
+async def _refused_and_aborted(
+    items: bsonic.Collection, session: bsonic.Session, run: Awaitable[Any], code: int, message: str
+) -> None:
+    """``run`` is refused with ``code`` and ``message``, and the transaction aborted (251 next)."""
+    with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+        await run
+    assert caught.value.code == code, message
+    with pytest.raises(bsonic.CommandError) as next_one:
+        await items.insert_one({"x": 1}, session=session)
+    assert next_one.value.code == 251  # NoSuchTransaction
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_create_in_a_transaction_refuses_what_exists_views_and_time_series_and_aborts_it(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # #552: the in-memory MongoDB took a create of an existing collection (48 on servers), and of
+    # views and time series collections (263), and kept the transaction going.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    await database.command({"create": "view", "viewOn": "items", "pipeline": []})
+    await database.command({"create": "series", "timeseries": {"timeField": "t"}})
+    nine = await client.server_version() >= (9, 0)
+    name = database.name
+    cases: list[tuple[list[dict[str, Any]], int, str]] = [
+        ([{"create": "items"}], 48, f"Collection {name}.items already exists."),
+        ([{"create": "fresh"}, {"create": "fresh"}], 48, f"Collection {name}.fresh already exists."),
+        ([{"create": "view"}], 48, f"A view already exists. NS: {name}.view"),
+        ([{"create": "series"}], 48, f"A timeseries collection already exists. NS: {name}.series"),
+        (
+            [{"create": "v2", "viewOn": "items", "pipeline": []}],
+            263,
+            "Cannot create a view in a multi-document transaction.",
+        ),
+        (
+            [{"create": "items", "viewOn": "x", "pipeline": []}],
+            263,
+            "Cannot create a view in a multi-document transaction.",
+        ),
+        (
+            [{"create": "s2", "timeseries": {"timeField": "t"}}],
+            263,
+            "Cannot create a time-series collection in a multi-document transaction.",
+        ),
+    ]
+    if nine:
+        # 9.0 finds an existing collection before it refuses a view in a transaction, and keeps
+        # time series collections as collections of their own.
+        cases[3] = (cases[3][0], 48, f"Collection {name}.series already exists.")
+        cases[5] = (cases[5][0], 48, f"Collection {name}.items already exists.")
+    for first in (True, False):
+        for commands, code, message in cases:
+            *before, refused = commands
+            async with client.start_session() as session:
+                await session.start_transaction(read_concern="local")
+                if not first:
+                    await items.insert_one({"x": 0}, session=session)
+                for command in before:
+                    await database.command(command, session=session)
+                await _refused_and_aborted(items, session, database.command(refused, session=session), code, message)
+    names = await database.list_collection_names()
+    assert sorted(name for name in names if not name.startswith("system.")) == ["items", "series", "view"]
+    assert await items.count_documents({}) == 1
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_more_commands_a_transaction_does_not_run_are_refused_and_leave_it_running(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # #552: the in-memory MongoDB refused these as unsupported, with no code.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    admin = client["admin"]
+    seven = await client.server_version() < (8, 0)
+
+    def cannot(name: str) -> str:
+        return f"Cannot run '{name}' in a multi-document transaction."
+
+    unsupported = "This command is not supported in transactions"
+    commands: list[tuple[bsonic.Database, dict[str, Any], str]] = [
+        (database, {"explain": {"find": "items"}}, cannot("explain")),
+        (
+            admin,
+            {"renameCollection": f"{database.name}.items", "to": f"{database.name}.other"},
+            cannot("renameCollection"),
+        ),
+        (database, {"validate": "items"}, cannot("validate")),
+        (database, {"collStats": "items"}, cannot("collStats")),
+        (admin, {"listDatabases": 1}, cannot("listDatabases")),
+        (admin, {"endSessions": []}, cannot("endSessions")),
+        (admin, {"serverStatus": 1}, cannot("serverStatus")),
+        (database, {"dataSize": f"{database.name}.items"}, cannot("dataSize")),
+        (database, {"dbHash": 1}, cannot("dbHash")),
+        (admin, {"configureFailPoint": "failCommand", "mode": "off"}, unsupported),
+        (admin, {"connectionStatus": 1}, unsupported),
+        (admin, {"listCommands": 1}, unsupported),
+    ]
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await items.insert_one({"_id": 1}, session=session)
+        for target, command, message in commands:
+            with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+                await target.command(command, session=session)
+            assert (caught.value.code, caught.value.code_name) == (263, "OperationNotSupportedInTransaction"), command
+        # MongoDB 7.0 takes renameCollection on the admin database only, which it checks first.
+        renamed = {"renameCollection": f"{database.name}.items", "to": f"{database.name}.other"}
+        with pytest.raises(bsonic.CommandError) as caught:
+            await database.command(renamed, session=session)
+        assert caught.value.code == (13 if seven else 263)
+        await session.commit_transaction()
+    assert await items.count_documents({}) == 2
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_aggregations_a_transaction_does_not_run_are_refused_and_abort_it(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # #552: the in-memory MongoDB refused them as unsupported, with no code, and kept the transaction going.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    admin = client["admin"]
+
+    def not_permitted(stage: str) -> str:
+        return (
+            "Operation not permitted in transaction :: caused by :: Aggregation stage "
+            f"{stage} cannot run within a multi-document transaction."
+        )
+
+    def statistics(stage: str) -> str:
+        return f"Stage not supported inside of a multi-document transaction: {stage}"
+
+    lookup_out = {"$lookup": {"from": "items", "pipeline": [{"$out": "o"}], "as": "x"}}
+    lookup_stats = {"$lookup": {"from": "items", "pipeline": [{"$collStats": {}}], "as": "x"}}
+    pipelines: list[tuple[list[dict[str, Any]], str]] = [
+        ([{"$out": "o"}], "$out cannot be used in a transaction"),
+        ([{"$merge": {"into": "o"}}], "$merge cannot be used in a transaction"),
+        ([{"$out": "o"}, {"$match": {}}], "$out cannot be used in a transaction"),
+        ([lookup_out], "$out cannot be used in a transaction"),
+        ([{"$facet": {"a": [{"$out": "o"}]}}], "$out cannot be used in a transaction"),
+        ([{"$collStats": {"count": {}}}], statistics("$collStats")),
+        ([{"$indexStats": {}}], statistics("$indexStats")),
+        ([{"$collStats": {}}, {"$out": "o"}], "$out cannot be used in a transaction"),
+        ([lookup_stats], statistics("$collStats")),
+        ([{"$listLocalSessions": {}}], not_permitted("$listLocalSessions")),
+        ([{"$changeStream": {}}], not_permitted("$changeStream")),
+        ([{"$merge": {"into": "o"}}, {"$currentOp": {}}], not_permitted("$currentOp")),
+    ]
+    for pipeline, message in pipelines:
+        async with client.start_session() as session:
+            await session.start_transaction()
+            await items.insert_one({"x": 0}, session=session)
+            await _refused_and_aborted(
+                items, session, items.aggregate(pipeline, session=session).to_list(), 263, message
+            )
+    # The aggregate command too, and as a transaction's first operation.
+    raw = {"aggregate": 1, "pipeline": [{"$currentOp": {}}], "cursor": {}}
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await _refused_and_aborted(
+            items, session, admin.command(raw, session=session), 263, not_permitted("$currentOp")
+        )
+    # A pipeline that does not parse is refused as it parses, and the transaction goes on.
+    async with client.start_session() as session:
+        await session.start_transaction()
+        await items.insert_one({"x": 1}, session=session)
+        with pytest.raises(bsonic.CommandError) as caught:
+            await items.aggregate([{"$nope": {}}, {"$out": "o"}], session=session).to_list()
+        assert caught.value.code == 40324
+        await session.commit_transaction()
+    assert sorted(await database.list_collection_names()) == ["items"]
+    assert await items.count_documents({}) == 2
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_create_indexes_runs_in_a_transaction_on_the_collections_it_creates(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # #552: the in-memory MongoDB refused createIndexes as unsupported, where servers run it on a
+    # collection the transaction creates and refuse it (263, aborting) on others.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    await database.command({"create": "empty"})
+    name = database.name
+    by_a = {"key": {"a": 1}, "name": "a_1", "unique": True}
+
+    def create(collection: str, *indexes: dict[str, Any]) -> dict[str, Any]:
+        return {"createIndexes": collection, "indexes": list(indexes)}
+
+    async with client.start_session() as session:
+        await session.start_transaction(read_concern="local")
+        # A collection it creates (by the command, or before), which then holds the index.
+        reply = await database.command(create("fresh", by_a), session=session)
+        assert (reply["numIndexesBefore"], reply["numIndexesAfter"], reply["createdCollectionAutomatically"]) == (
+            1,
+            2,
+            True,
+        )
+        await database.command({"create": "made"}, session=session)
+        reply = await database.command(create("made", by_a, {"key": {"b": 1}, "name": "b_1"}), session=session)
+        assert (reply["numIndexesAfter"], reply["createdCollectionAutomatically"]) == (3, True)
+        reply = await database.command(create("made", by_a), session=session)
+        assert reply["note"] == "all indexes already exist"
+        await database["fresh"].insert_one({"a": 1}, session=session)
+        with pytest.raises(bsonic.DuplicateKeyError):
+            await database["fresh"].insert_one({"a": 1}, session=session)
+    # That duplicate aborted the transaction, and its collections went with it.
+    assert sorted(await database.list_collection_names()) == ["empty", "items"]
+
+    async with client.start_session() as session:
+        await session.start_transaction(read_concern="local")
+        await database.command(create("fresh", by_a), session=session)
+        await database["fresh"].insert_one({"a": 1}, session=session)
+        await session.commit_transaction()
+    names = [index["name"] for index in await database["fresh"].list_indexes()]
+    assert names == ["_id_", "a_1"]
+
+    # A collection that existed before, empty or not, unless every index exists; one the
+    # transaction created and wrote to.
+    refusals: list[tuple[list[dict[str, Any]], str]] = [
+        ([create("items", by_a)], f"Cannot create new indexes on existing collection {name}.items"),
+        ([create("empty", by_a)], f"Cannot create new indexes on existing collection {name}.empty"),
+        (
+            [create("items", {"key": {"_id": 1}, "name": "_id_"}, by_a)],
+            f"Cannot create new indexes on existing collection {name}.items",
+        ),
+        (
+            [{"insert": "new", "documents": [{"_id": 1}]}, create("new", by_a)],
+            "Cannot create new indexes on non-empty collection",
+        ),
+    ]
+    for commands, message in refusals:
+        *before, refused = commands
+        async with client.start_session() as session:
+            await session.start_transaction(read_concern="local")
+            for command in before:
+                if "insert" in command:
+                    await database[command["insert"]].insert_many(command["documents"], session=session)
+                else:
+                    await database.command(command, session=session)
+            await _refused_and_aborted(items, session, database.command(refused, session=session), 263, message)
+    async with client.start_session() as session:
+        await session.start_transaction(read_concern="local")
+        reply = await database.command(create("items", {"key": {"_id": 1}, "name": "_id_"}), session=session)
+        assert reply["note"] == "all indexes already exist"
+        await session.commit_transaction()
+    assert sorted(await database.list_collection_names()) == ["empty", "fresh", "items"]
+
+
 @pytest.mark.usefixtures("replicated")
 async def test_transactions_can_be_run_step_by_step(client: bsonic.Client, accounts: bsonic.Collection) -> None:
     async with client.start_session() as session:
