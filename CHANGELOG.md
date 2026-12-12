@@ -220,6 +220,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `killCursors` ran with a session, which the driver refuses; and a `getMore` of a cursor that
   does not exist (43) left the transaction going, where servers abort it.
 
+- **The in-memory MongoDB stops a command at its time limit, and bounds what its patterns take
+  compiled**: the engine ran a command's filter to its end under the lock of the data, so neither
+  `max_time` nor the client's `timeout` cut short a filter whose regular expression took a
+  fraction of a second on each document (a `find` of 100 documents took 14 s), and each pattern
+  could take up to 64 MiB compiled, so that an `$in` or `$or` of a hundred large patterns ran the
+  process out of memory. A filter now stops at `max_time` with the server's `MaxTimeMSExpired`
+  (50), and at the client's timeout with the client's own timeout error, after the match that runs;
+  and compiled patterns may take 512 MiB at once, past which a pattern is refused with
+  `UnsupportedFeatureError` ([#570](https://github.com/kalaspuff/bsonic/issues/570)).
+
 ### Performance
 
 - **Encoding dicts on free-threaded Python no longer copies their items**: since 0.7.1, a dict was
