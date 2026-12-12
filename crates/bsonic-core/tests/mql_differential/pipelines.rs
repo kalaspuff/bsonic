@@ -262,10 +262,11 @@ pub fn cases() -> Vec<Case> {
             &sized,
             vec![doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}}, doc! {"$limit": 3}],
         ),
-        // A $skip past the $limit before it leaves nothing, but the query layer still reads the
-        // documents the limit keeps, and sorts them: their errors are the pipeline's.
+        // A $skip past the $limit before it leaves nothing, and the query layer then reads nothing,
+        // not even a document the limit keeps that would fail; a $sort before them still sorts,
+        // and fails as the sort does.
         pipeline(
-            "optimize/a-skip-past-the-limit-still-reads-what-the-limit-keeps",
+            "optimize/a-skip-past-the-limit-never-reads-a-document-that-fails",
             &sized,
             vec![doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}}, doc! {"$limit": 3}, doc! {"$skip": 5}],
         ),

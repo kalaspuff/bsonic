@@ -7814,7 +7814,7 @@ documents: as above
 aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 3 } ]
 answer: error 17124: PlanExecutor error during aggregation :: caused by :: The argument to $size must be an array, but was of type: string
 
-### pipeline/optimize/a-skip-past-the-limit-still-reads-what-the-limit-keeps
+### pipeline/optimize/a-skip-past-the-limit-never-reads-a-document-that-fails
 documents: as above
 aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 3 }, { $skip: 5 } ]
 answer: []

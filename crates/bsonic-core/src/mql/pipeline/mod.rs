@@ -877,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_skip_past_a_limit_reads_what_the_limit_keeps_only_after_a_sort() {
+    fn a_sort_before_a_skip_past_its_limit_still_sorts() {
         // As on a server: a $sort runs, and fails, though the $skip after its limit leaves
         // nothing; without a $sort, the query layer reads nothing.
         let run = |stages: Vec<Document>, stored: &[Document]| {
