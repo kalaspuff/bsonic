@@ -143,9 +143,8 @@ conditions one at a time takes linear time.
   quote a document or the server's error message (a hook that ran a query, say); they now name the
   exception's class and the frames it was raised in. `repr()` of a `bsonic.Response` showed its
   `output`, the documents the operation returned, which a middleware that logs responses wrote to
-  its logs; it now leaves it out (`response.output` still holds them).
-
-### Bug fixes ([#560](https://github.com/kalaspuff/bsonic/pull/560))
+  its logs; it now leaves it out (`response.output` still holds them)
+([#560](https://github.com/kalaspuff/bsonic/pull/560)).
 
 ### Bug fixes
 
@@ -256,9 +255,8 @@ conditions one at a time takes linear time.
   process out of memory. A filter now stops at `max_time` with the server's `MaxTimeMSExpired`
   (50), and at the client's timeout with the client's own timeout error, after the match that runs;
   and compiled patterns may take 512 MiB at once, past which a pattern is refused with
-  `UnsupportedFeatureError` ([#570](https://github.com/kalaspuff/bsonic/issues/570)).
-
-### Performance ([#580](https://github.com/kalaspuff/bsonic/pull/580), [#570](https://github.com/kalaspuff/bsonic/issues/570))
+  `UnsupportedFeatureError` ([#580](https://github.com/kalaspuff/bsonic/pull/580),
+[#570](https://github.com/kalaspuff/bsonic/issues/570)).
 
 - **The in-memory MongoDB answers commands in a transaction as servers do**: in a transaction,
   `create` of a collection that exists failed with 48 as servers do, but a view or a time series
