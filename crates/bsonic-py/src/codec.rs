@@ -132,7 +132,13 @@ pub(crate) fn type_name(value: &Bound<'_, PyAny>) -> String {
 
 /// Where a value is in the document being encoded, for messages (`address.zip`, `tags[2]`).
 pub(crate) enum Segment {
+    /// A key shown as it is: a model's field, or a key of a document the application gave as it is
+    /// to be sent (a raw document, filter or update).
     Key(String),
+    /// A key of data, which may hold personal data: a dict field's, and the keys below the top of
+    /// the values a model writes or `from_document()` is given (shown as `[…]`, as the decoder's
+    /// messages show the keys of dict fields).
+    Masked,
     Index(usize),
 }
 
@@ -257,6 +263,7 @@ impl EncodeError {
     pub(crate) fn into_py(self, py: Python<'_>, what: &str) -> PyErr {
         let parts = self.path.iter().rev().map(|segment| match segment {
             Segment::Key(key) => format!(".{key}"),
+            Segment::Masked => "[…]".to_owned(),
             Segment::Index(index) => format!("[{index}]"),
         });
         let location = format!("{what}{}", elide_path(parts.collect()));
@@ -425,16 +432,13 @@ impl<'py> Encoder<'py> {
     }
 
     pub(crate) fn element(&mut self, key: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, depth: usize) -> Encoded {
+        // The messages never quote the key, which may be data (an email address as a key).
         let Ok(key) = key.cast::<PyString>() else {
-            return Err(refuse(format!(
-                "document keys must be str, got {} {}",
-                type_name(key),
-                key.repr().map_or_else(|_| String::new(), |repr| repr.to_string())
-            )));
+            return Err(refuse(format!("document keys must be str, got {}", type_name(key))));
         };
         let key = key.to_str().map_err(python)?;
         if key.as_bytes().contains(&0) {
-            return Err(refuse(format!("keys must not contain NUL characters, got {key:?}")));
+            return Err(refuse("keys must not contain NUL characters"));
         }
         if self.strict {
             check_key(key)?;
@@ -443,7 +447,11 @@ impl<'py> Encoder<'py> {
         self.buffer.push(0);
         self.buffer.extend_from_slice(key.as_bytes());
         self.buffer.push(0);
-        let tag = self.value(value, depth).at(|| Segment::Key(key.to_owned()))?;
+        // Below the top of a strict document (a model's values, a document from_document() is
+        // given), keys are data: messages mask them. A top-level key names a field.
+        let masked = self.strict && depth > 1;
+        let tag =
+            self.value(value, depth).at(|| if masked { Segment::Masked } else { Segment::Key(key.to_owned()) })?;
         self.buffer[tag_at] = tag;
         Ok(())
     }
@@ -573,10 +581,10 @@ impl<'py> Encoder<'py> {
         let text = value.str().map_err(python)?;
         let text = text.to_str().map_err(python)?;
         let inexact = || {
-            refuse(format!(
-                "{text} cannot be stored exactly as a BSON decimal128 (34 significant digits, exponents -6176 to \
-                 6111, and a NaN that is quiet, unsigned and without a payload)"
-            ))
+            refuse(
+                "the Decimal cannot be stored exactly as a BSON decimal128 (34 significant digits, exponents -6176 \
+                 to 6111, and a NaN that is quiet, unsigned and without a payload)",
+            )
         };
         // decimal128 would round more than 34 digits (zeros too), clamp an exponent beyond its range,
         // and store every NaN as the same one.

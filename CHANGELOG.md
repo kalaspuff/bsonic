@@ -32,6 +32,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   default: left out or `null`, it takes a new value of the model's factory for each input. A factory
   of an empty container (`list`, `dict`) keeps its default.
 
+- **`from_document()` checks the keys of the document that an upgrade returns**: a model's
+  `@bsonic.upgrade` methods run when a document given to `Model.from_document()` (or a
+  `PydanticModel`'s) does not fit, and what they returned was kept unchecked as the instance's
+  stored document, so an upgrade that makes keys of values (a list of pairs into a dict) let keys
+  that start with `$` or contain `.` reach what `put()` and `create()` write. They raise
+  `InvalidDocumentError`, as in the given document.
+
 - **`rename_from()` and `rename_to()` refuse the keys of a subclass's fields**: on a polymorphic
   model, `Person.nick.rename_from("token")` checked only the fields of `Person`, so an update
   through the base could move the value of a field that a subclass declares (a `secret=True` one
@@ -39,6 +46,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   whose field holds an instance of a subclass. The key of a field of the model's subclasses, whose
   documents such an update writes, and of the subclasses of an embedded document, is now refused
   (`ValueError`) as a key of the model's own fields is.
+
+- **`PydanticModel.model_validate()` refuses the fields bsonic sets under a path alias and from
+  attributes**: a request body could still set `created_at`, `updated_at` or `version` through a
+  field's `validation_alias` that is an `AliasPath` (alone or among `AliasChoices`), whose value
+  the check of input keys never looked for, and through `model_validate(obj, from_attributes=True)`
+  of an object that holds them (a request body validated into a plain model with
+  `extra="allow"`, a dataclass), which it never checked. `put()` kept such a `created_at`. Both
+  are refused now with the `ValidationError` that a key of the input gets; an instance of a bsonic
+  model, which is code, is taken from attributes as before.
 
 - **A key of a value of any type is never read as an index of an array**: an update action on a
   key of an `Any` field, or of a `dict[str, Any]`'s value (`Profile.settings[key].set(...)`), was
@@ -50,6 +66,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   document raises `ValidationError` where one is an array), and through `each()` or `where()` it
   changes only the elements whose such values are not arrays. `F()` paths are as before.
 
+- **bsonic's own error messages no longer quote values, ids or the keys of data**: as `errors.py`
+  and the architecture promise, since messages end up in logs (an `ObjectId` `_id`, never personal
+  data, is still named). A read's `DocumentDecodeError` named the document's `_id` whatever it was
+  (now only an `ObjectId`; any other: "a document of db.coll; its _id is in .id"); the encoder quoted
+  a `Decimal` it could not store exactly, a key holding NUL and the `repr()` of a key that is not a
+  `str`; the paths of refusals showed the keys of dict fields and of `Any` values that a model
+  writes or `from_document()` is given (`Profile.scores.ada@example.com: ...`, now
+  `Profile.scores[…]: ...`, as reads already showed them); a `ChangeDecodeError` showed the keys of
+  dict fields in the stored paths a change set; `bsonic.ObjectId(text)` quoted the text it
+  refused; and the note of an `atomic=False` `find_one_and_delete()` whose outcome is unknown
+  quoted the document's id (it now quotes an `ObjectId` only, never an id the application chose). The values stay in the errors' attributes (`.id`, `.errors`). A raw document's keys
+  (`Collection.insert_one({...})`) are still shown: the application wrote them.
+
 - **A raw document nested thousands of levels deep is refused, never a crash**: a
   `bsonic.RawDocument` made of a few kilobytes of BSON nested a thousand levels or more, given to
   a command sent to a server (a filter, an update, a sort or a pipeline of `Collection`'s
@@ -58,6 +87,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   than 200 levels below their root (servers refuse them anyway), with `InvalidDocumentError`; a
   raw document inside a document counts its levels with those that hold it; and every document
   the driver converts is checked first, without recursion.
+
+- **`hook.failed` and a middleware's `Response` no longer carry payloads**: the event of a hook
+  that raised, and its log line, held the exception's `repr()` and its traceback, whose message can
+  quote a document or the server's error message (a hook that ran a query, say); they now name the
+  exception's class and the frames it was raised in. `repr()` of a `bsonic.Response` showed its
+  `output`, the documents the operation returned, which a middleware that logs responses wrote to
+  its logs; it now leaves it out (`response.output` still holds them).
 
 ### Bug fixes
 

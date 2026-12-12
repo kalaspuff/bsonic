@@ -1313,8 +1313,11 @@ async def test_decode_errors_raise_skip_or_call_a_function(models: bsonic.Client
     with pytest.raises(bsonic.DocumentDecodeError) as caught:
         await notes.find().all()
     assert caught.value.id == bad
-    with pytest.raises(bsonic.DocumentDecodeError):
+    # An ObjectId id is named, so that the log line alone finds the document (never personal data).
+    assert f"(document {bad!r} of {notes.collection.full_name}; " in str(caught.value)
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
         await notes.get(bad)
+    assert f"(document {bad!r} of {notes.collection.full_name}; repair it)" in str(caught.value)
     skipped: list[bsonic.Event] = []
     models.on("document.skipped", skipped.append)
     assert [note.id for note in await notes.find().on_decode_error("skip").all()] == [good.id]
@@ -1340,6 +1343,19 @@ async def insert_invalid_utf8(notes: bsonic.Repository[Note], field_name: str = 
     return id
 
 
+async def test_a_decode_error_never_quotes_an_id_the_application_chose(models: bsonic.Client) -> None:
+    # A str id may be data (an email address): it is in .id, and the message only says so.
+    places = models.model(Place)
+    email = "-".join(("ada", "example", "com"))
+    await places.collection.insert_one({"_id": email, "kind": 5})
+    for read in (lambda: places.find().all(), lambda: places.get(email)):
+        with pytest.raises(bsonic.DocumentDecodeError) as caught:
+            await read()
+        assert caught.value.id == email
+        assert email not in str(caught.value)
+        assert f"a document of {places.collection.full_name}; its _id is in .id" in str(caught.value)
+
+
 async def test_a_string_that_is_not_valid_utf8_fails_only_its_document(models: bsonic.Client) -> None:
     notes = models.model(Note)
     good = await notes.create(Note(title="good"))
@@ -1359,8 +1375,7 @@ async def test_a_string_that_is_not_valid_utf8_fails_only_its_document(models: b
         message = str(caught.value)
         assert caught.value.id == bad
         assert [error.path for error in caught.value.errors] == ["title"]
-        assert str(bad) in message
-        assert notes.collection.full_name in message
+        assert f"document {bad!r} of {notes.collection.full_name}" in message
         assert "\ufffd" not in message
         # get() has no policy to name; queries do.
         assert ('on_decode_error("skip")' in message) == (position < 4)

@@ -113,7 +113,7 @@ def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> No
         ({"$where": "sleep(1000)"}, r"document: keys must not start with '\$'"),
         ({"a.b": 1}, r"document: keys must not contain '\.'"),
         ({"": 1}, "document: keys must not be empty"),
-        ({"legacy": {"n": {"$gt": 1}}}, r"document\.legacy\.n: keys must not start with '\$'"),
+        ({"legacy": {"n": {"$gt": 1}}}, r"document\.legacy\[…\]: keys must not start with '\$'"),
         ({"legacy": [{"$ne": None}]}, r"document\.legacy\[0\]: keys must not start with '\$'"),
         ({"address": {"street": "s", "$set": {"role": "admin"}}}, r"document\.address: keys must not start"),
         ({"address": {"street": "s", "zip.code": "1"}}, r"document\.address: keys must not contain '\.'"),
@@ -125,6 +125,32 @@ def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> No
     user = User.from_document({**base, "legacy": "$where", "tags": ["$gt", "a.b"]})
     assert undeclared(user) == {"legacy": "$where"}
     assert user.tags == ["$gt", "a.b"]
+
+
+def test_documents_that_from_document_upgrades_cannot_hold_operators_or_paths() -> None:
+    # An upgrade may make keys of the given document's values (pairs into a dict): what it returns
+    # is checked as the given document is, since the instance keeps it as what is stored.
+    class Account(bsonic.Model, collection="accounts"):
+        prefs: Attr[dict[str, str]] = field(default_factory=dict)
+
+        @bsonic.upgrade
+        @classmethod
+        def pairs(cls, document: dict[str, Any]) -> dict[str, Any]:
+            if isinstance(document.get("prefs"), list):
+                document["prefs"] = dict(document["prefs"])
+                document["legacy"] = dict(document["prefs"])
+            return document
+
+    base = {"_id": ObjectId()}
+    for pairs, message in [
+        ([["$where", "1"]], r"document\.prefs: keys must not start with '\$'"),
+        ([["a.b", "1"]], r"document\.prefs: keys must not contain '\.'"),
+    ]:
+        with pytest.raises(bsonic.InvalidDocumentError, match=message):
+            Account.from_document({**base, "prefs": pairs})
+    account = Account.from_document({**base, "prefs": [["theme", "$dark"]]})
+    assert account.prefs == {"theme": "$dark"}
+    assert undeclared(account) == {"legacy": {"theme": "$dark"}}
 
 
 def test_forbidden_undeclared_keys_fail_reads() -> None:
@@ -369,3 +395,28 @@ def test_diffs_set_changed_paths_and_unset_removed_keys() -> None:
         diff({"_id": 2, "a": 1}, {"_id": 1, "a": 1})
     with pytest.raises(ValueError, match="not a BSON document"):
         RawBatch.from_documents([b"nope"])
+
+
+class Scored(bsonic.Model, collection="scored"):
+    scores: Attr[dict[str, Any]] = field(default_factory=dict)
+    blob: Attr[Any] = field(default=None)
+
+
+def test_refusals_of_what_a_model_writes_mask_the_keys_of_its_values() -> None:
+    # The keys of a dict field or of an Any value are data (an email address as a key, say), and
+    # messages end up in logs: they show [...] in their place, as the decoder's messages do.
+    key = "-".join(("ada", "example", "com"))
+    refused = [
+        ({"scores": {key: {"$gt": 1}}}, "scores[…]"),
+        ({"blob": {key: {"a.b": 1}}}, "blob[…]"),
+        ({"blob": {"a": {key + "\0": 1}}}, "blob[…]"),
+    ]
+    for values, path in refused:
+        with pytest.raises(bsonic.ValidationError) as caught:
+            _core.encode_model(Scored.__bsonic_plan__, Scored(**values))
+        assert path in str(caught.value), str(caught.value)
+        assert key not in str(caught.value)
+        with pytest.raises(bsonic.InvalidDocumentError) as caught:
+            Scored.from_document({"_id": ObjectId(), **values})
+        assert path in str(caught.value), str(caught.value)
+        assert key not in str(caught.value)
