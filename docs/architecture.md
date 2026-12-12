@@ -486,6 +486,9 @@ These are relied upon across layers; tests cover each of them.
    bsonic's own text never quotes document values other than an `ObjectId` `_id`, which is never
    personal data and names the document (`.key_value` carries the key, `.id` any other id). The server's
    message, kept in the errors it returned, may quote them; events and telemetry never carry it.
+   An exception of the application's own code that a refusal reports (a discriminator function's,
+   a codec's other than a `ValueError` or `TypeError`) is named by its class and chained as the
+   error's `__cause__`, which tracebacks (`logger.exception()`, error trackers) print with its text.
 7. **Documents read back as stored.** Every BSON type maps to one Python type and back
    ([ADR 0005](adr/0005-bson-type-mapping.md)); key order is kept; datetimes are aware and in
    UTC. A model instance holds what its annotations declare: values are checked when they are

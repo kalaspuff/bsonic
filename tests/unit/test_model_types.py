@@ -488,17 +488,40 @@ class StrictInvoice(bsonic.Model, collection="strict_invoices"):
 
 async def test_any_exception_a_codec_raises_on_a_stored_value_is_a_problem_of_the_field() -> None:
     # A KeyError (or any exception but ValueError and TypeError) names the field, the codec and
-    # the exception's type, and on_decode_error() skips the document as it does any other problem.
-    expected = r"total: StrictMoney cannot read the stored value: KeyError: 'cents'"
-    with pytest.raises(DocumentDecodeError, match=expected):
+    # the exception's class, and on_decode_error() skips the document as it does any other problem.
+    # Its text may quote the stored value (a KeyError quotes a key): it is the error's __cause__.
+    expected = r"total: StrictMoney cannot read the stored value: it raised KeyError$"
+    with pytest.raises(DocumentDecodeError, match=expected) as caught:
         StrictInvoice.from_document({"_id": ObjectId(), "name": "bad", "total": {"no": "cents"}})
+    assert isinstance(caught.value.__cause__, KeyError)
+    assert "cents" not in str(caught.value)
     async with bsonic.testing.memory_client() as client:
         invoices = client.model(StrictInvoice)
         await invoices.create(StrictInvoice(name="good", total=Money(5, "SEK")))
         await invoices.collection.insert_one({"name": "bad", "total": {"no": "cents"}})
-        with pytest.raises(DocumentDecodeError, match="KeyError: 'cents'"):
+        with pytest.raises(DocumentDecodeError, match="it raised KeyError") as caught:
             await invoices.find().all()
+        assert isinstance(caught.value.__cause__, KeyError)
         assert [invoice.name for invoice in await invoices.find().on_decode_error("skip").all()] == ["good"]
+
+
+class LookupCodec(MoneyCodec):
+    @override
+    def encode(self, value: Money) -> dict[str, object]:
+        raise KeyError(f"s3ntinel-572 {value.currency}")
+
+
+class LookupInvoice(bsonic.Model, collection="lookup_invoices"):
+    total: Attr[Money] = field(codec=LookupCodec())
+
+
+def test_an_exception_a_codec_raises_on_a_write_is_named_by_its_class() -> None:
+    # A ValueError or a TypeError says what the value may be (bsonic.Codec asks it not to quote it);
+    # any other exception's text is incidental, and may quote the value: the error's __cause__.
+    with pytest.raises(InvalidDocumentError, match=r"total: its codec raised KeyError$") as caught:
+        LookupInvoice(total=Money(5, "s3ntinel-572")).to_document()
+    assert "s3ntinel-572" not in str(caught.value)
+    assert isinstance(caught.value.__cause__, KeyError)
 
 
 class Stop(BaseException):

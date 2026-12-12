@@ -25,6 +25,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload, override
 
+from bsonic._utils import described
 from bsonic.codecs import Codec  # noqa: TC001 - typing.get_type_hints() reads it (#533)
 
 if TYPE_CHECKING:
@@ -1024,10 +1025,8 @@ class ChosenBy:
             # union would take whichever member the dict fits.
             values = " or ".join(repr(key) for key in self.members)
             # The value may come from a request: its type only (pydantic's error holds the input).
-            kind = type(chosen).__name__
             raise ValueError(
-                f"{self.field} is {'an' if kind[:1].lower() in 'aeiou' else 'a'} {kind} that chooses no member: set "
-                f"{self.field} to {values}"
+                f"{self.field} is {described(chosen)} that chooses no member: set {self.field} to {values}"
             )
         validate = getattr(member, "model_validate", None)
         return value if validate is None else validate(value)

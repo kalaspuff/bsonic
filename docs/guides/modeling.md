@@ -2014,9 +2014,12 @@ reads, and the codecs of this page pass strict mode as they are.
 
 A stored value that `decode()` cannot read, whatever it raises (the `KeyError` of a document
 without `cents` here, or a `ValueError`), is a document that does not fit its field: the read
-raises `DocumentDecodeError`, naming the field, the codec and the exception (with its type, unless
-it is a `ValueError` or a `TypeError`: `total: Money cannot read the stored value: KeyError: 'cents'`),
-or does what its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+raises `DocumentDecodeError`, or does what its `on_decode_error` says ([Documents that do not
+fit](repositories.md#documents-that-do-not-fit)). The error names the field and the codec, with the
+message of a `ValueError` or a `TypeError` (which, as `validate()`'s, says what is wrong without
+quoting the value); any other exception's text is incidental (a `KeyError` quotes the key), so the
+message names its class (`total: Money cannot read the stored value: it raised KeyError`), and the
+exception is the error's `__cause__`.
 `MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
 
 `None` never reaches the codec of an optional field (`Attr[Money | None]`), which stores `None` as

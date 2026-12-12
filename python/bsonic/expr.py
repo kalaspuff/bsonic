@@ -25,6 +25,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload, override
 
 from bsonic._schema import FieldSpec, Invalid, TypeSpec, resolve_type, schema_of
+from bsonic._utils import described
 from bsonic.errors import FieldError
 from bsonic.expressions import (
     _ANY,
@@ -251,10 +252,7 @@ def _shown(value: object) -> str:
 
     A constant may come from a request, and messages end up in logs.
     """
-    if isinstance(value, (Path, Expression)):
-        return repr(value)
-    name = type(value).__name__
-    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
+    return repr(value) if isinstance(value, (Path, Expression)) else described(value)
 
 
 class _Text:

@@ -539,7 +539,11 @@ impl<'py> Encoder<'py> {
                         "got None, which {shown} does not allow: declare {shown} | None to store None as null"
                     )));
                 }
-                let stored = codec.codec.bind(py).call_method1(intern!(py, "encode"), (value,)).map_err(python)?;
+                let stored = codec
+                    .codec
+                    .bind(py)
+                    .call_method1(intern!(py, "encode"), (value,))
+                    .map_err(crate::codec::codec_raised)?;
                 self.typed(&codec.inner, &stored, depth)
             }
             Kind::Ref(reference) => match value.cast::<crate::reference::PyReference>() {

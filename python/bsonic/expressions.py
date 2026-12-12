@@ -56,6 +56,7 @@ from bsonic._schema import (
     schema_of,
     subclasses,
 )
+from bsonic._utils import described, with_article
 from bsonic.errors import FieldError, ValidationError, validation_error
 from bsonic.geo import EARTH_RADIUS, Geometry, GeometryCodec, MultiPolygon, Point, Polygon
 from bsonic.refs import find_unwritten
@@ -2598,24 +2599,20 @@ def _member_guard(path: Path[Any], union: Path[Any], members: tuple[type, ...], 
         assert chosen is not None
         values = " or ".join(repr(value) for member in members for value in chosen.values_of(member))
         told = f"{chosen.sibling.name} chooses it"
-        advice = f"set {union!r} whole, to {_a(owners)}, and {chosen.sibling.name} to {values} with it"
+        advice = f"set {union!r} whole, to {with_article(owners)}, and {chosen.sibling.name} to {values} with it"
     else:
         told = f"by its {kind[2]}"
-        advice = f"set {union!r} whole, to {_a(owners)}"
+        advice = f"set {union!r} whole, to {with_article(owners)}"
     # A document without the union passes: the action's own guards say it is missing.
     absent = ~_Field(union, (("$type", "object"),))
     return _Guard(
         absent | _member_condition(union, members),
         FieldError(
             path._python,
-            f"the document's {union._python} is {_a(others)} ({told}), and {name} is a field of {owners}: {advice}",
+            f"the document's {union._python} is {with_article(others)} ({told}), and {name} is a field of {owners}: "
+            f"{advice}",
         ),
     )
-
-
-def _a(name: str) -> str:
-    """``name`` (of a class) after "a" or "an"."""
-    return f"{'an' if name[:1] in 'AEIOU' else 'a'} {name}"
 
 
 def _matching(element: Path[Any], condition: object, what: str) -> Condition:
@@ -4919,7 +4916,7 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
                 continue
             choosing = " or ".join(repr(value) for value in chosen.values.values())
             raise ValueError(
-                f"{path!r}.set() of a dict, and {sibling.name} is set to {_described(given)} that chooses no member "
+                f"{path!r}.set() of a dict, and {sibling.name} is set to {described(given)} that chooses no member "
                 f"of {field.type.name}: set {sibling.name} to {choosing}"
             )
         validate = getattr(member, "model_validate", None)  # dicts are pydantic's: native members refuse them
@@ -4933,14 +4930,6 @@ def _chosen_members(actions: Sequence[UpdateAction], lenient: bool) -> list[Upda
             raise _invalid(path, Invalid(problems_without_input(error)), value.given) from None
         built[index] = path.set(instance) if action.operator == "$set" else path.set_on_insert(instance)
     return built
-
-
-def _described(value: object) -> str:
-    """A value that chooses the member of a union, as messages name it: by its type (it may be data)."""
-    if value is None:
-        return "None"
-    name = type(value).__name__
-    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
 
 
 def _chosen_guards(
@@ -5011,7 +5000,7 @@ def _chosen_guards(
             if chosen_member is not type(member):
                 given = type(member).__name__
                 raise ValueError(
-                    f"{union_action.path!r} is set to a {given}, and {sibling_action.path!r} to {_described(value)} "
+                    f"{union_action.path!r} is set to a {given}, and {sibling_action.path!r} to {described(value)} "
                     f"that chooses {chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
                     f"{' or '.join(repr(value) for value in chosen.values_of(type(member)))}"
                 )
@@ -5031,7 +5020,7 @@ def _chosen_guards(
                 if member is not None and chosen_member is not type(member):
                     raise ValueError(
                         f"{path!r} is set to a {type(member).__name__}, and the filter's equality gives {sibling.name} "
-                        f"{_described(value)} that chooses {chosen_member.__name__ if chosen_member else 'no member'}: "
+                        f"{described(value)} that chooses {chosen_member.__name__ if chosen_member else 'no member'}: "
                         "set "
                         f"{union.name} to a {chosen_member.__name__ if chosen_member else 'member it chooses'}, or "
                         f"put {sibling.name} == "
@@ -5045,7 +5034,7 @@ def _chosen_guards(
             if given is not None and chosen_member is not type(given):
                 raise ValueError(
                     f"the filter's equality gives {path._owner()}{union.name} a {type(given).__name__}, and {path!r} "
-                    f"is set to {_described(value)} that chooses "
+                    f"is set to {described(value)} that chooses "
                     f"{chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
                     f"{' or '.join(repr(value) for value in chosen.values_of(type(given)))}"
                 )
@@ -5088,7 +5077,7 @@ def _chosen_guards(
             member = chosen.member(value)
             if member is None:  # an int or a str that chooses (a Literal's or an enum's values all do)
                 raise ValueError(
-                    f"{path!r} is set to {_described(value)} that chooses no member of {union.name} "
+                    f"{path!r} is set to {described(value)} that chooses no member of {union.name} "
                     f"({union.type.name}): set it to {' or '.join(repr(value) for value in chosen.values.values())}"
                 )
             values = chosen.values_of(member)

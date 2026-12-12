@@ -165,6 +165,19 @@ def count(value: int | None, name: str, *, minimum: int = 1, maximum: int = MAX_
     return value
 
 
+def with_article(name: str) -> str:
+    """``name`` (of a class or a type) after "a" or "an", for messages: ``a str``, ``an int``."""
+    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
+
+
+def described(value: object) -> str:
+    """A value as messages name it without quoting it, by its type (``a str``; ``None`` as it is).
+
+    Values may come from requests or documents, and messages end up in logs.
+    """
+    return "None" if value is None else with_article(type(value).__name__)
+
+
 def slot_copier[T](cls: type[T]) -> Callable[[T], T]:
     """A function that copies an instance of ``cls`` (or of a subclass): ``cls``'s own slots, bound to the same objects.
 

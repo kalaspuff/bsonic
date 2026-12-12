@@ -36,6 +36,7 @@ from bsonic import _core
 from bsonic import _delete_rules as _rules
 from bsonic._normalize import stored_forms
 from bsonic._schema import Invalid, epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
+from bsonic._utils import described
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -74,7 +75,6 @@ from bsonic.expressions import (
     SortKey,
     UpdateAction,
     _condition,
-    _described,
     _subclass_scope,
     _unwrap,
     check_reached,
@@ -4588,7 +4588,7 @@ def _check_chosen_inserts(
         if value is not None and member is not type(value):
             raise ValueError(
                 f"upsert of {name}: the filter's equality gives {name}.{spec.name} a {type(value).__name__}, and "
-                f"{name}.{sibling.name} {_described(chooser)} that chooses "
+                f"{name}.{sibling.name} {described(chooser)} that chooses "
                 f"{member.__name__ if member is not None else 'no member'}: put {name}.{sibling.name} == "
                 f"{' or '.join(repr(value) for value in chosen.values_of(type(value)))} in the filter"
             )

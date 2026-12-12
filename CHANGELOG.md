@@ -106,7 +106,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   that chooses no member of Box | Crate`; a read's `FieldError` holds the value); a discriminator
   function that raised had its exception's text in the message, which now names its class, the
   exception being the error's `__cause__` (on reads too, through every read path), and the tag it
-  gave is named by its type; and a stored datetime Python cannot hold quoted its milliseconds, a
+  gave is named by its type; so is an exception other than a `ValueError` or `TypeError` that a
+  codec's `decode()` or `encode()` raised (`total: Money cannot read the stored value: it raised
+  KeyError`, where it quoted `KeyError: 'cents'`); and a stored datetime Python cannot hold quoted its milliseconds, a
   stored reference quoted its model name and keys, a reference given as a dict of other keys
   quoted them, `bsonic.path()` quoted the name it refused (a request's sort field), a refused
   distance quoted it, and `bsonic.expr` refusals quoted their constants (now `Order.qty + a str`)

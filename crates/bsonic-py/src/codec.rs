@@ -192,6 +192,25 @@ pub(crate) fn refuse_because(message: impl Into<String>, cause: PyErr) -> Box<En
     Box::new(EncodeError { message: message.into(), cause: Some(cause), path: Vec::new() })
 }
 
+/// An exception that a codec's `validate()` or `encode()` raised: a `ValueError` or a `TypeError`
+/// says what the value may be, as `bsonic.Codec` asks (without quoting it), and keeps its message;
+/// any other `Exception` (an `AttributeError`, a `KeyError`) is incidental, its text may quote the
+/// value, and the message names its class only, the exception being the error's `__cause__`.
+/// `MemoryError`, and what is not an `Exception`, propagate as they are.
+pub(crate) fn codec_raised(error: PyErr) -> Box<EncodeError> {
+    Python::attach(|py| {
+        if error.is_instance_of::<PyValueError>(py)
+            || error.is_instance_of::<PyTypeError>(py)
+            || !error.is_instance_of::<pyo3::exceptions::PyException>(py)
+            || error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+        {
+            return python(error);
+        }
+        let kind = error.get_type(py).qualname().map_or_else(|_| "an exception".to_owned(), |name| name.to_string());
+        refuse_because(format!("its codec raised {kind}"), error)
+    })
+}
+
 pub(crate) fn python(error: PyErr) -> Box<EncodeError> {
     Box::new(EncodeError { message: String::new(), cause: Some(error), path: Vec::new() })
 }
@@ -866,7 +885,7 @@ impl<'py> Encoder<'py> {
             if error.is_instance_of::<PyValueError>(py) || error.is_instance_of::<PyTypeError>(py) {
                 refuse(format!("{}: {}", type_name(value), error.value(py)))
             } else {
-                python(error)
+                codec_raised(error)
             }
         };
         let codec = self.types.type_codec.bind(py).call1((&class,)).map_err(refused)?;
