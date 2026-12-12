@@ -92,11 +92,9 @@ pub(crate) enum DictWalk {
     /// With the GIL: only the encoder's own calls into Python can change the dict, and its size is
     /// compared after each item.
     Plain,
-    /// Without the GIL, on Python 3.14 and later: as [`DictWalk::Plain`], in a critical section on
-    /// the dict, so that each comparison and pyo3's step after it see the dict as one.
-    Locked,
-    /// Without the GIL, on Python 3.13: from a copy of the items (its critical sections are not
-    /// reentrant, so that pyo3's step would release the dict before it reads it).
+    /// Without the GIL: from a copy of the items. (Not in a critical section on the dict for the
+    /// whole walk: a child that another thread's fork() made meanwhile would find the dict locked
+    /// for good, and hang when it touches it.)
     Copied,
 }
 
@@ -136,7 +134,6 @@ pub(crate) fn types(py: Python<'_>) -> PyResult<&'static Types> {
                 .unwrap_or(true)
             {
                 true => DictWalk::Plain,
-                false if py.version_info() >= (3, 14) => DictWalk::Locked,
                 false => DictWalk::Copied,
             },
         })
@@ -244,13 +241,10 @@ pub(crate) fn python(error: PyErr) -> Box<EncodeError> {
 /// of a dict raises `RuntimeError` there. With the GIL, only the encoder's own calls into Python (in
 /// `write`) can change the dict between that comparison and pyo3's.
 ///
-/// Without the GIL, another thread could: the walk then holds a critical section on the dict
-/// ([`DictWalk::Locked`]), which pyo3's own steps enter again without releasing it, so that no
-/// thread changes the dict between a comparison and the step after it. The section is released
-/// only while `write` blocks (on another object's lock, or in Python code that waits), and a
-/// change of the dict's size made meanwhile is refused at the next comparison. On Python 3.13,
-/// whose critical sections cannot be entered again, the items are copied first (`PyDict_Items`,
-/// under the dict's lock) and written as they were ([`DictWalk::Copied`]).
+/// Without the GIL, another thread could: the items are copied first (`PyDict_Items`, under the
+/// dict's lock) and written as they were ([`DictWalk::Copied`]). A critical section held on the
+/// dict for the whole walk would stay locked in a child that another thread's `fork()` made
+/// meanwhile (CPython does not release it at the fork), which then hangs when it touches the dict.
 #[inline]
 pub(crate) fn for_each_item<'py>(
     dict: &Bound<'py, PyDict>,
@@ -259,7 +253,6 @@ pub(crate) fn for_each_item<'py>(
 ) -> Encoded {
     match types.dicts {
         DictWalk::Plain => walk(dict, write),
-        DictWalk::Locked => walk_locked(dict, write),
         DictWalk::Copied => walk_copied(dict, write),
     }
 }
@@ -286,15 +279,6 @@ fn walk<'py>(
         Some(_) => Err(changed_while_encoded()),
         None => Ok(()),
     }
-}
-
-/// [`walk`] in a critical section on the dict ([`DictWalk::Locked`]).
-#[inline(never)]
-fn walk_locked<'py>(
-    dict: &Bound<'py, PyDict>,
-    write: impl FnMut(Bound<'py, PyAny>, Bound<'py, PyAny>) -> Encoded,
-) -> Encoded {
-    pyo3::sync::critical_section::with_critical_section(dict.as_any(), || walk(dict, write))
 }
 
 /// [`for_each_item`] from a copy of the items ([`DictWalk::Copied`]), refused when the dict's size

@@ -257,6 +257,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   written, as with the GIL. Inserting 1,000 dicts in one call takes ~5% less CPU on 3.15t; the GIL
   builds are unchanged ([#547](https://github.com/kalaspuff/bsonic/issues/547)).
 
+- **A child that another thread's `fork()` makes never hangs on a dict bsonic was encoding**: since
+  the change above, the critical section held on a dict for the whole of its encoding stayed
+  locked in a child process forked by another thread meanwhile (CPython does not release it at
+  `fork()`), and the child hung as soon as it touched that dict (every one of 20 forks of a
+  probe on 3.15t, none before). Free-threaded builds write a dict from a copy of its items again,
+  as 0.7.1 did, at the cost of the copy that the change above saved: the dict is locked only while
+  its items are copied, as Python's own dict methods lock it (a child forked at that very moment
+  can still find it locked, as with any object another thread touches then: CPython's free-threaded
+  builds do not release such locks at `fork()`).
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
