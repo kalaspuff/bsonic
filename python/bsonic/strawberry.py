@@ -64,7 +64,7 @@ import operator
 import sys
 import types
 import typing
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Final, Union
 
 try:
     import pydantic
@@ -363,9 +363,54 @@ def _decorate(
         if changed:
             _convert_ids(built, changed)
         _keep_source(built, model, changed)
+        if options.get("is_input", False) or wrap is _strawberry_input:
+            _fresh_defaults(built, fields)
         return built
 
     return decorate
+
+
+#: Default factories whose every value is the same (an empty container): a schema may show it.
+_SAME_EVERY_TIME: Final = (list, dict, set, frozenset, tuple)
+
+
+def _fresh_defaults(cls: builtins.type[Any], fields: Mapping[str, Any]) -> None:
+    """Has an input type's fields whose model default comes from a factory take a new one for each input.
+
+    Strawberry shows a field's default in the schema, calling its ``default_factory`` once when the
+    type is made, and GraphQL fills that one value in for every request that leaves the field out:
+    every new document would get the same id (which ``put()`` then overwrites) or the same
+    timestamp. Such a field is optional in the schema, without a default; left out, it takes the
+    factory's value when the input is made, and given ``null``, ``to_pydantic()`` calls the factory.
+    A factory of an empty container (``list``) keeps its default in the schema.
+    """
+    from strawberry.types.base import StrawberryOptional
+    from strawberry.types.unset import UNSET
+
+    fresh: dict[str, Callable[[], Any]] = {}
+    for field in cls.__strawberry_definition__.fields:
+        info = fields.get(field.python_name)
+        factory = getattr(info, "default_factory", None)
+        if factory is None or any(factory is kind for kind in _SAME_EVERY_TIME) or field.base_resolver is not None:
+            continue
+        if getattr(info, "default_factory_takes_data", False):  # (Strawberry cannot call one either)
+            continue
+        field.default_value = UNSET
+        if not isinstance(field.type, StrawberryOptional):
+            field.type = StrawberryOptional(field.type)
+            fresh[field.python_name] = factory
+    if not fresh:
+        return
+    original = cls.to_pydantic
+
+    def to_pydantic(self: Any, **kwargs: Any) -> Any:
+        if getattr(self, "_bsonic_source", None) is None:  # not an edit of a stored instance
+            for name, factory in fresh.items():
+                if name not in kwargs and getattr(self, name, None) is None:
+                    kwargs[name] = factory()  # null: the model's default, as when it is left out
+        return original(self, **kwargs)
+
+    cls.to_pydantic = to_pydantic
 
 
 #: What ``refs=`` maps a field to: a Strawberry type of a ``PydanticModel`` target (made by
@@ -934,7 +979,11 @@ def input[M: PydanticModel](
     """``strawberry.experimental.pydantic.input`` for a :class:`bsonic.PydanticModel`: :func:`type` of an input type.
 
     ``to_pydantic()`` hands a reference's ``ID`` to the model, which validates it as it validates
-    the id in a request body.
+    the id in a request body. A field whose model default comes from a factory (the id, a
+    timestamp) is optional in the schema, without a default: each input that leaves it out, or
+    gives ``null``, takes a new value of the factory (Strawberry alone shows one value, made when
+    the schema is built, which every request would get). A factory of an empty container keeps its
+    default.
     """
     return _decorate(
         _strawberry_input,
