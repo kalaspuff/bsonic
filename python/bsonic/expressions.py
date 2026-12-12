@@ -634,7 +634,8 @@ def _no_encoded_pattern(path: Path[Any], value: Any, encoded: Any, spec: TypeSpe
     if isinstance(encoded.decode(), Regex):
         raise _refuse(
             path,
-            f"a {type(value).__name__} is stored as a regular expression, which $in, $nin, $all and $pull match "
+            f"{with_article(type(value).__name__)} is stored as a regular expression, which $in, $nin, $all and "
+            f"$pull match "
             "as a pattern: compare such values one at a time, with == or contains() (or_() of them)",
         )
     return encoded
@@ -5163,7 +5164,8 @@ def _chosen_guards(
             if chosen_member is not type(member):
                 given = type(member).__name__
                 raise ValueError(
-                    f"{union_action.path!r} is set to a {given}, and {sibling_action.path!r} to {described(value)} "
+                    f"{union_action.path!r} is set to {with_article(given)}, and {sibling_action.path!r} to "
+                    f"{described(value)} "
                     f"that chooses {chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
                     f"{' or '.join(repr(value) for value in chosen.values_of(type(member)))}"
                 )
@@ -5182,10 +5184,12 @@ def _chosen_guards(
                 chosen_member = chosen.member(value)
                 if member is not None and chosen_member is not type(member):
                     raise ValueError(
-                        f"{path!r} is set to a {type(member).__name__}, and the filter's equality gives {sibling.name} "
+                        f"{path!r} is set to {with_article(type(member).__name__)}, and the filter's equality "
+                        f"gives {sibling.name} "
                         f"{described(value)} that chooses {chosen_member.__name__ if chosen_member else 'no member'}: "
                         "set "
-                        f"{union.name} to a {chosen_member.__name__ if chosen_member else 'member it chooses'}, or "
+                        f"{union.name} to "
+                        f"{with_article(chosen_member.__name__ if chosen_member else 'member it chooses')}, or "
                         f"put {sibling.name} == "
                         f"{' or '.join(repr(value) for value in chosen.values_of(type(member)))} in the filter"
                     )
@@ -5196,7 +5200,8 @@ def _chosen_guards(
             chosen_member = chosen.member(value)
             if given is not None and chosen_member is not type(given):
                 raise ValueError(
-                    f"the filter's equality gives {path._owner()}{union.name} a {type(given).__name__}, and {path!r} "
+                    f"the filter's equality gives {path._owner()}{union.name} "
+                    f"{with_article(type(given).__name__)}, and {path!r} "
                     f"is set to {described(value)} that chooses "
                     f"{chosen_member.__name__ if chosen_member else 'no member'}: set {sibling.name} to "
                     f"{' or '.join(repr(value) for value in chosen.values_of(type(given)))}"

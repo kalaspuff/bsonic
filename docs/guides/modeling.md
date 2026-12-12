@@ -1985,18 +1985,21 @@ class Money:
 -->
 <!-- check: alone, strict -->
 ```python
-from typing import Any, cast
+from typing import Any, cast, override
 
 
 class MoneyCodec(bsonic.Codec[Money]):
+    @override
     def validate(self, value: object) -> Money:
         if not isinstance(value, Money):
             raise ValueError(f"expected Money, got {type(value).__name__}")
         return value
 
+    @override
     def encode(self, value: Money) -> dict[str, object]:
         return {"cents": value.cents, "currency": value.currency}
 
+    @override
     def decode(self, value: object) -> Money:
         if not isinstance(value, dict):
             raise ValueError("expected a document")
@@ -2048,7 +2051,7 @@ once, rather than on each field. A class of the application's own declares it on
 <!-- check: script, strict -->
 ```python
 import asyncio
-from typing import ClassVar
+from typing import ClassVar, override
 
 import bsonic
 from bsonic import Attr, field
@@ -2070,14 +2073,17 @@ class Millis:
 
 
 class MillisCodec(bsonic.Codec[Millis]):
+    @override
     def validate(self, value: object) -> Millis:
         if not isinstance(value, Millis):
             raise ValueError(f"expected Millis, got {type(value).__name__}")
         return value
 
+    @override
     def encode(self, value: Millis) -> bsonic.Int64:
         return bsonic.Int64(value.ms)
 
+    @override
     def decode(self, value: object) -> Millis:
         if not isinstance(value, int):
             raise ValueError("expected an integer of milliseconds")
@@ -2113,21 +2119,24 @@ with `bsonic.register_codec(cls, codec)`, as the application starts:
 ```python
 import asyncio
 from fractions import Fraction
-from typing import cast
+from typing import cast, override
 
 import bsonic
 from bsonic import Attr
 
 
 class FractionCodec(bsonic.Codec[Fraction]):
+    @override
     def validate(self, value: object) -> Fraction:
         if not isinstance(value, Fraction):
             raise ValueError(f"expected Fraction, got {type(value).__name__}")
         return value
 
+    @override
     def encode(self, value: Fraction) -> list[int]:
         return [value.numerator, value.denominator]
 
+    @override
     def decode(self, value: object) -> Fraction:
         if not isinstance(value, list):
             raise ValueError("expected [numerator, denominator]")

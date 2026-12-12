@@ -165,9 +165,24 @@ def count(value: int | None, name: str, *, minimum: int = 1, maximum: int = MAX_
     return value
 
 
+#: The capital letters whose names start with a vowel sound ("an SKU", "an HTTPError").
+_VOWEL_LETTERS = frozenset("AEFHILMNORSX")
+
+
 def with_article(name: str) -> str:
-    """``name`` (of a class or a type) after "a" or "an", for messages: ``a str``, ``an int``."""
-    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
+    """``name`` (of a class or a type) after "a" or "an", for messages: ``a str``, ``an int``, ``an Order``.
+
+    By how the name is read: an acronym letter by letter (``an SKU``, ``a URL``), and a ``u`` that
+    sounds "you" (``a User``, ``a Unit``; but ``an Update``) takes "a".
+    """
+    first = name[:1]
+    if name[:2].isalpha() and name[:2].isupper():  # an acronym
+        vowel = first in _VOWEL_LETTERS
+    elif first.lower() == "u":  # "you" before a consonant and a vowel: User, Unit, Usage; Update, Upload
+        vowel = not (len(name) > 2 and name[1].lower() not in "aeiou" and name[2].lower() in "aeiouy")
+    else:
+        vowel = first.lower() in "aeio"
+    return f"{'an' if vowel else 'a'} {name}"
 
 
 def described(value: object) -> str:

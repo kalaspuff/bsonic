@@ -56,6 +56,7 @@ from bsonic._schema import (
     schema_of,
     stored_values,
 )
+from bsonic._utils import with_article
 from bsonic.attributes import (
     MISSING,
     FieldInfo,
@@ -1699,7 +1700,9 @@ class Document(metaclass=ModelMeta, abstract=True):
         schema = _schema(self)
         unknown = [name for name in changes if name not in schema.fields]
         if unknown:
-            raise TypeError(f"copy.replace() of a {type(self).__name__} got unexpected field(s) {', '.join(unknown)}")
+            raise TypeError(
+                f"copy.replace() of {with_article(type(self).__name__)} got unexpected field(s) {', '.join(unknown)}"
+            )
         clone = _copy.copy(self)
         errors: list[FieldError] = []
         for name, value in changes.items():
@@ -1879,7 +1882,8 @@ def _instance_repository(instance: _Persistence, client: object, method: str) ->
     if not isinstance(instance, _Persistence):
         by_id = f"; by id, `await client.model(Model).{method}(id, ...)`" if method == "update" else ""
         raise TypeError(
-            f"{method}() is a method of model instances, called on the class with a {type(instance).__name__} in "
+            f"{method}() is a method of model instances, called on the class with "
+            f"{with_article(type(instance).__name__)} in "
             f"place of the instance: `await instance.{method}(...)`{by_id}"
         )
     if client is None:

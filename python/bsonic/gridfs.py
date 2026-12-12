@@ -25,7 +25,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol, Self, cast, override
 
 from bsonic import _core
-from bsonic._utils import count
+from bsonic._utils import count, with_article
 from bsonic.collection import Collection, Index, _native, _session
 from bsonic.concerns import NONE, scoped_core
 from bsonic.errors import (
@@ -306,7 +306,9 @@ class GridFSBucket[I]:
             if isinstance(id, (list, tuple, set, frozenset)):
                 # MongoDB stores no array as an _id, and the chunks' files_id index would take each element:
                 # refused before the chunks are written, rather than left behind under the other ids.
-                raise TypeError(f"a file id cannot be a {type(id).__name__}: MongoDB stores no array as an _id")
+                raise TypeError(
+                    f"a file id cannot be {with_article(type(id).__name__)}: MongoDB stores no array as an _id"
+                )
             if _operator_keys(id):
                 raise ValueError("a file id cannot hold keys that start with '$' (MongoDB stores no such _id)")
             return cast("I", id)

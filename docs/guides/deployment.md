@@ -52,15 +52,21 @@ An error in the connection string therefore shows at first use, not when `Client
 
 ### Servers that fork
 
-A process that forks (a pre-fork server, a worker pool) must not use a client its parent created:
-the connections and the background tasks belong to the parent. bsonic enforces this: **a client or
-cursor created before a fork refuses to work in the child**, and the child creates its own. So:
+A process that forks (a pre-fork server, a worker pool) must not use a client its parent used:
+the connections and the background tasks belong to the parent. bsonic enforces this: **a client
+that the parent used before a fork (it made a call, or `async with client:` entered it), and a
+cursor opened before it, refuse to work in the child** (`ShutdownError`), and the child creates
+its own. A client connects on its first use, so one that the parent created and never used is not
+refused: it connects in the child. Rely on that no further than a module-level client under
+`gunicorn --preload`: one call in the parent (a check at import time) and every worker refuses it.
+So:
 
 - Create the client **after** the fork, in the hook that runs in each worker: the ASGI lifespan
   (it runs inside each worker, whichever server forks them), gunicorn's `post_fork`, a task queue's
   worker-start signal (Celery's `worker_process_init`), `multiprocessing`'s pool initializer.
 - Do not create it in a module that the parent imports first (`gunicorn --preload`, an `app`
-  object built at import): put it in the lifespan or in a function that the worker calls.
+  object built at import), or at least never use it there: put it in the lifespan or in a function
+  that the worker calls.
 - Set `bsonic.set_default_client()` in the worker too, after the fork: a default set before it is
   the parent's client.
 - The `ObjectId`s and the runtime of a child are fresh; the child needs nothing else from the

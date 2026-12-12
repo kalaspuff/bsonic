@@ -118,3 +118,30 @@ def test_subclasses_with_their_own_constructor_pickle() -> None:
 def test_errors_are_raised_and_caught_by_their_base_classes() -> None:
     with pytest.raises(errors.ServerError):
         raise make_duplicate()
+
+
+def test_messages_name_a_class_with_the_article_it_is_read_with() -> None:
+    # (#604: "create() of a Order")
+    from bsonic._utils import with_article
+
+    cases = {
+        "Order": "an Order",
+        "AuditEntry": "an AuditEntry",
+        "Invoice": "an Invoice",
+        "User": "a User",
+        "Unit": "a Unit",
+        "Update": "an Update",
+        "int": "an int",
+        "str": "a str",
+        "ObjectId": "an ObjectId",
+        "SKU": "an SKU",
+        "URL": "a URL",
+        "HTTPError": "an HTTPError",
+    }
+    assert {name: with_article(name) for name in cases} == cases
+
+    class Order(bsonic.Model, collection="orders"):
+        total: bsonic.Attr[int] = bsonic.field(default=0)
+
+    with pytest.raises(TypeError, match=r"^copy.replace\(\) of an Order got unexpected field\(s\) bogus$"):
+        Order().__replace__(bogus=1)  # pyrefly: ignore[unexpected-keyword]

@@ -245,6 +245,7 @@ async def test_conflicts_until_the_deadline_raise_transaction_conflict(monkeypat
     with pytest.raises(errors.TransactionConflictError, match=r"WriteConflict.*nothing was applied") as raised:
         await session.run_transaction(function, timeout=0.05)
     assert function.runs == 3  # at 20 ms and 40 ms it tries again, at 60 ms the deadline has passed
+    assert "(WriteConflict) on each of 3 attempts in 0.05 s" in str(raised.value)
     assert native.calls.count("start") == function.runs
     assert native.calls.count("commit") == 0
     error = raised.value
@@ -252,6 +253,25 @@ async def test_conflicts_until_the_deadline_raise_transaction_conflict(monkeypat
     assert (error.code, error.code_name, error.labels) == (112, "WriteConflict", (TRANSIENT,))
     assert error.__cause__ is conflict
     assert not session.in_transaction
+
+
+async def test_a_conflict_on_the_only_attempt_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A first attempt that used up the time limit (a slow primary) is the only one (#604).
+    clock = [0.0]
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock[0])
+    _, session, _ = scripted()
+    conflict = failure(errors.CommandError, TRANSIENT, code=112, code_name="WriteConflict")
+
+    class Slow(Function):
+        async def __call__(self, session: bsonic.Session) -> str:
+            clock[0] += 10.0
+            return await super().__call__(session)
+
+    function = Slow(conflict)
+    with pytest.raises(errors.TransactionConflictError) as raised:
+        await session.run_transaction(function, timeout=10)
+    assert function.runs == 1
+    assert "MongoDB aborted the transaction (WriteConflict) on its only attempt in 10 s" in str(raised.value)
 
 
 async def test_a_function_that_commits_itself_is_not_committed_again() -> None:

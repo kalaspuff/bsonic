@@ -20,7 +20,7 @@ from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
-from bsonic._utils import seconds
+from bsonic._utils import seconds, with_article
 from bsonic.collection import TEXT_LANGUAGES, Index, LintCode, _index_keys
 
 if TYPE_CHECKING:
@@ -1784,7 +1784,7 @@ async def _collection_infos(collections: Sequence[Collection]) -> dict[str, Mapp
 def _kind_of(info: Mapping[str, Any]) -> str:
     """What a ``listCollections`` entry is, for messages: ``"a view"``, ``"a time series collection"``."""
     kind = info.get("type", "collection")
-    return {"view": "a view", "timeseries": "a time series collection"}.get(kind, f"a {kind}")
+    return {"view": "a view", "timeseries": "a time series collection"}.get(kind, f"{with_article(kind)}")
 
 
 def _not_plain(collection: Collection, group: Sequence[type], info: Mapping[str, Any]) -> Exception:

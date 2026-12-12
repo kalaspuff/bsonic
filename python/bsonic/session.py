@@ -661,8 +661,9 @@ class Session:
         backoff = _backoff(attempt)
         if loop.time() + backoff >= deadline:
             reason = error.code_name or (f"code {error.code}" if error.code is not None else type(error).__name__)
+            attempts = "on its only attempt" if attempt == 1 else f"on each of {attempt} attempts"
             message = (
-                f"MongoDB aborted the transaction ({reason}) on each of {attempt} attempts in {limit:g} s, so nothing "
+                f"MongoDB aborted the transaction ({reason}) {attempts} in {limit:g} s, so nothing "
                 "was applied; run it again later, or reduce what conflicts with it"
             )
             raise _derived(TransactionConflictError, message, error) from error

@@ -13,7 +13,7 @@ The snippets share one program (the models of the page), and run on the in-memor
 import hashlib
 import json
 from datetime import datetime
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, cast, override
 
 import bsonic
 from bsonic import Attr, field
@@ -26,14 +26,17 @@ class Money(BaseModel):  # a type of the application that bsonic does not know
 
 
 class MoneyCodec(bsonic.Codec[Money]):
+    @override
     def validate(self, value: object) -> Money:
         if not isinstance(value, Money):
             raise ValueError(f"expected Money, got {type(value).__name__}")
         return value
 
+    @override
     def encode(self, value: Money) -> dict[str, object]:
         return {"cents": value.cents, "currency": value.currency}
 
+    @override
     def decode(self, value: object) -> Money:
         if not isinstance(value, dict):
             raise ValueError("expected a document")

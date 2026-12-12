@@ -36,7 +36,7 @@ from bsonic import _core
 from bsonic import _delete_rules as _rules
 from bsonic._normalize import stored_forms
 from bsonic._schema import Invalid, epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
-from bsonic._utils import described
+from bsonic._utils import described, with_article
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -574,7 +574,8 @@ def _unknown_outcome(write: _Prepared, method: str, error: WriteOutcomeUnknownEr
     else:
         reason = "the error that ended it does not say whether it was applied"
     unknown = WriteOutcomeUnknownError(
-        f"{method}() of a {write.cls.__name__}: the write was sent and {reason}, so it may have been applied. The "
+        f"{method}() of {with_article(write.cls.__name__)}: the write was sent and {reason}, so it may have been "
+        f"applied. The "
         f"instance remembers it: its next write ({method}() again) reads the document to settle it first, and "
         "refresh() reads the document and forgets it"
     )
@@ -1053,7 +1054,8 @@ class Repository[M: _Persistence]:
         cls = type(instance)
         if not isinstance(instance, self.model_class):
             raise TypeError(
-                f"{type(self).__name__}.{method}() of {self.model_class.__name__} got a {cls.__name__}: use "
+                f"{type(self).__name__}.{method}() of {self.model_class.__name__} got "
+                f"{with_article(cls.__name__)}: use "
                 f"client.model({cls.__name__})"
             )
         return cls
@@ -1298,7 +1300,7 @@ class Repository[M: _Persistence]:
                 instances.append(replacement)
             else:
                 raise TypeError(
-                    f"on_decode_error: the function returned a {type(replacement).__name__}; it returns a "
+                    f"on_decode_error: the function returned {with_article(type(replacement).__name__)}; it returns a "
                     f"{self.model_class.__name__} or None"
                 )
         return instances
@@ -1311,7 +1313,8 @@ class Repository[M: _Persistence]:
         paths = [mask_keys(problem.path) for problem in error.errors]
         events.emit(
             EventKind.DOCUMENT_SKIPPED,
-            f"a {model} document of {self.collection.full_name} was skipped: {', '.join(paths) or 'it'} does not fit",
+            f"{with_article(model)} document of {self.collection.full_name} was skipped: "
+            f"{', '.join(paths) or 'it'} does not fit",
             {"model": model, "collection": self.collection.full_name, "fields": paths},
         )
 
@@ -1334,7 +1337,7 @@ class Repository[M: _Persistence]:
             fresh = self._upgraded(data, error)
         if type(fresh) is not cls:
             raise DocumentDecodeError(
-                f"the {cls.__name__} document is a {type(fresh).__name__} now; read it again", model=cls
+                f"the {cls.__name__} document is {with_article(type(fresh).__name__)} now; read it again", model=cls
             )
         _copy_slots(fresh, instance)
 
@@ -2212,7 +2215,8 @@ class Repository[M: _Persistence]:
             both = [name for name in edited if name in changed]
             if both:
                 raise ValueError(
-                    f"{method}() of a {type(instance).__name__}: its update() whose outcome was unknown was applied, "
+                    f"{method}() of {with_article(type(instance).__name__)}: its update() whose outcome was "
+                    f"unknown was applied, "
                     f"and it changed {', '.join(both)}, which the instance has unsaved changes of; refresh() the "
                     "instance (it reads the document and forgets the update), and make the changes again"
                 )
@@ -2416,9 +2420,13 @@ class Repository[M: _Persistence]:
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
         if instance is not None and shard_key:
-            raise TypeError(f"{method}() of a {cls.__name__} instance takes its shard key from the instance")
+            raise TypeError(
+                f"{method}() of {with_article(cls.__name__)} instance takes its shard key from the instance"
+            )
         if instance is None and isinstance(target, _Persistence):
-            raise TypeError(f"{method}() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
+            raise TypeError(
+                f"{method}() of {model.__name__} got {with_article(type(target).__name__)}: use client.model() of it"
+            )
         kind = self._kind(cls)
         if instance is None:
             _refuse_stored(kind, cls, f"{method}() by id")
@@ -3200,9 +3208,13 @@ class Repository[M: _Persistence]:
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
         if instance is not None and shard_key:
-            raise TypeError(f"{method}() of a {cls.__name__} instance takes its shard key from the instance")
+            raise TypeError(
+                f"{method}() of {with_article(cls.__name__)} instance takes its shard key from the instance"
+            )
         if instance is None and isinstance(target, _Persistence):
-            raise TypeError(f"{method}() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
+            raise TypeError(
+                f"{method}() of {model.__name__} got {with_article(type(target).__name__)}: use client.model() of it"
+            )
         kind = self._kind(cls)
         write = _Prepared("delete", self, cls, kind, instance, conditions=_compiled(condition, model))
         if instance is None:
@@ -3231,9 +3243,13 @@ class Repository[M: _Persistence]:
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
         if instance is not None and shard_key:
-            raise TypeError(f"{method}() of a {cls.__name__} instance takes its shard key from the instance")
+            raise TypeError(
+                f"{method}() of {with_article(cls.__name__)} instance takes its shard key from the instance"
+            )
         if instance is None and isinstance(target, _Persistence):
-            raise TypeError(f"{method}() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
+            raise TypeError(
+                f"{method}() of {model.__name__} got {with_article(type(target).__name__)}: use client.model() of it"
+            )
         kind = self._kind(cls)
         if kind.version is None:
             raise TypeError(
@@ -3720,7 +3736,8 @@ class Repository[M: _Persistence]:
                 key = id(target)
                 if key in seen:
                     raise ValueError(
-                        f"{method}(): a {type(target).__name__} instance is given twice; a batch writes each "
+                        f"{method}(): {with_article(type(target).__name__)} instance is given twice; a batch "
+                        f"writes each "
                         "instance once (MongoDB may apply the writes of a batch in any order)"
                     )
                 seen.add(key)
@@ -3763,7 +3780,8 @@ class Repository[M: _Persistence]:
             if id_value is MISSING:
                 id_value = (error.key_value or {}).get("_id")
             refused = DocumentAlreadyExistsError(
-                f"a {cls.__name__} document has this id already (it is in .id); put() replaces it, get() reads it",
+                f"{with_article(cls.__name__)} document has this id already (it is in .id); put() replaces it, "
+                f"get() reads it",
                 id=id_value,
             )
         else:
@@ -3820,7 +3838,8 @@ class Repository[M: _Persistence]:
         stored = _decoded(self._root_plan if self._scope is not None else self._plan, data)
         if stored is not None and not isinstance(stored, self.model_class):
             return DocumentNotFoundError(
-                f"{what}(): the document with the id is a {type(stored).__name__}, not a {self.model_class.__name__}",
+                f"{what}(): the document with the id is {with_article(type(stored).__name__)}, not "
+                f"{with_article(self.model_class.__name__)}",
                 model=cls,
                 id=id_value,
             )
@@ -4564,8 +4583,8 @@ def _check_chosen_inserts(
             member = chosen.member(chooser)
             if value is not None and member is not type(value):
                 raise ValueError(
-                    f"upsert of {name}: the new document would hold a {type(value).__name__} as "
-                    f"{spec.name}, and a {sibling.name} that chooses "
+                    f"upsert of {name}: the new document would hold {with_article(type(value).__name__)} as "
+                    f"{spec.name}, and {with_article(sibling.name)} that chooses "
                     f"{member.__name__ if member is not None else 'no member'}"
                 )
             continue
@@ -4587,7 +4606,8 @@ def _check_chosen_inserts(
         member = chosen.member(chooser)
         if value is not None and member is not type(value):
             raise ValueError(
-                f"upsert of {name}: the filter's equality gives {name}.{spec.name} a {type(value).__name__}, and "
+                f"upsert of {name}: the filter's equality gives {name}.{spec.name} "
+                f"{with_article(type(value).__name__)}, and "
                 f"{name}.{sibling.name} {described(chooser)} that chooses "
                 f"{member.__name__ if member is not None else 'no member'}: put {name}.{sibling.name} == "
                 f"{' or '.join(repr(value) for value in chosen.values_of(type(value)))} in the filter"
@@ -4917,7 +4937,7 @@ def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Reposito
         return
     cls = type(instance)
     raise ValueError(
-        f"update() of a {cls.__name__} with unsaved changes ({', '.join(names)}): its result replaces the "
+        f"update() of {with_article(cls.__name__)} with unsaved changes ({', '.join(names)}): its result replaces the "
         "instance's values, so save() them first, or refresh() the instance"
     )
 

@@ -35,9 +35,17 @@ def _object_id_schema(source: Any, handler: Any) -> Any:
             core_schema.no_info_plain_validator_function(ObjectId),
         ]
     )
+    # A value that is neither gets one error of its own, at the value's location, rather than one
+    # for each choice with pydantic's names of them in its location: what an API's client sees of
+    # a path or query parameter, which FastAPI validates in Python mode.
+    either = core_schema.union_schema(
+        [core_schema.is_instance_schema(ObjectId), from_text],
+        custom_error_type="object_id",
+        custom_error_message="Input should be an ObjectId: 24 hexadecimal digits",
+    )
     return core_schema.json_or_python_schema(
         json_schema=from_text,
-        python_schema=core_schema.union_schema([core_schema.is_instance_schema(ObjectId), from_text]),
+        python_schema=either,
         serialization=core_schema.plain_serializer_function_ser_schema(
             str, return_schema=core_schema.str_schema(), when_used="json"
         ),

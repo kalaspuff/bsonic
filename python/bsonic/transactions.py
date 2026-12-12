@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self, override
 
 from bsonic import _core
 from bsonic import _delete_rules as _rules
-from bsonic._utils import seconds
+from bsonic._utils import seconds, with_article
 from bsonic.batch import (
     _DELETED,
     _FAILED,
@@ -302,7 +302,9 @@ class Transaction:
         """The repository that writes ``target``: an instance's, or that of ``model`` for an id."""
         if isinstance(target, _Persistence):
             if model is not None and not isinstance(target, model):
-                raise TypeError(f"tx.{method}() of a {type(target).__name__} instance got model={model.__name__}")
+                raise TypeError(
+                    f"tx.{method}() of {with_article(type(target).__name__)} instance got model={model.__name__}"
+                )
             return self._repository(target, method)
         self._open(method)
         if model is None:
@@ -624,7 +626,9 @@ async def _prepare(steps: Sequence[_Step]) -> list[_Planned]:
         try:
             write = await step.prepared(queued)
         except Exception as error:
-            error.add_note(f"(write {position} of the transaction: {step.kind}() of a {step.model.__name__})")
+            error.add_note(
+                f"(write {position} of the transaction: {step.kind}() of {with_article(step.model.__name__)})"
+            )
             raise
         if write is not None:
             planned.append((position, step, write))

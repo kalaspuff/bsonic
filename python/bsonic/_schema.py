@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, override
 
 from bsonic._core import DocumentPlan, EncodedValue, ObjectId, Ref, ValueKind
 from bsonic._delete_rules import check_fields, check_files
+from bsonic._utils import with_article
 from bsonic.attributes import MISSING, ChosenBy, FieldInfo, Role
 from bsonic.codecs import EpochMillisCodec, type_codec
 from bsonic.errors import FieldError, problem_text, validation_error
@@ -492,7 +493,7 @@ def _enum_spec(cls: type[enum.Enum], where: str) -> TypeSpec:
         if type(value) not in _TAG_TYPES:
             raise UnsupportedType(
                 f"{where}: bsonic stores enums by their members' values, which must be str, int or bool; "
-                f"{cls.__name__}.{member.name} is a {type(value).__name__} (use codec= for other enums)"
+                f"{cls.__name__}.{member.name} is {with_article(type(value).__name__)} (use codec= for other enums)"
             )
         if value in stored and (type(value), value) not in seen:
             raise TypeError(f"{where}: {cls.__name__} has members whose values True and 1 (or False and 0) collide")
@@ -1317,18 +1318,19 @@ def _ref_spec(annotation: Any, where: str) -> TypeSpec:
             built = Ref(value)
             return make(target, built.key, built._source, (value,))
         if isinstance(value, _Persistence):
-            raise ValueError(f"expected {name} (a {target.__name__} or its id), got {_got(value)}")
+            raise ValueError(f"expected {name} ({with_article(target.__name__)} or its id), got {_got(value)}")
         try:
             checked = id_check(value)
         except (ValueError, Invalid):
             if isinstance(value, Mapping) and not id_spec.documents:
                 raise ValueError(
-                    f"expected {name}: a {target.__name__}, or its id ({id_spec.name}), got a document: a reference "
+                    f"expected {name}: {with_article(target.__name__)}, or its id ({id_spec.name}), got a "
+                    f"document: a reference "
                     "holds the id alone, and a document in its place is never read (a request body could name any "
                     "document); take its id first (document['_id'])"
                 ) from None
             raise ValueError(
-                f"expected {name}: a {target.__name__}, or its id ({id_spec.name}), got {_got(value)}"
+                f"expected {name}: {with_article(target.__name__)}, or its id ({id_spec.name}), got {_got(value)}"
             ) from None
         return make(target, checked, None, None)
 
@@ -1732,7 +1734,8 @@ def resolve_type(
             if odd is not MISSING:
                 raise TypeError(
                     f"{where}: with use_enum_values=True the field holds its members' values, which bsonic stores "
-                    f"when they are str, int or bool; {annotation.__name__} has a {type(odd).__name__} value (drop "
+                    f"when they are str, int or bool; {annotation.__name__} has "
+                    f"{with_article(type(odd).__name__)} value (drop "
                     "use_enum_values, or store the field with bsonic.UseCodec(...))"
                 )
             return _literal_spec(values, where)
@@ -2269,7 +2272,7 @@ def _constrained(spec: TypeSpec, info: FieldInfo, where: str) -> Callable[[Any],
             try:
                 checked_bounds.append((inner_check(bound) if spec.kind != "any" else bound, operator))
             except (ValueError, Invalid):
-                raise TypeError(f"{where}: the bound {operator} {bound!r} is not a {spec.name}") from None
+                raise TypeError(f"{where}: the bound {operator} {bound!r} is not {with_article(spec.name)}") from None
 
         for bound, operator in checked_bounds:
             checks.append(_bound_check(operator, bound))

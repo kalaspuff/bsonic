@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 
 from bsonic._delete_rules import refuse_batch
+from bsonic._utils import with_article
 from bsonic.concerns import NONE, Concerns
 from bsonic.errors import (
     BatchWrite,
@@ -297,7 +298,7 @@ async def prepare(queued: Sequence[Queued], positions: Sequence[int] | None = No
 
 def note(error: BaseException, position: int, entry: Queued) -> None:
     """Notes on ``error`` which write of a batch raised it."""
-    error.add_note(f"(write {position} of the batch: {entry.kind}() of a {entry.model.__name__})")
+    error.add_note(f"(write {position} of the batch: {entry.kind}() of {with_article(entry.model.__name__)})")
 
 
 def note_done(error: BaseException, queued: Sequence[Queued], found: Settled) -> None:
@@ -310,7 +311,7 @@ def note_done(error: BaseException, queued: Sequence[Queued], found: Settled) ->
     if not found.done:
         return
     writes = [
-        f"{position} ({queued[position].kind}() of a {queued[position].model.__name__})"
+        f"{position} ({queued[position].kind}() of {with_article(queued[position].model.__name__)})"
         for position in sorted(found.done)
     ]
     which = f"write {writes[0]}" if len(writes) == 1 else f"writes {', '.join(writes[:-1])} and {writes[-1]}"
@@ -702,7 +703,7 @@ def _unknown(entry: Queued, cause: BsonicError | None) -> WriteOutcomeUnknownErr
     """The error of a write whose request was sent and lost its answer."""
     reason = type(cause).__name__ if cause is not None else "no answer"
     error = WriteOutcomeUnknownError(
-        f"{entry.kind}() of a {entry.model.__name__}: its request got no answer ({reason}), so it may "
+        f"{entry.kind}() of {with_article(entry.model.__name__)}: its request got no answer ({reason}), so it may "
         "have been applied; bsonic does not send it again: read the document to see whether it was applied"
     )
     error.message = str(error)
@@ -714,7 +715,7 @@ def _unknown(entry: Queued, cause: BsonicError | None) -> WriteOutcomeUnknownErr
 def _unexplained(entry: Queued, cause: Exception) -> ConditionalCheckFailedError:
     """The error of a write that was refused, when the read that would say why failed."""
     error = ConditionalCheckFailedError(
-        f"{entry.kind}() of a {entry.model.__name__} was refused, and reading the document to say why "
+        f"{entry.kind}() of {with_article(entry.model.__name__)} was refused, and reading the document to say why "
         f"failed ({type(cause).__name__})"
     )
     error.__cause__ = cause

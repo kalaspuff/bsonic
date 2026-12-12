@@ -57,7 +57,7 @@ lifespan can create it before the server accepts requests; the first operation w
 
 ```python
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -67,7 +67,7 @@ import bsonic
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with bsonic.Client(os.environ["MONGODB_URI"]) as client:  # closed at shutdown
         await client.ensure_indexes(Author, Post)  # or in a deployment step: see Deployment
         app.state.client = client
@@ -98,7 +98,7 @@ client](repositories.md#without-passing-the-client)):
 
 ```python
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with bsonic.Client(os.environ["MONGODB_URI"]) as client:
         bsonic.set_default_client(client)  # any task, thread or event loop of the process
         try:
@@ -143,7 +143,7 @@ import bsonic.testing
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     uri = os.environ.get("MONGODB_URI")
     client = bsonic.Client(uri) if uri else bsonic.testing.memory_client(default_database="blog")
     async with client:

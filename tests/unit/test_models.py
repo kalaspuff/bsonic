@@ -684,7 +684,7 @@ class Bad(bsonic.Model, collection="bad"):
         ("str | Any", "field()", "Any takes any stored value"),
         ("int", "field(pattern='x')", "pattern= is for str fields"),
         ("int", "field(min_length=1)", "min_length= and max_length= are for"),
-        ("int", "field(ge='a')", "the bound >= 'a' is not a int"),
+        ("int", "field(ge='a')", "the bound >= 'a' is not an int"),
         ("int", "field(default='a')", "the default is invalid: other: expected int, got str"),
         ("str", "field(pattern='(')", "pattern= is not a valid regular expression"),
         ("int", "field(discriminator='kind')", "discriminator= is for a union of documents"),
