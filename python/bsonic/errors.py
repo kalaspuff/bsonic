@@ -303,8 +303,8 @@ class InvalidCursorError(BsonicError, ValueError):
 
     A read of the query (``page()``, ``all()``, ...) raises it too for a cursor whose values are
     too deep for the filter the query sends. A cursor that a client sends back (a ``?cursor=``
-    parameter) is input: catch this error around ``after()`` and the read, and answer 400. It is a ``ValueError``, so code that caught that keeps working. The message never
-    holds the cursor.
+    parameter) is input: catch this error around ``after()`` and the read, and answer 400. It is a
+    ``ValueError``, so code that caught that keeps working. The message never holds the cursor.
     """
 
 
