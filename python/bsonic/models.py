@@ -1600,8 +1600,11 @@ class Document(metaclass=ModelMeta, abstract=True):
         """An instance of a stored document (the inverse of :meth:`to_document`), unbound.
 
         Polymorphic models return an instance of the class the document's entity names. The
-        document may come from anywhere (a request, a cache), so its keys are checked at every level
-        as those of a ``dict`` field are; keys that a read finds are kept whatever they are.
+        document may come from outside MongoDB (a cache, an export), so its keys are checked at
+        every level as those of a ``dict`` field are, also after an upgrade; keys that a read finds
+        are kept whatever they are. It takes the id, the version, the timestamps and the type
+        attribute as stored, so it is not for request bodies: validate those with the constructor
+        (or ``model_validate()``), which refuses them.
 
         Raises:
             InvalidDocumentError: A key is empty, starts with ``$`` or contains ``.``: MongoDB would
