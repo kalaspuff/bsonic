@@ -1019,6 +1019,59 @@ const KNOWN_OPERATORS: &[&str] = &[
     "$zip",
 ];
 
+/// The length of the shortest string the classic engine refuses to make (`RCString::create`:
+/// `BSONObjMaxUserSize`).
+const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
+
+/// The classic engine's refusal of a string of `size` bytes, `MAX_STRING_BYTES` or more.
+fn string_too_large(size: usize, version: Version) -> Error {
+    Error::server(
+        16493,
+        match version {
+            Version::V7_0 => "Tried to create string longer than 16MB".to_owned(),
+            Version::V8_0 => format!("RCString too large. Requires size={size} < limit={MAX_STRING_BYTES}"),
+        },
+    )
+}
+
+/// The most bytes, as MongoDB counts them (`Value::getApproximateSize`), of the array that a
+/// `$concatArrays` makes in the in-memory MongoDB. Servers take up to 2 GiB
+/// (`internalQueryMaxConcatArraysBytes`, code 146 past it), which the engine's values would take
+/// several times over in memory: it refuses past 64 MiB, as what it does not implement.
+const MAX_CONCAT_ARRAYS_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the elements of the array a `$concatArrays` makes take, counted as it adds them.
+#[derive(Default)]
+struct ArrayUsage(usize);
+
+impl ArrayUsage {
+    /// Adds `items`, refused once they take more than [`MAX_CONCAT_ARRAYS_BYTES`].
+    fn add(&mut self, items: &[Bson]) -> Result<()> {
+        for item in items {
+            self.0 += approximate_size(item);
+            if self.0 > MAX_CONCAT_ARRAYS_BYTES {
+                return Err(Error::not_implemented(format!(
+                    "$concatArrays of arrays that take more than {MAX_CONCAT_ARRAYS_BYTES} bytes (servers take up to \
+                     2 GiB)"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// About what a value takes on a server (`Value::getApproximateSize`): 16 bytes, and what its
+/// string, binary data, document or array holds.
+fn approximate_size(value: &Bson) -> usize {
+    16 + match value {
+        Bson::String(text) | Bson::Symbol(text) | Bson::JavaScriptCode(text) => text.len(),
+        Bson::Binary(binary) => binary.bytes.len(),
+        Bson::Document(document) => document.iter().map(|(key, value)| key.len() + approximate_size(value)).sum(),
+        Bson::Array(items) => items.iter().map(approximate_size).sum(),
+        _ => 0,
+    }
+}
+
 /// The state of one evaluation.
 struct Scope<'a, 'c> {
     root: Value<'a>,
@@ -1361,10 +1414,14 @@ impl<'a> Scope<'a, '_> {
             }
             Op::ConcatArrays(arguments) => {
                 let mut out = Vec::new();
+                let mut usage = ArrayUsage::default();
                 for argument in arguments {
                     match self.eval(argument)? {
                         value if nullish(&value) => return Ok(Some(Bson::Null)),
-                        Some(Bson::Array(items)) => out.extend(items),
+                        Some(Bson::Array(items)) => {
+                            usage.add(&items)?;
+                            out.extend(items);
+                        }
                         other => {
                             return Err(Error::server(
                                 28664,
@@ -1440,11 +1497,11 @@ impl<'a> Scope<'a, '_> {
                 self.eval(body)?
             }
             Op::Concat(arguments) => {
-                let mut out = String::new();
+                let mut texts = Vec::with_capacity(arguments.len());
                 for argument in arguments {
                     match self.eval(argument)? {
                         value if nullish(&value) => return Ok(Some(Bson::Null)),
-                        Some(Bson::String(text)) => out.push_str(&text),
+                        Some(Bson::String(text)) => texts.push(text),
                         other => {
                             return Err(Error::server(
                                 16702,
@@ -1453,7 +1510,12 @@ impl<'a> Scope<'a, '_> {
                         }
                     }
                 }
-                Some(Bson::String(out))
+                // `RCString::create`: the string is refused at 16 MiB, before it is built here.
+                let size: usize = texts.iter().map(String::len).sum();
+                if size >= MAX_STRING_BYTES {
+                    return Err(string_too_large(size, self.version));
+                }
+                Some(Bson::String(texts.concat()))
             }
             Op::Case(upper, a) => {
                 let text = coerce_to_string(&self.eval(a)?)?;

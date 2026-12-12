@@ -15,6 +15,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
+- **The in-memory MongoDB bounds what `$concat` and `$concatArrays` make**: an aggregation or a
+  pipeline update whose stages each doubled a string or an array grew it without bound, until the
+  process ran out of memory. `$concat` now refuses a string of 16 MiB or more with `16493`, as
+  servers do (8.0's slot-based engine, which servers do not bound, refuses past 64 MiB), and
+  `$concatArrays` refuses arrays past 64 MiB with `UnsupportedFeatureError` (servers take up to
+  2 GiB).
 
 ## [0.7.1] - 2026-12-11
 

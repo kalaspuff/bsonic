@@ -4500,8 +4500,18 @@ documents: as above
 find: { filter: {}, projection: { r: { $switch: { branches: [], x: 1 } } } }
 answer: error 40067: $switch found an unknown argument: x
 
-### expression/concat
+### expression/concat-of-16-mib-is-refused
+documents: [ { _id: 1, s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (8388607 bytes) } ]
+find: { filter: {}, projection: { r: { $strLenBytes: { $concat: [ "$s", "$s", "x", "x" ] } } } }
+answer: error 16493: Executor error during find command: <namespace> :: caused by :: RCString too large. Requires size=16777216 < limit=16777216
+
+### expression/concat-of-a-byte-less-is-made
 documents: as above
+find: { filter: {}, projection: { r: { $strLenBytes: { $concat: [ "$s", "$s", "x" ] } } } }
+answer: [ { _id: 1, r: 16777215 } ]
+
+### expression/concat
+documents: [ { _id: 1, a: 1, b: 2.5, s: "Hello", arr: [ 1, 2, 3 ], o: { x: 1 } }, { _id: 2, a: Long(5), b: Decimal128('1.5'), s: "ÄÖ ü", arr: [], o: {} }, { _id: 3, a: null, b: -0.0, s: "", arr: [ [ 1 ], { x: 2 }, null ], o: null }, { _id: 4 }, { _id: 5, a: 2147483647, b: NaN, s: "x", arr: [ "b", "a" ], o: { x: { y: [ 1, 2 ] } } } ]
 find: { filter: {}, projection: { r: { $concat: [ "$s", "-", "$s" ] } } }
 answer: [ { _id: 1, r: "Hello-Hello" }, { _id: 2, r: "ÄÖ ü-ÄÖ ü" }, { _id: 3, r: "-" }, { _id: 4, r: null }, { _id: 5, r: "x-x" } ]
 
@@ -8457,6 +8467,16 @@ aggregate: [ { $count: "a\u0000b" } ]
 answer: error 40159: the count field cannot contain a null byte
 
 ## group
+
+### group/expression/a-string-of-16-mib-in-a-key
+documents: [ { _id: 1, s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (8388607 bytes) } ]
+aggregate: [ { $group: { _id: { $strLenBytes: { $concat: [ "$s", "$s", "x", "x" ] } } } } ]
+answer: [ { _id: 16777216 } ]
+
+### group/expression/a-string-of-16-mib-in-an-accumulator
+documents: as above
+aggregate: [ { $group: { _id: null, n: { $max: { $strLenBytes: { $concat: [ "$s", "$s", "x", "x" ] } } } } } ]
+answer: [ { _id: null, n: 16777216 } ]
 
 ### group/parse/not-an-object
 documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]

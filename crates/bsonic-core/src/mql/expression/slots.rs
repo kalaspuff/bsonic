@@ -21,12 +21,16 @@
 
 use bson::{Bson, DateTime};
 
-use super::{Comparison, Engine, Node, Num, Op, Rounding, Scope};
+use super::{ArrayUsage, Comparison, Engine, Node, Num, Op, Rounding, Scope};
 use super::{
     abs, compare_values, date_millis, date_overflow, date_string, divide, modulo, nullish, object_to_array, round,
 };
 use crate::mql::Version;
 use crate::mql::error::{Error, Result};
+
+/// The longest string the in-memory MongoDB makes in the slot-based engine, which has no limit of
+/// its own on MongoDB 8.0 (the classic engine stops at 16 MiB).
+const MAX_SLOTS_STRING_BYTES: usize = 64 * 1024 * 1024;
 
 /// `kArgumentCountForBinaryTree`: from this many arguments on, `$add` and `$multiply` check each
 /// argument as it comes and combine them as a balanced tree.
@@ -235,14 +239,21 @@ impl Scope<'_, '_> {
         if values.iter().any(nullish) {
             return Ok(Some(Bson::Null));
         }
-        let mut out = String::new();
+        let mut texts = Vec::with_capacity(values.len());
         for value in values {
             let Some(Bson::String(text)) = value else {
                 return Err(Error::server(7158201, "$concat supports only strings"));
             };
-            out.push_str(&text);
+            texts.push(text);
         }
-        Ok(Some(Bson::String(out)))
+        // MongoDB 8.0's slot-based engine makes strings of any length; the in-memory MongoDB
+        // refuses past 64 MiB rather than run out of memory.
+        if texts.iter().map(String::len).sum::<usize>() > MAX_SLOTS_STRING_BYTES {
+            return Err(Error::not_implemented(format!(
+                "$concat of strings longer than {MAX_SLOTS_STRING_BYTES} bytes in the slot-based engine"
+            )));
+        }
+        Ok(Some(Bson::String(texts.concat())))
     }
 
     /// `$concatArrays`: the arrays joined; else null when an argument is null or missing.
@@ -255,8 +266,10 @@ impl Scope<'_, '_> {
             return Err(Error::server(7158000, "$concatArrays only supports arrays"));
         }
         let mut out = Vec::new();
+        let mut usage = ArrayUsage::default();
         for value in values {
             if let Some(Bson::Array(items)) = value {
+                usage.add(&items)?;
                 out.extend(items);
             }
         }
@@ -441,6 +454,49 @@ mod tests {
 
     fn code(result: &Result<Option<Bson>>) -> Option<i32> {
         result.as_ref().err().and_then(|error| error.code())
+    }
+
+    #[test]
+    fn concat_makes_strings_up_to_16_mib_in_the_classic_engine() {
+        let long = "x".repeat(8 * 1024 * 1024 - 1);
+        let document = doc! {"s": long};
+        let length = |extra: &str| Bson::Document(doc! {"$strLenBytes": {"$concat": ["$s", "$s", extra]}});
+        let (classic, slots) = both(length("x"), &document);
+        assert_eq!(classic.ok(), Some(Some(Bson::Int32(16 * 1024 * 1024 - 1))));
+        assert_eq!(slots.ok(), Some(Some(Bson::Int32(16 * 1024 * 1024 - 1))));
+        // The classic engine refuses 16 MiB; MongoDB 8.0's slot-based engine has no limit.
+        let (classic, slots) = both(length("xx"), &document);
+        let error = classic.unwrap_err();
+        assert_eq!(error.code(), Some(16493));
+        assert_eq!(error.message(), "RCString too large. Requires size=16777216 < limit=16777216");
+        assert_eq!(slots.ok(), Some(Some(Bson::Int32(16 * 1024 * 1024))));
+        let wrapper = doc! {"_": length("xx")};
+        let value = Doc::Owned(&wrapper).get("_").unwrap_or(Value::Null);
+        let error = Expression::parse(value, &Options::new(Version::V7_0))
+            .and_then(|expression| expression.evaluate(Doc::Owned(&document), &Context::default()))
+            .unwrap_err();
+        assert_eq!(error.message(), "Tried to create string longer than 16MB");
+        // Past 64 MiB the in-memory MongoDB refuses it in both, as what it does not implement.
+        let many = Bson::Document(doc! {"$concat": ["$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s"]});
+        let (classic, slots) = both(many, &document);
+        assert_eq!(code(&classic), Some(16493));
+        assert!(slots.unwrap_err().code().is_none());
+    }
+
+    #[test]
+    fn concat_arrays_refuses_arrays_past_64_mib() {
+        // 33 strings of 1 MiB, twice: past 64 MiB as servers count them, which take up to 2 GiB.
+        let document = doc! {"a": vec![Bson::String("x".repeat(1024 * 1024)); 33]};
+        let size = |arrays: Vec<&str>| Bson::Document(doc! {"$size": {"$concatArrays": arrays}});
+        let (classic, slots) = both(size(vec!["$a"]), &document);
+        assert_eq!(classic.ok(), Some(Some(Bson::Int32(33))));
+        assert_eq!(slots.ok(), Some(Some(Bson::Int32(33))));
+        let (classic, slots) = both(size(vec!["$a", "$a"]), &document);
+        for result in [classic, slots] {
+            let error = result.unwrap_err();
+            assert!(error.code().is_none(), "{error}");
+            assert!(error.message().contains("$concatArrays of arrays that take more than 67108864 bytes"), "{error}");
+        }
     }
 
     #[test]
