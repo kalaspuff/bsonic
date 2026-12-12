@@ -654,11 +654,22 @@ impl MemoryBackend {
         self.refuse(command, session.as_deref_mut())?;
         // A limit past what the clock counts is none.
         let limit = command.max_time.and_then(|limit| Instant::now().checked_add(limit));
+        // The engine stops at the command's limit or at the client's timeout, whichever comes
+        // first: at the client's, the client reports its own timeout.
+        let client = crate::client::client_deadline();
+        let engine_limit = match (limit, client) {
+            (Some(limit), Some(client)) => Some(limit.min(client)),
+            (limit, client) => limit.or(client),
+        };
+        let cut_by_client = |result: &Result<T>| {
+            result.as_ref().is_err_and(|error| error.code == Some(mql::deadline::MAX_TIME_MS_EXPIRED))
+                && client.is_some_and(|client| Instant::now() >= client && limit.is_none_or(|limit| client < limit))
+        };
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::shutdown());
             }
-            let (mut notified, owner, deadline) = {
+            let Some((mut notified, owner, deadline)) = ({
                 let mut state = self.store.state.lock();
                 let recorded = state.oplog.next();
                 self.expire(&mut state);
@@ -669,7 +680,7 @@ impl MemoryBackend {
                     .find_map(|namespace| views::refusal(&state, command.name, namespace, command.bulk));
                 let step = match refused {
                     Some(error) => Step::Done(Err(error)),
-                    None => attempt(&mut state, session.as_deref_mut()),
+                    None => mql::deadline::within(engine_limit, || attempt(&mut state, session.as_deref_mut())),
                 };
                 // A batch that a step left open (it waits for a transaction): its writes are
                 // recorded one by one.
@@ -678,6 +689,9 @@ impl MemoryBackend {
                     self.store.events.notify_waiters();
                 }
                 match step {
+                    // Cut short by the client's timeout, which the client reports once it expires:
+                    // nothing more happens here, as the client stops waiting for a server.
+                    Step::Done(result) if cut_by_client(&result) => None,
                     Step::Done(result) => {
                         if let Err(error) = &result
                             && let Some(session) = session.as_deref_mut()
@@ -695,9 +709,11 @@ impl MemoryBackend {
                         notified.as_mut().enable();
                         let lifetime = self.store.options.transaction_lifetime;
                         let deadline = state.transactions.get(&owner).map(|transaction| transaction.started + lifetime);
-                        (notified, owner, deadline)
+                        Some((notified, owner, deadline))
                     }
                 }
+            }) else {
+                return std::future::pending().await;
             };
             let Some(deadline) = deadline else { continue };
             let wait_until = match limit {

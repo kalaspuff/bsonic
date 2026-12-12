@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -405,3 +405,81 @@ async def test_an_operation_that_fails_aborts_its_transaction_as_on_a_server() -
             {"name": "a fault"},
             {"name": "an unknown stage"},
         ]
+
+
+# A pattern whose lookahead keeps the engine backtracking: a fraction of a second on each text.
+_SLOW = {"s": {"$regex": r"^((?=\w)\w+)+$"}}
+
+
+async def _slow_items(client: bsonic.Client) -> bsonic.Collection:
+    items = client["shop"]["items"]
+    await items.insert_many([{"_id": i, "s": "a" * 22 + "!"} for i in range(20)])
+    # One document whose matches alone take seconds: the limit stops them too.
+    await items.insert_one({"_id": "many", "s": ["a" * 22 + "!"] * 20})
+    return items
+
+
+async def test_a_command_stops_at_its_time_limit_with_the_servers_code() -> None:
+    # #570: the engine ran a command to its end, whatever its max_time: this find took seconds.
+    async with memory_client() as client:
+        items = await _slow_items(client)
+        started = time.perf_counter()
+        with pytest.raises(bsonic.OperationTimeoutError, match="operation exceeded time limit") as caught:
+            await items.find(_SLOW, max_time=0.05).to_list()
+        assert (caught.value.code, caught.value.code_name) == (50, "MaxTimeMSExpired")
+        assert time.perf_counter() - started < 2.5
+        started = time.perf_counter()
+        with pytest.raises(bsonic.OperationTimeoutError):
+            await items.find({"_id": "many", **_SLOW}, max_time=0.05).to_list()
+        assert time.perf_counter() - started < 2.5
+        async with client.start_session() as session:
+            await session.start_transaction()
+            with pytest.raises(bsonic.OperationTimeoutError):
+                await items.count_documents(_SLOW, max_time=0.05, session=session)
+            # As on a server, the error aborts the transaction.
+            with pytest.raises(bsonic.CommandError) as aborted:
+                await items.insert_one({"_id": "next"}, session=session)
+            assert aborted.value.code == 251
+
+
+async def test_a_command_stops_at_the_clients_timeout() -> None:
+    # #570: the engine held the runtime's thread past the client's timeout, which then never cut
+    # the call short: these calls took seconds and answered.
+    async with memory_client(timeout=0.1) as client:
+        items = await _slow_items(client)
+        calls: list[Callable[[], Awaitable[object]]] = [
+            lambda: items.find(_SLOW).to_list(),
+            lambda: items.count_documents(_SLOW),
+        ]
+        for call in calls:
+            started = time.perf_counter()
+            with pytest.raises(bsonic.OperationTimeoutError, match="client's timeout"):
+                await call()
+            assert time.perf_counter() - started < 2.5
+        started = time.perf_counter()
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await items.update_many(_SLOW, {"$set": {"seen": True}})
+        assert time.perf_counter() - started < 2.5
+        assert await items.count_documents({"seen": True}) == 0
+
+
+async def test_the_compiled_patterns_of_commands_are_bounded() -> None:
+    # #570: each pattern could take 64 MiB compiled, and an $or of a hundred aborted the process.
+    # This pattern takes more than 256 KiB, so it counts for 4 MiB of the 512 MiB.
+    async with memory_client() as client:
+        items = client["shop"]["items"]
+        await items.insert_one({"s": "x"})
+        many = {"$or": [{"s": {"$regex": "[\\x{0}-\\x{10FFFF}]{300}" + "x" * i}} for i in range(130)]}
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="512 MiB"):
+            await items.find(many).to_list()
+        # What the command compiled is given back once it ends.
+        fewer = {"$or": many["$or"][:100]}
+        assert await items.find(fewer).to_list() == []
+        # A small pattern counts for little: an $in of thousands of them runs.
+        small = [bsonic.Regex(f"^x{i}$") for i in range(5000)]
+        assert await items.find({"s": {"$in": small}}).to_list() == []
+        # An alternation stays one automaton beside the lookahead its `$` becomes, and the words
+        # between lookarounds are small automata.
+        listed = "|".join(f"word{i}" for i in range(500))
+        for words in (f"^(?:{listed})$", f"\\b(?:{listed})\\b"):
+            assert await items.find({"$or": [{"s": {"$regex": words + "x" * i}} for i in range(20)]}).to_list() == []

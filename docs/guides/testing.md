@@ -306,7 +306,8 @@ test unless a fixture clears it, and every test of the process shares it.
 What bsonic sends, the way a server answers it:
 
 - **Documents**: `insert_one` and `insert_many` (ordered or not), `find` with filters, sorts,
-  projections, `skip`, `limit`, `batch_size`, hints and `max_time`, cursors read batch by batch,
+  projections, `skip`, `limit`, `batch_size`, hints and `max_time` (which, as the client's
+  `timeout`, stops the engine's work on a filter: `MaxTimeMSExpired`, 50), cursors read batch by batch,
   `find_one`, `update_one` and `update_many` with every update operator but `$bit`, array
   filters and pipelines (`$set`, `$project`, `$unset`, `$replaceWith`), `replace_one`, upserts, `delete_one` and `delete_many`, `find_one_and_update`,
   `find_one_and_replace` and `find_one_and_delete`, `count_documents`, `distinct` (a hint from
@@ -441,8 +442,12 @@ answers with a guess.
 - Regular expressions that use what PCRE has and the engine does not: `\C`, `\G`, `\K`,
   `\X`, recursion, subroutine calls, conditional groups, backtracking control verbs, branch
   reset groups, the inline options `(?n)`, `(?U)`, `(?J)` and `(?xx)`, and more than about 60
-  nested groups; and a match that takes more than 10 million backtracking steps, which depends on
-  the text matched as well as the pattern.
+  nested groups; a match that takes more than 10 million backtracking steps, which depends on
+  the text matched as well as the pattern; and patterns past what the engine lets compiled
+  patterns take at once (512 MiB, each automaton a pattern compiles to counted as 16 KiB,
+  256 KiB, 4 MiB or 64 MiB by its size, and a lookaround, atomic group or backreference other
+  than the `$` that ends a pattern, and then each `|`, adding two: an `$in` or `$or` of many
+  large patterns).
 - Values larger than the engine keeps in memory: `$concatArrays` of arrays that take more than 64
   MiB as a server counts them (about 16 bytes an element, and what its strings, binary data,
   documents and other values hold; a server takes up to 2 GiB), and, in MongoDB 8.0's slot-based
