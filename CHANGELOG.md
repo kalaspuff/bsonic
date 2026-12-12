@@ -42,7 +42,6 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
-
 - **An update through a base's path checks its value against the type of each model it writes**:
   where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
   `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
@@ -54,6 +53,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   declares a narrower type for is refused there (update that subclass through `client.model()`);
   an update of one instance checks its own class only
   ([#553](https://github.com/kalaspuff/bsonic/issues/553)).
+- **The in-memory MongoDB refuses documents nested too deep, never a crash**: it stored a document
+  of any depth that an insert gave it (a `RawDocument` holds one), and a later sort, group, index
+  or update of the collection overflowed the stack and killed the process; a pipeline update
+  (and an aggregation) whose stages nested a document deeper with each stage did the same. As
+  MongoDB 7.0 and 8.0 do, an insert whose document nests more than 200 levels is refused as a
+  command (`CommandError` 15, naming the document's `_id`), one whose elements stand more than 180
+  levels deep as a write error (15), and a pipeline's result past 200 levels with `cannot convert
+  document to BSON` (15); what a stage builds past 500 levels is refused before the next stage
+  reads it, and a `$sort` or `$group` runs before the stages after it rather than beneath them,
+  so that a pipeline of 1,000 stages no longer exhausts the stack. A `$sort` followed by a `$limit`
+  and a larger `$skip` now sorts, and fails as the sort does, as servers do, where it returned
+  nothing.
 
 - **A model names its unions and `Literal`s in the order it wrote them, and `ChosenBy` markers keep
   their own keys**: typing caches subscripted aliases and compares their arguments by equality, so
