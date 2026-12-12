@@ -274,7 +274,7 @@ Messages never quote values (they may be personal data), and mask the keys of di
 <!-- check -->
 ```python
 try:
-    User(name="", age=-1)  # type: ignore[call-arg]
+    User(name="", age=-1)  # type: ignore[call-arg]  # ty: ignore[missing-argument]
 except bsonic.ValidationError as error:
     for problem in error.errors:
         print(problem.path, problem.message)  # email is required; name must have a length of ...

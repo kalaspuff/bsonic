@@ -703,7 +703,7 @@ assert spent[0].total == 20.0
 
 <!-- check: raises ValidationError -->
 ```python
-bsonic.attr(Customer.visits) >= "1"  # type: ignore[operator]  # refused by pyright, mypy and pyrefly (and by bsonic: ValidationError)
+bsonic.attr(Customer.visits) >= "1"  # type: ignore[operator]  # ty: ignore[unsupported-operator]  # refused by pyright, mypy, pyrefly and ty (and by bsonic: ValidationError)
 ```
 
 A path into a union of models whose members declare a field differently (each its own `Literal`

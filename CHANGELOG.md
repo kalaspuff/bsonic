@@ -47,6 +47,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`metadata`, `metadata[…]`, without the model's name), or at `"__model__"` when it is the whole
   document's or request's; values stay out, as in the messages. The web applications guide answers
   a `DocumentTooLargeError` with a 413 ([#600](https://github.com/kalaspuff/bsonic/issues/600)).
+- **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
+  decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
+  1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
+  `invalid-type-form`), and pyright read the name as Strawberry's protocol, without the class's
+  own fields. They now return the class they are given, which pyright, mypy, pyrefly and ty all
+  see as the class you wrote, with a keyword-only `__init__` of the fields it declares
+  (`dataclass_transform`, as `strawberry.type` has; mypy and pyrefly took no arguments before, and
+  a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
+  decorator adds when the class is created: pyright users mark the calls as the guides do
+  (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
 
 ### Documentation
 
