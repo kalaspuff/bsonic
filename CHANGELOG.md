@@ -23,6 +23,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A resume token without MongoDB's shape is refused before anything is sent**:
+  `ResumeToken.from_text()` and `resume_after=` or `start_after=` of every `watch()` took any
+  document, which the server refused with a `CommandError`, so a web API that hands tokens to its
+  clients could not tell a client's bad token from a failure of the server. A token without its
+  `_data` text, or with a key that starts with `$`, raises `ValueError`.
+
 - **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
   took a cursor whose sort value was a document nested so deep that the filter it goes in could
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with

@@ -322,7 +322,9 @@ class Database:
         Raises:
             TypeError: An argument of the wrong type.
             ValueError: More than one of ``resume_after``, ``start_after`` and
-                ``start_at_operation_time``, or an unknown ``full_document``.
+                ``start_at_operation_time``, an unknown ``full_document``, or a resume token
+                without its ``_data`` text or with a key that starts with ``$`` (a token from a
+                request: answer 400).
         """
         stages, options = watch_arguments(
             pipeline,

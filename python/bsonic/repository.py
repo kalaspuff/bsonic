@@ -1557,8 +1557,9 @@ class Repository[M: _Persistence]:
                 without ``full_document=`` or ``full_document_before_change=``, a delete without
                 ``full_document_before_change=``).
             TypeError: An argument of the wrong type.
-            ValueError: An unknown operation, or more than one of ``resume_after``,
-                ``start_after`` and ``start_at``.
+            ValueError: An unknown operation, more than one of ``resume_after``,
+                ``start_after`` and ``start_at``, or a resume token without its ``_data`` text or
+                with a key that starts with ``$`` (a token from a request: answer 400).
         """
         if self._timeseries is not None:
             name = self.model_class.__name__
