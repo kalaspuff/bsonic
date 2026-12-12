@@ -590,6 +590,33 @@ def test_schema_of_a_pydantic_union_chosen_by_a_field() -> None:
     assert bsonic.schema_of(Sheet).fields["body"].chosen_by == ("layout", {"columns": Columns, "rows": Rows})
 
 
+class SheetMode(enum.StrEnum):
+    columns = enum.auto()  # (named as its value: its members hash as their str values do)
+    rows = enum.auto()
+
+
+def test_markers_that_compare_equal_keep_their_own_keys() -> None:
+    # typing caches an Annotated[...] by its markers' equality: a marker keyed by a StrEnum's
+    # members would hand a later one keyed by their str values its keys (#554).
+    by_enum = bsonic.ChosenBy("layout", {SheetMode.columns: Columns, SheetMode.rows: Rows})
+    by_str = bsonic.ChosenBy("layout", {"columns": Columns, "rows": Rows})
+    assert by_enum != by_str
+    assert by_enum == bsonic.ChosenBy("layout", {SheetMode.columns: Columns, SheetMode.rows: Rows})
+    assert bsonic.ChosenBy("n", {1: Columns}) != bsonic.ChosenBy("n", {True: Columns})
+    first = Annotated[Columns | Rows, by_enum]
+    second = Annotated[Columns | Rows, by_str]
+    assert [type(key) for key in first.__metadata__[0].members] == [SheetMode, SheetMode]
+    assert [type(key) for key in second.__metadata__[0].members] == [str, str]
+
+    class ByStr(bsonic.PydanticModel, collection="chosen_by_str"):
+        layout: Literal["columns", "rows"] = "columns"
+        body: second = Columns()  # type: ignore[valid-type]  # pyright: ignore[reportInvalidTypeForm]
+
+    chosen_by = bsonic.schema_of(ByStr).fields["body"].chosen_by
+    assert chosen_by is not None
+    assert [type(key) for key in chosen_by[1]] == [str, str]
+
+
 async def test_partial_reads_read_the_field_that_chooses_with_the_union() -> None:
     async with memory_client() as client:
         await Page.create(client, layout="stack", content=Stack(size=2), title="t")

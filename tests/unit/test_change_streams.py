@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 import pytest
@@ -145,6 +146,19 @@ def test_arguments_are_checked_before_anything_is_sent() -> None:
         items.watch_raw_batches(resume_after="token")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="pipeline must be a list of stages"):
         items.watch({"$match": {}})  # type: ignore[arg-type]
+    # A token that came in a request: refused before anything is sent, with a ValueError a web
+    # API answers 400 on, rather than the server's CommandError.
+    for token in ({}, {"_data": {"$ne": None}}, {"_data": 1}, {"_data": "00", "$where": "1"}):
+        with pytest.raises(ValueError, match="resume_after: not a resume token"):
+            items.watch(resume_after=token)
+        with pytest.raises(ValueError, match="start_after: not a resume token"):
+            items.database.watch_raw_batches(start_after=token)
+        text = base64.urlsafe_b64encode(_core.encode(token)).rstrip(b"=").decode("ascii")
+        with pytest.raises(ValueError, match="not the text of a resume token"):
+            bsonic.ResumeToken.from_text(text)
+    token = bsonic.ResumeToken.from_text(bsonic.ResumeToken({"_data": "8263", "_typeBits": b"\x01"}).to_text())
+    assert token == {"_data": "8263", "_typeBits": b"\x01"}
+    items.watch(resume_after=token)
     with pytest.raises(ValueError, match="max_await_time"):
         items.watch(max_await_time=-1)
     with pytest.raises(ValueError, match="batch_size"):

@@ -130,7 +130,9 @@ class _Options:
         priority (``sort([("total", -1), ("name", 1)])``; a name alone in the list is ascending,
         ``sort(["name", "total"])``). Keys are field names and directions
         ``1`` or ``-1``; ``find(sort=...)`` takes MongoDB's other sort keys (a text score,
-        ``$natural``).
+        ``$natural``). A name from a request is never read as an operator, but it may name any
+        field, and the order of the documents tells their values: take it from an allowlist of
+        the fields clients may sort by.
 
         Raises:
             TypeError: The cursor is not a ``find()``'s, or an argument of the wrong type.

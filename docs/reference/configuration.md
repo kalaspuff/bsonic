@@ -175,7 +175,7 @@ takes the same options), or declared on a model as a class attribute
 | `unique` | `None` | Refuse a second document with the same key (`DuplicateKeyError`; for a model, `UniqueConstraintError`) |
 | `sparse` | `None` | Leave out documents that lack the indexed fields (not on models: a partial filter does more) |
 | `expire_after` | `None` | A TTL index: delete documents this long (whole seconds, or a `timedelta`) after the date in the field |
-| `partial_filter` | `None` | Index only the documents this filter matches: a filter, or a condition (`bsonic.F("kind") == "open"`) |
+| `partial_filter` | `None` | Index only the documents this filter matches: a filter, sent as given (as `bsonic.raw_filter()`'s), or a condition (`bsonic.F("kind") == "open"`) |
 | `hidden` | `None` | Hide the index from the query planner (it is still maintained) |
 | `collation` | `None` | The index's collation (language-aware string comparison) |
 | `allow` | `()` | Models only: the index lint warnings to silence for this index, `"id_prefix"` and `"redundant"`, one or several ([the lint](../guides/modeling.md#the-index-lint)) |
@@ -480,7 +480,7 @@ A change stream of the model's documents: a `ModelChangeStream` of `Change` obje
 | `resume_after` | `None` | A `ResumeToken` (`change.resume_token`, `stream.resume_token`): start after its change |
 | `start_after` | `None` | As `resume_after`, and also after an invalidation (`ChangeStreamInvalidatedError.resume_token`) |
 | `start_at` | `None` | A `Timestamp` (`change.cluster_time`): start at that cluster time |
-| `raw_pipeline` | `()` | Stages after bsonic's `$match`, raw MongoDB (values from user input go in `{"$eq": value}`); they must keep `_id` |
+| `raw_pipeline` | `()` | Stages after bsonic's `$match`, raw MongoDB sent as given (values from user input go in `{"$eq": value}` in a `$match` and in `{"$literal": value}` in expressions); they must keep `_id` |
 | `batch_size` | `None` (the server's) | Changes per batch |
 | `max_await_time` | `None` (the server's: 1 s) | How long the server waits for changes before it answers with none; `try_next()` returns `None` then |
 | `comment` | `None` | Shown with the operation in the server's logs and profiler |

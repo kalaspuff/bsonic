@@ -10,6 +10,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Security
 
+- **An input type of `bsonic.strawberry` gives each new document an id of its own**: Strawberry
+  calls a field's `default_factory` once, when the schema is built, and shows that value as the
+  field's default, which GraphQL gives every request that leaves the field out. Every input of
+  `bsonic.strawberry.input()` (or `type(is_input=True)`) with the id (`all_fields=True`, or
+  `id: strawberry.auto`) therefore gave every new document the same id: `put()` replaced the
+  document an earlier request had made, and `create()` failed with a duplicate key after the
+  first. The schema also showed the next new id to anyone. Such a field (the id, or a field whose
+  default comes from a factory such as `datetime.now`) is now optional in the schema, with no
+  default: left out or `null`, it takes a new value of the model's factory for each input. A factory
+  of an empty container (`list`, `dict`) keeps its default.
+
 - **A key of a value of any type is never read as an index of an array**: an update action on a
   key of an `Any` field, or of a `dict[str, Any]`'s value (`Profile.settings[key].set(...)`), was
   guarded by `{"$type": "object"}`, which an array of documents matches by its elements, and
@@ -22,11 +33,40 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A resume token without MongoDB's shape is refused before anything is sent**:
+  `ResumeToken.from_text()` and `resume_after=` or `start_after=` of every `watch()` took any
+  document, which the server refused with a `CommandError`, so a web API that hands tokens to its
+  clients could not tell a client's bad token from a failure of the server. A token without its
+  `_data` text, or with a key that starts with `$`, raises `ValueError`.
+
 - **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
   took a cursor whose sort value was a document nested so deep that the filter it goes in could
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
+
+- **An update through a base's path checks its value against the type of each model it writes**:
+  where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
+  `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
+  value that `Sub` could not read back. Each update action is now built again through the path of
+  every model the update reaches that declares the field with another type, and refused before any
+  I/O as that path refuses it (`Sub.kind.set("zzz")`), on every update path: `find().update()`,
+  `update_many()`, `find_one_and_update()`, updates by id or instance, batches and transactions.
+  The update of a polymorphic base reaches its subclasses' documents too: a value that a subclass
+  declares a narrower type for is refused there (update that subclass through `client.model()`);
+  an update of one instance checks its own class only
+  ([#553](https://github.com/kalaspuff/bsonic/issues/553)).
+
+- **A model names its unions and `Literal`s in the order it wrote them, and `ChosenBy` markers keep
+  their own keys**: typing caches subscripted aliases and compares their arguments by equality, so
+  a model that declares `Attr[int | str]` got the `Attr[str | int]` of a module imported before it,
+  and its messages and `bsonic.schema_of()` named `str | int` (unions inside `Optional[...]`,
+  `Annotated[...]`, `dict[...]` and `Literal` values too). bsonic now reads the order from the
+  class's annotation text (with `from __future__ import annotations`, or on Python 3.14 and later).
+  `bsonic.ChosenBy` markers that compared equal, such as one keyed by a `StrEnum`'s members named
+  as their values and one keyed by those strings, or by `1` and `True`, could share one
+  `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
+  keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
 
 ## [0.7.1] - 2026-12-11
 
