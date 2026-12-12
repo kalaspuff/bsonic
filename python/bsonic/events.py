@@ -24,6 +24,7 @@ import fnmatch
 import logging
 import threading
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -403,27 +404,37 @@ class EventDispatcher:
         task.add_done_callback(self._tasks.discard)
 
     def _hook_failed(self, event: Event, hook: EventHook, error: Exception) -> None:
+        # The event and the log name the exception's class and where it was raised, never its
+        # message, which may quote a document or the server's error message (invariant 11).
         name = getattr(hook, "__qualname__", repr(hook))
         if event.kind is EventKind.HOOK_FAILED:  # never recurse
-            _logger.error("event hook %s failed while handling hook.failed: %r", name, error)
+            _logger.error(
+                "event hook %s failed while handling hook.failed: %s%s", name, type(error).__name__, _frames(error)
+            )
             return
         failure = Event(
             kind=EventKind.HOOK_FAILED,
-            message=f"event hook {name} failed for {event.kind.value}: {error!r}",
+            message=f"event hook {name} failed for {event.kind.value}: {type(error).__name__}",
             fields={"hook": name, "event": event.kind.value, "error": type(error).__name__},
             level=self.level(EventKind.HOOK_FAILED),
         )
-        self._log(failure, exc_info=error)
+        self._log(failure, details=_frames(error))
         for pattern, other in list(self._hooks):
             if other is not hook and fnmatch.fnmatchcase(failure.kind.value, pattern):
                 try:
                     result = other(failure)
                     if isinstance(result, Awaitable):
                         self._schedule(failure, other, result)
-                except Exception:
-                    _logger.exception("event hook %r failed for hook.failed", other)
+                except Exception as other_error:  # noqa: BLE001 - a failing hook must never break the library
+                    other_name = getattr(other, "__qualname__", repr(other))
+                    _logger.error(  # noqa: TRY400 - the frames without the message, which may quote a document
+                        "event hook %s failed for hook.failed: %s%s",
+                        other_name,
+                        type(other_error).__name__,
+                        _frames(other_error),
+                    )
 
-    def _log(self, event: Event, exc_info: BaseException | None = None) -> None:
+    def _log(self, event: Event, details: str = "") -> None:
         if event.level == self.level(event.kind):
             route = self._route(event.kind)
             logger, level = route.logger, route.level
@@ -440,7 +451,7 @@ class EventDispatcher:
         message = event.message
         if self.logging.include_fields and event.fields:
             message = f"{message} " + " ".join(f"{key}={value}" for key, value in event.fields.items())
-        logger.log(level, "%s", message, extra={"bsonic": event}, exc_info=exc_info)
+        logger.log(level, "%s%s", message, details, extra={"bsonic": event})
 
     def pending(self) -> list[asyncio.Task[None]]:
         """Async hooks still running on this event loop, except the calling task.
@@ -463,3 +474,13 @@ class EventDispatcher:
         """
         while pending := self.pending():
             await asyncio.wait(pending)
+
+
+def _frames(error: BaseException) -> str:
+    """Where ``error`` was raised, as a traceback's lines without the exception's message.
+
+    A hook's exception may quote a document or the server's error message, which logs never carry
+    (invariant 11): the class names it (``hook.failed``'s ``error`` field) and the frames say where.
+    """
+    frames = "".join(traceback.format_tb(error.__traceback__))
+    return f"\nTraceback (most recent call last):\n{frames}{type(error).__qualname__}" if frames else ""

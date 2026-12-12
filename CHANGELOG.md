@@ -88,6 +88,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   raw document inside a document counts its levels with those that hold it; and every document
   the driver converts is checked first, without recursion.
 
+- **`hook.failed` and a middleware's `Response` no longer carry payloads**: the event of a hook
+  that raised, and its log line, held the exception's `repr()` and its traceback, whose message can
+  quote a document or the server's error message (a hook that ran a query, say); they now name the
+  exception's class and the frames it was raised in. `repr()` of a `bsonic.Response` showed its
+  `output`, the documents the operation returned, which a middleware that logs responses wrote to
+  its logs; it now leaves it out (`response.output` still holds them).
+
 ### Bug fixes
 
 - **A resume token without MongoDB's shape is refused before anything is sent**:

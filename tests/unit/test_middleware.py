@@ -117,6 +117,23 @@ async def test_middleware_sees_the_target_and_the_record(client: bsonic.Client) 
     assert response.record.model == "dict"
 
 
+async def test_a_response_repr_leaves_out_its_documents(client: bsonic.Client) -> None:
+    # A middleware that logs the response must not log what the operation returned.
+    seen: list[bsonic.Response] = []
+
+    async def note(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+        response = await call_next(request)
+        seen.append(response)
+        return response
+
+    client.use(note)
+    await client._call("find_one", client["app"]["users"], Native({"email": "s3ntinel"}))
+    [response] = seen
+    assert response.output == {"email": "s3ntinel"}
+    assert "s3ntinel" not in repr(response)
+    assert "record=OperationRecord(" in repr(response)
+
+
 async def test_middleware_can_refuse_an_operation_before_it_is_sent(client: bsonic.Client) -> None:
     async def read_only(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
         if request.command in {"insert", "update", "delete", "findAndModify"}:
