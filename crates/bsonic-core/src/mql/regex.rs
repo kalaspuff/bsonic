@@ -167,7 +167,7 @@ impl Regex {
 /// How many automata a translated pattern may compile to, at most. Without lookarounds, atomic
 /// groups, backreferences or possessive quantifiers, it compiles to one, and so it does with
 /// only a positive lookahead that ends it (what `$` becomes), which `fancy_regex` keeps with
-/// the rest. With any other, `fancy_regex` may hand each part between (and within) them, and
+/// the rest unless the pattern is an alternation at its top. With any other, `fancy_regex` may hand each part between (and within) them, and
 /// each branch of an alternation, to the `regex` crate as an automaton of its own, each within
 /// the size limit: each such construct and each `|` may add two. (An escaped character that
 /// looks like one only makes the count larger.)
@@ -177,6 +177,9 @@ fn pieces(translated: &str) -> usize {
     // The groups open, each with whether it is a positive lookahead.
     let mut groups: Vec<bool> = Vec::new();
     let mut trailing = false;
+    // A `|` outside every group makes the pattern an alternation, whose branches stay apart
+    // whatever ends the last one.
+    let mut alternation = false;
     let mut class = 0usize;
     let mut index = 0;
     while index < bytes.len() {
@@ -204,7 +207,10 @@ fn pieces(translated: &str) -> usize {
                 let lookahead = groups.pop().unwrap_or(false);
                 trailing = lookahead && groups.is_empty() && index + 1 == bytes.len();
             }
-            b'|' => branches += 1,
+            b'|' => {
+                branches += 1;
+                alternation |= groups.is_empty();
+            }
             b'*' | b'+' | b'?' | b'}' if next == Some(b'+') => {
                 constructs += 1;
                 index += 2;
@@ -214,7 +220,7 @@ fn pieces(translated: &str) -> usize {
         }
         index += 1;
     }
-    if trailing && constructs == 1 {
+    if trailing && constructs == 1 && !alternation {
         return 3;
     }
     if constructs == 0 {
@@ -1337,6 +1343,8 @@ mod tests {
         assert_eq!(pieces("(?:a|b)(?!x)"), 5);
         assert_eq!(pieces("^(?:a|b|c)(?=\\n?\\z)"), 3);
         assert_eq!(pieces("^(?:a|b|c)(?=\\n|\\z)"), 3);
+        // An alternation at the top keeps its branches apart, whatever ends the last.
+        assert_eq!(pieces("a|b|c(?=\\n?\\z)"), 7);
         assert_eq!(pieces("(?=a)(?:a|b|c)(?=\\n?\\z)"), 9);
         // What only looks like one: escaped, or in a class.
         assert_eq!(pieces(r"\(?=a\|b[|(?=]"), 1);
