@@ -377,10 +377,10 @@ What bsonic sends, the way a server answers it:
   `listCollections`, `explain`, `ping` and the like, 263), the aggregation stages it does not
   run (`$out`, `$merge`, `$collStats`, `$currentOp` and the like, 263, which aborts it), the
   creation in a transaction of a view or a time series collection (263) and of indexes on a
-  collection it did not create or that holds documents (263), `create` and `createIndexes` in a transaction
-  whose read concern is not `"local"` (72, which aborts it: bsonic's default, `"snapshot"`,
-  refuses them), the read concerns `linearizable` and `snapshot` on a standalone topology
-  (123), documents to insert nested deeper than the 200 levels a server parses (the whole
+  collection it did not create or that holds documents (263), a write concern of a command in
+  a transaction (72), `create` and `createIndexes` in a transaction whose read concern is not
+  `"local"` (72, which aborts it: bsonic's default, `"snapshot"`, refuses them), the read
+  concerns `linearizable` and `snapshot` on a standalone topology (123), documents to insert nested deeper than the 200 levels a server parses (the whole
   command, 15) or with elements deeper than the 180 levels it stores (a write error, 15), and
   results of an aggregation or a pipeline update nested deeper than the 200 levels a server
   returns (15; what a stage builds past 500 levels is refused before the next stage reads it),

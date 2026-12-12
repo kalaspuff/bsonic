@@ -177,6 +177,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a collection the transaction created and that holds no document, and refused with 263 (which
   aborts the transaction) on any other ([#552](https://github.com/kalaspuff/bsonic/issues/552)).
 
+- **The in-memory MongoDB refuses concerns and cursors of commands in a transaction as servers
+  do**: in a transaction, `database.command()` ran a command's own read concern, which the driver
+  refuses (`ValidationError`), and its write concern on `create` and `createIndexes`, which
+  servers refuse with 72 (a write concern on a command that takes none was refused, but as the
+  transaction's first command it still started the transaction, which servers never start);
+  `killCursors` ran with a session, which the driver refuses; and a `getMore` of a cursor that
+  does not exist (43) left the transaction going, where servers abort it.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
