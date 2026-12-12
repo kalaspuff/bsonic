@@ -129,7 +129,8 @@ joins them into one change, and its resume token never stops between fragments.
 **Resume tokens** are `bsonic.ResumeToken`s, read-only mappings that `to_text()` turns into text
 to store and `ResumeToken.from_text()` reads back. `resume_after=`, `start_after=` and
 `start_at=` (a `Timestamp`, such as `change.cluster_time`) say where a stream starts, as below;
-`raw_pipeline=` adds stages after bsonic's own, raw MongoDB.
+`raw_pipeline=` adds stages after bsonic's own, raw MongoDB sent as given (user input goes in
+`{"$eq": value}` in a `$match` and in `{"$literal": value}` in expressions).
 
 ## Watching documents
 

@@ -480,7 +480,7 @@ A change stream of the model's documents: a `ModelChangeStream` of `Change` obje
 | `resume_after` | `None` | A `ResumeToken` (`change.resume_token`, `stream.resume_token`): start after its change |
 | `start_after` | `None` | As `resume_after`, and also after an invalidation (`ChangeStreamInvalidatedError.resume_token`) |
 | `start_at` | `None` | A `Timestamp` (`change.cluster_time`): start at that cluster time |
-| `raw_pipeline` | `()` | Stages after bsonic's `$match`, raw MongoDB (values from user input go in `{"$eq": value}`); they must keep `_id` |
+| `raw_pipeline` | `()` | Stages after bsonic's `$match`, raw MongoDB sent as given (values from user input go in `{"$eq": value}` in a `$match` and in `{"$literal": value}` in expressions); they must keep `_id` |
 | `batch_size` | `None` (the server's) | Changes per batch |
 | `max_await_time` | `None` (the server's: 1 s) | How long the server waits for changes before it answers with none; `try_next()` returns `None` then |
 | `comment` | `None` | Shown with the operation in the server's logs and profiler |
