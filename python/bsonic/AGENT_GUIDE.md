@@ -687,7 +687,8 @@ them last. Use `read_only()`, `project()` or `raw()` for bulk reads that never s
 
 Cursors are opaque text that cannot change the filter, but are not signed: never use them for
 authorization. `after()` raises `bsonic.InvalidCursorError` (also a `ValueError`) for a cursor that is
-not a page's or is of another order: a cursor that came in a request is input, so catch it. `page()` refuses `skip()`/`limit()` (`pages()` only `skip()`), sorts on secret
+not a page's or is of another order, and the read for one too deep for the query's filter: a cursor that came in a
+request is input, so catch it around both. `page()` refuses `skip()`/`limit()` (`pages()` only `skip()`), sorts on secret
 fields (or documents that hold one) and on fields whose values MongoDB sorts across types
 (`str | int`, `Any`, arrays).
 
