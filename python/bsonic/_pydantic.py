@@ -866,21 +866,22 @@ def _automatic_inputs(cls: type) -> tuple[tuple[str, AliasPath | None, str], ...
     found = type.__getattribute__(cls, "__dict__").get("__bsonic_automatic_inputs__")
     if found is not None:
         return found
-    keys: dict[str, tuple[str, AliasPath | None, str]] = {}
+    # By key and path: a path shown as "meta.created" never replaces a plain alias "meta.created".
+    keys: dict[tuple[str, tuple[str | int, ...] | None], tuple[str, AliasPath | None, str]] = {}
     fields = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
     for name, declared in _infos(cls, is_model=True).items():
         if declared.info.role not in _AUTOMATIC_ROLES:
             continue
-        keys[name] = (name, None, name)
+        keys[name, None] = (name, None, name)
         field = fields[name]
         alias = field.validation_alias if field.validation_alias is not None else field.alias
         choices = alias.choices if isinstance(alias, AliasChoices) else (alias,)
         for choice in choices:
             if isinstance(choice, str):
-                keys[choice] = (choice, None, name)
+                keys[choice, None] = (choice, None, name)
             elif isinstance(choice, AliasPath):
                 shown = ".".join(str(part) for part in choice.path)
-                keys[shown] = (shown, choice, name)
+                keys[shown, tuple(choice.path)] = (shown, choice, name)
     found = tuple(keys.values())
     type.__setattr__(cls, "__bsonic_automatic_inputs__", found)
     return found

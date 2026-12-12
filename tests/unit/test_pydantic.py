@@ -1525,6 +1525,18 @@ def test_the_fields_bsonic_sets_are_refused_under_a_path_alias(data: dict[str, A
     assert PathStamped.model_validate({"name": "a", "meta": "x", "m": []}).version is None
 
 
+def test_a_path_alias_and_a_plain_alias_of_the_same_text_are_both_refused() -> None:
+    class Both(bsonic.PydanticModel, collection="both_alias_inputs"):
+        name: str
+        created: Annotated[datetime | None, bsonic.CreatedAt()] = Field(
+            default=None, validation_alias=pydantic.AliasChoices("meta.created", pydantic.AliasPath("meta", "created"))
+        )
+
+    for data in ({"name": "a", "meta.created": "1999-01-01T00:00:00Z"}, {"name": "a", "meta": {"created": "1999"}}):
+        with pytest.raises(pydantic.ValidationError, match=r"`meta\.created` is not input"):
+            Both.model_validate(data)
+
+
 def test_the_check_of_the_fields_bsonic_sets_never_reads_a_missing_key() -> None:
     # A mapping's missing key is never read through __missing__, which would add it (a defaultdict)
     # or give a value that is not None (a Counter's 0), and refuse what holds none of them.
