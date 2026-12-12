@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A resume token without MongoDB's shape is refused before anything is sent**:
+  `ResumeToken.from_text()` and `resume_after=` or `start_after=` of every `watch()` took any
+  document, which the server refused with a `CommandError`, so a web API that hands tokens to its
+  clients could not tell a client's bad token from a failure of the server. A token without its
+  `_data` text, or with a key that starts with `$`, raises `ValueError`.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the

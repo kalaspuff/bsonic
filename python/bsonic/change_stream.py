@@ -18,7 +18,7 @@ import asyncio
 import base64
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
-from typing import TYPE_CHECKING, Any, Literal, Self, final, override
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, final, override
 
 from bsonic import _core
 from bsonic._core import BsonicError, RawBatch
@@ -73,8 +73,9 @@ def watch_arguments(
 
     Raises:
         TypeError: An argument of the wrong type.
-        ValueError: An unknown ``full_document`` or ``full_document_before_change``, or more
-            than one start (``resume_after``, ``start_after``, ``start_at_operation_time``).
+        ValueError: An unknown ``full_document`` or ``full_document_before_change``, more than
+            one start (``resume_after``, ``start_after``, ``start_at_operation_time``), or a
+            resume token without its ``_data`` text.
     """
     if isinstance(pipeline, (Mapping, str, bytes)) or not isinstance(pipeline, Iterable):
         raise TypeError(f"pipeline must be a list of stages, got {type(pipeline).__name__}")
@@ -88,6 +89,8 @@ def watch_arguments(
     for name, token in (("resume_after", resume_after), ("start_after", start_after)):
         if token is not None and not isinstance(token, Mapping):
             raise TypeError(f"{name} must be a resume token (a mapping, such as stream.resume_token)")
+        if token is not None and not _is_token(token):
+            raise ValueError(f"{name}: {_NOT_A_RESUME_POINT}")
     if start_at_operation_time is not None and not isinstance(start_at_operation_time, Timestamp):
         raise TypeError(
             f"start_at_operation_time must be a bsonic.Timestamp, got {type(start_at_operation_time).__name__}"
@@ -115,6 +118,19 @@ def watch_arguments(
         "collation": collation,
         "comment": comment,
     }
+
+
+_NOT_A_RESUME_POINT: Final = (
+    "not a resume token: a token is the document of a change's _id or of stream.resume_token, with its "
+    "_data text (a token that came in a request is input: answer 400 on this ValueError)"
+)
+
+
+def _is_token(document: Mapping[str, Any]) -> bool:
+    """Whether ``document`` has the shape of MongoDB's resume tokens: its text in ``_data``, and no operator."""
+    return isinstance(document.get("_data"), str) and all(
+        isinstance(key, str) and not key.startswith("$") for key in document
+    )
 
 
 @final
@@ -165,6 +181,8 @@ class ResumeToken(Mapping[str, Any]):
             document = _core.decode(data)
         except (ValueError, BsonicError) as error:
             raise ValueError("not the text of a resume token (ResumeToken.to_text() writes it)") from error
+        if not _is_token(document):
+            raise ValueError("not the text of a resume token (ResumeToken.to_text() writes it)")
         return cls._of(document)
 
     def to_text(self) -> str:
