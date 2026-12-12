@@ -3501,8 +3501,10 @@ def _same_type(one: TypeSpec, other: TypeSpec) -> bool:
         return True
     if one.form != other.form or one.nullable != other.nullable or set(one.documents) != set(other.documents):
         return False
-    if one.form == "tagged":  # ("tagged", name, how it tells its members, {tag: plan}, ...): all but the name
-        return isinstance(one.kind, tuple) and isinstance(other.kind, tuple) and one.kind[2:] == other.kind[2:]
+    if one.form == "tagged":
+        # ("tagged", name, the tag's key, {tag: plan}, a function, ...): the key and the members' tags
+        # and plans, as names that match compare them (each field makes a function of its own).
+        return isinstance(one.kind, tuple) and isinstance(other.kind, tuple) and one.kind[2:4] == other.kind[2:4]
     if one.inner is not None and other.inner is not None:  # X | None
         return _same_type(one.inner, other.inner)
     if one.element is not None and other.element is not None:  # a list's, a set's or a dict's

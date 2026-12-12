@@ -1035,6 +1035,10 @@ class OrderedFlag(bsonic.Document):
     kind: Attr[Literal["flag"]] = field(default="flag")
 
 
+def _pin_or_note(document: Any) -> type:
+    return OrderedPin if "at" in document else OrderedNote
+
+
 class WrittenOneWay(bsonic.Document):
     # (a union and a Literal that no other test declares: typing's cache of aliases is per process)
     kind: Attr[Literal["one-way"]] = field(default="one-way")
@@ -1046,6 +1050,7 @@ class WrittenOneWay(bsonic.Document):
     marks: Attr[list[OrderedPin | OrderedNote]] = field(default_factory=list)
     named: Attr[dict[str, OrderedPin | OrderedNote]] = field(default_factory=dict)
     other: Attr[OrderedPin | OrderedNote] = field(default_factory=OrderedPin)
+    picked: Attr[OrderedPin | OrderedNote] = field(default_factory=OrderedPin, discriminator=_pin_or_note)
 
 
 class WrittenOtherWay(bsonic.Document):
@@ -1058,6 +1063,7 @@ class WrittenOtherWay(bsonic.Document):
     marks: Attr[list[OrderedNote | OrderedPin]] = field(default_factory=list)
     named: Attr[dict[str, OrderedNote | OrderedPin]] = field(default_factory=dict)
     other: Attr[OrderedFlag | OrderedPin] = field(default_factory=OrderedPin)  # (other members)
+    picked: Attr[OrderedNote | OrderedPin] = field(default_factory=OrderedPin, discriminator=_pin_or_note)
 
 
 class WrittenBothWays(bsonic.Model, collection="unit_written_both_ways"):
@@ -1085,6 +1091,9 @@ def test_a_field_whose_union_the_documents_of_a_union_write_in_another_order_has
     }
     assert plain(compile_filter(WrittenBothWays.box.named.exists(), WrittenBothWays)) == {
         "box.named": {"$exists": True}
+    }
+    assert plain(compile_filter(WrittenBothWays.box.picked.exists(), WrittenBothWays)) == {
+        "box.picked": {"$exists": True}
     }
     # Types that differ are still refused.
     for name in ("kind", "other"):
