@@ -164,11 +164,12 @@ impl Regex {
     }
 }
 
-/// How many automata a translated pattern may compile to, at most: `fancy_regex` hands each
-/// part of a pattern between (and within) its lookarounds, atomic groups, backreferences and
-/// possessive quantifiers to the `regex` crate as an automaton of its own, each within the size
-/// limit, so each such construct may add two. (An escaped character that looks like one only
-/// makes the count larger.)
+/// How many automata a translated pattern may compile to, at most: a pattern without
+/// lookarounds, atomic groups, backreferences or possessive quantifiers compiles to one; with
+/// any, `fancy_regex` hands each part between (and within) them, and each branch of an
+/// alternation, to the `regex` crate as an automaton of its own, each within the size limit, so
+/// each such construct and each `|` may add two. (An escaped character that looks like one
+/// only makes the count larger.)
 fn pieces(translated: &str) -> usize {
     let bytes = translated.as_bytes();
     let constructs = ["(?=", "(?!", "(?<=", "(?<!", "(?>", "\\k", "*+", "++", "?+", "}+"]
@@ -176,7 +177,11 @@ fn pieces(translated: &str) -> usize {
         .map(|construct| translated.matches(construct).count())
         .sum::<usize>()
         + bytes.windows(2).filter(|pair| pair[0] == b'\\' && pair[1].is_ascii_digit()).count();
-    constructs.saturating_mul(2).saturating_add(1)
+    if constructs == 0 {
+        return 1;
+    }
+    let branches = bytes.iter().filter(|byte| **byte == b'|').count();
+    constructs.saturating_add(branches).saturating_mul(2).saturating_add(1)
 }
 
 /// Refuses the counts of a `{n,m}` quantifier as PCRE2 does: too big, or out of order.
@@ -1285,7 +1290,10 @@ mod tests {
     #[test]
     fn a_pattern_counts_each_automaton_it_may_compile_to() {
         assert_eq!(pieces("abc"), 1);
+        assert_eq!(pieces("a|b|c"), 1);
         assert_eq!(pieces("a(?=b)c(?!d)"), 5);
+        // Each branch of an alternation may be an automaton of its own beside a lookaround.
+        assert_eq!(pieces("(?:a|b|(?=c))"), 7);
         assert_eq!(pieces(r"(a)\1(?>b)c++"), 7);
         assert_eq!(pieces(r"(?<n>a)\k<n>(?<=a)(?<!b)"), 7);
     }
