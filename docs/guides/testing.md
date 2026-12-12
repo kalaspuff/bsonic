@@ -502,9 +502,8 @@ answers with a guess.
   not used.
 - **Documents over 16 MiB**: bsonic refuses a document, or an update document, over 16 MiB before
   it is sent, the same way on both (`DocumentTooLargeError` without a `.code`). An update that fits
-  but would grow its document past the limit is refused by the deployment, as a
-  `DocumentTooLargeError` with the code of the release the in-memory MongoDB plays (17419, or
-  17420 for an upsert, before 9.0; 10334 from 9.0).
+  but would grow its document past the limit is refused by the deployment, with a server's code
+  on both (17419, or 17420 for an upsert, before 9.0; 10334 from 9.0).
 
 A test suite that runs against both catches what these differences hide: bsonic's own
 integration tests run on a server and on the in-memory MongoDB (`BSONIC_TEST_BACKEND=memory`),

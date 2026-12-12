@@ -216,7 +216,7 @@ async def test_updates_whose_document_would_be_too_large_are_refused_by_the_serv
     client: bsonic.Client, collection: bsonic.Collection
 ) -> None:
     # (Documents near 16 MiB don't fit the small storage cache of the test replica sets: none is stored.)
-    # (An update whose own document is over 16 MiB is refused before it is sent: these fit, and grow the document past it.)
+    # (An update whose own document is over 16 MiB is refused before it is sent: these fit, and grow it past that.)
     await collection.insert_one({"_id": 1, "padding": b"x" * 1024})
     blob = b"x" * (MAX_DOCUMENT - 512)
     newer = await client.server_version() >= (9, 0)  # the plan executor reports it, as BSONObjectTooLarge

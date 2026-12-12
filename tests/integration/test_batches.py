@@ -192,9 +192,7 @@ async def test_an_ordered_batch_stops_at_a_document_too_large(models: bsonic.Cli
     with pytest.raises(bsonic.BatchWriteError) as caught:
         await batch.flush()
     assert caught.value.result == bsonic.BatchWriteResult(updated=1)
-    assert [(write.target, type(write.error)) for write in caught.value.failed] == [
-        (big, bsonic.DocumentTooLargeError)
-    ]
+    assert [(write.target, type(write.error)) for write in caught.value.failed] == [(big, bsonic.DocumentTooLargeError)]
     assert [unsent.target for unsent in caught.value.unsent] == [after]
     assert await attachments.collection.count_documents() == 1
     assert (await attachments.get_or_raise(read.id)).views == 1
