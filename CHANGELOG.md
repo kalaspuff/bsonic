@@ -254,7 +254,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   locked in a child process forked by another thread meanwhile (CPython does not release it at
   `fork()`), and the child hung as soon as it touched that dict (every one of 20 forks of a
   probe on 3.15t, none before). Free-threaded builds write a dict from a copy of its items again,
-  as 0.7.1 did, at the cost of the copy that the change above saved.
+  as 0.7.1 did, at the cost of the copy that the change above saved: the dict is locked only while
+  its items are copied, as Python's own dict methods lock it (a child forked at that very moment
+  can still find it locked, as with any object another thread touches then: CPython's free-threaded
+  builds do not release such locks at `fork()`).
 
 ## [0.7.1] - 2026-12-11
 

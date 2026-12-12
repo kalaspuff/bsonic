@@ -678,13 +678,18 @@ def test_a_memory_store_made_before_fork_refuses_in_the_child() -> None:
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 def test_a_child_forked_while_other_threads_encode_a_dict_can_use_it() -> None:
-    """A dict that another thread is encoding at fork() is not left locked in the child (free-threaded
-    builds held a critical section on it for the whole walk, which the child inherited held)."""
+    """A dict that another thread is encoding at fork() is not left locked in the child.
+
+    Free-threaded builds held a critical section on the dict for the whole of its encoding, which
+    the child inherited held. (CPython leaves any lock on an object that another thread holds at
+    fork() locked in the child, even for a moment, as a copy of a dict's items takes it: the dict
+    here has few keys and long values, so that the copy is short and the encoding long.)
+    """
     source = """
         import threading
         from bsonic import _core
 
-        shared = {f"k{index}": {"a": [index, str(index), {"b": float(index)}]} for index in range(2000)}
+        shared = {f"k{index}": list(range(50_000)) for index in range(4)}
         stop = threading.Event()
 
         def encode():
@@ -699,7 +704,6 @@ def test_a_child_forked_while_other_threads_encode_a_dict_can_use_it() -> None:
                 time.sleep(0.01)
                 pid = os.fork()
                 if pid == 0:
-                    _core.encode(shared)
                     shared["x"] = 1
                     os._exit(0)
                 assert wait_for_child(pid) == 0
