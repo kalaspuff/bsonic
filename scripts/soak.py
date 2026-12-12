@@ -206,10 +206,16 @@ class Workload:
         return self.rng.choice(self.ids) if self.ids else None
 
     async def create(self) -> None:
-        order = await self.client.model(Order).create(self._order())
-        self.ids.append(order.id)
-        if len(self.ids) > 2000:  # a bounded collection: the oldest go
+        if len(self.ids) >= 2000:  # a bounded collection: the oldest go
             await self.client.model(Order).delete(self.ids.pop(0))
+        order = self._order()
+        try:
+            await self.client.model(Order).create(order)
+        finally:
+            # Even when the call fails or is cancelled (`cancelled()`): a create cancelled after it
+            # was sent is still written, and a document whose id was never kept would stay. On the
+            # in-memory MongoDB they grew the process by ~15 MiB a million operations.
+            self.ids.append(order.id)
 
     async def get(self) -> None:
         if (known := self._known()) is not None:
