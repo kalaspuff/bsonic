@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Security
+
+- **`from_document()` checks the keys of the document that an upgrade returns**: a model's
+  `@bsonic.upgrade` methods run when a document given to `Model.from_document()` (or a
+  `PydanticModel`'s) does not fit, and what they returned was kept unchecked as the instance's
+  stored document, so an upgrade that makes keys of values (a list of pairs into a dict) let keys
+  that start with `$` or contain `.` reach what `put()` and `create()` write. They raise
+  `InvalidDocumentError`, as in the given document.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
