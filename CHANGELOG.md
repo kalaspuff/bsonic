@@ -8,7 +8,67 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+bsonic 0.7.2 is a release of fixes and no feature, from a security review of the library's own
+code (what a value from a request can reach through each API, and how much a small input costs),
+the fixes that followed it, and a review of those. It closes the holes that a value from a request
+could use through updates, models, `from_document()` and raw documents (see Security), stops
+error messages and events from quoting data, and brings the in-memory MongoDB closer to
+servers in transactions, depth and time limits. Updates through a base's path now check each
+model they write, a model keeps the order it wrote its unions in, and a loop that combines
+conditions one at a time takes linear time.
+
+**Upgrading from 0.7.1.** Nothing needs changing for code that works as it should; check these
+(details below):
+
+- **Some code that was let through is refused**, mostly with the errors that the same input
+  gets elsewhere: `PydanticModel.model_validate()` of the fields bsonic sets (`created_at`,
+  `updated_at`, `version`) through an `AliasPath` alias or with `from_attributes=True` raises
+  `ValidationError`; an update action on a key of an `Any` field or of a dict field's value
+  (`Profile.settings[key].set(...)`) raises `ValidationError` where a value on its path is an
+  array (it used to read a key of digits as an index), and through `each()` or `where()` changes
+  only the elements whose values are not arrays; `rename_from()` and `rename_to()` raise
+  `ValueError` for the key of a field of a subclass; the keys of a document that a `@bsonic.upgrade`
+  method returns are checked as the given document's are (`InvalidDocumentError`); an update through a
+  base's path is checked against the type of each model it writes, and refused before any I/O
+  where one of them declares the field narrower (`Sub.kind.set("zzz")`); `ResumeToken.from_text()`
+  and `resume_after=` / `start_after=` raise `ValueError` for a token without `_data` text or with a
+  key that starts with `$`.
+- **Depth limits**: `bsonic.RawDocument(data)` refuses bytes nested more than 200 levels
+  (`InvalidDocumentError`); the value of an update action is limited at its path's level, as
+  `create()` and `save()` limit documents; conditions combined with `&` and `|` nested deeper
+  than 100 levels raise `InvalidDocumentError` when they are combined (they raised
+  `RecursionError` or failed when sent); a page cursor too deep for its query raises
+  `InvalidCursorError` (`InvalidDocumentError` before); a stored document nested deeper than
+  models read is a `DocumentDecodeError` of that document, which `on_decode_error()` applies to.
+- **Error messages and events no longer quote data**: a read's `DocumentDecodeError` names the
+  document's `_id` only when it is an `ObjectId`; refusals show `Profile.scores[…]` for the keys
+  of dict fields, no longer quote undeclared keys, the value that chooses a union's member, a
+  discriminator's error or the text that `ObjectId()` refused; `hook.failed` events and a
+  middleware `Response`'s `repr()` carry no exception text or output. The values stay in the
+  errors' attributes (`.id`, `.errors`). Tests and log parsers that match on message text need
+  to follow.
+- **`bsonic.strawberry` inputs**: the id of an input (and a field whose default comes from a
+  factory such as `datetime.now`) is optional in the GraphQL schema with no default, and
+  takes a new value for each input that leaves it out.
+- **The in-memory MongoDB is stricter, as servers are**: in a transaction it refuses `explain`,
+  `renameCollection`, `validate`, `collStats`, aggregations with `$out`, `$merge` and their kin,
+  views and time series collections (263), a write concern on `create` and `createIndexes` (72),
+  a command's own read concern and `killCursors` with a session; it refuses an insert nested
+  past 200 levels (15), a string past 16 MiB from `$concat`, and a filter that outlives `max_time`
+  or the client's `timeout` stops. A test that passed there and would fail on a server fails there
+  too now.
+
 ### Security
+
+- **A key of a value of any type is never read as an index of an array**: an update action on a
+  key of an `Any` field, or of a `dict[str, Any]`'s value (`Profile.settings[key].set(...)`), was
+  guarded by `{"$type": "object"}`, which an array of documents matches by its elements, and
+  `each()` and `where()` paths had no guard: MongoDB read a key of digits (`"1000000"`, which a
+  request may choose) as an index, overwriting an element or padding the array with nulls up to
+  it (a document of megabytes from one small request). Such an action now needs every value of
+  any type on its path that holds a key to be a document that is not an array (an update of one
+  document raises `ValidationError` where one is an array), and through `each()` or `where()` it
+  changes only the elements whose such values are not arrays. `F()` paths are as before ([#562](https://github.com/kalaspuff/bsonic/pull/562)).
 
 - **An update action never stores a value nested deeper than a write of the document would**: the
   value of `set()`, `set_on_insert()`, `min()`, `max()` and the elements of `append()` and its
@@ -19,7 +79,25 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `on_decode_error("skip")` did not catch. The value (and the constants of a computed value) is
   limited at its path's level, as `create()` and `save()` limit it, and raises
   `InvalidDocumentError`. A stored document nested deeper than models read is a
-  `DocumentDecodeError` of that document, which `on_decode_error()` applies to.
+  `DocumentDecodeError` of that document, which `on_decode_error()` applies to ([#569](https://github.com/kalaspuff/bsonic/pull/569)).
+
+- **A raw document nested thousands of levels deep is refused, never a crash**: a
+  `bsonic.RawDocument` made of a few kilobytes of BSON nested a thousand levels or more, given to
+  a command sent to a server (a filter, an update, a sort or a pipeline of `Collection`'s
+  methods, `raw_filter()`, or inside a dict there), crashed the process with a stack overflow as
+  the driver converted it. `RawDocument(data)` refuses bytes that nest documents and arrays more
+  than 200 levels below their root (servers refuse them anyway), with `InvalidDocumentError`; a
+  raw document inside a document counts its levels with those that hold it; and every document
+  the driver converts is checked first, without recursion ([#568](https://github.com/kalaspuff/bsonic/pull/568)).
+
+- **`PydanticModel.model_validate()` refuses the fields bsonic sets under a path alias and from
+  attributes**: a request body could still set `created_at`, `updated_at` or `version` through a
+  field's `validation_alias` that is an `AliasPath` (alone or among `AliasChoices`), whose value
+  the check of input keys never looked for, and through `model_validate(obj, from_attributes=True)`
+  of an object that holds them (a request body validated into a plain model with
+  `extra="allow"`, a dataclass), which it never checked. `put()` kept such a `created_at`. Both
+  are refused now with the `ValidationError` that a key of the input gets; an instance of a bsonic
+  model, which is code, is taken from attributes as before ([#559](https://github.com/kalaspuff/bsonic/pull/559)).
 
 - **An input type of `bsonic.strawberry` gives each new document an id of its own**: Strawberry
   calls a field's `default_factory` once, when the schema is built, and shows that value as the
@@ -30,14 +108,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   first. The schema also showed the next new id to anyone. Such a field (the id, or a field whose
   default comes from a factory such as `datetime.now`) is now optional in the schema, with no
   default: left out or `null`, it takes a new value of the model's factory for each input. A factory
-  of an empty container (`list`, `dict`) keeps its default.
-
-- **`from_document()` checks the keys of the document that an upgrade returns**: a model's
-  `@bsonic.upgrade` methods run when a document given to `Model.from_document()` (or a
-  `PydanticModel`'s) does not fit, and what they returned was kept unchecked as the instance's
-  stored document, so an upgrade that makes keys of values (a list of pairs into a dict) let keys
-  that start with `$` or contain `.` reach what `put()` and `create()` write. They raise
-  `InvalidDocumentError`, as in the given document.
+  of an empty container (`list`, `dict`) keeps its default ([#557](https://github.com/kalaspuff/bsonic/pull/557)).
 
 - **`rename_from()` and `rename_to()` refuse the keys of a subclass's fields**: on a polymorphic
   model, `Person.nick.rename_from("token")` checked only the fields of `Person`, so an update
@@ -45,26 +116,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   too) into another field, or overwrite it, and so could a rename inside an embedded document
   whose field holds an instance of a subclass. The key of a field of the model's subclasses, whose
   documents such an update writes, and of the subclasses of an embedded document, is now refused
-  (`ValueError`) as a key of the model's own fields is.
+  (`ValueError`) as a key of the model's own fields is ([#564](https://github.com/kalaspuff/bsonic/pull/564)).
 
-- **`PydanticModel.model_validate()` refuses the fields bsonic sets under a path alias and from
-  attributes**: a request body could still set `created_at`, `updated_at` or `version` through a
-  field's `validation_alias` that is an `AliasPath` (alone or among `AliasChoices`), whose value
-  the check of input keys never looked for, and through `model_validate(obj, from_attributes=True)`
-  of an object that holds them (a request body validated into a plain model with
-  `extra="allow"`, a dataclass), which it never checked. `put()` kept such a `created_at`. Both
-  are refused now with the `ValidationError` that a key of the input gets; an instance of a bsonic
-  model, which is code, is taken from attributes as before.
-
-- **A key of a value of any type is never read as an index of an array**: an update action on a
-  key of an `Any` field, or of a `dict[str, Any]`'s value (`Profile.settings[key].set(...)`), was
-  guarded by `{"$type": "object"}`, which an array of documents matches by its elements, and
-  `each()` and `where()` paths had no guard: MongoDB read a key of digits (`"1000000"`, which a
-  request may choose) as an index, overwriting an element or padding the array with nulls up to
-  it (a document of megabytes from one small request). Such an action now needs every value of
-  any type on its path that holds a key to be a document that is not an array (an update of one
-  document raises `ValidationError` where one is an array), and through `each()` or `where()` it
-  changes only the elements whose such values are not arrays. `F()` paths are as before.
+- **`from_document()` checks the keys of the document that an upgrade returns**: a model's
+  `@bsonic.upgrade` methods run when a document given to `Model.from_document()` (or a
+  `PydanticModel`'s) does not fit, and what they returned was kept unchecked as the instance's
+  stored document, so an upgrade that makes keys of values (a list of pairs into a dict) let keys
+  that start with `$` or contain `.` reach what `put()` and `create()` write. They raise
+  `InvalidDocumentError`, as in the given document ([#558](https://github.com/kalaspuff/bsonic/pull/558)).
 
 - **bsonic's own error messages no longer quote values, ids or the keys of data**: as `errors.py`
   and the architecture promise, since messages end up in logs (an `ObjectId` `_id`, never personal
@@ -77,33 +136,72 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   dict fields in the stored paths a change set; `bsonic.ObjectId(text)` quoted the text it
   refused; and the note of an `atomic=False` `find_one_and_delete()` whose outcome is unknown
   quoted the document's id (it now quotes an `ObjectId` only, never an id the application chose). The values stay in the errors' attributes (`.id`, `.errors`). A raw document's keys
-  (`Collection.insert_one({...})`) are still shown: the application wrote them.
-
-- **A raw document nested thousands of levels deep is refused, never a crash**: a
-  `bsonic.RawDocument` made of a few kilobytes of BSON nested a thousand levels or more, given to
-  a command sent to a server (a filter, an update, a sort or a pipeline of `Collection`'s
-  methods, `raw_filter()`, or inside a dict there), crashed the process with a stack overflow as
-  the driver converted it. `RawDocument(data)` refuses bytes that nest documents and arrays more
-  than 200 levels below their root (servers refuse them anyway), with `InvalidDocumentError`; a
-  raw document inside a document counts its levels with those that hold it; and every document
-  the driver converts is checked first, without recursion.
-
-- **A `save()` no longer walks the changes it sends to count their levels**: since the fix above,
-  every raw document written inside another was walked to count its levels when it was larger
-  than about 1.4 KB, the changes `save()` sends among them (bsonic's own encoding, which never
-  nests past its limit), so a save cost more with every byte it changed (a list of 2,000 strings:
-  663 µs a save, 641 µs in 0.7.1, on the in-memory MongoDB). A raw document keeps the depth it is
-  known to have (one that bsonic encoded, or that `RawDocument(data)` walked) and is walked only
-  when that is not known (a document read) or would not fit; the save is as fast as in 0.7.1.
+  (`Collection.insert_one({...})`) are still shown: the application wrote them ([#567](https://github.com/kalaspuff/bsonic/pull/567), [#572](https://github.com/kalaspuff/bsonic/issues/572)).
 
 - **`hook.failed` and a middleware's `Response` no longer carry payloads**: the event of a hook
   that raised, and its log line, held the exception's `repr()` and its traceback, whose message can
   quote a document or the server's error message (a hook that ran a query, say); they now name the
   exception's class and the frames it was raised in. `repr()` of a `bsonic.Response` showed its
   `output`, the documents the operation returned, which a middleware that logs responses wrote to
-  its logs; it now leaves it out (`response.output` still holds them).
+  its logs; it now leaves it out (`response.output` still holds them)
+([#560](https://github.com/kalaspuff/bsonic/pull/560)).
 
 ### Bug fixes
+
+- **An update through a base's path checks its value against the type of each model it writes**:
+  where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
+  `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
+  value that `Sub` could not read back. Each update action is now built again through the path of
+  every model the update reaches that declares the field with another type, and refused before any
+  I/O as that path refuses it (`Sub.kind.set("zzz")`), on every update path: `find().update()`,
+  `update_many()`, `find_one_and_update()`, updates by id or instance, batches and transactions.
+  The update of a polymorphic base reaches its subclasses' documents too: a value that a subclass
+  declares a narrower type for is refused there (update that subclass through `client.model()`);
+  an update of one instance checks its own class only ([#555](https://github.com/kalaspuff/bsonic/pull/555), [#553](https://github.com/kalaspuff/bsonic/issues/553)).
+
+- **A model names its unions and `Literal`s in the order it wrote them, and `ChosenBy` markers keep
+  their own keys**: typing caches subscripted aliases and compares their arguments by equality, so
+  a model that declares `Attr[int | str]` got the `Attr[str | int]` of a module imported before it,
+  and its messages and `bsonic.schema_of()` named `str | int` (unions inside `Optional[...]`,
+  `Annotated[...]`, `dict[...]` and `Literal` values too). bsonic now reads the order from the
+  class's annotation text (with `from __future__ import annotations`, or on Python 3.14 and later).
+  `bsonic.ChosenBy` markers that compared equal, such as one keyed by a `StrEnum`'s members named
+  as their values and one keyed by those strings, or by `1` and `True`, could share one
+  `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
+  keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)). Types that differ only in the order of their members or values (`int | str` and `str | int`,
+  `Literal["a", "b"]` and `Literal["b", "a"]`, `P | Q` and `Q | P` of embedded documents) are one
+  type, so a field that the documents of a union declare in different orders has one path
+  (`Item.box.x`, its updates, `each()` paths and `expr.sum_of()`) ([#565](https://github.com/kalaspuff/bsonic/pull/565), [#554](https://github.com/kalaspuff/bsonic/issues/554)).
+
+- **Combining conditions one at a time takes linear time, and nesting them too deep is refused**:
+  `&` and `|` copied every part of the condition before them, so a loop such as
+  `condition = condition & part` over the words of a search box took quadratic time (31 s for
+  100,000 terms, blocking the event loop). It now takes linear time (0.2 s), and the filter is the
+  same; `bsonic.and_(*conditions)` combines a list. Conditions alternated deeper than 100 levels
+  (`|` inside `&` inside `|` ...), which no filter can hold when it is sent, raised a bare
+  `RecursionError` when a few hundred levels or more compiled; they raise `InvalidDocumentError`
+  as they are combined ([#579](https://github.com/kalaspuff/bsonic/pull/579), [#571](https://github.com/kalaspuff/bsonic/issues/571)).
+
+- **A crafted page cursor too deep for its query raises `InvalidCursorError`**: `Query.after()` took a
+  cursor whose sort value was a document nested so deep that the filter it goes in could not be
+  sent (or raised `InvalidDocumentError` itself), and the read then failed with
+  `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
+  500. A cursor that no read could send is refused by `after()`; one too deep for this query's
+  conditions and scope, for the `$match` of a query with `join()` or for `explain()` is refused
+  where the read sends it, also with `InvalidCursorError`. The cursor of a real page, sorted by a
+  document nested up to the most that models read (92 to 96 levels), is taken as before ([#556](https://github.com/kalaspuff/bsonic/pull/556)).
+
+- **A resume token without MongoDB's shape is refused before anything is sent**:
+  `ResumeToken.from_text()` and `resume_after=` or `start_after=` of every `watch()` took any
+  document, which the server refused with a `CommandError`, so a web API that hands tokens to its
+  clients could not tell a client's bad token from a failure of the server. A token without its
+  `_data` text, or with a key that starts with `$`, raises `ValueError` ([#563](https://github.com/kalaspuff/bsonic/pull/563)).
+
+- **A child forked while other threads start event loops never hangs on its first call**: on
+  free-threaded Python, bsonic's registry of event loops (a Python dict that each thread locks as
+  its loop makes its first call) could be left locked by a thread that `fork()` did not copy, and
+  the child then waited forever as it made its first call. A forked child now has a registry of
+  its own ([#592](https://github.com/kalaspuff/bsonic/pull/592), [#586](https://github.com/kalaspuff/bsonic/issues/586)).
 
 - **Error messages no longer quote an undeclared key, the value that chooses a union's member, a
   discriminator function's error or a few other values of data**: as `bsonic.errors` promises,
@@ -119,55 +217,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   KeyError`, where it quoted `KeyError: 'cents'`); and a stored datetime Python cannot hold quoted its milliseconds, a
   stored reference quoted its model name and keys, a reference given as a dict of other keys
   quoted them, `bsonic.path()` quoted the name it refused (a request's sort field), a refused
-  distance quoted it, and `bsonic.expr` refusals quoted their constants (now `Order.qty + a str`)
-  ([#572](https://github.com/kalaspuff/bsonic/issues/572)).
+  distance quoted it, and `bsonic.expr` refusals quoted their constants (now `Order.qty + a str`) ([#578](https://github.com/kalaspuff/bsonic/pull/578), [#572](https://github.com/kalaspuff/bsonic/issues/572)).
 
-- **A resume token without MongoDB's shape is refused before anything is sent**:
-  `ResumeToken.from_text()` and `resume_after=` or `start_after=` of every `watch()` took any
-  document, which the server refused with a `CommandError`, so a web API that hands tokens to its
-  clients could not tell a client's bad token from a failure of the server. A token without its
-  `_data` text, or with a key that starts with `$`, raises `ValueError`.
+- **`bsonic.strawberry` refuses a `Literal` beside a `datetime` again**: since the `datetime` fix of
+  0.7.1 ([#524](https://github.com/kalaspuff/bsonic/pull/524)), a `strawberry.auto` field whose type
+  holds a pydantic datetime and a `Literal` (`datetime | Literal["never"]`, alone, optional or in a
+  list) skipped the refusal of the `Literal` when the type was declared, and Strawberry failed when
+  the schema was built instead. It is refused when the type is declared again. Its advice says that
+  a GraphQL union holds object types only, so neither `str` nor an enum can stand beside the
+  `datetime`: declare the field with a resolver of its own, or split the model's field in two ([#566](https://github.com/kalaspuff/bsonic/pull/566)).
 
-- **A child forked while other threads start event loops never hangs on its first call**: on
-  free-threaded Python, bsonic's registry of event loops (a Python dict that each thread locks as
-  its loop makes its first call) could be left locked by a thread that `fork()` did not copy, and
-  the child then waited forever as it made its first call. A forked child now has a registry of
-  its own ([#586](https://github.com/kalaspuff/bsonic/issues/586)).
-
-- **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
-  took a cursor whose sort value was a document nested so deep that the filter it goes in could
-  not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
-  `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
-  500. `after()` refuses such a cursor as one that no page returned.
-
-- **A page cursor nested as deep as its query can read is taken again**: since the fix above,
-  `after()` checked a cursor's values under the most that any read nests them, so the cursor of a
-  real page sorted by a document nested 92 to 96 levels deep (which 0.7.1 read) raised
-  `InvalidCursorError`. `after()` now refuses only a cursor too deep for any read, and the read
-  checks the filter where it sends it: a cursor too deep for this query's conditions and scope,
-  for the `$match` of a query with `join()` or for `explain()` raises `InvalidCursorError` there,
-  where 0.7.1 raised `InvalidDocumentError`.
-
-- **Combining conditions one at a time takes linear time, and nesting them too deep is refused**:
-  `&` and `|` copied every part of the condition before them, so a loop such as
-  `condition = condition & part` over the words of a search box took quadratic time (31 s for
-  100,000 terms, blocking the event loop). It now takes linear time (0.2 s), and the filter is the
-  same; `bsonic.and_(*conditions)` combines a list. Conditions alternated deeper than 100 levels
-  (`|` inside `&` inside `|` ...), which no filter can hold when it is sent, raised a bare
-  `RecursionError` when a few hundred levels or more compiled; they raise `InvalidDocumentError`
-  as they are combined ([#571](https://github.com/kalaspuff/bsonic/issues/571)).
-
-- **An update through a base's path checks its value against the type of each model it writes**:
-  where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
-  `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
-  value that `Sub` could not read back. Each update action is now built again through the path of
-  every model the update reaches that declares the field with another type, and refused before any
-  I/O as that path refuses it (`Sub.kind.set("zzz")`), on every update path: `find().update()`,
-  `update_many()`, `find_one_and_update()`, updates by id or instance, batches and transactions.
-  The update of a polymorphic base reaches its subclasses' documents too: a value that a subclass
-  declares a narrower type for is refused there (update that subclass through `client.model()`);
-  an update of one instance checks its own class only
-  ([#553](https://github.com/kalaspuff/bsonic/issues/553)).
 - **The in-memory MongoDB refuses documents nested too deep, never a crash**: it stored a document
   of any depth that an insert gave it (a `RawDocument` holds one), and a later sort, group, index
   or update of the collection overflowed the stack and killed the process; a pipeline update
@@ -179,48 +238,25 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   reads it, and a `$sort` or `$group` runs before the stages after it rather than beneath them,
   so that a pipeline of 1,000 stages no longer exhausts the stack. A `$sort` followed by a `$limit`
   and a larger `$skip` now sorts, and fails as the sort does, as servers do, where it returned
-  nothing.
-
-- **A model names its unions and `Literal`s in the order it wrote them, and `ChosenBy` markers keep
-  their own keys**: typing caches subscripted aliases and compares their arguments by equality, so
-  a model that declares `Attr[int | str]` got the `Attr[str | int]` of a module imported before it,
-  and its messages and `bsonic.schema_of()` named `str | int` (unions inside `Optional[...]`,
-  `Annotated[...]`, `dict[...]` and `Literal` values too). bsonic now reads the order from the
-  class's annotation text (with `from __future__ import annotations`, or on Python 3.14 and later).
-  `bsonic.ChosenBy` markers that compared equal, such as one keyed by a `StrEnum`'s members named
-  as their values and one keyed by those strings, or by `1` and `True`, could share one
-  `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
-  keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
-
-- **A field that the documents of a union declare with its union written in another order has a
-  path again**: since the fix above, two embedded documents of one union (`box: Attr[A | B]`) that
-  declare a field as `int | str` and `str | int` (or `Literal["a", "b"]` and `Literal["b", "a"]`,
-  or `P | Q` and `Q | P` of embedded documents, alone, optional, in lists and dicts too) had their
-  types named apart, and `Item.box.x`, its updates, `each()` paths and `expr.sum_of()`
-  raised `TypeError` ("declare 'x' differently"), where 0.7.1 took them. Types that differ only in
-  the order of their members or values are one type again.
+  nothing ([#573](https://github.com/kalaspuff/bsonic/pull/573)).
 
 - **The in-memory MongoDB bounds what `$concat` and `$concatArrays` make**: an aggregation or a
   pipeline update whose stages each doubled a string or an array grew it without bound, until the
   process ran out of memory. `$concat` now refuses a string of 16 MiB or more with `16493`, as
   servers do (8.0's slot-based engine, which servers do not bound, refuses past 64 MiB), and
   `$concatArrays` refuses arrays past 64 MiB with `UnsupportedFeatureError` (servers take up to
-  2 GiB).
+  2 GiB) ([#574](https://github.com/kalaspuff/bsonic/pull/574)).
 
-- **`bsonic.strawberry` refuses a `Literal` beside a `datetime` again**: since the `datetime` fix of
-  0.7.1 ([#524](https://github.com/kalaspuff/bsonic/pull/524)), a `strawberry.auto` field whose type
-  holds a pydantic datetime and a `Literal` (`datetime | Literal["never"]`, alone, optional or in a
-  list) skipped the refusal of the `Literal` when the type was declared, and Strawberry failed when
-  the schema was built instead. It is refused when the type is declared again. Its advice says that
-  a GraphQL union holds object types only, so neither `str` nor an enum can stand beside the
-  `datetime`: declare the field with a resolver of its own, or split the model's field in two.
-
-- **The in-memory MongoDB names an element an update padded an array with as servers do**: an
-  update that reached past the end of an array (`$inc` of `a.1` on `a: []`) and then traversed one
-  of the nulls it padded the array with (`$rename` of `a.0.b`) was refused with error 28 naming
-  the element by its index (`{0: null}`), where MongoDB 7.0 and 8.0 print it with no name
-  (`{: null}`). The code and the outcome were the same
-  ([#543](https://github.com/kalaspuff/bsonic/issues/543)).
+- **The in-memory MongoDB stops a command at its time limit, and bounds what its patterns take
+  compiled**: the engine ran a command's filter to its end under the lock of the data, so neither
+  `max_time` nor the client's `timeout` cut short a filter whose regular expression took a
+  fraction of a second on each document (a `find` of 100 documents took 14 s), and each pattern
+  could take up to 64 MiB compiled, so that an `$in` or `$or` of a hundred large patterns ran the
+  process out of memory. A filter now stops at `max_time` with the server's `MaxTimeMSExpired`
+  (50), and at the client's timeout with the client's own timeout error, after the match that runs;
+  and compiled patterns may take 512 MiB at once, past which a pattern is refused with
+  `UnsupportedFeatureError` ([#580](https://github.com/kalaspuff/bsonic/pull/580),
+[#570](https://github.com/kalaspuff/bsonic/issues/570)).
 
 - **The in-memory MongoDB answers commands in a transaction as servers do**: in a transaction,
   `create` of a collection that exists failed with 48 as servers do, but a view or a time series
@@ -232,7 +268,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   where servers refuse it with 263 and abort it; and `createIndexes` through
   `database.command()` was not implemented. It now runs, as on a server, in a transaction too: on
   a collection the transaction created and that holds no document, and refused with 263 (which
-  aborts the transaction) on any other ([#552](https://github.com/kalaspuff/bsonic/issues/552)).
+  aborts the transaction) on any other ([#576](https://github.com/kalaspuff/bsonic/pull/576), [#552](https://github.com/kalaspuff/bsonic/issues/552)).
 
 - **The in-memory MongoDB refuses concerns and cursors of commands in a transaction as servers
   do**: in a transaction, `database.command()` ran a command's own read concern, which the driver
@@ -240,38 +276,23 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   servers refuse with 72 (a write concern on a command that takes none was refused, but as the
   transaction's first command it still started the transaction, which servers never start);
   `killCursors` ran with a session, which the driver refuses; and a `getMore` of a cursor that
-  does not exist (43) left the transaction going, where servers abort it.
+  does not exist (43) left the transaction going, where servers abort it ([#577](https://github.com/kalaspuff/bsonic/pull/577)).
 
-- **The in-memory MongoDB stops a command at its time limit, and bounds what its patterns take
-  compiled**: the engine ran a command's filter to its end under the lock of the data, so neither
-  `max_time` nor the client's `timeout` cut short a filter whose regular expression took a
-  fraction of a second on each document (a `find` of 100 documents took 14 s), and each pattern
-  could take up to 64 MiB compiled, so that an `$in` or `$or` of a hundred large patterns ran the
-  process out of memory. A filter now stops at `max_time` with the server's `MaxTimeMSExpired`
-  (50), and at the client's timeout with the client's own timeout error, after the match that runs;
-  and compiled patterns may take 512 MiB at once, past which a pattern is refused with
-  `UnsupportedFeatureError` ([#570](https://github.com/kalaspuff/bsonic/issues/570)).
+- **The in-memory MongoDB names an element an update padded an array with as servers do**: an
+  update that reached past the end of an array (`$inc` of `a.1` on `a: []`) and then traversed one
+  of the nulls it padded the array with (`$rename` of `a.0.b`) was refused with error 28 naming
+  the element by its index (`{0: null}`), where MongoDB 7.0 and 8.0 print it with no name
+  (`{: null}`). The code and the outcome were the same ([#575](https://github.com/kalaspuff/bsonic/pull/575), [#543](https://github.com/kalaspuff/bsonic/issues/543)).
 
-### Performance
+### Documentation
 
-- **Encoding dicts on free-threaded Python no longer copies their items**: since 0.7.1, a dict was
-  written from a copy of its items on 3.14t and 3.15t, so that another thread changing it meanwhile
-  was refused rather than crashing the encoder; the copy cost 12% of encoding a dict of 50 keys.
-  The encoder now walks the dict in a critical section on it, as CPython's own dict methods do, and
-  still refuses a dict that another thread (or a codec) changes the keys of while it is written,
-  with `InvalidDocumentError`; it now also sees keys swapped for others and values changed as it is
-  written, as with the GIL. Inserting 1,000 dicts in one call takes ~5% less CPU on 3.15t; the GIL
-  builds are unchanged ([#547](https://github.com/kalaspuff/bsonic/issues/547)).
-
-- **A child that another thread's `fork()` makes never hangs on a dict bsonic was encoding**: since
-  the change above, the critical section held on a dict for the whole of its encoding stayed
-  locked in a child process forked by another thread meanwhile (CPython does not release it at
-  `fork()`), and the child hung as soon as it touched that dict (every one of 20 forks of a
-  probe on 3.15t, none before). Free-threaded builds write a dict from a copy of its items again,
-  as 0.7.1 did, at the cost of the copy that the change above saved: the dict is locked only while
-  its items are copied, as Python's own dict methods lock it (a child forked at that very moment
-  can still find it locked, as with any object another thread touches then: CPython's free-threaded
-  builds do not release such locks at `fork()`).
+- **Every API that sends what it is given says how user input goes in**: `raw_update()`,
+  `raw_pipeline()`, `Database.command()`, an index's `partial_filter`, the `watch()` methods and
+  their `watch_raw_batches()` say that they send what they are given and where a value from user
+  input goes (`$eq` in filters, `$literal` in expressions, never in keys); `cursor.sort()` and the
+  guide say to take a sort field from a request from an allowlist, since the order tells the
+  field's values; and the pydantic guide says that `put()` of a validated body replaces the
+  document whose id the client gives ([#561](https://github.com/kalaspuff/bsonic/pull/561)).
 
 ## [0.7.1] - 2026-12-11
 

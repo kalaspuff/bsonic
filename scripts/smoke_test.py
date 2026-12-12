@@ -30,13 +30,16 @@ fields, computed updates and groups), GeoJSON values and the geospatial and text
 (``chosen_by=``), a codec field that refuses ``None``, and (where pydantic is installed, which the
 release's smoke environments leave out) ``save()`` writing what a validated read's validators
 changed; an eighth what 0.7.1 fixes (``typing.get_type_hints()`` of a native model, a raw cursor's
-``sort()`` of lists of names, a transaction handle entered twice); and that ``bsonic guide`` prints a
-shipped guide.
+``sort()`` of lists of names, a transaction handle entered twice); a ninth what 0.7.2 fixes (a raw
+document nested too deep, a resume token without MongoDB's shape, an error message that quoted the text it refused, a
+document nested too deep that an insert gave the in-memory MongoDB); and that ``bsonic guide``
+prints a shipped guide.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import importlib.util
 import io
@@ -715,6 +718,57 @@ async def fixed_in_0_7_1() -> None:
         assert await orders.find_one({"_id": 5}) is not None
 
 
+def nested(levels: int) -> bytes:
+    """BSON of a document that holds `levels` documents inside each other (`{"a": {"a": ...}}`)."""
+    data = b"\x05\x00\x00\x00\x00"
+    for _ in range(levels):
+        data = (len(data) + 8).to_bytes(4, "little") + b"\x03a\x00" + data + b"\x00"
+    return data
+
+
+async def fixed_in_0_7_2() -> None:
+    """Touches what 0.7.2 fixes in 0.7.1: refusals where there was a crash, a bad token or a quoted value."""
+    # A raw document nested thousands of levels deep is refused as it is made, never a crash later.
+    assert bsonic.RawDocument(nested(100)) is not None
+    try:
+        bsonic.RawDocument(nested(2000))
+    except bsonic.InvalidDocumentError:
+        pass
+    else:
+        raise AssertionError("a raw document nested 2,000 levels deep was taken")
+    # A resume token without MongoDB's shape (no `_data` text) is refused before anything is sent.
+    token = bsonic.ResumeToken.from_text(bsonic.ResumeToken({"_data": "826B"}).to_text())
+    assert token["_data"] == "826B", token
+    odd = base64.urlsafe_b64encode(_core.encode({"x": 1})).rstrip(b"=").decode("ascii")
+    try:
+        bsonic.ResumeToken.from_text(odd)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a resume token without _data was taken")
+    # bsonic's own error messages no longer quote the text they refuse.
+    secret = "ada@example.com-not-an-object-id"
+    message = ""
+    try:
+        bsonic.ObjectId(secret)
+    except ValueError as error:
+        message = str(error)
+    assert message, "an ObjectId was made of text that is not one"
+    assert secret not in message, message
+    # The in-memory MongoDB refuses a document nested too deep (it crashed on a later sort).
+    async with bsonic.testing.memory_client() as client:
+        things = client.collection("things")
+        await things.insert_one({"_id": 1, "a": 1})
+        await things.insert_one({"_id": 2, "deep": bsonic.RawDocument(nested(150))})
+        code = None
+        try:
+            await things.insert_one({"_id": 3, "deep": bsonic.RawDocument(nested(190))})
+        except bsonic.WriteError as error:
+            code = error.code
+        assert code == 15, "a document with elements nested past 180 levels was stored"
+        assert [item["_id"] async for item in things.find({}).sort("_id")] == [1, 2], "the collection stopped answering"
+
+
 async def validated_read_is_saved() -> None:
     """A validator that changes a value on a read: save() writes it, and bsonic.changed() lists it."""
     from pydantic import field_validator
@@ -851,6 +905,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(newest_features())
     asyncio.run(added_in_0_7_0())
     asyncio.run(fixed_in_0_7_1())
+    asyncio.run(fixed_in_0_7_2())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):
