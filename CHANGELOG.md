@@ -87,6 +87,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
   keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
 
+- **The in-memory MongoDB bounds what `$concat` and `$concatArrays` make**: an aggregation or a
+  pipeline update whose stages each doubled a string or an array grew it without bound, until the
+  process ran out of memory. `$concat` now refuses a string of 16 MiB or more with `16493`, as
+  servers do (8.0's slot-based engine, which servers do not bound, refuses past 64 MiB), and
+  `$concatArrays` refuses arrays past 64 MiB with `UnsupportedFeatureError` (servers take up to
+  2 GiB).
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
