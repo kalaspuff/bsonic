@@ -1,7 +1,7 @@
 """What type checkers infer for telemetry, usage records and middleware (``scripts/check_typing.py``).
 
-Each ``assert_type`` must hold for pyright, mypy and pyrefly, and each line marked
-``# type: ignore[<mypy's code>]`` must be refused by all three.
+Each ``assert_type`` must hold for pyright, mypy, pyrefly and ty, and each line marked
+``# type: ignore[<mypy's code>]`` must be refused by all four.
 """
 
 from __future__ import annotations

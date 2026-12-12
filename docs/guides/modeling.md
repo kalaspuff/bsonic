@@ -1829,8 +1829,9 @@ names = [product.name for product in await client.model(ActiveProduct).find().al
   view's pipeline: stages that write (`$out`, `$merge`) and options of a request (`let()`, `hint()`,
   `collation()`) are refused. A view may read another view, of the same database. pyright (and
   Pylance) check `view_on=` and `pipeline=` and type the function's parameter as a
-  `bsonic.Aggregation[dict[str, Any]]`; mypy and pyrefly check no class keywords of a model, so for
-  them give a function of your own with that annotation (`def active(products:
+  `bsonic.Aggregation[dict[str, Any]]`; ty checks them too but leaves a lambda's parameter untyped,
+  and mypy and pyrefly check no class keywords of a model: for those three, give a function of your
+  own with that annotation (`def active(products:
   bsonic.Aggregation[dict[str, Any]]) -> bsonic.Aggregation[Any]`).
 - **A view of a [polymorphic model](#polymorphic-models)'s subclass** (`view_on=Food`) reads its
   documents as a read of the subclass does: its pipeline starts with a `$match` of the entities of

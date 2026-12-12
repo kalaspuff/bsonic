@@ -1,4 +1,4 @@
-"""Runs the code of the guides on the in-memory MongoDB and type-checks it with pyright and mypy.
+"""Runs the code of the guides on the in-memory MongoDB and type-checks it with pyright, mypy and ty.
 
 The guides' examples are documentation that must not rot: a block of a guide, the README or the
 usage guide that a ``<!-- check -->`` line comes right before is checked. The checked blocks of a
@@ -44,8 +44,9 @@ A marker takes options after a colon, separated by commas:
 
 Connection strings name servers the check does not have: while a program runs, ``bsonic.Client``
 makes clients of the in-memory MongoDB instead (the database of the connection string is the
-client's default). Each program is then type-checked with pyright and mypy, as the typing suite
-checks the examples (scripts/check_typing.py).
+client's default). Each program is then type-checked with pyright, mypy and ty, as the typing suite
+checks the examples (scripts/check_typing.py). ty honours only its own codes (``# ty: ignore[rule]``)
+and a bare ``# type: ignore``: a line that the guide shows refused carries ty's mark beside mypy's.
 
 Usage::
 
@@ -393,14 +394,21 @@ def main() -> int:
             pyright = [sys.executable, "-m", "pyright", "--pythonpath", sys.executable, "--project", str(directory)]
             mypy = [sys.executable, "-m", "mypy", "--python-version", PYTHON_VERSION, "--strict-equality"]
             mypy += ["--no-incremental", "--cache-dir", str(directory / ".mypy_cache")]
-            jobs = [([*pyright, *names], "pyright", None), ([*mypy, *names], "mypy", None), *jobs]
+            ty = [sys.executable, "-m", "ty", "check", "--python", sys.executable, "--python-version", PYTHON_VERSION]
+            ty += ["--error-on-warning", "--error=unused-ignore-comment", "--no-progress"]
+            jobs = [
+                ([*pyright, *names], "pyright", None),
+                ([*mypy, *names], "mypy", None),
+                ([*ty, *names], "ty", None),
+                *jobs,
+            ]
             strict = [str(path) for program, path in zip(programs, files, strict=True) if program.strict]
             if strict:
                 # The programs that projects in strict mode copy: mypy's strict mode too (pyright's is in their header).
                 mypy_strict = [*mypy[:-2], "--strict", "--cache-dir", str(directory / ".mypy_cache_strict")]
                 jobs.insert(2, ([*mypy_strict, *strict], "mypy --strict", None))
-            what = "runs on the in-memory MongoDB and passes pyright and mypy"
-        # The programs, pyright and mypy are independent processes: run them side by side.
+            what = "runs on the in-memory MongoDB and passes pyright, mypy and ty"
+        # The programs and the type checkers are independent processes: run them side by side.
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
             results = list(pool.map(lambda job: run(*job), jobs))
         return report(results, programs, what)
