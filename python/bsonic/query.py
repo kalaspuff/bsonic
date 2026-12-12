@@ -29,6 +29,7 @@ from bsonic.errors import (
     DocumentNotFoundError,
     FieldError,
     InvalidCursorError,
+    InvalidDocumentError,
 )
 from bsonic.expressions import (
     _ABSOLUTE,
@@ -464,7 +465,8 @@ class Query[M: _Persistence]:
 
         Raises:
             InvalidCursorError: The cursor is not one that a page of this order returned (a
-                ``ValueError``).
+                ``ValueError``). One whose values are too deep for the filter of this query (its
+                conditions nest them) is refused by the read that sends it.
             TypeError: The order has a field that pages cannot follow (see :meth:`page`).
         """
         if cursor is None:
@@ -477,9 +479,9 @@ class Query[M: _Persistence]:
         try:
             for (_, _, path), value in zip(keys, values, strict=True):
                 _check_cursor_value(path if path is not None else id_path, value)
-            # The filter the values go in, under the most that a read nests it in (the query's
-            # conditions and the model's scope): a value too deep for it is no page's.
-            _core.encode({"filter": {"$and": [{"$and": [_after_filter(keys, values)]}]}})
+            # The filter the values go in, alone: a value too deep for it is no page's. (The read
+            # checks it again under the conditions and the scope it nests in: _filter().)
+            _core.encode(_after_filter(keys, values))
         except BsonicError:
             raise InvalidCursorError(_NOT_A_CURSOR) from None
         return self._replace(_after=(_fingerprint(keys, self._collation), values))
@@ -1015,13 +1017,16 @@ class Query[M: _Persistence]:
                     "after(): the cursor is of a page in another order; call sort() and collation() before after()"
                 )
             parts.append(_after_filter(keys, values))
-        if not parts:
-            document: dict[str, Any] = {}
-        elif len(parts) == 1:
-            document = parts[0]
-        else:
-            document = {"$and": parts}
-        return self._repository._scoped(document)
+            document = self._repository._scoped(_joined(parts))
+            try:
+                _core.encode(document)
+            except InvalidDocumentError:
+                # A cursor's value too deep for the filter of this query (its conditions and scope
+                # nest it): no page of the query wrote it, unless the filter cannot be sent anyway.
+                _core.encode(self._repository._scoped(_joined(parts[:-1])))
+                raise InvalidCursorError(_NOT_A_CURSOR) from None
+            return document
+        return self._repository._scoped(_joined(parts))
 
     def _sort_document(self, *, keyset: bool = False) -> dict[str, Any] | None:
         if keyset or self._after is not None:  # the order of pages, which after()'s filter follows
@@ -2215,6 +2220,13 @@ def _check_cursor_value(path: Path[Any], value: Any) -> None:
     allowed = {_SORTS_AS.get(name, name) for name in spec.bson}
     if _SORTS_AS.get(kind, kind) not in allowed:
         raise InvalidCursorError(_NOT_A_CURSOR)
+
+
+def _joined(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """The filter of all ``parts`` (each a compiled filter)."""
+    if not parts:
+        return {}
+    return parts[0] if len(parts) == 1 else {"$and": parts}
 
 
 def _after_filter(keys: Sequence[tuple[str, int, Path[Any] | None]], values: Sequence[Any]) -> dict[str, Any]:
