@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-12
+
 bsonic 0.7.2 is a release of fixes and no feature, from a security review of the library's own
 code (what a value from a request can reach through each API, and how much a small input costs),
 the fixes that followed it, and a review of those. It closes the holes that a value from a request
