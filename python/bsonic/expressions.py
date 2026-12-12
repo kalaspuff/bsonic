@@ -3493,12 +3493,27 @@ def _path_in(path: Path[Any], model: type, name: str) -> Path[Any]:
 def _same_type(one: TypeSpec, other: TypeSpec) -> bool:
     """Whether two declarations of a field are one type, perhaps written in another order.
 
-    ``int | str`` and ``str | int``, or ``Literal["a", "b"]`` and ``Literal["b", "a"]``: each
-    class names its unions in the order it wrote them, and a path reads the field of both alike.
+    ``int | str`` and ``str | int``, ``Literal["a", "b"]`` and ``Literal["b", "a"]``, or ``A | B``
+    and ``B | A`` of embedded documents (inside ``None``, lists and dicts too): each class names its
+    unions in the order it wrote them, and a path reads the field of both alike.
     """
     if one.name == other.name and one.documents == other.documents:
         return True
-    return one.nullable == other.nullable and _narrows(one, other) and _narrows(other, one)
+    if one.form != other.form or one.nullable != other.nullable or set(one.documents) != set(other.documents):
+        return False
+    if one.form == "tagged":  # ("tagged", name, how it tells its members, {tag: plan}, ...): all but the name
+        return isinstance(one.kind, tuple) and isinstance(other.kind, tuple) and one.kind[2:] == other.kind[2:]
+    if one.inner is not None and other.inner is not None:  # X | None
+        return _same_type(one.inner, other.inner)
+    if one.element is not None and other.element is not None:  # a list's, a set's or a dict's
+        return _same_type(one.element, other.element)
+    if one.form == "union":
+        return len(one.members) == len(other.members) and all(
+            any(_same_type(member, each) for each in theirs)
+            for mine, theirs in ((one.members, other.members), (other.members, one.members))
+            for member in mine
+        )
+    return _narrows(one, other) and _narrows(other, one)
 
 
 def _narrows(found: TypeSpec, declared: TypeSpec) -> bool:

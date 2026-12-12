@@ -172,8 +172,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 - **A field that the documents of a union declare with its union written in another order has a
   path again**: since the fix above, two embedded documents of one union (`box: Attr[A | B]`) that
-  declare a field as `int | str` and `str | int` (or `Literal["a", "b"]` and `Literal["b", "a"]`)
-  had their types named apart, and `Item.box.x`, its updates, `each()` paths and `expr.sum_of()`
+  declare a field as `int | str` and `str | int` (or `Literal["a", "b"]` and `Literal["b", "a"]`,
+  or `P | Q` and `Q | P` of embedded documents, alone, optional, in lists and dicts too) had their
+  types named apart, and `Item.box.x`, its updates, `each()` paths and `expr.sum_of()`
   raised `TypeError` ("declare 'x' differently"), where 0.7.1 took them. Types that differ only in
   the order of their members or values are one type again.
 
