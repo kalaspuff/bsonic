@@ -40,9 +40,10 @@ const HSPACE: &str = r"\t \xA0\x{1680}\x{180E}\x{2000}-\x{200A}\x{202F}\x{205F}\
 /// The vertical white space of `\v`.
 const VSPACE: &str = r"\n\x0B\x0C\r\x{85}\x{2028}\x{2029}";
 
-/// The sizes a pattern's compiled automata may take, tried in turn: a pattern is charged the
-/// first it compiles within ([`Reserved`]). The last is the most one pattern may take.
-const COMPILED_SIZES: [usize; 3] = [256 << 10, 4 << 20, 64 << 20];
+/// The sizes each automaton of a pattern may take compiled, tried in turn: a pattern is charged
+/// the first it compiles within, for each automaton it may compile to ([`pieces`]). The last is
+/// the most one automaton may take.
+const COMPILED_SIZES: [usize; 4] = [16 << 10, 256 << 10, 4 << 20, 64 << 20];
 /// The most the compiled patterns that exist at once may take together, as [`COMPILED_SIZES`]
 /// charges them: a command whose patterns would take more (an `$in` or `$or` of many large
 /// ones, which a server compiles in far less) is refused rather than let it exhaust the memory
@@ -108,9 +109,10 @@ impl Regex {
             return Err(invalid("pattern string is longer than the limit set by the application"));
         }
         let translated = Translator::new(pattern, flags).translate()?;
+        let pieces = pieces(&translated);
         let mut failure = None;
         for size in COMPILED_SIZES {
-            let Some(reserved) = Reserved::take(size) else {
+            let Some(reserved) = Reserved::take(size.saturating_mul(pieces)) else {
                 return Err(Error::not_implemented(format!(
                     "the regular expression /{pattern}/ past the {} MiB that the compiled patterns of \
                      the commands that run may take",
@@ -160,6 +162,21 @@ impl Regex {
             self.pattern
         ))
     }
+}
+
+/// How many automata a translated pattern may compile to, at most: `fancy_regex` hands each
+/// part of a pattern between (and within) its lookarounds, atomic groups, backreferences and
+/// possessive quantifiers to the `regex` crate as an automaton of its own, each within the size
+/// limit, so each such construct may add two. (An escaped character that looks like one only
+/// makes the count larger.)
+fn pieces(translated: &str) -> usize {
+    let bytes = translated.as_bytes();
+    let constructs = ["(?=", "(?!", "(?<=", "(?<!", "(?>", "\\k", "*+", "++", "?+", "}+"]
+        .iter()
+        .map(|construct| translated.matches(construct).count())
+        .sum::<usize>()
+        + bytes.windows(2).filter(|pair| pair[0] == b'\\' && pair[1].is_ascii_digit()).count();
+    constructs.saturating_mul(2).saturating_add(1)
 }
 
 /// Refuses the counts of a `{n,m}` quantifier as PCRE2 does: too big, or out of order.
@@ -1263,6 +1280,14 @@ mod tests {
 
     fn matches(pattern: &str, options: &str, text: &str) -> bool {
         Regex::new(pattern, options).unwrap().is_match(text).unwrap()
+    }
+
+    #[test]
+    fn a_pattern_counts_each_automaton_it_may_compile_to() {
+        assert_eq!(pieces("abc"), 1);
+        assert_eq!(pieces("a(?=b)c(?!d)"), 5);
+        assert_eq!(pieces(r"(a)\1(?>b)c++"), 7);
+        assert_eq!(pieces(r"(?<n>a)\k<n>(?<=a)(?<!b)"), 7);
     }
 
     #[test]

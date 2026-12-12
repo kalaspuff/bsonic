@@ -444,8 +444,9 @@ answers with a guess.
   reset groups, the inline options `(?n)`, `(?U)`, `(?J)` and `(?xx)`, and more than about 60
   nested groups; a match that takes more than 10 million backtracking steps, which depends on
   the text matched as well as the pattern; and patterns past what the engine lets compiled
-  patterns take at once (512 MiB, a pattern counted as 256 KiB, 4 MiB or 64 MiB by what it
-  compiles to: an `$in` or `$or` of many large patterns).
+  patterns take at once (512 MiB, each automaton a pattern compiles to counted as 16 KiB,
+  256 KiB, 4 MiB or 64 MiB by its size, and a lookaround, atomic group or backreference adding
+  two: an `$in` or `$or` of many large patterns).
 - Values larger than the engine keeps in memory: `$concatArrays` of arrays that take more than 64
   MiB as a server counts them (about 16 bytes an element, and what its strings, binary data,
   documents and other values hold; a server takes up to 2 GiB), and, in MongoDB 8.0's slot-based

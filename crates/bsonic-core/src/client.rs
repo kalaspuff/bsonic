@@ -953,7 +953,8 @@ impl Client {
             match self.inner.timeout {
                 Some(limit) if !timed_inside => {
                     let deadline = std::time::Instant::now().checked_add(limit.saturating_add(wait));
-                    tokio::time::timeout(limit.saturating_add(wait), CLIENT_DEADLINE.scope(deadline, future))
+                    CLIENT_DEADLINE
+                        .scope(deadline, tokio::time::timeout(limit.saturating_add(wait), future))
                         .await
                         .unwrap_or_else(|_| Err(timed_out(limit, wait)))
                 }

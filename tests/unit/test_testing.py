@@ -414,6 +414,8 @@ _SLOW = {"s": {"$regex": r"^((?=\w)\w+)+$"}}
 async def _slow_items(client: bsonic.Client) -> bsonic.Collection:
     items = client["shop"]["items"]
     await items.insert_many([{"_id": i, "s": "a" * 22 + "!"} for i in range(20)])
+    # One document whose matches alone take seconds: the limit stops them too.
+    await items.insert_one({"_id": "many", "s": ["a" * 22 + "!"] * 20})
     return items
 
 
@@ -425,6 +427,10 @@ async def test_a_command_stops_at_its_time_limit_with_the_servers_code() -> None
         with pytest.raises(bsonic.OperationTimeoutError, match="operation exceeded time limit") as caught:
             await items.find(_SLOW, max_time=0.05).to_list()
         assert (caught.value.code, caught.value.code_name) == (50, "MaxTimeMSExpired")
+        assert time.perf_counter() - started < 2.5
+        started = time.perf_counter()
+        with pytest.raises(bsonic.OperationTimeoutError):
+            await items.find({"_id": "many", **_SLOW}, max_time=0.05).to_list()
         assert time.perf_counter() - started < 2.5
         async with client.start_session() as session:
             await session.start_transaction()
@@ -469,3 +475,6 @@ async def test_the_compiled_patterns_of_commands_are_bounded() -> None:
         # What the command compiled is given back once it ends.
         fewer = {"$or": many["$or"][:100]}
         assert await items.find(fewer).to_list() == []
+        # A small pattern counts for little: an $in of thousands of them runs.
+        small = [bsonic.Regex(f"^x{i}$") for i in range(5000)]
+        assert await items.find({"s": {"$in": small}}).to_list() == []
