@@ -239,8 +239,9 @@ class Database:
         ``writeConcern`` in the command document.
 
         Args:
-            command: The command document. Values from user input must be checked first, as in
-                any filter (see the guide on untrusted values).
+            command: The command document, sent as given: none of bsonic's checks apply to it.
+                Values from user input go in ``{"$eq": value}`` in its filters and in
+                ``{"$literal": value}`` in its expressions, and never in its keys.
             session: Run it in this session (and its transaction, if one is in progress).
 
         Returns:
@@ -295,7 +296,9 @@ class Database:
         Args:
             pipeline: Stages after ``$changeStream`` that filter or reshape the events
                 (``$match``, ``$project``, ``$addFields``, ...); they must keep ``_id``, the
-                resume token. Values from user input go in ``{"$eq": value}``.
+                resume token. They are sent as given: values from user input go in
+                ``{"$eq": value}`` in a ``$match``, and in ``{"$literal": value}`` in the
+                expressions of ``$project`` and ``$addFields``.
             full_document: What update events carry as ``fullDocument``: ``"update_lookup"``
                 (the document as it is when the event is read), ``"when_available"`` or
                 ``"required"`` (the post-image, which the collection must keep:
@@ -353,7 +356,8 @@ class Database:
     ) -> RawBatchChangeStream:
         """The changes of :meth:`watch` as the server sent them: batches of BSON change events, not decoded.
 
-        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch`::
+        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch` (the
+        pipeline is sent as given, as there)::
 
             async with database.watch_raw_batches() as stream:
                 async for batch in stream:

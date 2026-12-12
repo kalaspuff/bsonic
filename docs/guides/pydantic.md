@@ -92,7 +92,8 @@ cannot set `created_at` or `version`. Code sets them by assignment (an import or
 `customer.created_at = imported` before its `put()`), and `from_document()` reads a document as
 stored. Still, take request bodies in a model of their own that has only the fields clients choose
 (`CustomerIn` in [the example](../../examples/pydantic_models.py)), and build or change the stored
-model from its values.
+model from its values: the id is input (`{"id": ...}`), so `put()` of a body validated into the
+stored model replaces whichever document the client names.
 
 Every model has the field `id`: a new `bsonic.ObjectId` for each instance. A model redeclares it
 for another type; pyright wants `= Field()` on a field without a default that overrides one with

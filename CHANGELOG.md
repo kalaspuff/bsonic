@@ -10,6 +10,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Security
 
+- **An input type of `bsonic.strawberry` gives each new document an id of its own**: Strawberry
+  calls a field's `default_factory` once, when the schema is built, and shows that value as the
+  field's default, which GraphQL gives every request that leaves the field out. Every input of
+  `bsonic.strawberry.input()` (or `type(is_input=True)`) with the id (`all_fields=True`, or
+  `id: strawberry.auto`) therefore gave every new document the same id: `put()` replaced the
+  document an earlier request had made, and `create()` failed with a duplicate key after the
+  first. The schema also showed the next new id to anyone. Such a field (the id, or a field whose
+  default comes from a factory such as `datetime.now`) is now optional in the schema, with no
+  default: left out or `null`, it takes a new value of the model's factory for each input. A factory
+  of an empty container (`list`, `dict`) keeps its default.
+
 - **`rename_from()` and `rename_to()` refuse the keys of a subclass's fields**: on a polymorphic
   model, `Person.nick.rename_from("token")` checked only the fields of `Person`, so an update
   through the base could move the value of a field that a subclass declares (a `secret=True` one
@@ -25,6 +36,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
+
+- **An update through a base's path checks its value against the type of each model it writes**:
+  where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
+  `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
+  value that `Sub` could not read back. Each update action is now built again through the path of
+  every model the update reaches that declares the field with another type, and refused before any
+  I/O as that path refuses it (`Sub.kind.set("zzz")`), on every update path: `find().update()`,
+  `update_many()`, `find_one_and_update()`, updates by id or instance, batches and transactions.
+  The update of a polymorphic base reaches its subclasses' documents too: a value that a subclass
+  declares a narrower type for is refused there (update that subclass through `client.model()`);
+  an update of one instance checks its own class only
+  ([#553](https://github.com/kalaspuff/bsonic/issues/553)).
 
 ## [0.7.1] - 2026-12-11
 

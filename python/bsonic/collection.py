@@ -323,8 +323,9 @@ class Index:
             filters do more).
         expire_after: A TTL index: delete documents this long (whole seconds or a
             ``timedelta``) after the date in the indexed field. Stored as float seconds.
-        partial_filter: Index only the documents this filter matches: a filter, or on a model a
-            condition of its fields (``bsonic.Index("rating", partial_filter=Place.kind == "open")``).
+        partial_filter: Index only the documents this filter matches: a filter, sent as given (as
+            ``bsonic.raw_filter()``'s), or on a model a condition of its fields
+            (``bsonic.Index("rating", partial_filter=Place.kind == "open")``).
         hidden: Hide the index from the query planner (it is still maintained).
         collation: The index's collation (language-aware string comparison).
         allow: Index lint warnings to silence for this index (models only, see
@@ -1950,7 +1951,9 @@ class Collection:
         Args:
             pipeline: Stages after ``$changeStream`` that filter or reshape the events
                 (``$match``, ``$project``, ``$addFields``, ...); they must keep ``_id``, the
-                resume token. Values from user input go in ``{"$eq": value}``.
+                resume token. They are sent as given: values from user input go in
+                ``{"$eq": value}`` in a ``$match``, and in ``{"$literal": value}`` in the
+                expressions of ``$project`` and ``$addFields``.
             full_document: What update events carry as ``fullDocument``: ``"update_lookup"``
                 (the document as it is when the event is read), ``"when_available"`` or
                 ``"required"`` (the post-image, which the collection must keep:
@@ -2008,7 +2011,8 @@ class Collection:
     ) -> RawBatchChangeStream:
         """The changes of :meth:`watch` as the server sent them: batches of BSON change events, not decoded.
 
-        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch`::
+        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch` (the
+        pipeline is sent as given, as there)::
 
             async with orders.watch_raw_batches() as stream:
                 async for batch in stream:

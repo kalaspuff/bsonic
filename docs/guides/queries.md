@@ -117,6 +117,13 @@ for `update_many()`, `find_one_and_update()`, `update()` of a base instance or b
 transaction's `update_many(..., model=Pet)`; actions on fields the base declares (`Dog.name`) are
 taken.
 
+An action on a field that the base declares checks its value against the type of every class whose
+documents the update may reach: where `Dog` declares the base's `name: str` again as
+`Literal["rex", "max"]`, `Pet.find(...).update(Pet.name.set("tom"))` is refused before anything is
+sent, as `Dog.name.set("tom")` is, since dogs could not read the name back; update dogs through
+`client.model(Dog)`, and the other pets through their own classes. An update of one instance checks
+its class's type only, and an upsert's `set_on_insert()` the type of the class it inserts.
+
 ## References
 
 A condition on a reference field (`Attr[bsonic.Ref[Customer]]`,
