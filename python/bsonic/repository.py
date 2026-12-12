@@ -3642,8 +3642,8 @@ class Repository[M: _Persistence]:
 
         Raises:
             BatchWriteError: Instances were refused (each in ``.failed``, with its
-                ``DocumentAlreadyExistsError`` or ``UniqueConstraintError``) or not sent
-                (``.unsent``); the others were created.
+                ``DocumentAlreadyExistsError``, ``UniqueConstraintError`` or
+                ``DocumentTooLargeError``) or not sent (``.unsent``); the others were created.
             TypeError: An item is not an instance of the model.
             ValueError: An instance is given twice.
         """

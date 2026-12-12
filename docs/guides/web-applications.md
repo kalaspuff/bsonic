@@ -217,11 +217,17 @@ def article_out(article: Article) -> ArticleOut:
 ```
 
 Errors map to responses in one place: `app.exception_handler`. A `bsonic.UniqueConstraintError` is a
-409, a `bsonic.ValidationError` (a write's check) or a `pydantic.ValidationError` (constructing or
-assigning a `PydanticModel`) a 422, `bsonic.DocumentNotFoundError` a 404, and a
+409, a `bsonic.ValidationError` (a write's check, a value the document cannot store) or a
+`pydantic.ValidationError` (constructing or assigning a `PydanticModel`) a 422, a
+`bsonic.DocumentTooLargeError` (a `bsonic.ValidationError` too, which FastAPI hands to its own,
+more specific handler) a 413, `bsonic.DocumentNotFoundError` a 404, and a
 `bsonic.VersionConflictError` or `ConditionalCheckFailedError` a 409 or 412 (see [Constraints and
 concurrency](constraints-and-concurrency.md)). bsonic's messages never quote values; pydantic's `str(error)` does (`input_value=`), so
-the handler builds the answer from `error.errors()` and leaves `input` out.
+the handler builds the answer from `error.errors()` and leaves `input` out. Every `bsonic.ValidationError`
+lists its problems in `.errors`, one `FieldError` (a path and a message, no value) for each: the
+fields of a model that failed its checks, or the one problem an `InvalidDocumentError` (a `dict`
+key that starts with `$`, documents nested too deep, an integer over 64 bits) or a
+`DocumentTooLargeError` names, at `"__model__"` when it is the whole document's.
 
 ```python
 import pydantic
@@ -243,6 +249,11 @@ async def invalid_model(request: Request, error: pydantic.ValidationError) -> JS
 async def invalid(request: Request, error: bsonic.ValidationError) -> JSONResponse:
     problems = [{"path": e.path, "message": e.message} for e in error.errors]  # never the values
     return JSONResponse({"detail": problems}, status_code=422)
+
+
+@app.exception_handler(bsonic.DocumentTooLargeError)  # over 16 MiB: store the large value elsewhere
+async def too_large(request: Request, error: bsonic.DocumentTooLargeError) -> JSONResponse:
+    return JSONResponse({"detail": "the request is too large to store"}, status_code=413)
 ```
 
 ## GraphQL with Strawberry

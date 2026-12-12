@@ -52,8 +52,10 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── FieldNotLoadedError         (also an AttributeError) a field that a partial read left out
     └── RefNotFetchedError          (also a LookupError) the value of a reference nothing fetched
 
-Validation errors of models carry ``.errors``, a :class:`FieldError` for each field that failed (its
-path, such as ``"address.city"`` or ``"tags[2]"``, and what is wrong). bsonic's messages never quote
+Validation errors carry ``.errors``, a :class:`FieldError` for each problem (its path, such as
+``"address.city"`` or ``"tags[2]"``, and what is wrong): each field of a model that failed, or the
+one problem that an error such as :class:`InvalidDocumentError` or :class:`DocumentTooLargeError`
+names (at ``"__model__"`` when it is the whole document's or request's). bsonic's messages never quote
 document values or ids other than an ``ObjectId`` ``_id`` (never personal data), and show the keys of
 dicts as ``[…]`` (``labels[…]``): errors carry them as attributes (``.id``, ``.document``,
 ``.errors``). An exception that the application's own code raised (a discriminator function's, or a
@@ -177,8 +179,9 @@ class FieldError:
 
     Attributes:
         path: Where the problem is: a field's name (``"email"``), a path into it
-            (``"address.city"``, ``"tags[2]"``, ``"labels['de']"``), or ``"__model__"`` for a model
-            validator's.
+            (``"address.city"``, ``"tags[2]"``, ``"labels['de']"``, ``"labels[…]"`` where a
+            message hides a key), or ``"__model__"`` for a model validator's or the whole
+            document's (a document too large).
         message: What is wrong and what is allowed.
         value: The offending value, when known (left out of ``str()`` and ``repr()``: values may be
             personal data, and messages end up in logs).
@@ -215,8 +218,30 @@ def problem_text(path: str, message: str) -> str:
     return f"{path}: {message}"
 
 
-# Model validation sets `.errors` on the errors it raises; others have none.
-ValidationError.errors = ()
+class _Problems:
+    """``ValidationError.errors``: what set it (model validation), or else the error's own problem.
+
+    An error that nothing gave field errors (an ``InvalidDocumentError`` of the encoder, a
+    ``DocumentTooLargeError``, a refused argument) lists the one problem it names, so that a
+    handler that answers with ``.errors`` always has a reason: at the path the encoder found it at
+    (``_field``), or at ``"__model__"`` (the whole document or request), with the message.
+    """
+
+    def __get__(self, error: BaseException | None, owner: type | None = None) -> tuple[FieldError, ...]:
+        if error is None:
+            return ()
+        state = vars(error)
+        found = state.get("errors")
+        if found is None:
+            path, problem = state.get("_field") or ("__model__", getattr(error, "message", None) or str(error))
+            found = (FieldError(path, problem),)
+        return found
+
+    def __set__(self, error: BaseException, value: Sequence[FieldError]) -> None:
+        vars(error)["errors"] = tuple(value)
+
+
+ValidationError.errors = _Problems()  # pyrefly: ignore[bad-assignment]
 
 
 def validation_error(message: str, errors: Sequence[FieldError] = ()) -> ValidationError:
