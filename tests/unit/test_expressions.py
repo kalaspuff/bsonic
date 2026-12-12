@@ -1730,8 +1730,17 @@ def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
     assert updated(User.email.rename_from("mail")) == {"$rename": {"mail": "email"}}
 
 
+class RenamedTown(bsonic.Document):
+    name: Attr[str] = field(default="")
+
+
+class SecretTown(RenamedTown):
+    pin: Attr[str] = field(default="", secret=True)
+
+
 class RenamedPet(bsonic.Model, collection="unit_renamed_pets", type_attribute="kind"):
     nick: Attr[str]
+    town: Attr[RenamedTown | None] = field(default=None)
 
 
 class RenamedDog(RenamedPet, entity="dog"):
@@ -1746,6 +1755,26 @@ def test_rename_refuses_the_type_attribute_of_a_polymorphic_model() -> None:
         RenamedPet.nick.rename_from("kind")
     renamed = compile_update([RenamedPet.nick.rename_from("_type")], RenamedPet)  # not this model's
     assert renamed.update == {"$rename": {"_type": "nick"}}
+
+
+class RenamedAdmin(RenamedPet, entity="admin"):
+    token: Attr[str] = field(default="", secret=True, stored_name="tok")
+
+
+def test_rename_refuses_the_keys_that_subclasses_declare() -> None:
+    # An update through the base writes the documents of its subclasses too, where the key is a
+    # field (a secret one, say): renaming into it or out of it would move a value it holds.
+    with pytest.raises(ValueError, match=r"'tok' is the stored name of RenamedAdmin\.token"):
+        RenamedPet.nick.rename_from("tok")
+    with pytest.raises(ValueError, match=r"'tok' is the stored name of RenamedAdmin\.token"):
+        RenamedPet.nick.rename_to("tok")
+    # A sibling's documents are not the subclass's: its updates never write them.
+    assert compile_update([RenamedDog.nick.rename_from("tok")], RenamedDog).update == {"$rename": {"tok": "nick"}}
+    # An embedded document's field may hold an instance of a subclass, which stores its own fields beside.
+    with pytest.raises(ValueError, match=r"'pin' is the stored name of SecretTown\.pin"):
+        RenamedPet.town.name.rename_from("pin")
+    with pytest.raises(ValueError, match=r"'pin' is the stored name of SecretTown\.pin"):
+        RenamedPet.town.name.rename_to("pin")
 
 
 class Town(bsonic.Document):

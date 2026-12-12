@@ -21,7 +21,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   default: left out or `null`, it takes a new value of the model's factory for each input. A factory
   of an empty container (`list`, `dict`) keeps its default.
 
+- **`rename_from()` and `rename_to()` refuse the keys of a subclass's fields**: on a polymorphic
+  model, `Person.nick.rename_from("token")` checked only the fields of `Person`, so an update
+  through the base could move the value of a field that a subclass declares (a `secret=True` one
+  too) into another field, or overwrite it, and so could a rename inside an embedded document
+  whose field holds an instance of a subclass. The key of a field of the model's subclasses, whose
+  documents such an update writes, and of the subclasses of an embedded document, is now refused
+  (`ValueError`) as a key of the model's own fields is.
+
 ### Bug fixes
+
+- **A resume token without MongoDB's shape is refused before anything is sent**:
+  `ResumeToken.from_text()` and `resume_after=` or `start_after=` of every `watch()` took any
+  document, which the server refused with a `CommandError`, so a web API that hands tokens to its
+  clients could not tell a client's bad token from a failure of the server. A token without its
+  `_data` text, or with a key that starts with `$`, raises `ValueError`.
 
 - **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
   took a cursor whose sort value was a document nested so deep that the filter it goes in could
