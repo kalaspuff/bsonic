@@ -25,8 +25,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `str`; the paths of refusals showed the keys of dict fields and of `Any` values that a model
   writes or `from_document()` is given (`Profile.scores.ada@example.com: ...`, now
   `Profile.scores[…]: ...`, as reads already showed them); a `ChangeDecodeError` showed the keys of
-  dict fields in the stored paths a change set; and `bsonic.ObjectId(text)` quoted the text it
-  refused. The values stay in the errors' attributes (`.id`, `.errors`). A raw document's keys
+  dict fields in the stored paths a change set; `bsonic.ObjectId(text)` quoted the text it
+  refused; and the note of an `atomic=False` `find_one_and_delete()` whose outcome is unknown
+  quoted the document's id (it now quotes an `ObjectId` only, never an id the application chose). The values stay in the errors' attributes (`.id`, `.errors`). A raw document's keys
   (`Collection.insert_one({...})`) are still shown: the application wrote them.
 
 ## [0.7.1] - 2026-12-11
