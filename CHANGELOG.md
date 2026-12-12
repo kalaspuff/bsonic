@@ -158,6 +158,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a GraphQL union holds object types only, so neither `str` nor an enum can stand beside the
   `datetime`: declare the field with a resolver of its own, or split the model's field in two.
 
+- **The in-memory MongoDB names an element an update padded an array with as servers do**: an
+  update that reached past the end of an array (`$inc` of `a.1` on `a: []`) and then traversed one
+  of the nulls it padded the array with (`$rename` of `a.0.b`) was refused with error 28 naming
+  the element by its index (`{0: null}`), where MongoDB 7.0 and 8.0 print it with no name
+  (`{: null}`). The code and the outcome were the same
+  ([#543](https://github.com/kalaspuff/bsonic/issues/543)).
+
 - **The in-memory MongoDB answers commands in a transaction as servers do**: in a transaction,
   `create` of a collection that exists failed with 48 as servers do, but a view or a time series
   collection was created where servers refuse it (263, which aborts the transaction);
