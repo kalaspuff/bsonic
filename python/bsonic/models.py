@@ -1753,7 +1753,7 @@ def _decode(cls: type, schema: Schema, data: bytes) -> Any:
     if not isinstance(document, Mapping):
         raise failure
     # Checked as the given document was: an upgrade may make keys of its values (from_document()'s
-    # document may come from a request), and the instance keeps these bytes as what is stored.
+    # document may come from outside MongoDB), and the instance keeps these bytes as what is stored.
     upgraded = _core.encode(document, strict=True)
     try:
         return _core.decode_model(plan, upgraded, keep_raw=keep_raw)
