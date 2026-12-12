@@ -8,7 +8,7 @@ import dataclasses
 import enum
 import re
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Optional, Union
 
 import pydantic
 import pytest
@@ -432,6 +432,8 @@ class WrittenFirst(bsonic.Document):
     maybe: Attr[Annotated[bytes | float, "note"] | None] = field(default=None)
     letter: Attr[Literal["p", "q"]] = field(default="p")
     labels: Attr[dict[str, bytes | float]] = field(default_factory=dict)
+    optional: Attr[Optional[bytes | float]] = field(default=None)  # noqa: UP045 - the spelling under test
+    union: Attr[list[Union[bytes, float]]] = field(default_factory=list)  # noqa: UP007
 
 
 class WrittenSecond(bsonic.Document):
@@ -439,6 +441,8 @@ class WrittenSecond(bsonic.Document):
     maybe: Attr[Annotated[float | bytes, "note"] | None] = field(default=None)
     letter: Attr[Literal["q", "p"]] = field(default="q")
     labels: Attr[dict[str, float | bytes]] = field(default_factory=dict)
+    optional: Attr[Optional[float | bytes]] = field(default=None)  # noqa: UP045
+    union: Attr[list[Union[float, bytes]]] = field(default_factory=list)  # noqa: UP007
 
 
 def test_types_keep_the_order_their_class_wrote() -> None:
@@ -454,5 +458,7 @@ def test_types_keep_the_order_their_class_wrote() -> None:
         assert fields["maybe"].type.name == f"{either} | None"
         assert fields["letter"].type.values == letter
         assert fields["labels"].type.name == f"dict[str, {either}]"
+        assert fields["optional"].type.name == f"{either} | None"
+        assert fields["union"].type.name == f"list[{either}]"
         with pytest.raises(bsonic.ValidationError, match=rf"either: expected {re.escape(either)}, got str$"):
             model(either="x")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]

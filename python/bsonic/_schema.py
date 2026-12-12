@@ -2630,7 +2630,7 @@ def _written(hint: Any, node: Any, evaluate: Callable[[Any], Any]) -> Any:
         elif isinstance(node, ast.Subscript):
             special = evaluate(node.value)
             if special is typing.Optional:
-                members = [node.slice, ast.Constant(None)]
+                members = [node.slice, ast.copy_location(ast.Constant(None), node)]  # (compile() needs its place)
             elif special is typing.Union:
                 members = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
         if members is None:
