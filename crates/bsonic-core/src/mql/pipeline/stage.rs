@@ -378,6 +378,11 @@ const IMPLEMENTED_STAGES: [&str; 14] = [
     "$unwind",
 ];
 
+/// Whether the server knows a stage of the name (the lite parse refuses others, 40324).
+pub fn is_known(name: &str, options: &Options) -> bool {
+    KNOWN_STAGES.contains(&name) || (options.version >= crate::mql::Version::V8_0 && KNOWN_STAGES_8_0.contains(&name))
+}
+
 /// The lite parse of one stage (`LiteParsedPipeline`): the stage is an object of one field
 /// whose name the server knows. Returns the stage's name and value.
 pub(super) fn lite_parse<'a>(stage: Doc<'a>, database: &str, options: &Options) -> Result<(&'a str, Value<'a>)> {
@@ -385,9 +390,7 @@ pub(super) fn lite_parse<'a>(stage: Doc<'a>, database: &str, options: &Options) 
     let (Some((name, value)), None) = (fields.next(), fields.next()) else {
         return Err(Error::server(40323, "A pipeline stage specification object must contain exactly one field."));
     };
-    let known = KNOWN_STAGES.contains(&name)
-        || (options.version >= crate::mql::Version::V8_0 && KNOWN_STAGES_8_0.contains(&name));
-    if !known {
+    if !is_known(name, options) {
         // The server's internal stages (`$_internal...`) are known to it, but not for users.
         if name.starts_with("$_") {
             return Err(Error::not_implemented(format!("the {name} stage")));

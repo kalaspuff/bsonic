@@ -13,10 +13,10 @@ use super::faults::Fault;
 use super::index::Index;
 use super::oplog::{self, Change};
 use super::session::MemorySession;
-use super::state::{Collection, Reader, State};
+use super::state::{Collection, Reader, State, Writer};
 use super::{Command, MemoryBackend, Retry, Step, Topology, engine_error, not_implemented};
 use super::{timeseries, views};
-use crate::backend::{DistinctRequest, Namespace, QueryOptions};
+use crate::backend::{DistinctRequest, IndexSpec, Namespace, QueryOptions};
 use crate::error::{Error, Result};
 use crate::mql;
 use crate::mql::display::{self, Length};
@@ -29,19 +29,21 @@ use crate::mql::value::Doc;
 const NOT_IMPLEMENTED: &[&str] = &[
     "abortTransaction",
     "aggregate",
+    "analyze",
     "applyOps",
     "authenticate",
     "bulkWrite",
+    "cloneCollectionAsCapped",
     "collStats",
     "commitTransaction",
     "compact",
     "connectionStatus",
     "convertToCapped",
-    "createIndexes",
     "createRole",
     "createUser",
     "currentOp",
     "dataSize",
+    "dbHash",
     "delete",
     "dropIndexes",
     "dropUser",
@@ -50,14 +52,18 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "findAndModify",
     "fsync",
     "getCmdLineOpts",
+    "getDefaultRWConcern",
     "getLog",
     "getParameter",
     "hostInfo",
     "insert",
     "killOp",
+    "listCommands",
+    "lockInfo",
     "logout",
     "mapReduce",
     "profile",
+    "reIndex",
     "refreshSessions",
     "renameCollection",
     "replSetGetStatus",
@@ -69,6 +75,7 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "update",
     "usersInfo",
     "validate",
+    "whatsmyuri",
 ];
 
 /// The fields of a command that every command takes and none of them reads here.
@@ -258,6 +265,11 @@ pub(super) async fn run(
             let engine = backend.engine();
             backend
                 .run(write, session, |state, session| {
+                    if session.as_deref().is_some_and(MemorySession::in_transaction_now)
+                        && let Some(error) = create_in_a_transaction(state, namespace, view.is_some(), series.is_some())
+                    {
+                        return Step::Done(Err(error));
+                    }
                     if let Some(view) = &view {
                         return Step::Done(views::create(state, namespace, view.clone()).map(|()| ok()));
                     }
@@ -399,6 +411,7 @@ pub(super) async fn run(
         "dbStats" => {
             backend.run(call(Retry::Never), session, |state, _| Step::Done(Ok(db_stats(state, database)))).await
         }
+        "createIndexes" => create_indexes_command(backend, database, command, session).await,
         "configureFailPoint" => {
             if database != "admin" {
                 return Err(unauthorized("configureFailPoint may only be run against the admin database."));
@@ -437,9 +450,18 @@ pub(super) async fn run(
             Err(Error::server(43, Some("CursorNotFound".to_owned()), format!("cursor id {id} not found")))
         }
         _ if NOT_IMPLEMENTED.contains(&name) => {
-            // What a server refuses before it runs one: a createIndexes in a transaction whose
-            // read concern is not local (which it aborts), a dropIndexes in a transaction, a name.
-            backend.refuse(&Command::write(name, namespace.as_ref(), Retry::Never), session)?;
+            if name == "renameCollection" && database != "admin" && backend.engine().version < mql::Version::V8_0 {
+                return Err(unauthorized("renameCollection may only be run against the admin database."));
+            }
+            // What a server refuses before it runs one: a command a transaction does not run, the
+            // stages of an aggregation that a transaction does not run (which it aborts), a name.
+            let mut refused = Command::write(name, namespace.as_ref(), Retry::Never);
+            if name == "aggregate"
+                && let Ok(stages) = command.get_array("pipeline")
+            {
+                refused.stages = Some(stages);
+            }
+            backend.refuse(&refused, session)?;
             Err(not_implemented(format!(
                 "the {name} command (bsonic sends the commands of documents, indexes and transactions through its own \
                  methods, which it implements)"
@@ -447,6 +469,354 @@ pub(super) async fn run(
         }
         _ => Err(Error::server(59, Some("CommandNotFound".to_owned()), format!("no such command: '{name}'"))),
     }
+}
+
+/// The `createIndexes` command, as MongoDB 7.0 and 8.0 answer it (probed on 7.0.48 and 8.0.38):
+/// its fields and each index specification are checked first (refusals that leave a transaction
+/// running), then the indexes are created as [`create_indexes`] creates them. In a transaction
+/// (whose read concern is `local`: [`super::in_a_transaction`]), only on a collection that the
+/// transaction creates, or created and holds no documents yet; on another, it is refused (263)
+/// unless every index exists already, and the refusal aborts the transaction.
+async fn create_indexes_command(
+    backend: &MemoryBackend,
+    database: &str,
+    command: &RawDocument,
+    session: Option<&mut MemorySession>,
+) -> Result<RawDocumentBuf> {
+    let collection = match command.get("createIndexes") {
+        Ok(Some(RawBsonRef::String(collection))) => collection,
+        // 2 on MongoDB 7.0, 14 on 8.0.
+        Ok(Some(other)) => {
+            let message = format!("collection name has invalid type {}", mql::value::type_name(other.element_type()));
+            return Err(if backend.engine().version < mql::Version::V8_0 {
+                bad_value(message)
+            } else {
+                type_mismatch(message)
+            });
+        }
+        _ => return Err(bad_value("collection name has invalid type missing")),
+    };
+    let namespace = Namespace::new(database, collection);
+    let mut indexes = None;
+    let mut quorum = None;
+    for element in command.iter() {
+        let (key, value) = element.map_err(|error| bad_value(format!("invalid command: {error}")))?;
+        match key.as_str() {
+            "createIndexes" => {}
+            "indexes" => indexes = Some(value),
+            "commitQuorum" => quorum = Some(value),
+            key if GENERIC_FIELDS.contains(&key) => {}
+            key => {
+                return Err(Error::server(
+                    40415,
+                    Some("IDLUnknownField".to_owned()),
+                    format!("BSON field 'createIndexes.{key}' is an unknown field."),
+                ));
+            }
+        }
+    }
+    let indexes = match indexes {
+        Some(RawBsonRef::Array(indexes)) => indexes,
+        Some(other) => {
+            return Err(type_mismatch(format!(
+                "BSON field 'createIndexes.indexes' is the wrong type '{}', expected type 'array'",
+                mql::value::type_name(other.element_type())
+            )));
+        }
+        None => {
+            return Err(Error::server(
+                40414,
+                Some("IDLFailedToParse".to_owned()),
+                "BSON field 'createIndexes.indexes' is missing but a required field",
+            ));
+        }
+    };
+    let mut specs = Vec::new();
+    for (position, element) in indexes.into_iter().enumerate() {
+        match element.map_err(|error| bad_value(format!("invalid command: {error}")))? {
+            RawBsonRef::Document(spec) => specs.push(spec),
+            other => {
+                return Err(type_mismatch(format!(
+                    "BSON field 'createIndexes.indexes.{position}' is the wrong type '{}', expected type 'object'",
+                    mql::value::type_name(other.element_type())
+                )));
+            }
+        }
+    }
+    let quorum = match quorum {
+        None => None,
+        Some(value @ (RawBsonRef::String(_) | RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_))) => {
+            Some(RawBson::from(value))
+        }
+        Some(RawBsonRef::Decimal128(_)) => {
+            return Err(not_implemented("a commitQuorum of type decimal in the createIndexes command"));
+        }
+        Some(other) => {
+            return Err(type_mismatch(format!(
+                "BSON field 'createIndexes.commitQuorum' is the wrong type '{}', expected types '[decimal, int, long, \
+                 double, string']",
+                mql::value::type_name(other.element_type())
+            )));
+        }
+    };
+    let replicated = backend.store.options.topology != Topology::Standalone;
+    if quorum.is_some() && !replicated {
+        return Err(bad_value("Standalones can't specify commitQuorum"));
+    }
+    if specs.is_empty() {
+        return Err(bad_value("Must specify at least one index to create"));
+    }
+    let engine = backend.engine();
+    // Each specification as the server parses it, then (in each attempt) as an index; a refusal
+    // of either is the command's, which runs in the transaction (and aborts it there).
+    let parsed: Result<Vec<IndexSpec>> = specs.iter().map(|spec| index_spec(spec)).collect();
+    let write = Command::write("createIndexes", Some(&namespace), Retry::Never);
+    backend
+        .run(write, session, |state, session| {
+            let built = parsed.as_ref().map_err(Clone::clone).and_then(|parsed| {
+                parsed
+                    .iter()
+                    .map(|spec| Index::new(spec, engine))
+                    .collect::<Result<Vec<Index>>>()
+                    .map(|built| (parsed, built))
+            });
+            let (parsed, built) = match built {
+                Ok(built) => built,
+                Err(error) => return Step::Done(Err(error)),
+            };
+            let writer = match super::writer_of(state, session) {
+                Ok(writer) => writer,
+                Err(error) => return Step::Done(Err(error)),
+            };
+            let before = state.collection(&namespace).map(|collection| {
+                let new = built.iter().filter(|index| !collection.indexes.iter().any(|known| known.same_spec(index)));
+                (collection.indexes.len(), new.count())
+            });
+            let in_transaction = matches!(writer, Writer::Transaction { .. });
+            let mut created = before.is_none();
+            if let Writer::Transaction { id, snapshot } = writer {
+                match before {
+                    Some((_, 0)) => {}
+                    Some(_) if !state.created_by(id, &namespace) => {
+                        return Step::Done(Err(Error::server(
+                            263,
+                            Some(super::code_name(263)),
+                            format!(
+                                "Cannot create new indexes on existing collection {namespace} in a multi-document \
+                                 transaction."
+                            ),
+                        )));
+                    }
+                    Some(_) => {
+                        let reader = Reader::Transaction { id, snapshot };
+                        if !state.scan(&namespace, reader).is_empty() {
+                            return Step::Done(Err(Error::server(
+                                263,
+                                Some(super::code_name(263)),
+                                format!(
+                                    "Cannot create new indexes on non-empty collection {namespace} in a \
+                                     multi-document transaction."
+                                ),
+                            )));
+                        }
+                    }
+                    None => {
+                        if let Err(error) = super::namespaces::creates_buckets(&namespace, engine.version) {
+                            return Step::Done(Err(error));
+                        }
+                        state.create_collection(&namespace, Collection::plain(false), writer);
+                    }
+                }
+                // A server reports a collection a transaction creates, or created, as created
+                // by the command.
+                created = true;
+            }
+            let (count_before, new) = before.unwrap_or((1, built.len()));
+            let requested = built.len();
+            if let Err(error) = create_indexes(state, &namespace, built, parsed, engine, writer) {
+                return Step::Done(Err(error));
+            }
+            let after = state.collection(&namespace).map_or(0, |collection| collection.indexes.len());
+            let mut reply = rawdoc! { "numIndexesBefore": count_before as i32, "numIndexesAfter": after as i32 };
+            if new > 0 {
+                reply.append(cstr!("createdCollectionAutomatically"), created && (in_transaction || before.is_none()));
+            }
+            if replicated {
+                reply.append(
+                    cstr!("commitQuorum"),
+                    quorum.clone().unwrap_or_else(|| RawBson::String("votingMembers".to_owned())),
+                );
+            }
+            if new == 0 {
+                reply.append(cstr!("note"), "all indexes already exist");
+            } else if new < requested {
+                reply.append(cstr!("note"), "index already exists");
+            }
+            reply.append(cstr!("ok"), 1.0);
+            Step::Done(Ok(reply))
+        })
+        .await
+}
+
+/// The fields of an index specification that MongoDB knows and the in-memory MongoDB does not
+/// take: refused as not implemented, where MongoDB refuses other fields (197).
+const INDEX_OPTIONS_NOT_IMPLEMENTED: &[&str] = &[
+    "textIndexVersion",
+    "2dsphereIndexVersion",
+    "bits",
+    "min",
+    "max",
+    "bucketSize",
+    "storageEngine",
+    "wildcardProjection",
+    "coarsestIndexedLevel",
+    "finestIndexedLevel",
+    "dropDups",
+    "prepareUnique",
+    "clustered",
+    "columnstoreProjection",
+    "columnstoreCompressor",
+    "ns",
+];
+
+/// An index specification of `createIndexes` as MongoDB parses it (7.0.48 and 8.0.38): `key` and
+/// `name` are required, a field it does not know is refused (197), and the options of indexes the
+/// in-memory MongoDB does not implement are refused as such.
+fn index_spec(spec: &RawDocument) -> Result<IndexSpec> {
+    let shown = show(spec);
+    let refused = |code: i32, reason: String| {
+        Error::server(
+            code,
+            Some(super::code_name(code)),
+            format!("Error in specification {shown} :: caused by :: {reason}"),
+        )
+    };
+    let not_supported = |field: &str| not_implemented(format!("the {field:?} option of an index specification"));
+    let truth = |field: &str, value: RawBsonRef<'_>| match value {
+        RawBsonRef::Boolean(value) => Ok(value),
+        RawBsonRef::Int32(value) => Ok(value != 0),
+        RawBsonRef::Int64(value) => Ok(value != 0),
+        RawBsonRef::Double(value) => Ok(value != 0.0),
+        RawBsonRef::String(_) => Err(refused(
+            14,
+            format!(
+                "The field '{field} has value {field}: {}, which is not convertible to bool",
+                display::value(value.into(), Length::Short)
+            ),
+        )),
+        _ => Err(not_supported(field)),
+    };
+    let document = |field: &str, value: RawBsonRef<'_>| match value {
+        RawBsonRef::Document(value) => Ok(value.to_owned()),
+        _ => Err(not_supported(field)),
+    };
+    let text = |field: &str, value: RawBsonRef<'_>| match value {
+        RawBsonRef::String(value) => Ok(value.to_owned()),
+        _ => Err(not_supported(field)),
+    };
+    let mut keys = None;
+    let mut parsed = IndexSpec::default();
+    let mut named = false;
+    for element in spec.iter() {
+        let (field, value) = element.map_err(|error| bad_value(format!("invalid index specification: {error}")))?;
+        match field.as_str() {
+            "key" => match value {
+                RawBsonRef::Document(value) => keys = Some(value.to_owned()),
+                _ => return Err(not_supported("key")),
+            },
+            "name" => match value {
+                RawBsonRef::String(name) => {
+                    parsed.name = Some(name.to_owned());
+                    named = true;
+                }
+                other => {
+                    return Err(refused(
+                        14,
+                        format!(
+                            "The field 'name' must be a string, but got {}",
+                            mql::value::type_name(other.element_type())
+                        ),
+                    ));
+                }
+            },
+            "v" => {
+                if !matches!(value, RawBsonRef::Int32(2) | RawBsonRef::Int64(2)) && value.as_f64() != Some(2.0) {
+                    return Err(not_implemented("indexes of a version other than 2 (an index specification's \"v\")"));
+                }
+            }
+            // Ignored by MongoDB since 4.2.
+            "background" => {}
+            "unique" => parsed.unique = Some(truth("unique", value)?),
+            "sparse" => parsed.sparse = Some(truth("sparse", value)?),
+            "hidden" => parsed.hidden = Some(truth("hidden", value)?),
+            "expireAfterSeconds" => {
+                let seconds = match value {
+                    RawBsonRef::Int32(seconds) => i64::from(seconds),
+                    RawBsonRef::Int64(seconds) => seconds,
+                    _ => return Err(not_supported("expireAfterSeconds")),
+                };
+                if seconds < 0 {
+                    return Err(Error::server(
+                        67,
+                        Some(super::code_name(67)),
+                        format!(
+                            ". Index spec: {shown} :: caused by :: TTL index 'expireAfterSeconds' option cannot be \
+                             less than 0"
+                        ),
+                    ));
+                }
+                if seconds > i64::from(i32::MAX) {
+                    return Err(not_supported("expireAfterSeconds"));
+                }
+                parsed.expire_after = Some(std::time::Duration::from_secs(seconds as u64));
+            }
+            "partialFilterExpression" => parsed.partial_filter = Some(document("partialFilterExpression", value)?),
+            "collation" => parsed.collation = Some(document("collation", value)?),
+            "weights" => parsed.weights = Some(document("weights", value)?),
+            "default_language" => parsed.default_language = Some(text("default_language", value)?),
+            "language_override" => parsed.language_override = Some(text("language_override", value)?),
+            field if INDEX_OPTIONS_NOT_IMPLEMENTED.contains(&field) => return Err(not_supported(field)),
+            field => {
+                return Err(refused(
+                    197,
+                    format!("The field '{field}' is not valid for an index specification. Specification: {shown}"),
+                ));
+            }
+        }
+    }
+    let Some(keys) = keys else {
+        return Err(refused(9, "The 'key' field is a required property of an index specification".to_owned()));
+    };
+    if !named {
+        return Err(refused(9, "The 'name' field is a required property of an index specification".to_owned()));
+    }
+    if keys.is_empty() {
+        return Err(refused(67, "Index keys cannot be empty.".to_owned()));
+    }
+    parsed.keys = keys;
+    Ok(parsed)
+}
+
+/// What a server refuses of a `create` in a transaction (whose read concern is `local`; MongoDB
+/// 7.0.48 and 8.0.38): a view or a time series collection (263), then a namespace that exists,
+/// even one the transaction created (48). Both abort the transaction.
+fn create_in_a_transaction(state: &State, namespace: &Namespace, view: bool, series: bool) -> Option<Error> {
+    let refused = |code: i32, message: String| Some(Error::server(code, Some(super::code_name(code)), message));
+    if view {
+        return refused(263, "Cannot create a view in a multi-document transaction.".to_owned());
+    }
+    if series {
+        return refused(263, "Cannot create a time-series collection in a multi-document transaction.".to_owned());
+    }
+    let existing = state.collection(namespace)?;
+    let message = if existing.view.is_some() {
+        format!("A view already exists. NS: {namespace}")
+    } else if existing.timeseries.is_some() {
+        format!("A timeseries collection already exists. NS: {namespace}")
+    } else {
+        format!("Collection {namespace} already exists.")
+    };
+    refused(48, message)
 }
 
 /// What `listCollections` lists of a database, by name: its collections, views and time series
@@ -865,11 +1235,42 @@ fn logged_seconds(seconds: &RawBson) -> i64 {
     seconds.min(i64::from(i32::MAX))
 }
 
+/// Creates `built` (made of `specs`) on the collection, creating the collection if it does not
+/// exist, as `createIndexes` does: refuses on MongoDB 8.0 to create a `system.buckets.*`
+/// collection that way, and on a time series collection the indexes it does not take.
+pub(super) fn create_indexes(
+    state: &mut State,
+    namespace: &Namespace,
+    mut built: Vec<Index>,
+    specs: &[IndexSpec],
+    engine: &mql::Options,
+    writer: Writer,
+) -> Result<Vec<String>> {
+    if state.collection(namespace).is_none() {
+        super::namespaces::creates_buckets(namespace, engine.version)?;
+    }
+    if let Some(series) = timeseries::of(state, namespace) {
+        if let Some(error) = specs.iter().find_map(|spec| timeseries::check_index(series, spec)) {
+            return Err(error);
+        }
+        if engine.version < mql::Version::V8_0 {
+            for (index, spec) in built.iter_mut().zip(specs) {
+                if timeseries::sphere_of_measurements(series, spec) {
+                    index.forget_sphere_version();
+                }
+            }
+        }
+    }
+    add_indexes(state, namespace, built, writer)
+}
+
 /// Creates indexes on a collection (created if it does not exist), all or none: an index that
 /// exists with the same specification is left as it is; one that conflicts with an index of the
 /// same name, or of the same keys under another name, is refused as MongoDB refuses it, and so is
 /// a unique index of keys that repeat. Returns the names of the indexes.
-pub(super) fn add_indexes(state: &mut State, namespace: &Namespace, indexes: Vec<Index>) -> Result<Vec<String>> {
+/// (By `writer`: a transaction's are its own, which an abort undoes with the collection it
+/// created, and the oplog records their creation as it commits.)
+fn add_indexes(state: &mut State, namespace: &Namespace, indexes: Vec<Index>, writer: Writer) -> Result<Vec<String>> {
     let recording = state.oplog.recording();
     let collection = state.collection_mut(namespace);
     let mut names = Vec::with_capacity(indexes.len());
@@ -950,15 +1351,26 @@ pub(super) fn add_indexes(state: &mut State, namespace: &Namespace, indexes: Vec
         return Err(error);
     }
     // Each index created is an event of expanded change streams (`createIndexes`).
-    if recording && let Some(uuid) = collection.logged_uuid() {
-        let specs: Vec<RawDocumentBuf> = collection
+    let uuid = collection.logged_uuid();
+    let specs: Vec<RawDocumentBuf> = match uuid {
+        Some(_) if recording || writer != Writer::Direct => collection
             .indexes
             .iter()
             .filter(|index| added.contains(&index.name))
             .map(|index| index.logged.clone())
-            .collect();
-        for spec in specs {
-            state.log_catalog(namespace, Some(uuid), Change::CreateIndex { spec });
+            .collect(),
+        _ => Vec::new(),
+    };
+    match writer {
+        Writer::Direct => {
+            for spec in specs {
+                state.log_catalog(namespace, uuid, Change::CreateIndex { spec });
+            }
+        }
+        Writer::Transaction { id, .. } => {
+            let changes =
+                specs.into_iter().map(|spec| (namespace.clone(), uuid, Change::CreateIndex { spec })).collect();
+            state.indexed_in(id, namespace, added, changes);
         }
     }
     Ok(names)

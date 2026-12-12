@@ -8,7 +8,8 @@
 //!   `system.views` ("cannot write to", 73) and every other but `system.js`, `system.users` and
 //!   `system.resharding.*` ("Invalid system namespace", 73); in a transaction, a write of any
 //!   `system.` collection (50791), which an insert, an update or a delete checks before the name
-//!   and `findAndModify` after it. These abort a transaction;
+//!   and `findAndModify` after it (`createIndexes` checks only the name). These abort a
+//!   transaction;
 //! * in a transaction, MongoDB 7.0 refuses to read `system.views` (51071), and its writes as
 //!   those of other `system.` collections; both abort the transaction;
 //! * `create` refuses what writes do, but takes `system.profile` and `system.views`.
@@ -32,8 +33,11 @@ const MAX_NAMESPACE_BYTES: usize = 255;
 pub(super) enum Use {
     /// It reads it, or changes what the collection has (`drop`, `dropIndexes`, `collMod`).
     Read,
-    /// It writes documents or creates indexes, which creates the collection.
+    /// It writes documents, which creates the collection.
     Write,
+    /// It creates indexes, which creates the collection (`createIndexes`): a write whose name a
+    /// transaction checks as outside one.
+    Index,
     /// It writes one document and may return it (`findAndModify`): a write that checks the
     /// collection's name before it checks the transaction it runs in.
     FindAndModify,
@@ -45,7 +49,8 @@ impl Use {
     /// What the command of a name does with its collection.
     pub fn of(command: &str) -> Use {
         match command {
-            "insert" | "update" | "delete" | "createIndexes" | "bulkWrite" => Use::Write,
+            "insert" | "update" | "delete" | "bulkWrite" => Use::Write,
+            "createIndexes" => Use::Index,
             "findAndModify" => Use::FindAndModify,
             "create" => Use::Create,
             _ => Use::Read,
@@ -211,6 +216,14 @@ mod tests {
         assert_eq!((code, message.as_str(), aborts), (73, "Invalid system namespace: db.system.foo", true));
         assert_eq!(refusal("system.js", Use::FindAndModify, true).map(|(code, ..)| code), Some(50791));
         assert_eq!(refusal("system.js", Use::FindAndModify, false), None);
+    }
+
+    #[test]
+    fn create_indexes_checks_only_the_name_in_a_transaction() {
+        let (code, message, aborts) = refusal("system.foo", Use::Index, true).expect("refused");
+        assert_eq!((code, message.as_str(), aborts), (73, "Invalid system namespace: db.system.foo", true));
+        assert_eq!(refusal("system.js", Use::Index, true), None);
+        assert_eq!(Use::of("createIndexes"), Use::Index);
     }
 
     #[test]

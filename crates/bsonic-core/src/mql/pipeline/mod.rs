@@ -32,6 +32,7 @@ use bson::{Bson, Document};
 
 pub use self::change_stream::{Applied, ChangeStreamPipeline, SPLIT_STAGE};
 use self::stage::Stage;
+pub use self::stage::is_known as is_known_stage;
 use super::dependencies::{Dependencies, Modified, is_path_prefix_of};
 use super::depth;
 use super::document::{Fields, Val};

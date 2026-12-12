@@ -28,7 +28,7 @@ use crate::error::{Error, ErrorKind, TRANSIENT_TRANSACTION_ERROR};
 use crate::mql::update::Clock as _;
 
 /// A change for the oplog, with its collection and the collection's UUID.
-type Logged = (Namespace, Option<Uuid>, Change);
+pub(super) type Logged = (Namespace, Option<Uuid>, Change);
 
 /// A stored document, shared by the versions and readers that hold it.
 pub(super) type Stored = Arc<RawDocumentBuf>;
@@ -130,6 +130,9 @@ pub(super) struct Transaction {
     changes: Vec<Logged>,
     /// The collections its writes created (with their UUIDs), which an abort undoes.
     created: Vec<(Namespace, Uuid)>,
+    /// The indexes it created (`createIndexes` in a transaction, on a collection it created):
+    /// they go with the collection when it aborts.
+    indexed: Vec<(Namespace, String)>,
 }
 
 #[cfg(test)]
@@ -276,9 +279,11 @@ impl Collection {
     }
 
     /// Whether it holds what outlives the transaction that created it: a committed document,
-    /// or an index besides `_id_` (an abort of that transaction leaves such a collection).
-    fn outlives_its_transaction(&self) -> bool {
-        self.indexes.len() > 1 || self.records.values().any(|record| !record.versions.is_empty())
+    /// or an index besides `_id_` that the transaction did not create, `own` (an abort of that
+    /// transaction leaves such a collection).
+    fn outlives_its_transaction(&self, own: &[(Namespace, String)]) -> bool {
+        self.indexes.iter().skip(1).any(|index| !own.iter().any(|(_, name)| *name == index.name))
+            || self.records.values().any(|record| !record.versions.is_empty())
     }
 
     /// The UUID its change events carry: none for a view or a time series collection, which
@@ -550,6 +555,23 @@ impl State {
             .insert(namespace.collection.clone(), collection);
     }
 
+    /// Whether the open transaction `id` created the collection `namespace` is now.
+    pub(super) fn created_by(&self, id: u64, namespace: &Namespace) -> bool {
+        let Some(collection) = self.collection(namespace) else { return false };
+        self.transactions.get(&id).is_some_and(|transaction| {
+            transaction.created.iter().any(|(created, uuid)| created == namespace && *uuid == collection.uuid)
+        })
+    }
+
+    /// Records the indexes `names` that the transaction `id` created on `namespace`, and the
+    /// change events of their creation (`changes`), which the oplog records as it commits.
+    pub(super) fn indexed_in(&mut self, id: u64, namespace: &Namespace, names: Vec<String>, changes: Vec<Logged>) {
+        if let Some(transaction) = self.transactions.get_mut(&id) {
+            transaction.indexed.extend(names.into_iter().map(|name| (namespace.clone(), name)));
+            transaction.changes.extend(changes);
+        }
+    }
+
     /// The collections of `database` that open transactions created and have not committed,
     /// which a server lists only once they commit (`listCollections` outside them).
     pub(super) fn uncommitted(&self, database: &str) -> BTreeSet<&str> {
@@ -557,11 +579,12 @@ impl State {
         self.transactions
             .values()
             .filter(|transaction| transaction.aborted.is_none())
-            .flat_map(|transaction| &transaction.created)
-            .filter(|(namespace, _)| namespace.database == database)
-            .filter_map(|(namespace, uuid)| {
+            .flat_map(|transaction| transaction.created.iter().map(move |created| (transaction, created)))
+            .filter(|(_, (namespace, _))| namespace.database == database)
+            .filter_map(|(transaction, (namespace, uuid))| {
                 let (name, collection) = collections.collections.get_key_value(&namespace.collection)?;
-                (collection.uuid == *uuid && !collection.outlives_its_transaction()).then_some(name.as_str())
+                let own = own_indexes(&transaction.indexed, namespace);
+                (collection.uuid == *uuid && !collection.outlives_its_transaction(&own)).then_some(name.as_str())
             })
             .collect()
     }
@@ -721,6 +744,7 @@ impl State {
             txn: Arc::new(txn),
             changes: Vec::new(),
             created: Vec::new(),
+            indexed: Vec::new(),
         };
         self.transactions.insert(id, transaction);
         (id, snapshot)
@@ -869,6 +893,7 @@ impl State {
         transaction.aborted = Some(why);
         let writes = std::mem::take(&mut transaction.writes);
         let created = std::mem::take(&mut transaction.created);
+        let indexed = std::mem::take(&mut transaction.indexed);
         // What the oplog would have recorded as it committed: nothing will (its documents go too).
         transaction.changes = Vec::new();
         let snapshot = transaction.snapshot;
@@ -888,12 +913,13 @@ impl State {
         }
         // The collections it created are gone with it, as on a server, whose next write creates
         // one again (a new UUID, and a `create` event). One that others wrote to or indexed since
-        // stays. Their database stays, even without collections, as on a server: dropping it is
-        // an event of change streams.
+        // stays (the indexes it created itself go with it). Their database stays, even without
+        // collections, as on a server: dropping it is an event of change streams.
         for (namespace, uuid) in created {
+            let own = own_indexes(&indexed, &namespace);
             let Some(database) = self.databases.get_mut(&namespace.database) else { continue };
             if database.collections.get(&namespace.collection).is_some_and(|collection| {
-                collection.uuid == uuid && collection.records.is_empty() && collection.indexes.len() <= 1
+                collection.uuid == uuid && collection.records.is_empty() && !collection.outlives_its_transaction(&own)
             }) {
                 database.collections.remove(&namespace.collection);
             }
@@ -1015,6 +1041,11 @@ fn dedup(writes: Vec<(Namespace, u64)>) -> Vec<(Namespace, u64)> {
 
 /// MongoDB's answer to an operation or a commit of a transaction it aborted (251,
 /// `NoSuchTransaction`, labelled `TransientTransactionError`: run the transaction again).
+/// The indexes of `indexed` (a transaction's) on `namespace`.
+fn own_indexes(indexed: &[(Namespace, String)], namespace: &Namespace) -> Vec<(Namespace, String)> {
+    indexed.iter().filter(|(on, _)| on == namespace).cloned().collect()
+}
+
 pub(super) fn no_such_transaction(number: u64) -> Error {
     Error::server(
         251,
