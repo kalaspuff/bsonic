@@ -26,7 +26,7 @@ mod number;
 mod storage;
 mod tree;
 
-pub(crate) use self::storage::check_insert_id;
+pub(crate) use self::storage::{check_insert_depth, check_insert_id};
 
 use std::collections::BTreeMap;
 
@@ -590,6 +590,31 @@ mod tests {
         let filter = Filter::parse(&doc! {"_id": value(198)}, &options).unwrap();
         let parsed = Update::parse(Value::Document((&doc! {"$set": {"v": 1}}).into()), &[], false, &options).unwrap();
         let _ = parsed.upsert(&filter, &mut clock, || Bson::Int32(1));
+    }
+
+    #[test]
+    fn a_pipeline_that_builds_a_document_too_deep_is_refused_not_a_stack_overflow() {
+        // Each stage nests `y` 40 levels deeper: the result is refused past 200 levels as the
+        // server refuses it, and what a stage built is refused before the next reads it, however
+        // many stages there are.
+        let options = Options::default();
+        let mut clock = SystemClock::default();
+        let stored = doc! {"_id": 1, "x": 1};
+        let mut run = |stages: usize| {
+            let wrap = (0..40).fold(Bson::String("$y".to_owned()), |inner, _| Bson::Document(doc! {"a": inner}));
+            let pipeline: Vec<Bson> = (0..stages).map(|_| Bson::Document(doc! {"$set": {"y": wrap.clone()}})).collect();
+            let pipeline = Bson::Array(pipeline);
+            Update::parse(Value::from(&pipeline), &[], false, &options).unwrap().apply(&stored, &mut clock)
+        };
+        assert!(run(4).is_ok());
+        for stages in [5, 30, 900] {
+            let error = run(stages).unwrap_err();
+            assert_eq!(error.code(), Some(codes::OVERFLOW));
+            assert_eq!(
+                error.message(),
+                "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting"
+            );
+        }
     }
 
     #[test]

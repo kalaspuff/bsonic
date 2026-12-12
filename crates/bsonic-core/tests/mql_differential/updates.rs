@@ -745,6 +745,21 @@ fn pipeline_updates() -> Vec<Case> {
         )
         .upsert(),
     ]);
+    // The result is converted to BSON as an aggregation's is: refused past 200 levels, the root
+    // included, before the check of what an update may store (180 levels below the root).
+    let wrapped = |levels: usize| stages((0..levels).map(|_| doc! {"$replaceWith": {"a": "$$ROOT"}}).collect());
+    let mut removed = (0..250).map(|_| doc! {"$replaceWith": {"a": "$$ROOT"}}).collect::<Vec<_>>();
+    removed.push(doc! {"$replaceWith": {"b": 1}});
+    cases.extend(on(
+        "pipeline",
+        doc! {"_id": 1},
+        vec![
+            ("result-may-nest-180-levels", wrapped(179)),
+            ("result-past-180-levels-cannot-be-stored", wrapped(180)),
+            ("result-past-200-levels-cannot-be-converted", wrapped(200)),
+            ("a-later-stage-may-remove-what-nests-too-deep", stages(removed)),
+        ],
+    ));
     let mut cases: Vec<Case> = cases.into_iter().map(Case::in_memory).collect();
     // The in-memory MongoDB's requests hold stages as documents: the engine alone.
     cases.extend(on("pipeline", document, vec![("a-stage-that-is-not-a-document", Bson::Array(vec![Bson::Int32(1)]))]));
