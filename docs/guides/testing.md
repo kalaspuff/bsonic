@@ -436,6 +436,11 @@ answers with a guess.
   reset groups, the inline options `(?n)`, `(?U)`, `(?J)` and `(?xx)`, and more than about 60
   nested groups; and a match that takes more than 10 million backtracking steps, which depends on
   the text matched as well as the pattern.
+- Values larger than the engine keeps in memory: `$concatArrays` of arrays that take more than 64
+  MiB as a server counts them (about 16 bytes an element, and what its strings, binary data,
+  documents and other values hold; a server takes up to 2 GiB), and, in MongoDB 8.0's slot-based
+  engine (a leading `$group`), `$concat` of strings longer than 64 MiB, which servers make of any
+  length. (`$concat` of 16 MiB or more in the classic engine is refused with a server's `16493`.)
 - Through `database.command()`: the commands bsonic sends through its own methods (`find`,
   `insert`, `update`, `aggregate`, `createIndexes`, `dropIndexes`, ...), the options of `create`
   and `collMod` other than those above (`validator`, `capped`, `clusteredIndex`, `collation`, ...), and

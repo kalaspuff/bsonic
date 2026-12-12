@@ -20,7 +20,7 @@ use super::display::{self, Length, printf_g};
 use super::document::{Fields, Val};
 use super::error::{Error, Result, codes};
 use super::field_path;
-use super::value::{Doc, Value, type_name};
+use super::value::{DbPointerRef, Doc, Value, type_name};
 use super::{Constants, Options, Version};
 
 mod slots;
@@ -1061,15 +1061,35 @@ impl ArrayUsage {
 }
 
 /// About what a value takes on a server (`Value::getApproximateSize`): 16 bytes, and what its
-/// string, binary data, document or array holds.
+/// string, binary data, regular expression, code and scope, pointer, document or array holds.
+/// Every kind of value is named, so that none that holds data of any size counts as 16 bytes.
 fn approximate_size(value: &Bson) -> usize {
     16 + match value {
         Bson::String(text) | Bson::Symbol(text) | Bson::JavaScriptCode(text) => text.len(),
         Bson::Binary(binary) => binary.bytes.len(),
-        Bson::Document(document) => document.iter().map(|(key, value)| key.len() + approximate_size(value)).sum(),
+        Bson::RegularExpression(regex) => regex.pattern.as_str().len() + regex.options.as_str().len(),
+        Bson::JavaScriptCodeWithScope(code) => code.code.len() + document_size(&code.scope),
+        Bson::DbPointer(pointer) => DbPointerRef::Owned(pointer).bytes().len(),
+        Bson::Document(document) => document_size(document),
         Bson::Array(items) => items.iter().map(approximate_size).sum(),
-        _ => 0,
+        Bson::Double(_)
+        | Bson::Boolean(_)
+        | Bson::Null
+        | Bson::Int32(_)
+        | Bson::Int64(_)
+        | Bson::Timestamp(_)
+        | Bson::ObjectId(_)
+        | Bson::DateTime(_)
+        | Bson::Decimal128(_)
+        | Bson::Undefined
+        | Bson::MaxKey
+        | Bson::MinKey => 0,
     }
+}
+
+/// What the fields of a document take, as [`approximate_size`] counts them.
+fn document_size(document: &Document) -> usize {
+    document.iter().map(|(key, value)| key.len() + approximate_size(value)).sum()
 }
 
 /// The state of one evaluation.

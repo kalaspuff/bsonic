@@ -500,6 +500,45 @@ mod tests {
     }
 
     #[test]
+    fn concat_arrays_counts_what_regular_expressions_code_and_pointers_hold() {
+        // Each kind of value that holds data of any size counts it, as strings do: 33 values of
+        // 1 MiB, twice, are past 64 MiB whatever their kind.
+        let mib = "x".repeat(1024 * 1024);
+        // A document of one dbPointer to a namespace of 1 MiB (`{p: DBPointer(namespace, id)}`).
+        let mut bytes = vec![0; 4];
+        bytes.extend([0x0c, b'p', 0]);
+        bytes.extend(i32::try_from(mib.len() + 1).unwrap().to_le_bytes());
+        bytes.extend(mib.as_bytes());
+        bytes.extend([0; 13]);
+        bytes.push(0);
+        let length = i32::try_from(bytes.len()).unwrap().to_le_bytes();
+        bytes[..4].copy_from_slice(&length);
+        let pointer = bson::raw::RawDocument::from_bytes(&bytes).unwrap().get("p").unwrap().unwrap();
+        let pointer = Bson::try_from(pointer).unwrap();
+        assert!(matches!(pointer, Bson::DbPointer(_)));
+        for value in [
+            Bson::RegularExpression(bson::Regex {
+                pattern: bson::raw::CString::try_from(mib.clone()).unwrap(),
+                options: bson::cstr!("").into(),
+            }),
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope { code: mib.clone(), scope: doc! {} }),
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: String::new(),
+                scope: doc! {"s": mib.clone()},
+            }),
+            pointer,
+        ] {
+            let document = doc! {"a": vec![value; 33]};
+            let concat = Bson::Document(doc! {"$size": {"$concatArrays": ["$a", "$a"]}});
+            let (classic, slots) = both(concat, &document);
+            for result in [classic, slots] {
+                let error = result.unwrap_err();
+                assert!(error.message().contains("$concatArrays of arrays that take more than"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn null_comes_before_types() {
         let document = doc! {"s": "x", "n": Bson::Null};
         let (classic, slots) = both(Bson::Document(doc! {"$add": ["$s", "$n"]}), &document);
