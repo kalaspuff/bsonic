@@ -474,8 +474,14 @@ class Query[M: _Persistence]:
         keys = self._keyset()
         values = _decode_cursor(cursor, _fingerprint(keys, self._collation), len(keys))
         id_path = self._repository._id_path
-        for (_, _, path), value in zip(keys, values, strict=True):
-            _check_cursor_value(path if path is not None else id_path, value)
+        try:
+            for (_, _, path), value in zip(keys, values, strict=True):
+                _check_cursor_value(path if path is not None else id_path, value)
+            # The filter the values go in, under the most that a read nests it in (the query's
+            # conditions and the model's scope): a value too deep for it is no page's.
+            _core.encode({"filter": {"$and": [{"$and": [_after_filter(keys, values)]}]}})
+        except BsonicError:
+            raise InvalidCursorError(_NOT_A_CURSOR) from None
         return self._replace(_after=(_fingerprint(keys, self._collation), values))
 
     def only(self, *paths: Path[Any]) -> Self:
