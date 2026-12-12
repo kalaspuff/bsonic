@@ -52,6 +52,7 @@ from bsonic.expressions import (
     _Operand,
     _Or,
     _plain,
+    _same_type,
     _scoped_all,
     _type_at,
     _unwrap,
@@ -1949,7 +1950,7 @@ def _refuse_other_members(path: Path[Any], classes: tuple[type, ...], owner: typ
         if issubclass(cls, owner) or issubclass(owner, cls):
             continue
         other = schema_of(cls).by_stored.get(segment)
-        if other is not None and other.type.name != mine.type.name:
+        if other is not None and not _same_type(other.type, mine.type):
             raise TypeError(
                 f"{what}: {path!r} is {mine.type.name} in {owner.__name__} and {other.type.name} in {cls.__name__}, "
                 f"and the value reads it from every element, whichever class it is: give the field one type"

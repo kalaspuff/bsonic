@@ -865,12 +865,26 @@ fn write_index(buffer: &mut Vec<u8>, index: usize) {
 #[pyclass(name = "RawDocument", module = "bsonic", frozen)]
 pub struct PyRawDocument {
     bytes: Vec<u8>,
+    /// At most how many levels below its root its documents and arrays nest, where that is known
+    /// without walking it (`None`: it is walked where the depth matters, as a value of a write).
+    levels: Option<usize>,
 }
 
 impl PyRawDocument {
-    /// A raw document of bytes that are known to be one valid document.
+    /// A raw document of bytes that are known to be one valid document, of a depth not known.
     pub(crate) fn of(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+        Self { bytes, levels: None }
+    }
+
+    /// A raw document of bytes that are known to be one valid document, nesting at most `levels`
+    /// levels below its root (`None`: not known).
+    pub(crate) fn of_depth(bytes: Vec<u8>, levels: Option<usize>) -> Self {
+        Self { bytes, levels }
+    }
+
+    /// At most how many levels below its root it nests, where that is known (see [`Self::of_depth`]).
+    pub(crate) fn levels(&self) -> Option<usize> {
+        self.levels
     }
 
     /// The document's bytes.
@@ -947,12 +961,13 @@ impl PyRawDocument {
         reader::check_document(data).map_err(invalid)?;
         // Every embedded document is walked too, without recursion: a document nested deeper
         // than any server reads would only overflow the stack of what reads it later.
-        if reader::depth(data, MAX_READ_DEPTH).map_err(invalid)? > MAX_READ_DEPTH {
+        let levels = reader::depth(data, MAX_READ_DEPTH).map_err(invalid)?;
+        if levels > MAX_READ_DEPTH {
             return Err(InvalidDocumentError::new_err(format!(
                 "documents and arrays nest more than {MAX_READ_DEPTH} levels deep (a server refuses them)"
             )));
         }
-        Ok(Self { bytes: data.to_vec() })
+        Ok(Self { bytes: data.to_vec(), levels: Some(levels) })
     }
 
     /// The document's bytes.
@@ -1258,7 +1273,11 @@ pub fn encode_model<'py>(
         },
     };
     encoder.instance(plan, instance, 1, overrides).map_err(|error| error.into_py(py, &plan.get().name))?;
-    Ok(PyRawDocument::of(encoder.buffer))
+    // The encoder refuses documents and arrays past MAX_DEPTH levels, the root's being the first,
+    // so that the depth is known unless it wrote what that does not bound (`Encoder::opaque`: bytes
+    // it did not walk, or a code with scope, which a server counts as two levels).
+    let levels = (!encoder.opaque).then_some(MAX_DEPTH);
+    Ok(PyRawDocument::of_depth(encoder.buffer, levels))
 }
 
 /// The `$set` and `$unset` documents that turn `old` (a document as read) into `new` (as encoded
@@ -1275,7 +1294,9 @@ pub fn diff_documents(new: &PyRawDocument, old: &[u8]) -> PyResult<(Option<PyRaw
     let mut prefix = Vec::new();
     diff(&mut prefix, new.as_bytes(), old, &mut set, &mut unset, true)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    Ok((set.finish(), unset.finish()))
+    // `$set` holds values of `new`, each at the root's first level or above where it was in
+    // `new`; `$unset` holds no documents.
+    Ok((set.finish(new.levels()), unset.finish(Some(0))))
 }
 
 /// A document written element by element.
@@ -1295,14 +1316,15 @@ impl DocWriter {
         self.buffer.extend_from_slice(value);
     }
 
-    fn finish(mut self) -> Option<PyRawDocument> {
+    /// The document, nesting at most `levels` levels below its root (`None`: not known).
+    fn finish(mut self, levels: Option<usize>) -> Option<PyRawDocument> {
         if self.buffer.len() == 4 {
             return None;
         }
         self.buffer.push(0);
         let length = self.buffer.len() as i32;
         self.buffer[..4].copy_from_slice(&length.to_le_bytes());
-        Some(PyRawDocument::of(self.buffer))
+        Some(PyRawDocument::of_depth(self.buffer, levels))
     }
 }
 
