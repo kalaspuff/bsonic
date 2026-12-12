@@ -549,6 +549,9 @@ fn query_layer(stages: &mut Vec<Stage>, options: &Options) -> Result<(Vec<Stage>
         }
         let Stage::Sort(sort) = sort else { unreachable!("the stage is a $sort") };
         (skip, limit) = flip(sort.limit, after);
+        // A skip past the sort's limit leaves nothing, but the server still sorts (and fails as
+        // the sort does), where a $limit before a larger $skip without a sort reads nothing.
+        limit = limit.filter(|limit| *limit > 0);
         if !(simple_id && skip.is_none()) {
             query.push(Stage::Sort(sort));
         }
@@ -747,10 +750,13 @@ impl<'a> Iterator for Skip<'a> {
 /// passes on.
 ///
 /// Such a stage runs as the pipeline's stream is built rather than when the stage after it first
-/// reads, which comes to the same, since the stages after it read nothing before it has run: the
-/// stages before it are then read by its own frame, at the top of the stack, rather than at the
-/// bottom of the stages after it, so that a pipeline's stack holds only the stages since its
-/// last `$sort` or `$group` however many stages it has (up to 1,000 of them).
+/// reads: the stages before it are then read by its own frame, at the top of the stack, rather
+/// than at the bottom of the stages after it, so that a pipeline's stack holds only the stages
+/// since its last `$sort` or `$group` however many stages it has (up to 1,000 of them). Its
+/// error is passed on as the first document, which only a stage that reads it returns; and every
+/// stage after one reads, as on a server: a `$limit` is never 0 there (a `$limit` before a larger
+/// `$skip` leaves the query layer one of 0 only where no `$sort` runs, and `query_layer` drops it
+/// after a `$sort`, whose server still sorts).
 fn blocking<'a>(output: Result<Vec<Item<'a>>>) -> Stream<'a> {
     match output {
         Ok(items) => Box::new(items.into_iter().map(Ok)),
@@ -868,5 +874,27 @@ mod tests {
         stages.extend([compare, copy].into_iter().cycle().take(994));
         stages.push(Bson::Document(doc! {"$replaceWith": {"b": 1}}));
         assert_eq!(run(stages).unwrap(), vec![doc! {"b": 1}]);
+    }
+
+    #[test]
+    fn a_skip_past_a_limit_reads_what_the_limit_keeps_only_after_a_sort() {
+        // As on a server: a $sort runs, and fails, though the $skip after its limit leaves
+        // nothing; without a $sort, the query layer reads nothing.
+        let run = |stages: Vec<Document>, stored: &[Document]| {
+            let pipeline = Bson::Array(stages.into_iter().map(Bson::Document).collect());
+            let Value::Array(stages) = Value::from(&pipeline) else { unreachable!() };
+            let docs: Vec<Doc<'_>> = stored.iter().map(Doc::Owned).collect();
+            Pipeline::parse(stages, "db", &Options::default())?.run(&docs, &NoCollections, &Context::default())
+        };
+        let parallel = [doc! {"_id": 1, "a": [1, 2], "b": [3, 4]}, doc! {"_id": 2, "a": 1, "b": 1}];
+        let sort = doc! {"$sort": {"a": 1, "b": 1}};
+        let error = run(vec![sort.clone(), doc! {"$limit": 2}, doc! {"$skip": 5}], &parallel).unwrap_err();
+        assert!(error.message().ends_with("cannot sort with keys that are parallel arrays"), "{error}");
+        let sized = [doc! {"_id": 1, "a": [1]}, doc! {"_id": 2, "a": [2]}, doc! {"_id": 3, "a": "x"}];
+        let size = doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}};
+        assert_eq!(run(vec![size.clone(), doc! {"$limit": 2}, doc! {"$skip": 5}], &sized).unwrap(), vec![]);
+        assert_eq!(run(vec![size.clone(), doc! {"$limit": 3}, doc! {"$skip": 5}], &sized).unwrap(), vec![]);
+        let error = run(vec![size, doc! {"$sort": {"_id": 1}}, doc! {"$limit": 2}, doc! {"$skip": 5}], &sized);
+        assert_eq!(error.unwrap_err().code(), Some(17124));
     }
 }

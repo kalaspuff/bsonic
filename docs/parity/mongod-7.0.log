@@ -7814,6 +7814,21 @@ documents: as above
 aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 3 } ]
 answer: error 17124: PlanExecutor error during aggregation :: caused by :: The argument to $size must be an array, but was of type: string
 
+### pipeline/optimize/a-skip-past-the-limit-still-reads-what-the-limit-keeps
+documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 3 }, { $skip: 5 } ]
+answer: []
+
+### pipeline/optimize/a-skip-past-the-limit-reads-no-further
+documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 2 }, { $skip: 5 } ]
+answer: []
+
+### pipeline/optimize/a-skip-past-a-sorts-limit-still-sorts
+documents: [ { _id: 1, a: [ 1, 2 ], b: [ 3, 4 ] }, { _id: 2, a: 1, b: 1 } ]
+aggregate: [ { $sort: { a: 1, b: 1 } }, { $limit: 2 }, { $skip: 5 } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: cannot sort with keys that are parallel arrays
+
 ### pipeline/optimize/a-thousand-matches-join
 documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
 aggregate: [ { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $ ... (32013 characters in all)

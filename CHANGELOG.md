@@ -35,7 +35,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   levels deep as a write error (15), and a pipeline's result past 200 levels with `cannot convert
   document to BSON` (15); what a stage builds past 500 levels is refused before the next stage
   reads it, and a `$sort` or `$group` runs before the stages after it rather than beneath them,
-  so that a pipeline of 1,000 stages no longer exhausts the stack.
+  so that a pipeline of 1,000 stages no longer exhausts the stack. A `$sort` followed by a `$limit`
+  and a larger `$skip` now sorts, and fails as the sort does, as servers do, where it returned
+  nothing.
 
 ## [0.7.1] - 2026-12-11
 

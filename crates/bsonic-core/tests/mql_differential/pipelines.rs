@@ -262,6 +262,23 @@ pub fn cases() -> Vec<Case> {
             &sized,
             vec![doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}}, doc! {"$limit": 3}],
         ),
+        // A $skip past the $limit before it leaves nothing, but the query layer still reads the
+        // documents the limit keeps, and sorts them: their errors are the pipeline's.
+        pipeline(
+            "optimize/a-skip-past-the-limit-still-reads-what-the-limit-keeps",
+            &sized,
+            vec![doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}}, doc! {"$limit": 3}, doc! {"$skip": 5}],
+        ),
+        pipeline(
+            "optimize/a-skip-past-the-limit-reads-no-further",
+            &sized,
+            vec![doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}}, doc! {"$limit": 2}, doc! {"$skip": 5}],
+        ),
+        pipeline(
+            "optimize/a-skip-past-a-sorts-limit-still-sorts",
+            &[doc! {"_id": 1, "a": [1, 2], "b": [3, 4]}, doc! {"_id": 2, "a": 1, "b": 1}],
+            vec![doc! {"$sort": {"a": 1, "b": 1}}, doc! {"$limit": 2}, doc! {"$skip": 5}],
+        ),
         // Consecutive $match stages join into one $and of their predicates, however many.
         pipeline("optimize/a-thousand-matches-join", &docs, vec![doc! {"$match": {"a": {"$gte": 0}}}; 1000]),
         pipeline(
