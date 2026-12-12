@@ -10,6 +10,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
+  decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
+  1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
+  `invalid-type-form`), and pyright read the name as Strawberry's protocol, without the class's
+  own fields. They now return the class they are given, which pyright, mypy, pyrefly and ty all
+  see as the class you wrote. No checker sees the `from_pydantic()` and `to_pydantic()` that the
+  decorator adds when the class is created: pyright users mark the calls as the guides do
+  (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
 - **A cursor whose server is gone is no longer said to need a primary**: when the member that
   opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
   read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of

@@ -83,8 +83,6 @@ from bsonic.types import ObjectId
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from strawberry.experimental.pydantic.conversion_types import StrawberryTypeFromPydantic
-
     from bsonic._pydantic import PydanticModel
     from bsonic.client import Client
     from bsonic.session import Session
@@ -926,8 +924,8 @@ def _convert_ids(cls: builtins.type[Any], annotations: dict[str, Any]) -> None:
     cls.to_pydantic = to_pydantic
 
 
-def type[M: PydanticModel](
-    model: builtins.type[M],
+def type[T](
+    model: builtins.type[PydanticModel],
     *,
     name: str | None = None,
     is_input: bool = False,
@@ -938,7 +936,7 @@ def type[M: PydanticModel](
     include_computed: bool = False,
     use_pydantic_alias: bool = True,
     refs: Mapping[str, _Target] | None = None,
-) -> Callable[..., builtins.type[StrawberryTypeFromPydantic[M]]]:
+) -> Callable[[builtins.type[T]], builtins.type[T]]:
     """``strawberry.experimental.pydantic.type`` of a :class:`bsonic.PydanticModel`, with ``ID`` for ids and references.
 
     The arguments are Strawberry's, and ``refs``. A field declared ``strawberry.auto`` (or every
@@ -946,6 +944,11 @@ def type[M: PydanticModel](
     :class:`bsonic.Ref`, alone or in an optional, a union or a list, becomes a GraphQL ``ID``, and
     ``from_pydantic()`` gives the id a reference holds. A field you annotate yourself is left as you
     declared it.
+
+    Type checkers see the decorated class as the class you wrote, so its name works in
+    annotations; none sees the ``from_pydantic()`` and ``to_pydantic()`` that the decorator adds
+    (mark their calls ``# type: ignore[attr-defined]``, and ``# ty: ignore[missing-attribute]``
+    for ty).
 
     ``refs`` makes reference fields the object types of their targets instead
     (``refs={"customer": CustomerType}``): the field is then a resolver that reads the documents
@@ -997,8 +1000,8 @@ def type[M: PydanticModel](
     )
 
 
-def input[M: PydanticModel](
-    model: builtins.type[M],
+def input[T](
+    model: builtins.type[PydanticModel],
     *,
     name: str | None = None,
     is_interface: bool = False,
@@ -1006,7 +1009,7 @@ def input[M: PydanticModel](
     directives: Sequence[object] | None = (),
     all_fields: bool = False,
     use_pydantic_alias: bool = True,
-) -> Callable[..., builtins.type[StrawberryTypeFromPydantic[M]]]:
+) -> Callable[[builtins.type[T]], builtins.type[T]]:
     """``strawberry.experimental.pydantic.input`` for a :class:`bsonic.PydanticModel`: :func:`type` of an input type.
 
     ``to_pydantic()`` hands a reference's ``ID`` to the model, which validates it as it validates

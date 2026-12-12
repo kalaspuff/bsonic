@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, assert_type
+
 import strawberry
 
 import bsonic
@@ -58,3 +60,29 @@ bsonic_strawberry.type(model=Board, refs={"pinned": (CustomerType, "VenueType")}
 bsonic_strawberry.type(model=Order, refs=["customer"])  # type: ignore[arg-type]
 bsonic_strawberry.type(model=Order, refs={"customer": "CustomerType"})  # type: ignore[dict-item]
 bsonic_strawberry.type(model=Order, refs={"venue": (VenueType, "venue_type")})  # type: ignore[dict-item]
+
+
+@bsonic_strawberry.input(model=Customer)
+class CustomerInput:
+    name: strawberry.auto
+
+
+# A decorated class stays the class it was (from_pydantic() and to_pydantic(), which the decorator
+# adds, are seen by no type checker), so its name is a type: in a resolver's signature too.
+@strawberry.type
+class Query:
+    @strawberry.field
+    def customer(self, given: CustomerInput) -> CustomerType | None:
+        assert_type(given, CustomerInput)
+        return None
+
+    @strawberry.field
+    def orders(self) -> list[OrderType]:
+        return []
+
+
+def shown(customer: CustomerType, order: OrderType, board: BoardType) -> None:
+    assert_type(customer, CustomerType)
+    assert_type(order, OrderType)
+    assert_type(board, BoardType)
+    assert_type(customer.name, Any)

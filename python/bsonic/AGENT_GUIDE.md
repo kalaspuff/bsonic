@@ -1724,7 +1724,7 @@ class Query:
     @strawberry.field
     async def tasks(self, info: strawberry.Info) -> list[TaskType]:
         found = await Task.find(info.context["client"]).limit(100).all()
-        return [TaskType.from_pydantic(task) for task in found]  # type: ignore[attr-defined]
+        return [TaskType.from_pydantic(task) for task in found]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 schema = strawberry.Schema(Query)
