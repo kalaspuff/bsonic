@@ -29,6 +29,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   documents such an update writes, and of the subclasses of an embedded document, is now refused
   (`ValueError`) as a key of the model's own fields is.
 
+- **A key of a value of any type is never read as an index of an array**: an update action on a
+  key of an `Any` field, or of a `dict[str, Any]`'s value (`Profile.settings[key].set(...)`), was
+  guarded by `{"$type": "object"}`, which an array of documents matches by its elements, and
+  `each()` and `where()` paths had no guard: MongoDB read a key of digits (`"1000000"`, which a
+  request may choose) as an index, overwriting an element or padding the array with nulls up to
+  it (a document of megabytes from one small request). Such an action now needs every value of
+  any type on its path that holds a key to be a document that is not an array (an update of one
+  document raises `ValidationError` where one is an array), and through `each()` or `where()` it
+  changes only the elements whose such values are not arrays. `F()` paths are as before.
+
 ### Bug fixes
 
 - **A resume token without MongoDB's shape is refused before anything is sent**:
