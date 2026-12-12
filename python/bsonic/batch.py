@@ -727,8 +727,8 @@ def _message(total: int, failed: Sequence[FailedWrite], unsent: Sequence[BatchWr
     if failed:
         first = failed[0]
         parts.append(
-            f"{len(failed)} of the batch's {total} writes failed, the first ({first.kind}() of a "
-            f"{first.model.__name__}) with {type(first.error).__name__}: {first.error}"
+            f"{len(failed)} of the batch's {total} writes failed, the first ({first.kind}() of "
+            f"{with_article(first.model.__name__)}) with {type(first.error).__name__}: {first.error}"
         )
     if unsent:
         parts.append(f"{len(unsent)} {'was' if len(unsent) == 1 else 'were'} not sent")

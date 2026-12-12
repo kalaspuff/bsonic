@@ -194,6 +194,7 @@ async def test_an_ordered_batch_stops_at_a_document_too_large(models: bsonic.Cli
     assert caught.value.result == bsonic.BatchWriteResult(updated=1)
     assert [(write.target, type(write.error)) for write in caught.value.failed] == [(big, bsonic.DocumentTooLargeError)]
     assert [unsent.target for unsent in caught.value.unsent] == [after]
+    assert "the first (create() of an Attachment) with DocumentTooLargeError" in str(caught.value)
     assert await attachments.collection.count_documents() == 1
     assert (await attachments.get_or_raise(read.id)).views == 1
     # A batch that fails first reaches no document too large: it is not sent either.

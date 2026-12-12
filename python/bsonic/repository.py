@@ -1300,8 +1300,8 @@ class Repository[M: _Persistence]:
                 instances.append(replacement)
             else:
                 raise TypeError(
-                    f"on_decode_error: the function returned {with_article(type(replacement).__name__)}; it returns a "
-                    f"{self.model_class.__name__} or None"
+                    f"on_decode_error: the function returned {with_article(type(replacement).__name__)}; it returns "
+                    f"{with_article(self.model_class.__name__)} or None"
                 )
         return instances
 
