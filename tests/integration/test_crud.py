@@ -423,9 +423,8 @@ def _nested(levels: int, id_value: int) -> bsonic.RawDocument:
     return bsonic.RawDocument(struct.pack("<i", len(body) + 5) + body + b"\x00")
 
 
-async def test_inserts_of_documents_nested_too_deep_are_refused(collection: bsonic.Collection, backend: str) -> None:
-    # Elements at most 180 levels deep are stored; deeper, the insert is a write error; and past
-    # 200 levels below the document, the whole command is refused before anything is inserted.
+async def test_inserts_of_documents_nested_too_deep_are_refused(collection: bsonic.Collection) -> None:
+    # Elements at most 180 levels deep are stored; deeper, the insert is a write error.
     await collection.insert_one(_nested(178, 1))
     with pytest.raises(bsonic.WriteError, match="exceeds 180 levels of nesting") as refused:
         await collection.insert_one(_nested(179, 2))
@@ -433,13 +432,11 @@ async def test_inserts_of_documents_nested_too_deep_are_refused(collection: bson
     with pytest.raises(bsonic.BulkWriteError) as partly:
         await collection.insert_many([_nested(1, 3), _nested(179, 4), _nested(1, 5)], ordered=False)
     assert [error.index for error in partly.value.write_errors] == [1]
-    with pytest.raises(bsonic.CommandError, match="exceeds maximum nested object depth") as command:
-        await collection.insert_many([_nested(1, 6), _nested(200, 7)])
-    assert command.value.code == 15
-    assert "in object with _id: 7" in str(command.value)
-    if backend == "memory":  # far deeper: refused as well, never a crash of a later read
-        with pytest.raises(bsonic.CommandError, match="exceeds maximum nested object depth"):
-            await collection.insert_one(_nested(5_000, 8))
+    # Past 200 levels below the document (what a server refuses as a whole command), a raw
+    # document is refused as it is made, before anything is sent.
+    for levels in (200, 5_000):
+        with pytest.raises(bsonic.InvalidDocumentError, match="nest more than 200 levels"):
+            _nested(levels, 6)
     assert await collection.distinct("_id") == [1, 3, 5]
     assert len(await collection.find({}, sort={"x": 1}).to_list()) == 3
 
