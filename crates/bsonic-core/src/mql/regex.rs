@@ -9,8 +9,10 @@
 //! later) are refused with [`Error::NotImplemented`], so that no pattern is answered with a
 //! guess; so is a match that takes more backtracking steps than [`BACKTRACK_LIMIT`].
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
+use super::deadline;
 use super::error::{Error, Result};
 
 /// The longest pattern, in bytes, that MongoDB 7.0 and 8.0 accept (measured: docs/parity).
@@ -38,12 +40,49 @@ const HSPACE: &str = r"\t \xA0\x{1680}\x{180E}\x{2000}-\x{200A}\x{202F}\x{205F}\
 /// The vertical white space of `\v`.
 const VSPACE: &str = r"\n\x0B\x0C\r\x{85}\x{2028}\x{2029}";
 
+/// The sizes a pattern's compiled automata may take, tried in turn: a pattern is charged the
+/// first it compiles within ([`Reserved`]). The last is the most one pattern may take.
+const COMPILED_SIZES: [usize; 3] = [256 << 10, 4 << 20, 64 << 20];
+/// The most the compiled patterns that exist at once may take together, as [`COMPILED_SIZES`]
+/// charges them: a command whose patterns would take more (an `$in` or `$or` of many large
+/// ones, which a server compiles in far less) is refused rather than let it exhaust the memory
+/// of the process.
+pub const COMPILED_LIMIT: usize = 512 << 20;
+
+/// What the compiled patterns that exist take, as [`COMPILED_SIZES`] charges them.
+static COMPILED: AtomicUsize = AtomicUsize::new(0);
+
+/// The share of [`COMPILED_LIMIT`] a compiled pattern holds, given back when the last copy of
+/// the pattern is dropped.
+#[derive(Debug)]
+struct Reserved(usize);
+
+impl Reserved {
+    /// Reserves `size`, or refuses when the patterns that exist would take more than
+    /// [`COMPILED_LIMIT`] with it.
+    fn take(size: usize) -> Option<Self> {
+        COMPILED
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+                taken.checked_add(size).filter(|total| *total <= COMPILED_LIMIT)
+            })
+            .ok()
+            .map(|_| Reserved(size))
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        COMPILED.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
 /// A compiled `$regex`.
 #[derive(Clone, Debug)]
 pub struct Regex {
     pattern: String,
     options: String,
     compiled: fancy_regex::Regex,
+    _reserved: Arc<Reserved>,
 }
 
 impl Regex {
@@ -69,12 +108,30 @@ impl Regex {
             return Err(invalid("pattern string is longer than the limit set by the application"));
         }
         let translated = Translator::new(pattern, flags).translate()?;
-        let compiled = fancy_regex::RegexBuilder::new(&translated)
-            .backtrack_limit(BACKTRACK_LIMIT)
-            .delegate_size_limit(64 << 20)
-            .build()
-            .map_err(|error| Error::not_implemented(format!("the regular expression /{pattern}/ ({error})")))?;
-        Ok(Regex { pattern: pattern.to_owned(), options: options.to_owned(), compiled })
+        let mut failure = None;
+        for size in COMPILED_SIZES {
+            let Some(reserved) = Reserved::take(size) else {
+                return Err(Error::not_implemented(format!(
+                    "the regular expression /{pattern}/ past the {} MiB that the compiled patterns of \
+                     the commands that run may take",
+                    COMPILED_LIMIT >> 20
+                )));
+            };
+            match fancy_regex::RegexBuilder::new(&translated)
+                .backtrack_limit(BACKTRACK_LIMIT)
+                .delegate_size_limit(size)
+                .build()
+            {
+                Ok(compiled) => {
+                    let (pattern, options) = (pattern.to_owned(), options.to_owned());
+                    return Ok(Regex { pattern, options, compiled, _reserved: Arc::new(reserved) });
+                }
+                // Too large for this size, or refused whatever the size: the next size tells.
+                Err(error) => failure = Some(error),
+            }
+        }
+        let error = failure.map(|error| error.to_string()).unwrap_or_default();
+        Err(Error::not_implemented(format!("the regular expression /{pattern}/ ({error})")))
     }
 
     /// The pattern as given.
@@ -88,9 +145,12 @@ impl Regex {
     }
 
     /// Whether the pattern matches somewhere in the text. A match that takes more than
-    /// [`BACKTRACK_LIMIT`] steps is refused: the server's PCRE2 might still find one.
+    /// [`BACKTRACK_LIMIT`] steps is refused: the server's PCRE2 might still find one. A match
+    /// that ends past the command's time limit fails with `MaxTimeMSExpired` ([`deadline`]).
     pub fn is_match(&self, text: &str) -> Result<bool> {
-        self.compiled.is_match(text).map_err(|_| self.exhausted())
+        let found = self.compiled.is_match(text);
+        deadline::check()?;
+        found.map_err(|_| self.exhausted())
     }
 
     /// The refusal of a match that took more than [`BACKTRACK_LIMIT`] steps.
