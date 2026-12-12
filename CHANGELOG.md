@@ -8,6 +8,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Security
+
+- **An input type of `bsonic.strawberry` gives each new document an id of its own**: Strawberry
+  calls a field's `default_factory` once, when the schema is built, and shows that value as the
+  field's default, which GraphQL gives every request that leaves the field out. Every input of
+  `bsonic.strawberry.input()` (or `type(is_input=True)`) with the id (`all_fields=True`, or
+  `id: strawberry.auto`) therefore gave every new document the same id: `put()` replaced the
+  document an earlier request had made, and `create()` failed with a duplicate key after the
+  first. The schema also showed the next new id to anyone. Such a field (the id, or a field whose
+  default comes from a factory such as `datetime.now`) is now optional in the schema, with no
+  default: left out or `null`, it takes a new value of the model's factory for each input. A factory
+  of an empty container (`list`, `dict`) keeps its default.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
