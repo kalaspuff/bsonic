@@ -21,6 +21,13 @@ pub fn document_size(document: &RawDocument, what: &str) -> Result<()> {
     if size > MAX_BSON_OBJECT_SIZE { Err(Error::document_too_large(what, size)) } else { Ok(()) }
 }
 
+/// Checks that an update of `size` bytes (its operators, or its pipeline's stages) is no larger
+/// than a server stores: one over 16 MiB is refused before it is sent, as
+/// [`Error::document_too_large`].
+pub fn update_size(size: usize) -> Result<()> {
+    if size > MAX_BSON_OBJECT_SIZE { Err(Error::document_too_large("update", size)) } else { Ok(()) }
+}
+
 /// The longest key quoted in a message (keys are field names, never values, but may be long).
 const QUOTED_KEY_LENGTH: usize = 64;
 

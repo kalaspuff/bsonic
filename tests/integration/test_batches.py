@@ -135,32 +135,77 @@ class Attachment(bsonic.Model, collection="attachments"):
 TOO_LARGE = b"x" * (16 * 1024 * 1024)
 
 
+#: Larger than the 16 MiB and 16 KiB of a write that a server takes in a request: sent in a
+#: bulkWrite, it made the server refuse the whole request (#601).
+HOSTILE = b"x" * 17_000_000
+
+
 async def test_documents_too_large_to_store_are_refused_and_nothing_else_is_lost(models: bsonic.Client) -> None:
     attachments = models.model(Attachment)
-    # Inserts go in insert commands, which the driver refuses before sending anything (#34).
     with pytest.raises(bsonic.DocumentTooLargeError, match="must be within 16777216 bytes"):
         await attachments.create(Attachment(content=TOO_LARGE))
-    with pytest.raises(bsonic.DocumentTooLargeError, match="must be within 16777216 bytes"):
-        await attachments.batch_create([Attachment(), Attachment(content=TOO_LARGE), Attachment()])
     assert await attachments.collection.count_documents() == 0
+    # A batch refuses it alone, as it does an instance that a unique index refuses (#601).
+    large = Attachment(content=TOO_LARGE)
+    with pytest.raises(bsonic.BatchWriteError) as created:
+        await attachments.batch_create([Attachment(), large, Attachment()])
+    assert created.value.result == bsonic.BatchWriteResult(created=2)
+    assert [(write.target, type(write.error)) for write in created.value.failed] == [
+        (large, bsonic.DocumentTooLargeError)
+    ]
+    await attachments.delete_many(Attachment.views == 0)
+    read, other = await attachments.create(Attachment()), await attachments.create(Attachment())
+    # bsonic refuses each too-large write before it sends the batch, on every version and backend:
+    # the batch's other writes go (#601).
+    for content in (TOO_LARGE, HOSTILE):
+        big, replacement = Attachment(content=content), Attachment(content=content)
+        batch = models.batch_writer()
+        batch.update(read, Attachment.views.increment())
+        batch.create(big)
+        batch.put(replacement)
+        batch.update(other, Attachment.content.set(content))
+        with pytest.raises(bsonic.BatchWriteError) as caught:
+            await batch.flush()
+        assert caught.value.result == bsonic.BatchWriteResult(updated=1)
+        assert not caught.value.unsent
+        failed = caught.value.failed
+        assert [write.target for write in failed] == [big, replacement, other]
+        for write, what in zip(failed, ("insert", "replacement", "update"), strict=True):
+            assert type(write.error) is bsonic.DocumentTooLargeError
+            assert write.error.code is None  # bsonic's refusal: nothing was sent
+            assert f"{what} document must be within 16777216 bytes" in str(write.error)
+    assert sorted(attachment.views for attachment in await attachments.find().all()) == [0, 2]
+    # No write is left unsettled.
+    await read.update(Attachment.views.increment())
+    await other.update(Attachment.views.increment())
+    assert sorted(attachment.views for attachment in await attachments.find().all()) == [1, 3]
+
+
+async def test_an_ordered_batch_stops_at_a_document_too_large(models: bsonic.Client) -> None:
+    attachments = models.model(Attachment)
     read = await attachments.create(Attachment())
-    # With other writes, MongoDB 8.0's bulkWrite command takes it, and the server refuses it; before
-    # 8.0 it goes in an insert command again, which the driver does not send.
-    big = Attachment(content=TOO_LARGE)
-    batch = models.batch_writer()
+    big, after = Attachment(content=HOSTILE), Attachment()
+    batch = models.batch_writer(ordered=True)
     batch.update(read, Attachment.views.increment())
+    batch.create(big)
+    batch.create(after)
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    assert caught.value.result == bsonic.BatchWriteResult(updated=1)
+    assert [(write.target, type(write.error)) for write in caught.value.failed] == [
+        (big, bsonic.DocumentTooLargeError)
+    ]
+    assert [unsent.target for unsent in caught.value.unsent] == [after]
+    assert await attachments.collection.count_documents() == 1
+    assert (await attachments.get_or_raise(read.id)).views == 1
+    # A batch that fails first reaches no document too large: it is not sent either.
+    batch = models.batch_writer(ordered=True)
+    batch.create(Attachment(id=read.id))
     batch.create(big)
     with pytest.raises(bsonic.BatchWriteError) as caught:
         await batch.flush()
-    if await models.server_version() >= (8, 0):
-        (failed,) = caught.value.failed
-        assert (failed.target, failed.error.code) == (big, 10334)
-        assert isinstance(failed.error, bsonic.DocumentTooLargeError)
-        assert "object to insert too large" in str(failed.error)
-    else:
-        assert caught.value.unsent == (bsonic.BatchWrite("create", big, Attachment),)
-        assert isinstance(caught.value.__cause__, bsonic.DocumentTooLargeError)
-    assert [attachment.views for attachment in await attachments.find().all()] == [1]
+    assert [type(write.error) for write in caught.value.failed] == [bsonic.DocumentAlreadyExistsError]
+    assert [unsent.target for unsent in caught.value.unsent] == [big]
 
 
 # ---- batch_create ----------------------------------------------------------------------------------

@@ -1353,6 +1353,57 @@ impl Client {
             })
             .collect::<Result<Vec<_>>>()
             .map_err(|error| error.with_operation(OPERATION))?;
+        // A document over the server's limit is refused before anything is sent, as a failed
+        // write of its own: sent, it would make the server refuse the whole request it goes in,
+        // and leave the outcome of its other writes unknown.
+        let refused: Vec<Option<Error>> = writes.iter().map(|write| too_large(&write.model)).collect();
+        if refused.iter().all(Option::is_none) {
+            return self.send_bulk(writes, ordered, session).await;
+        }
+        let count = writes.len();
+        // What goes: every other write, or (ordered) those before the first refused one.
+        let first = refused.iter().position(Option::is_some).unwrap_or(count);
+        let (mut positions, mut sending) = (Vec::new(), Vec::new());
+        for (position, (write, refusal)) in writes.into_iter().zip(&refused).enumerate() {
+            if refusal.is_none() && (!ordered || position < first) {
+                positions.push(position);
+                sending.push(write);
+            }
+        }
+        let mut output = if sending.is_empty() {
+            BulkWriteOutput { outcomes: Vec::new(), write_concern_error: None, error: None }
+        } else {
+            self.send_bulk(sending, ordered, session).await?
+        };
+        // An ordered bulk write reaches the refused write only when every write before it applied.
+        let reached = !ordered
+            || output.outcomes.iter().all(|outcome| {
+                !matches!(outcome, WriteOutcome::Failed(_) | WriteOutcome::NotSent | WriteOutcome::Unknown)
+            });
+        let mut outcomes = vec![WriteOutcome::NotSent; count];
+        for (sent, mut outcome) in positions.iter().zip(output.outcomes) {
+            if let WriteOutcome::Failed(error) = &mut outcome
+                && let ErrorKind::Write { index } | ErrorKind::DuplicateKey { index, .. } = &mut error.kind
+            {
+                *index = index.map(|index| positions.get(index).copied().unwrap_or(index));
+            }
+            outcomes[*sent] = outcome;
+        }
+        for (position, refusal) in refused.into_iter().enumerate() {
+            if let Some(error) = refusal
+                && reached
+                && (!ordered || position == first)
+            {
+                outcomes[position] = WriteOutcome::Failed(error.with_operation(OPERATION));
+            }
+        }
+        output.outcomes = outcomes;
+        Ok(output)
+    }
+
+    /// [`Self::bulk_write`] of writes that were checked: sends them.
+    async fn send_bulk(&self, writes: Vec<Write>, ordered: bool, session: Option<&Session>) -> Result<BulkWriteOutput> {
+        const OPERATION: &str = "bulk_write";
         let count = writes.len();
         // Inserts alone go as `insert_many`s on every version: the same outcomes, for a quarter
         // of the CPU that the driver spends on a `bulkWrite` command and its verbose results.
@@ -1466,6 +1517,7 @@ impl Client {
             Update::Document(update) => validate::update(update),
             Update::Pipeline(stages) => validate::pipeline(stages.iter().map(AsRef::as_ref)),
         }
+        .and_then(|()| validate::update_size(update_size(&request.update)))
         .map_err(|error| error.with_operation(operation.as_str()))?;
         metrics::sent(update_size(&request.update));
         let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
@@ -1509,9 +1561,12 @@ impl Client {
             Modification::Delete => Operation::FindOneAndDelete,
         };
         match &request.modification {
-            Modification::Update { update: Update::Document(update), .. } => validate::update(update),
-            Modification::Update { update: Update::Pipeline(stages), .. } => {
+            Modification::Update { update: Update::Document(update), .. } => {
+                validate::update(update).and_then(|()| validate::update_size(update.as_bytes().len()))
+            }
+            Modification::Update { update: update @ Update::Pipeline(stages), .. } => {
                 validate::pipeline(stages.iter().map(AsRef::as_ref))
+                    .and_then(|()| validate::update_size(update_size(update)))
             }
             Modification::Replace(replacement) => {
                 validate::replacement(replacement).and_then(|()| validate::document_size(replacement, "replacement"))
@@ -1738,6 +1793,17 @@ fn read_document(document: Option<&RawDocumentBuf>) {
 }
 
 /// The bytes a write of a bulk write sends to be written: its document, replacement or update.
+/// The refusal of a write whose document is larger than a server stores (an insert, a
+/// replacement, or an update whose operators or pipeline alone are), before it is sent.
+fn too_large(model: &WriteModel) -> Option<Error> {
+    match model {
+        WriteModel::Insert(document) => validate::document_size(document, "insert").err(),
+        WriteModel::Replace(request) => validate::document_size(&request.replacement, "replacement").err(),
+        WriteModel::Update(request) => validate::update_size(update_size(&request.update)).err(),
+        WriteModel::Delete(_) => None,
+    }
+}
+
 fn write_size(model: &WriteModel) -> usize {
     match model {
         WriteModel::Insert(document) => document.as_bytes().len(),
