@@ -393,6 +393,9 @@ pub(crate) struct Encoder<'py> {
     /// The keys of the documents being encoded down to the value being encoded (kept only for
     /// `Check::Paths`); an array's elements add [`ELEMENTS`].
     pub(crate) path: Vec<String>,
+    /// Whether it wrote what its own limit of `MAX_DEPTH` levels does not bound: bytes it did not
+    /// walk (a raw document, an encoded value), or a code with scope (two levels to a server).
+    pub(crate) opaque: bool,
 }
 
 /// Where a write checks the unions told apart by a function.
@@ -423,9 +426,11 @@ impl Check {
 /// documents and arrays would nest more than a server reads ([`MAX_READ_DEPTH`] levels, which
 /// a document that bsonic read never passes). A raw document is written as its bytes, unwalked,
 /// so its levels are counted here, without recursion.
-fn raw_fits(bytes: &[u8], below: usize) -> Encoded {
+fn raw_fits(raw: &PyRawDocument, below: usize) -> Encoded {
     let allowed = MAX_READ_DEPTH.saturating_sub(below);
-    if bytes.len() < crate::reader::least_bytes(allowed + 1) {
+    let bytes = raw.as_bytes();
+    // Known without walking it (bsonic encoded it, or RawDocument(data) walked it), or too short.
+    if raw.levels().is_some_and(|levels| levels <= allowed) || bytes.len() < crate::reader::least_bytes(allowed + 1) {
         return Ok(());
     }
     match crate::reader::depth(bytes, allowed) {
@@ -472,6 +477,7 @@ impl<'py> Encoder<'py> {
             decoder: None,
             check: None,
             path: Vec::new(),
+            opaque: false,
         })
     }
 
@@ -485,7 +491,8 @@ impl<'py> Encoder<'py> {
         if !self.strict
             && let Ok(raw) = value.cast::<PyRawDocument>()
         {
-            raw_fits(raw.get().as_bytes(), depth - 1)?;
+            raw_fits(raw.get(), depth - 1)?;
+            self.opaque = true;
             self.buffer.extend_from_slice(&raw.get().with_id(add_id));
             return Ok(());
         }
@@ -859,6 +866,9 @@ impl<'py> Encoder<'py> {
                 self.cstring_or_string(&code);
                 return Ok(0x0D);
             }
+            // A server counts a code with scope two levels and its own limit one: a chain of them
+            // nests past what it bounds.
+            self.opaque = true;
             let start = self.buffer.len();
             self.buffer.extend_from_slice(&[0; 4]);
             self.cstring_or_string(&code);
@@ -877,7 +887,8 @@ impl<'py> Encoder<'py> {
         if !self.strict
             && let Ok(raw) = value.cast::<PyRawDocument>()
         {
-            raw_fits(raw.get().as_bytes(), depth)?;
+            raw_fits(raw.get(), depth)?;
+            self.opaque = true;
             self.buffer.extend_from_slice(raw.get().as_bytes());
             return Ok(0x03);
         }
@@ -886,6 +897,7 @@ impl<'py> Encoder<'py> {
             return Ok(0x03);
         }
         if let Ok(encoded) = value.cast::<PyEncodedValue>() {
+            self.opaque = true;
             self.buffer.extend_from_slice(encoded.get().as_bytes());
             return Ok(encoded.get().tag());
         }
