@@ -494,7 +494,8 @@ async def plan_by_id(client: bsonic.Client, plan_id: bsonic.ObjectId) -> Plan | 
 basic = await Plan.create(client, name="basic", price=10)
 assert await plan_by_id(client, basic.id) is await plan_by_id(client, basic.id)  # the second read: no query
 await basic.update(Plan.price.set(12))  # evicts it
-assert (await plan_by_id(client, basic.id)).price == 12  # type: ignore[union-attr]
+fresh = await plan_by_id(client, basic.id)
+assert fresh is not None and fresh.price == 12
 ```
 
 To evict only when a field that the cache holds changed, ask `bsonic.changed(self)` in `after_save`: it

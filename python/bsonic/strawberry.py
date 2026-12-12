@@ -65,7 +65,7 @@ import operator
 import sys
 import types
 import typing
-from typing import TYPE_CHECKING, Any, Final, Union
+from typing import TYPE_CHECKING, Any, Final, Union, dataclass_transform
 
 try:
     import pydantic
@@ -73,6 +73,7 @@ try:
     from strawberry.dataloader import DataLoader
     from strawberry.experimental.pydantic import input as _strawberry_input
     from strawberry.experimental.pydantic import type as _strawberry_type
+    from strawberry.types.field import StrawberryField
 except ImportError as error:  # pragma: no cover - exercised by installing without the extra
     raise ImportError("bsonic.strawberry needs Strawberry: install it with `uv add 'bsonic[strawberry]'`") from error
 
@@ -82,8 +83,6 @@ from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
-
-    from strawberry.experimental.pydantic.conversion_types import StrawberryTypeFromPydantic
 
     from bsonic._pydantic import PydanticModel
     from bsonic.client import Client
@@ -926,8 +925,10 @@ def _convert_ids(cls: builtins.type[Any], annotations: dict[str, Any]) -> None:
     cls.to_pydantic = to_pydantic
 
 
-def type[M: PydanticModel](
-    model: builtins.type[M],
+# Strawberry makes the class a dataclass with a keyword-only __init__ of its fields, as strawberry.type does.
+@dataclass_transform(order_default=False, kw_only_default=True, field_specifiers=(strawberry.field, StrawberryField))
+def type[T](
+    model: builtins.type[PydanticModel],
     *,
     name: str | None = None,
     is_input: bool = False,
@@ -938,7 +939,7 @@ def type[M: PydanticModel](
     include_computed: bool = False,
     use_pydantic_alias: bool = True,
     refs: Mapping[str, _Target] | None = None,
-) -> Callable[..., builtins.type[StrawberryTypeFromPydantic[M]]]:
+) -> Callable[[builtins.type[T]], builtins.type[T]]:
     """``strawberry.experimental.pydantic.type`` of a :class:`bsonic.PydanticModel`, with ``ID`` for ids and references.
 
     The arguments are Strawberry's, and ``refs``. A field declared ``strawberry.auto`` (or every
@@ -946,6 +947,13 @@ def type[M: PydanticModel](
     :class:`bsonic.Ref`, alone or in an optional, a union or a list, becomes a GraphQL ``ID``, and
     ``from_pydantic()`` gives the id a reference holds. A field you annotate yourself is left as you
     declared it.
+
+    Type checkers see the decorated class as the class you wrote, so its name works in
+    annotations, with a keyword-only ``__init__`` of the fields it declares, as Strawberry makes it
+    (to them, a declared field stays required where the model gives it a default, and a class of
+    ``all_fields=True`` takes no arguments). None sees the ``from_pydantic()`` and
+    ``to_pydantic()`` that the decorator adds (mark their calls ``# type: ignore[attr-defined]``,
+    and ``# ty: ignore[missing-attribute]`` for ty).
 
     ``refs`` makes reference fields the object types of their targets instead
     (``refs={"customer": CustomerType}``): the field is then a resolver that reads the documents
@@ -997,8 +1005,10 @@ def type[M: PydanticModel](
     )
 
 
-def input[M: PydanticModel](
-    model: builtins.type[M],
+# Strawberry makes the class a dataclass with a keyword-only __init__ of its fields, as strawberry.type does.
+@dataclass_transform(order_default=False, kw_only_default=True, field_specifiers=(strawberry.field, StrawberryField))
+def input[T](
+    model: builtins.type[PydanticModel],
     *,
     name: str | None = None,
     is_interface: bool = False,
@@ -1006,7 +1016,7 @@ def input[M: PydanticModel](
     directives: Sequence[object] | None = (),
     all_fields: bool = False,
     use_pydantic_alias: bool = True,
-) -> Callable[..., builtins.type[StrawberryTypeFromPydantic[M]]]:
+) -> Callable[[builtins.type[T]], builtins.type[T]]:
     """``strawberry.experimental.pydantic.input`` for a :class:`bsonic.PydanticModel`: :func:`type` of an input type.
 
     ``to_pydantic()`` hands a reference's ``ID`` to the model, which validates it as it validates
