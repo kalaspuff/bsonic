@@ -883,6 +883,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn collations_too_deep_for_a_server_are_refused_before_they_are_converted() {
+        // The conversion recurses once per level: the bounded walk refuses a deep collation
+        // first, whatever its depth, rather than overflow the stack.
+        for deep in [201, 100_000] {
+            let collation = crate::mql::depth::nest(&vec![("locale", 0x03); deep]);
+            let error = parse_collation(Some(&collation)).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert!(error.message.contains("nests documents too deep"), "{}", error.message);
+        }
+        let collation = rawdoc! {"locale": "en", "strength": 2};
+        assert!(parse_collation(Some(&collation)).expect("a collation").is_some());
+    }
+
+    #[test]
     fn versions_come_from_build_info() {
         let reply = rawdoc! { "version": "8.0.4", "versionArray": [8, 0, 4, 0], "ok": 1.0 };
         assert_eq!(ServerVersion::from_build_info(&reply).unwrap(), ServerVersion::new(8, 0, 4));

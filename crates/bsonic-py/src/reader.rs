@@ -235,34 +235,36 @@ fn value_len(tag: u8, buf: &[u8], at: usize, end: usize) -> Read<usize> {
 }
 
 /// How many levels below `doc`'s root its documents and arrays nest (`0` for a document of
-/// plain values; the scope of a code with scope counts as a level), walked without recursion so
-/// that a hostile document cannot overflow the stack. Reading stops once it passes `limit`, and
-/// says `limit + 1`. Every embedded document and array is checked as [`Elements::next`] checks
-/// the elements of `doc`.
+/// plain values), counted as a server counts them: a code with scope is a level, and its scope
+/// one more. It is walked without recursion so that a hostile document cannot overflow the
+/// stack, and reading stops once it passes `limit`, saying `limit + 1`. Every embedded document
+/// and array is checked as [`Elements::next`] checks the elements of `doc`.
 pub fn depth(doc: &[u8], limit: usize) -> Read<usize> {
-    let mut levels = vec![Elements::new(doc)];
+    // Each document being read, with how many levels below the root it stands.
+    let mut levels = vec![(Elements::new(doc), 0)];
     let mut deepest = 0;
-    while let Some(elements) = levels.last_mut() {
+    while let Some((elements, at)) = levels.last_mut() {
+        let at = *at;
         let Some(element) = elements.next()? else {
             levels.pop();
             continue;
         };
-        let inner = match element.tag {
-            DOCUMENT | ARRAY => element.value,
+        let (inner, below) = match element.tag {
+            DOCUMENT | ARRAY => (element.value, at + 1),
             CODE_WITH_SCOPE => {
                 // The total length, the code (a string), then the scope (a document).
                 let code = i32_at(element.value, 4)?;
                 let scope = usize::try_from(code).ok().and_then(|code| element.value.get(8 + code..));
-                scope.ok_or(Invalid("a code with scope has a wrong length"))?
+                (scope.ok_or(Invalid("a code with scope has a wrong length"))?, at + 2)
             }
             _ => continue,
         };
         check_document(inner)?;
-        if levels.len() > limit {
+        if below > limit {
             return Ok(limit + 1);
         }
-        levels.push(Elements::new(inner));
-        deepest = deepest.max(levels.len() - 1);
+        levels.push((Elements::new(inner), below));
+        deepest = deepest.max(below);
     }
     Ok(deepest)
 }

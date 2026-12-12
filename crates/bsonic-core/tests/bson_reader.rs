@@ -334,7 +334,17 @@ fn depth_counts_the_levels_below_the_root_without_recursion() {
     let scoped = bson::rawdoc! {
         "f": bson::RawJavaScriptCodeWithScope { code: "x".into(), scope: bson::rawdoc! {"s": {"t": 1}} },
     };
-    assert_eq!(reader::depth(scoped.as_bytes(), 200).expect("a valid document"), 2);
+    // The code with scope is a level, and its scope one more, as the server counts them.
+    assert_eq!(reader::depth(scoped.as_bytes(), 200).expect("a valid document"), 3);
+    let mut chained = bson::rawdoc! {"z": 1};
+    for _ in 0..100 {
+        chained = bson::rawdoc! {"f": bson::RawJavaScriptCodeWithScope { code: "x".into(), scope: chained }};
+    }
+    assert_eq!(reader::depth(chained.as_bytes(), 200).expect("a valid document"), 200);
+    let chained = bson::rawdoc! {"f": bson::RawJavaScriptCodeWithScope { code: "x".into(), scope: chained }};
+    assert_eq!(reader::depth(chained.as_bytes(), 200).expect("a valid document"), 201);
+    let engine = bsonic_core::mql::depth::check(chained.as_ref().into(), "");
+    assert!(engine.is_err(), "the engine's walk counts the same levels");
     let mut broken = nested(3, 0x03);
     let inner = broken.len() - 20;
     broken[inner] = 0x7E; // an unknown type deep inside

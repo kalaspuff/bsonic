@@ -304,6 +304,21 @@ def test_raw_documents_nested_deeper_than_a_server_reads_are_refused_when_made(l
     assert bytes(raw) == nested_documents(200)
 
 
+def test_a_code_with_scope_counts_as_two_levels_of_a_raw_document() -> None:
+    # As a server counts them: the code with scope, and its scope.
+    def chained(count: int) -> bytes:
+        document = element(0x10, struct.pack("<i", 1), key=b"z")
+        for _ in range(count):
+            code = struct.pack("<i", 2) + b"x\x00"
+            value = code + document
+            document = element(0x0F, struct.pack("<i", 4 + len(value)) + value, key=b"f")
+        return document
+
+    assert bytes(_core.RawDocument(chained(100))) == chained(100)  # 200 levels
+    with pytest.raises(InvalidDocumentError, match="nest more than 200 levels deep"):
+        _core.RawDocument(chained(101))
+
+
 def test_raw_documents_inside_documents_count_their_levels() -> None:
     # A raw document is written as its bytes: its levels add to those of what holds it, and the
     # whole may not nest deeper than a server reads.
