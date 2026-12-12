@@ -426,7 +426,7 @@ def test_loops_closing_while_other_threads_register(new_loop: Callable[[], async
 #: A child stuck where Python cannot interrupt it (a lock taken in fork()'s own hooks, which run
 #: before ``os.fork()`` returns) prints the Python stack of each of its threads when the wait ends.
 FORKING = """
-import asyncio, faulthandler, os, signal, sys, time, warnings
+import asyncio, faulthandler, os, selectors, signal, sys, time, warnings
 
 warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
 faulthandler.register(signal.SIGUSR1, all_threads=True)  # inherited by the children
@@ -444,8 +444,16 @@ asyncio.new_event_loop().close()
 # in 30 forks on 3.14t). asyncio.run(), ensure_future() and wait() look up every coroutine or task
 # they take in asyncio's set of coroutine types (#586): run(coro) runs the exact coroutine of an
 # `async def` on a new loop, through the C task's own check, which never looks it up.
+#
+# The loop polls with poll(), not kqueue: CPython's select module registers every kqueue it makes
+# or closes (macOS, the BSDs) under a lock of the module object, so a child forked while a thread
+# made or closed an event loop could find that lock held for good and hang making its own (#612,
+# free-threaded 3.15t on macOS: the child stopped in select.kqueue()). poll() takes no lock.
 def run(coro):
-    loop = asyncio.new_event_loop()
+    if hasattr(selectors, "PollSelector"):
+        loop = asyncio.SelectorEventLoop(selectors.PollSelector())
+    else:
+        loop = asyncio.new_event_loop()
     try:
         return loop.run_until_complete(loop.create_task(coro))
     finally:
