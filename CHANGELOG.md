@@ -66,6 +66,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   document raises `ValidationError` where one is an array), and through `each()` or `where()` it
   changes only the elements whose such values are not arrays. `F()` paths are as before.
 
+- **bsonic's own error messages no longer quote values, ids or the keys of data**: as `errors.py`
+  and the architecture promise, since messages end up in logs (an `ObjectId` `_id`, never personal
+  data, is still named). A read's `DocumentDecodeError` named the document's `_id` whatever it was
+  (now only an `ObjectId`; any other: "a document of db.coll; its _id is in .id"); the encoder quoted
+  a `Decimal` it could not store exactly, a key holding NUL and the `repr()` of a key that is not a
+  `str`; the paths of refusals showed the keys of dict fields and of `Any` values that a model
+  writes or `from_document()` is given (`Profile.scores.ada@example.com: ...`, now
+  `Profile.scores[…]: ...`, as reads already showed them); a `ChangeDecodeError` showed the keys of
+  dict fields in the stored paths a change set; `bsonic.ObjectId(text)` quoted the text it
+  refused; and the note of an `atomic=False` `find_one_and_delete()` whose outcome is unknown
+  quoted the document's id (it now quotes an `ObjectId` only, never an id the application chose). The values stay in the errors' attributes (`.id`, `.errors`). A raw document's keys
+  (`Collection.insert_one({...})`) are still shown: the application wrote them.
+
 - **A raw document nested thousands of levels deep is refused, never a crash**: a
   `bsonic.RawDocument` made of a few kilobytes of BSON nested a thousand levels or more, given to
   a command sent to a server (a filter, an update, a sort or a pipeline of `Collection`'s

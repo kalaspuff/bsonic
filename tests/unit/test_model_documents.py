@@ -113,7 +113,7 @@ def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> No
         ({"$where": "sleep(1000)"}, r"document: keys must not start with '\$'"),
         ({"a.b": 1}, r"document: keys must not contain '\.'"),
         ({"": 1}, "document: keys must not be empty"),
-        ({"legacy": {"n": {"$gt": 1}}}, r"document\.legacy\.n: keys must not start with '\$'"),
+        ({"legacy": {"n": {"$gt": 1}}}, r"document\.legacy\[…\]: keys must not start with '\$'"),
         ({"legacy": [{"$ne": None}]}, r"document\.legacy\[0\]: keys must not start with '\$'"),
         ({"address": {"street": "s", "$set": {"role": "admin"}}}, r"document\.address: keys must not start"),
         ({"address": {"street": "s", "zip.code": "1"}}, r"document\.address: keys must not contain '\.'"),
@@ -395,3 +395,28 @@ def test_diffs_set_changed_paths_and_unset_removed_keys() -> None:
         diff({"_id": 2, "a": 1}, {"_id": 1, "a": 1})
     with pytest.raises(ValueError, match="not a BSON document"):
         RawBatch.from_documents([b"nope"])
+
+
+class Scored(bsonic.Model, collection="scored"):
+    scores: Attr[dict[str, Any]] = field(default_factory=dict)
+    blob: Attr[Any] = field(default=None)
+
+
+def test_refusals_of_what_a_model_writes_mask_the_keys_of_its_values() -> None:
+    # The keys of a dict field or of an Any value are data (an email address as a key, say), and
+    # messages end up in logs: they show [...] in their place, as the decoder's messages do.
+    key = "-".join(("ada", "example", "com"))
+    refused = [
+        ({"scores": {key: {"$gt": 1}}}, "scores[…]"),
+        ({"blob": {key: {"a.b": 1}}}, "blob[…]"),
+        ({"blob": {"a": {key + "\0": 1}}}, "blob[…]"),
+    ]
+    for values, path in refused:
+        with pytest.raises(bsonic.ValidationError) as caught:
+            _core.encode_model(Scored.__bsonic_plan__, Scored(**values))
+        assert path in str(caught.value), str(caught.value)
+        assert key not in str(caught.value)
+        with pytest.raises(bsonic.InvalidDocumentError) as caught:
+            Scored.from_document({"_id": ObjectId(), **values})
+        assert path in str(caught.value), str(caught.value)
+        assert key not in str(caught.value)
