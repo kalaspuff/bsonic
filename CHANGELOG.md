@@ -177,6 +177,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a collection the transaction created and that holds no document, and refused with 263 (which
   aborts the transaction) on any other ([#552](https://github.com/kalaspuff/bsonic/issues/552)).
 
+- **The in-memory MongoDB refuses concerns and cursors of commands in a transaction as servers
+  do**: in a transaction, `database.command()` ran a command's own read concern, which the driver
+  refuses (`ValidationError`), and its write concern on `create` and `createIndexes`, which
+  servers refuse with 72 (a write concern on a command that takes none was refused, but as the
+  transaction's first command it still started the transaction, which servers never start);
+  `killCursors` ran with a session, which the driver refuses; and a `getMore` of a cursor that
+  does not exist (43) left the transaction going, where servers abort it.
+
 - **The in-memory MongoDB stops a command at its time limit, and bounds what its patterns take
   compiled**: the engine ran a command's filter to its end under the lock of the data, so neither
   `max_time` nor the client's `timeout` cut short a filter whose regular expression took a

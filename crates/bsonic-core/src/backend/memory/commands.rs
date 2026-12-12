@@ -128,6 +128,32 @@ fn refuse_write_concern(command: &RawDocument) -> Result<()> {
     }
 }
 
+/// The commands the driver sends without a session, and refuses to send with one it was given
+/// (`"{name} does not support sessions"`), by their names in lower case.
+const SESSIONS_NOT_TAKEN: &[&str] = &["killcursors", "parallelcollectionscan"];
+
+/// The commands that take a write concern, which a server refuses in a transaction (whose
+/// commit has it) with 72 "writeConcern is not allowed within a multi-statement transaction".
+/// Those a transaction does not run at all (`drop`, `collMod`, ...) are refused for that first.
+const TAKE_WRITE_CONCERN: &[&str] = &["create", "createIndexes", "delete", "findAndModify", "insert", "update"];
+
+/// A server's refusal of the write concern of `command` (named `name`) in a transaction, as
+/// MongoDB 7.0.48 and 8.0.38 refuse it (72), after what a transaction does not run (263) and
+/// before a read concern `create` and `createIndexes` do not take (72, which aborts it).
+fn write_concern_in_a_transaction(name: &str, command: &RawDocument, version: mql::Version) -> Option<Error> {
+    if !matches!(command.get("writeConcern"), Ok(Some(_))) || super::in_a_transaction(name, None, version).is_some() {
+        return None;
+    }
+    let message = if NO_WRITE_CONCERN.contains(&name) {
+        "Command does not support writeConcern"
+    } else if TAKE_WRITE_CONCERN.contains(&name) {
+        "writeConcern is not allowed within a multi-statement transaction"
+    } else {
+        return None;
+    };
+    Some(Error::server(72, Some("InvalidOptions".to_owned()), message))
+}
+
 /// Runs a database command.
 pub(super) async fn run(
     backend: &MemoryBackend,
@@ -139,7 +165,31 @@ pub(super) async fn run(
         return Err(Error::invalid_argument("a command is a document whose first field names it"));
     };
     let name = name.as_str();
-    if NO_WRITE_CONCERN.contains(&name) {
+    let mut session = session;
+    let in_transaction = session.as_deref().is_some_and(MemorySession::in_transaction_now);
+    // What the driver refuses before it sends a command: a read concern in a transaction, whose
+    // read concern its first command carries (before anything else, leaving the transaction as it
+    // was), and a session on the commands that take none (once it has a connection, after it
+    // counted the transaction as started, which the server then never started).
+    if in_transaction && matches!(command.get("readConcern"), Ok(Some(_))) {
+        return Err(Error::invalid_argument("Cannot set read concern after starting a transaction"));
+    }
+    if let Some(session) = session.as_deref_mut()
+        && SESSIONS_NOT_TAKEN.contains(&name.to_ascii_lowercase().as_str())
+    {
+        session.faulted(&mut backend.store.state.lock());
+        return Err(Error::invalid_argument(format!("{name} does not support sessions")));
+    }
+    if in_transaction {
+        if let Some(error) = write_concern_in_a_transaction(name, command, backend.engine().version)
+            && let Some(session) = session.as_deref_mut()
+        {
+            // Refused before the command runs: as a fault, it never starts a transaction it
+            // would have started, and leaves a running one going.
+            session.faulted(&mut backend.store.state.lock());
+            return Err(error);
+        }
+    } else if NO_WRITE_CONCERN.contains(&name) {
         refuse_write_concern(command)?;
     }
     let argument = RawBson::from(argument);
@@ -447,7 +497,15 @@ pub(super) async fn run(
                 Ok(Some(RawBsonRef::Int64(id))) => id,
                 _ => return Err(type_mismatch("getMore's cursor id must be a 64-bit integer")),
             };
-            Err(Error::server(43, Some("CursorNotFound".to_owned()), format!("cursor id {id} not found")))
+            // An error of the command, which aborts the transaction it runs in, once the
+            // transaction answered for itself (251 when it was aborted).
+            let error = Error::server(43, Some("CursorNotFound".to_owned()), format!("cursor id {id} not found"));
+            backend
+                .run(call(Retry::Never), session, |state, session| match super::reader_of(state, session) {
+                    Ok(_) => Step::Done(Err(error.clone())),
+                    Err(error) => Step::Done(Err(error)),
+                })
+                .await
         }
         _ if NOT_IMPLEMENTED.contains(&name) => {
             if name == "renameCollection" && database != "admin" && backend.engine().version < mql::Version::V8_0 {
