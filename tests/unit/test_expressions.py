@@ -1021,6 +1021,86 @@ def test_a_base_path_of_a_field_the_model_declares_again_differently_is_refused(
     assert plain(compile_filter(RedeclaredPet.age > 1, RedeclaredDog)) == {"age": {"$gt": 1}}
 
 
+class OrderedPin(bsonic.Document):
+    kind: Attr[Literal["pin"]] = field(default="pin")
+    at: Attr[int] = field(default=0)
+
+
+class OrderedNote(bsonic.Document):
+    kind: Attr[Literal["note"]] = field(default="note")
+    text: Attr[str] = field(default="")
+
+
+class OrderedFlag(bsonic.Document):
+    kind: Attr[Literal["flag"]] = field(default="flag")
+
+
+def _pin_or_note(document: Any) -> type:
+    return OrderedPin if "at" in document else OrderedNote
+
+
+class WrittenOneWay(bsonic.Document):
+    # (a union and a Literal that no other test declares: typing's cache of aliases is per process)
+    kind: Attr[Literal["one-way"]] = field(default="one-way")
+    either: Attr[bytes | Decimal] = field(default=b"")
+    letter: Attr[Literal["m", "n"]] = field(default="m")
+    amount: Attr[int | Decimal] = field(default=0)
+    mark: Attr[OrderedPin | OrderedNote] = field(default_factory=OrderedPin)
+    maybe: Attr[OrderedPin | OrderedNote | None] = field(default=None)
+    marks: Attr[list[OrderedPin | OrderedNote]] = field(default_factory=list)
+    named: Attr[dict[str, OrderedPin | OrderedNote]] = field(default_factory=dict)
+    other: Attr[OrderedPin | OrderedNote] = field(default_factory=OrderedPin)
+    picked: Attr[OrderedPin | OrderedNote] = field(default_factory=OrderedPin, discriminator=_pin_or_note)
+
+
+class WrittenOtherWay(bsonic.Document):
+    kind: Attr[Literal["other-way"]] = field(default="other-way")
+    either: Attr[Decimal | bytes] = field(default=b"")
+    letter: Attr[Literal["n", "m"]] = field(default="m")
+    amount: Attr[Decimal | int] = field(default=0)
+    mark: Attr[OrderedNote | OrderedPin] = field(default_factory=OrderedPin)
+    maybe: Attr[OrderedNote | OrderedPin | None] = field(default=None)
+    marks: Attr[list[OrderedNote | OrderedPin]] = field(default_factory=list)
+    named: Attr[dict[str, OrderedNote | OrderedPin]] = field(default_factory=dict)
+    other: Attr[OrderedFlag | OrderedPin] = field(default_factory=OrderedPin)  # (other members)
+    picked: Attr[OrderedNote | OrderedPin] = field(default_factory=OrderedPin, discriminator=_pin_or_note)
+
+
+class WrittenBothWays(bsonic.Model, collection="unit_written_both_ways"):
+    box: Attr[WrittenOneWay | WrittenOtherWay | None] = field(default=None)
+    boxes: Attr[list[WrittenOneWay | WrittenOtherWay]] = field(default_factory=list)
+
+
+def test_a_field_whose_union_the_documents_of_a_union_write_in_another_order_has_a_path() -> None:
+    # One type, its members or values written in another order: the path reads both, as in 0.7.1,
+    # where typing's cache handed both classes one order.
+    assert plain(compile_filter(WrittenBothWays.box.either == b"x", WrittenBothWays)) == {"box.either": {"$eq": b"x"}}
+    assert plain(compile_filter(WrittenBothWays.box.letter == "n", WrittenBothWays)) == {"box.letter": {"$eq": "n"}}
+    assert plain(compile_update([WrittenBothWays.boxes.each().either.set(b"y")], WrittenBothWays).update) == {
+        "$set": {"boxes.$[].either": b"y"}
+    }
+    counted = expr.sum_of(WrittenBothWays.boxes, expr.cond(WrittenOneWay.letter == "n", then=1, otherwise=0))
+    assert counted.to_expression()["$sum"]["$map"]["in"]["$cond"]["if"] == {"$eq": ["$$this.letter", {"$literal": "n"}]}
+    # Unions of embedded documents, alone, optional, in lists and dicts.
+    assert plain(compile_filter(WrittenBothWays.box.mark.at == 1, WrittenBothWays)) == {"box.mark.at": {"$eq": 1}}
+    assert plain(compile_filter(WrittenBothWays.box.maybe.exists(), WrittenBothWays)) == {
+        "box.maybe": {"$exists": True}
+    }
+    assert plain(compile_filter(WrittenBothWays.box.marks.exists(), WrittenBothWays)) == {
+        "box.marks": {"$exists": True}
+    }
+    assert plain(compile_filter(WrittenBothWays.box.named.exists(), WrittenBothWays)) == {
+        "box.named": {"$exists": True}
+    }
+    assert plain(compile_filter(WrittenBothWays.box.picked.exists(), WrittenBothWays)) == {
+        "box.picked": {"$exists": True}
+    }
+    # Types that differ are still refused.
+    for name in ("kind", "other"):
+        with pytest.raises(TypeError, match=rf"declare '{name}' differently"):
+            getattr(WrittenBothWays.box, name)
+
+
 def test_a_base_path_of_a_field_the_model_narrows_is_taken() -> None:
     # A narrower type stores only values the base's type stores: the base's path reads them, as in 0.7.0.
     assert plain(compile_filter(NarrowedBase.kind == "a", NarrowedPost)) == {"kind": {"$eq": "a"}}

@@ -437,6 +437,21 @@ faulthandler.register(signal.SIGUSR1, all_threads=True)  # inherited by the chil
 asyncio.new_event_loop().close()
 
 
+# A lock that a thread of the parent held at fork() stays held in the child for good, and on
+# free-threaded Python every object has one: a thread that waits for an object's lock past 1 ms is
+# handed it as the lock is released, and a fork() before it wakes leaves the child an object locked
+# by a thread it does not have (a child forked while 16 threads look up a set hangs on it about once
+# in 30 forks on 3.14t). asyncio.run(), ensure_future() and wait() look up every coroutine or task
+# they take in asyncio's set of coroutine types (#586): run(coro) runs the exact coroutine of an
+# `async def` on a new loop, through the C task's own check, which never looks it up.
+def run(coro):
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(loop.create_task(coro))
+    finally:
+        loop.close()
+
+
 def wait_for_child(pid, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -595,22 +610,27 @@ def test_children_forked_while_cancelled_writes_end_start() -> None:
         store.inject_fault(commands=["insert"], latency=0.003, times=None)
         stop = threading.Event()
 
+        # The threads and the children share no object of asyncio's (see run()), only bsonic's.
         async def cancel_writes():
             items = memory_client(store=store)["db"][f"items{threading.get_ident()}"]
-            sent = 0
+            loop, sent = asyncio.get_running_loop(), 0
             while not stop.is_set():
-                tasks = [asyncio.ensure_future(items.insert_one({"_id": sent + i})) for i in range(64)]
+                tasks = [loop.create_task(items.insert_one({"_id": sent + i})) for i in range(64)]
                 sent += len(tasks)
                 await asyncio.sleep(0.001)  # sent, held: cancelled, they go on detached
                 for task in tasks:
                     task.cancel()
-                await asyncio.wait(tasks)
+                for task in tasks:
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
 
         async def ended():
             async with asyncio.timeout(2):
                 await _core.cancelled_writes_ended()
 
-        threads = [threading.Thread(target=asyncio.run, args=(cancel_writes(),)) for _ in range(2)]
+        threads = [threading.Thread(target=run, args=(cancel_writes(),)) for _ in range(2)]
         for thread in threads:
             thread.start()
         try:
@@ -620,7 +640,49 @@ def test_children_forked_while_cancelled_writes_end_start() -> None:
                 forks += 1
                 pid = os.fork()
                 if pid == 0:
-                    asyncio.run(ended())
+                    run(ended())
+                    os._exit(0)
+                assert wait_for_child(pid) == 0
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        print("started", flush=True)
+    """
+    assert run_forking(source) == ["started"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_children_forked_while_threads_register_event_loops_start() -> None:
+    """Children forked while other threads register their event loops all start: the registry of
+    event loops is a Python object, which each registration locks, and on free-threaded Python a
+    fork() could leave it locked (#586: 89 of 2,000 children hung on their first call, on 3.14t
+    with 16 threads). A child has a registry of its own."""
+    source = """
+        import asyncio, threading
+        from bsonic import _core
+
+        stop = threading.Event()
+
+        async def ended():
+            async with asyncio.timeout(2):
+                await _core.cancelled_writes_ended()
+
+        def register():
+            while not stop.is_set():
+                run(ended())  # a new event loop, registered by its first call
+
+        threads = [threading.Thread(target=register) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        try:
+            # 200 forks, or fewer on a slow machine (at least 50), as above.
+            forks, deadline = 0, time.monotonic() + 4.0
+            while forks < 200 and (forks < 50 or time.monotonic() < deadline):
+                forks += 1
+                pid = os.fork()
+                if pid == 0:
+                    run(ended())
                     os._exit(0)
                 assert wait_for_child(pid) == 0
         finally:
@@ -674,3 +736,43 @@ def test_a_memory_store_made_before_fork_refuses_in_the_child() -> None:
         "child exit 0",
         "parent 1",
     ]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_child_forked_while_other_threads_encode_a_dict_can_use_it() -> None:
+    """A dict that another thread is encoding at fork() is not left locked in the child.
+
+    Free-threaded builds held a critical section on the dict for the whole of its encoding, which
+    the child inherited held. (CPython leaves any lock on an object that another thread holds at
+    fork() locked in the child, even for a moment, as a copy of a dict's items takes it: the dict
+    here has few keys and long values, so that the copy is short and the encoding long.)
+    """
+    source = """
+        import threading
+        from bsonic import _core
+
+        shared = {f"k{index}": list(range(50_000)) for index in range(4)}
+        stop = threading.Event()
+
+        def encode():
+            while not stop.is_set():
+                _core.encode(shared)
+
+        threads = [threading.Thread(target=encode) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        try:
+            for _ in range(5):
+                time.sleep(0.01)
+                pid = os.fork()
+                if pid == 0:
+                    shared["x"] = 1
+                    os._exit(0)
+                assert wait_for_child(pid) == 0
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        print("forked")
+    """
+    assert run_forking(source) == ["forked"]
