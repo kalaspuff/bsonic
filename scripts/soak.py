@@ -208,8 +208,13 @@ class Workload:
     async def create(self) -> None:
         order = await self.client.model(Order).create(self._order())
         self.ids.append(order.id)
-        if len(self.ids) > 2000:  # a bounded collection: the oldest go
-            await self.client.model(Order).delete(self.ids.pop(0))
+        while len(self.ids) > 2000:  # a bounded collection: the oldest go
+            oldest = self.ids.pop(0)
+            try:
+                await self.client.model(Order).delete(oldest)
+            except BaseException:  # perhaps never sent: deleted later
+                self.ids.append(oldest)
+                raise
 
     async def get(self) -> None:
         if (known := self._known()) is not None:
@@ -241,13 +246,21 @@ class Workload:
 
     async def cancelled(self) -> None:
         """A write or a read, cancelled after it started."""
-        call = self.create() if self.rng.random() < 0.5 else self.query()
+        order = self._order() if self.rng.random() < 0.5 else None
+        call = self.client.model(Order).create(order) if order is not None else self.query()
         task = asyncio.ensure_future(call)
         for _ in range(self.rng.randrange(3)):
             await asyncio.sleep(0)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        if order is not None:
+            # A create cancelled after it was sent is still written (one cancelled before is
+            # never sent): once it ended, its id is kept like any other, so that the bounded
+            # collection deletes the document if it was written. Dropping it left the document for
+            # good (on the in-memory MongoDB, in this process: ~15 MiB a million operations).
+            await bsonic._core.cancelled_writes_ended()
+            self.ids.append(order.id)
 
     async def pydantic(self) -> None:
         note = await self.client.model(self.note).create(self.note(author=f"a{self.rng.randrange(20)}", text="x" * 40))
