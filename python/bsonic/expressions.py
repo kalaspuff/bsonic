@@ -405,6 +405,10 @@ class _Each:
 
 
 _EACH: Final = _Each()
+#: The operator that refuses an array (where a key of a value of any type is set: MongoDB would read
+#: a key of digits as an index of the array, and pad it up to that index).
+_NOT_AN_ARRAY: Final = ("$not", {"$type": "array"})
+_NOT_A_DOCUMENT: Final = "the value that holds the key is missing, null or not a document (an array, say)"
 
 
 class _Matching:
@@ -2081,6 +2085,13 @@ class Path[T](_Operand[T]):
             return _Guard(guard_path.exists(), FieldError(self._python, "the array has no such element"))
         if isinstance(last, str):
             parent_path = Path._make(self._model, self._root, self._python, parent, None, None, False)
+            if parent_type is None or parent_type.form == "any":
+                # A key of a value of any type: on an array (also one of documents, which $type
+                # "object" matches by its elements), MongoDB would read a key of digits as an index.
+                return _Guard(
+                    _Field(parent_path, (("$type", "object"), _NOT_AN_ARRAY)),
+                    FieldError(self._python, _NOT_A_DOCUMENT),
+                )
             return _Guard(
                 _Field(parent_path, (("$type", "object"),)),
                 FieldError(self._python, "the document that holds the field is missing or null"),
@@ -2290,6 +2301,43 @@ def _path(value: object) -> Path[Any]:
 def _bounds(field: FieldSpec) -> tuple[Any, Any, Any, Any]:
     info = field.info
     return (info.ge, info.gt, info.le, info.lt)
+
+
+def _elements_holding_keys(path: Path[Any]) -> Path[Any]:
+    """``path`` changing only the elements of its last ``each()`` or ``where()`` whose value of its key is no array.
+
+    ``path`` is of a key of a value of any type, through elements (``Order.items.each().extra["5"]``):
+    MongoDB would read a key of digits as an index of an array, and pad the array up to it. No filter
+    names the elements that the update changes, so their array filter keeps out those in which the
+    value is an array (``_parent_guard()`` guards the other paths).
+    """
+    stored = path._stored
+    if not path._positional() or not isinstance(stored[-1], str):
+        return path
+    holder_type = _unwrap(_type_at(path, stored[:-1]))
+    if holder_type is not None and holder_type.form != "any":
+        return path
+    last = max(index for index, segment in enumerate(stored) if not isinstance(segment, str))
+    segment = stored[last]
+    relative = stored[last + 1 : -1]
+    holder = Path._make(path._model, _ELEMENT, path._python, relative, None, None, False)
+    not_an_array = _Field(holder, (_NOT_AN_ARRAY,))
+    if isinstance(segment, _Matching):
+        matching = _Matching(_And((segment.condition, not_an_array)), segment.element)
+    else:
+        matching = _Matching(not_an_array, _type_at(path, stored[: last + 1]))
+    changed = Path._make(
+        path._model,
+        path._root,
+        path._python,
+        (*stored[:last], matching, *stored[last + 1 :]),
+        path._field,
+        path._spec,
+        path._array,
+    )
+    changed._chooser = path._chooser
+    changed._members = path._members
+    return changed
 
 
 def _type_at(path: Path[Any], stored: tuple[_Segment, ...]) -> TypeSpec | None:
@@ -4415,6 +4463,7 @@ def compile_update(
             continue
         path = action.path
         assert path is not None
+        path = _elements_holding_keys(path)
         field = path._field
         if field is not None and (field is _UNRESOLVED or field.paired):
             paired = True

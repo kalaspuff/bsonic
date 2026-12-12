@@ -581,7 +581,12 @@ when the action is built, before any I/O:
   left out where it would not (`increment(1)` of a field with `default=5, ge=5`, or `append()` of
   one element under `min_length=2`, needs `{"$exists": true}`).
   Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
-  and setting an element needs the element. An action that may add a key to a dict with
+  and setting an element needs the element. An action on a key of a value of any type
+  (`Profile.settings[key]` of an `Any` field, or of a `dict[str, Any]`'s value) needs a document
+  that is not an array (`{"settings": {"$type": "object", "$not": {"$type": "array"}}}`), since
+  MongoDB reads a key of digits (`"1000"`, which a request may choose) as an index of an array, and
+  pads the array up to it; through `each()` or `where()`, the array filter leaves out the elements
+  whose value is an array. An action that may add a key to a dict with
   `max_length=` (`set()`, `increment()`, `max()`, `append()`, ... of `User.labels["de"]`) needs
   the dict to hold the key already or to have room for it (counted by `$expr` with
   `$objectToArray`), and is refused when an array holds the dict, where `$expr` cannot count it,

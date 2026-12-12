@@ -480,6 +480,35 @@ async def test_key_actions_keep_the_max_length_of_a_dict(models: bsonic.Client) 
     assert result.modified_count == 2
 
 
+class Holder(bsonic.Document):
+    extra: Attr[Any] = field(default=None)
+
+
+class Settings(bsonic.Model, collection="settings"):
+    values: Attr[Any] = field(default=None)
+    holders: Attr[list[Holder]] = field(default_factory=list)
+
+
+async def test_keys_of_values_of_any_type_never_name_elements_of_an_array(models: bsonic.Client) -> None:
+    # A key that a request chooses ("1000", digits) is a key of a document: where the value is an
+    # array (of documents too), the update is refused rather than read as an index that pads it.
+    settings = models.model(Settings)
+    listed = await settings.create(Settings(values=[{"theme": "dark"}], holders=[Holder(extra=[1]), Holder(extra={})]))
+    with pytest.raises(bsonic.ValidationError, match=r"Settings\.values\[…\]: the value that holds the key is missing"):
+        await settings.update(listed.id, Settings.values["1000"].set("x"))
+    result = await settings.update_many(Settings.id == listed.id, Settings.values["0"].set("x"))
+    assert result.modified_count == 0
+    # each() changes the elements whose value is a document, and leaves the arrays as they are.
+    await settings.update(listed.id, Settings.holders.each().extra["1000"].set("x"), returning=False)
+    document = await stored(models, Settings, listed.id)
+    assert document["values"] == [{"theme": "dark"}]
+    assert document["holders"] == [{"extra": [1]}, {"extra": {"1000": "x"}}]
+    # A document takes the key.
+    keyed = await settings.create(Settings(values={"theme": "dark"}))
+    await settings.update(keyed.id, Settings.values["1000"].set("x"), returning=False)
+    assert (await stored(models, Settings, keyed.id))["values"] == {"theme": "dark", "1000": "x"}
+
+
 async def test_upserts_of_a_key_of_a_dict_with_max_length_are_refused(models: bsonic.Client) -> None:
     # The room for the key is counted by $expr, which MongoDB refuses in the filter of an upsert:
     # such upserts are refused before anything is sent.
