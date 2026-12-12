@@ -809,6 +809,9 @@ fn is_nan(value: Value<'_>) -> bool {
 
 fn regex_matches(regex: &Regex, value: Value<'_>, cx: &Cx<'_>) -> bool {
     match value {
+        // Once a match failed (past its steps, or the command's time limit), the answer is
+        // refused: the document's other matches would only take time.
+        Value::String(_) | Value::Symbol(_) if cx.exhausted.get().is_some() => false,
         Value::String(text) | Value::Symbol(text) => regex.is_match(text).unwrap_or_else(|error| {
             // Matching nothing: the caller refuses the answer.
             let _ = cx.exhausted.set(error);

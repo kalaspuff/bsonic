@@ -574,6 +574,15 @@ impl<T: Send + 'static> Drop for Detachable<T> {
 tokio::task_local! {
     /// Where a write leaves its [`Undelivered`] outcome for [`delivering`].
     static UNDELIVERED: std::cell::Cell<Option<Undelivered>>;
+    /// When the client's timeout of the operation that runs expires ([`client_deadline`]).
+    static CLIENT_DEADLINE: Option<std::time::Instant>;
+}
+
+/// When the client's timeout of the operation the current task runs expires, if the client
+/// cuts it short there ([`Client::call`]): the in-memory MongoDB stops the engine's work then,
+/// which would otherwise hold the runtime's thread past it.
+pub(crate) fn client_deadline() -> Option<std::time::Instant> {
+    CLIENT_DEADLINE.try_with(|deadline| *deadline).ok().flatten()
 }
 
 /// The outcome of a write that finished, until its caller takes it: dropped before
@@ -942,9 +951,13 @@ impl Client {
         let started = Instant::now();
         let limited = async {
             match self.inner.timeout {
-                Some(limit) if !timed_inside => tokio::time::timeout(limit.saturating_add(wait), future)
-                    .await
-                    .unwrap_or_else(|_| Err(timed_out(limit, wait))),
+                Some(limit) if !timed_inside => {
+                    let deadline = std::time::Instant::now().checked_add(limit.saturating_add(wait));
+                    CLIENT_DEADLINE
+                        .scope(deadline, tokio::time::timeout(limit.saturating_add(wait), future))
+                        .await
+                        .unwrap_or_else(|_| Err(timed_out(limit, wait)))
+                }
                 _ => future.await,
             }
         };
@@ -1091,6 +1104,7 @@ impl Client {
                     port.as_mut().and_then(|port| port.as_mut()).map(|port| port.as_mut() as &mut dyn SessionPort);
                 request(session).await
             });
+            let sending = CLIENT_DEADLINE.scope(deadline.map(|(at, _)| at.into_std()), sending);
             let request: BoxFuture<'static, Result<T>> = Box::pin(within(deadline, sending));
             let detachable = Detachable {
                 request: Some(request),

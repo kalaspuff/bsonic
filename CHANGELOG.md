@@ -178,6 +178,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `Annotated[...]`, and a later model got the earlier marker's keys; markers now compare their
   keys' types too ([#554](https://github.com/kalaspuff/bsonic/issues/554)).
 
+- **A field that the documents of a union declare with its union written in another order has a
+  path again**: since the fix above, two embedded documents of one union (`box: Attr[A | B]`) that
+  declare a field as `int | str` and `str | int` (or `Literal["a", "b"]` and `Literal["b", "a"]`,
+  or `P | Q` and `Q | P` of embedded documents, alone, optional, in lists and dicts too) had their
+  types named apart, and `Item.box.x`, its updates, `each()` paths and `expr.sum_of()`
+  raised `TypeError` ("declare 'x' differently"), where 0.7.1 took them. Types that differ only in
+  the order of their members or values are one type again.
+
 - **The in-memory MongoDB bounds what `$concat` and `$concatArrays` make**: an aggregation or a
   pipeline update whose stages each doubled a string or an array grew it without bound, until the
   process ran out of memory. `$concat` now refuses a string of 16 MiB or more with `16493`, as
@@ -219,6 +227,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   transaction's first command it still started the transaction, which servers never start);
   `killCursors` ran with a session, which the driver refuses; and a `getMore` of a cursor that
   does not exist (43) left the transaction going, where servers abort it.
+
+- **The in-memory MongoDB stops a command at its time limit, and bounds what its patterns take
+  compiled**: the engine ran a command's filter to its end under the lock of the data, so neither
+  `max_time` nor the client's `timeout` cut short a filter whose regular expression took a
+  fraction of a second on each document (a `find` of 100 documents took 14 s), and each pattern
+  could take up to 64 MiB compiled, so that an `$in` or `$or` of a hundred large patterns ran the
+  process out of memory. A filter now stops at `max_time` with the server's `MaxTimeMSExpired`
+  (50), and at the client's timeout with the client's own timeout error, after the match that runs;
+  and compiled patterns may take 512 MiB at once, past which a pattern is refused with
+  `UnsupportedFeatureError` ([#570](https://github.com/kalaspuff/bsonic/issues/570)).
 
 ### Performance
 
