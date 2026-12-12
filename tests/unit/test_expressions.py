@@ -5,7 +5,9 @@ from __future__ import annotations
 import enum
 import inspect
 import re
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
@@ -489,6 +491,75 @@ def test_conditions_combine() -> None:
         TypeError, match=r"^expected a bsonic condition, got the path User\.age: compare it \(User\.age == value\)$"
     ):
         bsonic.and_(a, User.age)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+
+
+def test_conditions_combined_one_at_a_time_take_linear_time() -> None:
+    # Each & or | copied every part before it: 100,000 terms took 31 s, blocking the event loop.
+    terms = [User.age == number for number in range(50_000)]
+    started = time.perf_counter()
+    left = right = alternatives = terms[0]
+    for term in terms[1:]:
+        left = left & term
+        right = term & right
+        alternatives = alternatives | term
+    assert time.perf_counter() - started < 5  # ~0.1 s (the copies took ~25 s)
+    expected = [{"age": {"$eq": number}} for number in range(50_000)]
+    assert where(left) == {"$and": expected}
+    assert where(right) == {"$and": expected[::-1]}
+    assert where(alternatives) == {"$or": expected}
+    # a chain inside another junction, and junctions made of it, flatten as before
+    a, b = User.email == "x", User.name == "y"
+    assert where(a & left & b) == {"$and": [{"email": {"$eq": "x"}}, *expected, {"n": {"$eq": "y"}}]}
+    assert where(bsonic.and_(left, a, left)) == {"$and": [*expected, {"email": {"$eq": "x"}}, *expected]}
+    assert where(~alternatives) == {"$nor": expected}
+    assert where(left | b) == {"$or": [{"$and": expected}, {"n": {"$eq": "y"}}]}
+
+
+def test_a_long_chain_of_conditions_reads_the_same_from_threads() -> None:
+    # A chain flattens when first read: threads reading it at once (free-threaded builds) agree.
+    chain = User.age == 0
+    for number in range(1, 2_000):
+        chain = chain | (User.age == number)
+    with ThreadPoolExecutor(8) as pool:
+        found = list(pool.map(lambda _: where(chain), range(16)))
+    assert found == [{"$or": [{"age": {"$eq": number}} for number in range(2_000)]}] * 16
+
+
+def test_conditions_nested_deeper_than_a_filter_can_be_are_refused_as_they_combine() -> None:
+    a, b = User.age > 1, User.email == "x"
+    deepest: bsonic.Condition = a
+    for level in range(100):  # | inside & inside | ...: each level holds the one before
+        deepest = (deepest | b) if level % 2 else (deepest & b)
+    assert where(deepest)  # 100 levels compile (more than a filter that is sent may hold)
+    message = (
+        r"^conditions nest more than 100 levels deep \(\| inside & inside \| \.\.\.\), deeper than a filter can be: "
+        r"combine a list of conditions with bsonic\.and_\(\*conditions\) or bsonic\.or_\(\*conditions\)$"
+    )
+    for build in (
+        lambda: deepest & b,
+        lambda: b & deepest,
+        lambda: bsonic.and_(b, deepest),
+        lambda: ~deepest,
+        lambda: bsonic.not_(deepest),
+    ):
+        with pytest.raises(InvalidDocumentError, match=message):
+            build()
+    assert where(deepest | b)  # an | of the top level's kind adds none
+    lines: bsonic.Condition = Line.qty > 1
+    for level in range(100):
+        lines = (lines | (Line.sku == "x")) if level % 2 else (lines & (Line.sku == "x"))
+    with pytest.raises(InvalidDocumentError, match=message):
+        User.lines.elem_match(lines)
+
+    def alternate(times: int) -> bsonic.Condition:
+        condition: bsonic.Condition = a
+        for level in range(times):
+            condition = (condition | b) if level % 2 else (condition & b)
+        return condition
+
+    # Alternating 100,000 times raised a bare RecursionError when the filter compiled.
+    with pytest.raises(InvalidDocumentError, match=message):
+        alternate(100_000)
 
 
 def test_a_dict_given_as_a_condition_points_at_typed_conditions_and_raw_filter() -> None:
