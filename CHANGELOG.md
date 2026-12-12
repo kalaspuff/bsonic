@@ -122,6 +122,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a GraphQL union holds object types only, so neither `str` nor an enum can stand beside the
   `datetime`: declare the field with a resolver of its own, or split the model's field in two.
 
+- **The in-memory MongoDB names an element an update padded an array with as servers do**: an
+  update that reached past the end of an array (`$inc` of `a.1` on `a: []`) and then traversed one
+  of the nulls it padded the array with (`$rename` of `a.0.b`) was refused with error 28 naming
+  the element by its index (`{0: null}`), where MongoDB 7.0 and 8.0 print it with no name
+  (`{: null}`). The code and the outcome were the same
+  ([#543](https://github.com/kalaspuff/bsonic/issues/543)).
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
