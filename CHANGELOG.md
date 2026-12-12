@@ -45,8 +45,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   0.7.1 ([#524](https://github.com/kalaspuff/bsonic/pull/524)), a `strawberry.auto` field whose type
   holds a pydantic datetime and a `Literal` (`datetime | Literal["never"]`, alone, optional or in a
   list) skipped the refusal of the `Literal` when the type was declared, and Strawberry failed when
-  the schema was built instead. It is refused when the type is declared again, advising the type of
-  its values rather than `str`.
+  the schema was built instead. It is refused when the type is declared again. Its advice says that
+  a GraphQL union holds object types only, so neither `str` nor an enum can stand beside the
+  `datetime`: declare the field with a resolver of its own, or split the model's field in two.
 
 ## [0.7.1] - 2026-12-11
 

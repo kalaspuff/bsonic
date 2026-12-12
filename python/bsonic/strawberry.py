@@ -194,13 +194,21 @@ def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> No
     literal = _literal_in(annotation)
     if literal is None:
         return
+    shown = (
+        f"bsonic.strawberry: {model.__qualname__}.{name} is a Literal ({annotation!r}), which strawberry.auto cannot "
+        "give a GraphQL type: GraphQL has no Literal"
+    )
+    if _beside_literal(annotation):
+        # (a GraphQL union holds object types only: a str or an enum beside a datetime fails as the Literal does)
+        raise TypeError(
+            f"{shown}, and a GraphQL union holds object types only, so no scalar or enum can stand beside the "
+            "field's other types either: Strawberry would fail when the schema is built. In the Strawberry type, "
+            f"declare {name} with a type and a resolver of its own (a str made of either kind of value, say), or "
+            "split the model's field in two (its other types, with None, and a field of the Literal's values)."
+        )
     values = typing.get_args(literal)
     kinds = {value.__class__ for value in values}
-    plain = (
-        next(iter(kinds)).__name__
-        if len(kinds) == 1 and kinds <= {str, int, bool} and not _beside_literal(annotation)
-        else None
-    )
+    plain = next(iter(kinds)).__name__ if len(kinds) == 1 and kinds <= {str, int, bool} else None
     declare = (
         f"declare it `{name}: {plain}` (the same shape with {plain} for an optional or a list; to_pydantic() still "
         "refuses the values the model does not allow), or "
@@ -208,9 +216,8 @@ def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> No
         else "declare it with the type of its values, or "
     )
     raise TypeError(
-        f"bsonic.strawberry: {model.__qualname__}.{name} is a Literal ({annotation!r}), which strawberry.auto cannot "
-        "give a GraphQL type: GraphQL has no Literal, and Strawberry would fail when the schema is built, naming "
-        f"the type it cannot read. In the Strawberry type, {declare}make the model's field an enum.Enum, which "
+        f"{shown}, and Strawberry would fail when the schema is built, naming the type it cannot read. "
+        f"In the Strawberry type, {declare}make the model's field an enum.Enum, which "
         "Strawberry turns into a GraphQL enum."
     )
 

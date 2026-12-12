@@ -305,7 +305,11 @@ def test_a_literal_beside_a_datetime_as_auto_is_refused(name: str, decorator: An
 
     with pytest.raises(TypeError, match=rf"Deadline\.{name} is a Literal") as caught:
         decorator(model=Deadline)(Declared)
-    assert "declare it with the type of its values" in str(caught.value)  # (not `str`: a datetime is one too)
+    # Not `str` or an enum: a GraphQL union holds object types only, and Strawberry refuses a datetime beside them.
+    assert "a resolver of its own" in str(caught.value)
+    assert "split the model's field in two" in str(caught.value)
+    assert "`str`" not in str(caught.value)
+    assert "enum.Enum" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
