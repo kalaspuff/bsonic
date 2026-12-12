@@ -279,7 +279,8 @@ def _shown_path(cls: type, path: str) -> str:
             current = current.inner
         form = None if current is None else current.form
         if step.startswith("["):  # an index, or a key decoding masked
-            shown += step
+            # Anything else in brackets is part of a stored key (``labels.a[b]``): data.
+            shown += step if step == "[…]" or step[1:-1].isdigit() else "[…]"
             current = current.element if current is not None and form in _CONTAINERS else None
             known = current is not None
         elif known and form in ("list", "tuple", "set", "frozenset") and step.isdigit():

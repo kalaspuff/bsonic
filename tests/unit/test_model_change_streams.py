@@ -259,6 +259,7 @@ async def test_a_change_that_does_not_fit_masks_the_keys_of_dicts_in_its_message
         "labels": {key: "eight"},
         "address.city": 5,
         "tags.1": 6,
+        f"labels.user[{key}]": "nine",  # brackets in a stored key are part of the key
     }
     bad = event(1, "update", updateDescription={"updatedFields": updated, "removedFields": []})
     stream, _ = scripted(client.model(Order).watch(), ([bad], None))
@@ -268,7 +269,7 @@ async def test_a_change_that_does_not_fit_masks_the_keys_of_dicts_in_its_message
     assert str(caught.value) == (
         "a change of Order does not fit the model: labels[…]: expected int, got BSON string; "
         "labels[…]: expected int, got BSON string; address.city: expected str, got BSON int; "
-        "tags.1: expected str, got BSON int"
+        "tags.1: expected str, got BSON int; labels[…][…]: expected int, got BSON string"
     )
     assert caught.value.errors[0].path == f"labels.{key}"  # the attributes keep it
 

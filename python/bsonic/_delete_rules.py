@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
-from bsonic._core import Ref
+from bsonic._core import ObjectId, Ref
 from bsonic.errors import (
     BsonicError,
     ReferencedError,
@@ -2238,8 +2238,11 @@ async def find_one_and_delete(
         )
     except (WriteOutcomeUnknownError, WriteConcernError, asyncio.CancelledError) as error:
         if not users:  # (in the application's transaction, an unknown outcome is its commit's to settle)
+            # An ObjectId is shown: it is never personal data, unlike an id an application chose
+            # (an email address), which the note leaves out as bsonic's messages do.
+            which = f"with the id {found!r}" if isinstance(found, ObjectId) else "that the filter and sort selected"
             error.add_note(
-                f"atomic=False: the delete of the {model.__name__} document with the id {found!r} {_outcome(error)}, "
+                f"atomic=False: the delete of the {model.__name__} document {which} {_outcome(error)}, "
                 "and its delete rules were not applied: the references to it may remain, and "
                 "find_one_and_delete() again finds another document; delete it by its id (which applies the rules "
                 "if it is still there) or apply them by hand (delete with atomic=True on a replica set, whose "
