@@ -35,8 +35,8 @@ fields pydantic's ``AwareDatetime``, which Strawberry has no scalar of (an input
 values, as the model does).
 
 GraphQL has no ``Literal``: a ``strawberry.auto`` field of one (or of a PEP 695 alias of one, alone,
-in an optional or a list, or beside another type) is refused when the class is declared, with what to write instead (``str``,
-or an enum in the model), rather than failing when the schema is built.
+in an optional or a list, or beside another type) is refused when the class is declared, with what
+to write instead (``str``, or an enum in the model), rather than failing when the schema is built.
 
 A reference is exposed as the id of what it refers to, as it is in JSON; the object itself is a
 resolver that reads it in one query for all the references a request asks for
