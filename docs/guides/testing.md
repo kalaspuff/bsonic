@@ -374,7 +374,10 @@ What bsonic sends, the way a server answers it:
   `system.buckets.*` collection by a write on 8.0 (20), what a transaction may not touch
   (`system.profile` and `system.views`, 263; writes to `system.*`, 50791; 7.0's codes for
   `system.views`), the commands a transaction does not run (`drop`, `collMod`, `count`,
-  `listCollections`, `ping` and the like, 263), `create` and `createIndexes` in a transaction
+  `listCollections`, `explain`, `ping` and the like, 263), the aggregation stages it does not
+  run (`$out`, `$merge`, `$collStats`, `$currentOp` and the like, 263, which aborts it), the
+  creation in a transaction of a view or a time series collection (263) and of indexes on a
+  collection it did not create or that holds documents (263), `create` and `createIndexes` in a transaction
   whose read concern is not `"local"` (72, which aborts it: bsonic's default, `"snapshot"`,
   refuses them), the read concerns `linearizable` and `snapshot` on a standalone topology
   (123), documents to insert nested deeper than the 200 levels a server parses (the whole
@@ -391,7 +394,7 @@ What bsonic sends, the way a server answers it:
   of none), `drop`, `dropDatabase`, `listCollections`, `listDatabases`, `listIndexes`, `collMod`
   (of `changeStreamPreAndPostImages`, of a view's `viewOn` and `pipeline`, of a time series
   collection's `expireAfterSeconds`, granularity and bucket span, and of an index by `name` or
-  `keyPattern`: its `hidden` and `expireAfterSeconds`), `dbStats`, `killCursors`, `endSessions` and `configureFailPoint` with
+  `keyPattern`: its `hidden` and `expireAfterSeconds`), `createIndexes`, `dbStats`, `killCursors`, `endSessions` and `configureFailPoint` with
   MongoDB's `failCommand` fail point. An unknown command fails with `CommandNotFound` (59), as on
   a server.
 - **Telemetry**: events, spans, metrics, `bsonic.collect()` and middleware see its operations as
@@ -445,11 +448,11 @@ answers with a guess.
   engine (a leading `$group`), `$concat` of strings longer than 64 MiB, which servers make of any
   length. (`$concat` of 16 MiB or more in the classic engine is refused with a server's `16493`.)
 - Through `database.command()`: the commands bsonic sends through its own methods (`find`,
-  `insert`, `update`, `aggregate`, `createIndexes`, `dropIndexes`, ...), the options of `create`
-  and `collMod` other than those above (`validator`, `capped`, `clusteredIndex`, `collation`, ...), and
-  other commands such as `mapReduce`, `explain`, `collStats`, `dataSize`, `validate`,
+  `insert`, `update`, `aggregate`, `dropIndexes`, ...), the options of `create` and `collMod`
+  other than those above (`validator`, `capped`, `clusteredIndex`, `collation`, ...), and other
+  commands such as `mapReduce`, `explain`, `collStats`, `dataSize`, `validate`,
   `renameCollection`, `serverStatus`, `getParameter`, `replSetGetStatus`, `currentOp`, `profile`,
-  and the commands of users and roles.
+  and the commands of users and roles, which a transaction refuses as a server does (263).
 - Fail points other than `failCommand`, and modes other than `"off"`, `"alwaysOn"`, `{times: n}`
   and `{skip: n}`.
 

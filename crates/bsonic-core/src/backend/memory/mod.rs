@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bson::{Bson, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, cstr};
+use bson::{Bson, RawArray, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, cstr};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -357,6 +357,9 @@ struct Command<'a> {
     namespaces: &'a [&'a Namespace],
     /// The read concern level it reads with (outside a transaction).
     read_concern: Option<&'a str>,
+    /// The stages of its pipeline, when it is an aggregation: a transaction refuses some
+    /// ([`stages_in_a_transaction`]).
+    stages: Option<&'a RawArray>,
 }
 
 impl<'a> Command<'a> {
@@ -372,6 +375,7 @@ impl<'a> Command<'a> {
             refused: None,
             namespaces: &[],
             read_concern: None,
+            stages: None,
         }
     }
 
@@ -423,8 +427,12 @@ impl MemoryBackend {
     fn refusal(&self, command: &Command<'_>, session: Option<&MemorySession>) -> Option<namespaces::Refusal> {
         let in_transaction = session.is_some_and(MemorySession::in_transaction_now);
         if in_transaction
-            && let Some(refusal) =
-                in_a_transaction(command.name, session.and_then(|session| session.read_concern.as_deref()))
+            && let Some(refusal) = in_a_transaction(
+                command.name,
+                session.and_then(|session| session.read_concern.as_deref()),
+                self.engine().version,
+            )
+            .or_else(|| command.stages.and_then(|stages| stages_in_a_transaction(stages, self.engine())))
         {
             return Some(refusal);
         }
@@ -1676,32 +1684,89 @@ fn named_only(error: Error) -> Error {
     named
 }
 
+/// The commands that take no part in transactions, which MongoDB 7.0 and 8.0 refuse in one with
+/// 263 "Cannot run '<name>' in a multi-document transaction." (probed on 7.0.48 and 8.0.38).
+const NOT_IN_TRANSACTIONS: &[&str] = &[
+    "analyze",
+    "cloneCollectionAsCapped",
+    "collMod",
+    "collStats",
+    "compact",
+    "convertToCapped",
+    "currentOp",
+    "dataSize",
+    "dbHash",
+    "dbStats",
+    "drop",
+    "dropDatabase",
+    "dropIndexes",
+    "endSessions",
+    "explain",
+    "fsync",
+    "getCmdLineOpts",
+    "getDefaultRWConcern",
+    "getLog",
+    "getParameter",
+    "hostInfo",
+    "killOp",
+    "listCollections",
+    "listDatabases",
+    "listIndexes",
+    "lockInfo",
+    "logout",
+    "mapReduce",
+    "profile",
+    "reIndex",
+    "refreshSessions",
+    "renameCollection",
+    "replSetGetStatus",
+    "serverStatus",
+    "setParameter",
+    "startSession",
+    "top",
+    "usersInfo",
+    "validate",
+];
+
+/// The commands that MongoDB 7.0 and 8.0 refuse in a transaction with 263 "This command is not
+/// supported in transactions" (9.0 words `buildInfo`'s as [`NOT_IN_TRANSACTIONS`]').
+const NOT_SUPPORTED_IN_TRANSACTIONS: &[&str] = &[
+    "buildInfo",
+    "buildinfo",
+    "configureFailPoint",
+    "connectionStatus",
+    "hello",
+    "isMaster",
+    "ismaster",
+    "listCommands",
+    "ping",
+];
+
 /// A server's refusal of the command `name` in a transaction whose read concern level is
 /// `read_concern`, before any other check (as MongoDB 7.0.48 and 8.0.38 refuse it):
 ///
-/// * commands that take no part in transactions (263): `drop`, `dropDatabase`, `collMod`,
-///   `dropIndexes`, `count`, `listCollections`, `listIndexes` and `dbStats` ("Cannot run ..."), and `ping`, `hello`,
-///   `isMaster` and `buildInfo` ("This command is not supported in transactions"; 9.0 words
-///   `buildInfo`'s as the others). The transaction goes on;
+/// * commands that take no part in transactions (263, [`NOT_IN_TRANSACTIONS`] and
+///   [`NOT_SUPPORTED_IN_TRANSACTIONS`]; `count` with a hint of what to run instead, and
+///   `whatsmyuri` as the first list on 8.0 and the second on 7.0). The transaction goes on;
 /// * `create` and `createIndexes` in a transaction whose read concern is not `local` (72, the
 ///   level as the client gave it, which a client always sends with the transaction's first
 ///   command). This aborts the transaction.
-fn in_a_transaction(name: &str, read_concern: Option<&str>) -> Option<namespaces::Refusal> {
+fn in_a_transaction(name: &str, read_concern: Option<&str>, version: mql::Version) -> Option<namespaces::Refusal> {
     let not_supported = |message: String| {
         Some(namespaces::Refusal { error: Error::server(263, Some(code_name(263)), message), aborts: false })
     };
+    let cannot_run = || not_supported(format!("Cannot run '{name}' in a multi-document transaction."));
+    let unsupported = || not_supported("This command is not supported in transactions".to_owned());
     match name {
-        "drop" | "dropDatabase" | "collMod" | "dropIndexes" | "listCollections" | "listIndexes" | "dbStats" => {
-            not_supported(format!("Cannot run '{name}' in a multi-document transaction."))
-        }
         "count" => not_supported(
             "Cannot run 'count' in a multi-document transaction. Please see \
              http://dochub.mongodb.org/core/transaction-count for a recommended alternative."
                 .to_owned(),
         ),
-        "ping" | "hello" | "isMaster" | "ismaster" | "buildInfo" | "buildinfo" => {
-            not_supported("This command is not supported in transactions".to_owned())
-        }
+        "whatsmyuri" if version >= mql::Version::V8_0 => cannot_run(),
+        "whatsmyuri" => unsupported(),
+        _ if NOT_IN_TRANSACTIONS.contains(&name) => cannot_run(),
+        _ if NOT_SUPPORTED_IN_TRANSACTIONS.contains(&name) => unsupported(),
         "create" | "createIndexes" => {
             let level = read_concern.filter(|level| *level != "local")?;
             let message = format!(
@@ -1712,6 +1777,109 @@ fn in_a_transaction(name: &str, read_concern: Option<&str>) -> Option<namespaces
         }
         _ => None,
     }
+}
+
+/// The stages that MongoDB 7.0 and 8.0 do not run in a transaction at the top of a pipeline:
+/// 263 "Operation not permitted in transaction" (MongoDB 8.0 adds those of Atlas Search,
+/// which 7.0 refuses outside Atlas first).
+const STAGES_NOT_PERMITTED: &[&str] =
+    &["$changeStream", "$currentOp", "$listLocalSessions", "$listSampledQueries", "$planCacheStats", "$queryStats"];
+const STAGES_NOT_PERMITTED_8_0: &[&str] =
+    &["$listSearchIndexes", "$querySettings", "$search", "$searchMeta", "$vectorSearch"];
+
+/// A server's refusal, in a transaction, of an aggregation whose pipeline is `stages`, as
+/// MongoDB 7.0.48 and 8.0.38 refuse it once every stage passed the lite parse (a pipeline that
+/// does not, `None`, is refused as it parses): in this order, a stage of
+/// [`STAGES_NOT_PERMITTED`] at the top, `$out` or `$merge` anywhere (in the pipelines of
+/// `$lookup` and `$facet` too), and `$collStats`, `$indexStats` or `$listCatalog` as the first
+/// stage of the pipeline or of a `$lookup`'s or `$unionWith`'s (where it may be; elsewhere the
+/// server refuses its place, 40602). Each aborts the transaction.
+fn stages_in_a_transaction(stages: &RawArray, options: &mql::Options) -> Option<namespaces::Refusal> {
+    let refusal = |message: String| {
+        Some(namespaces::Refusal { error: Error::server(263, Some(code_name(263)), message), aborts: true })
+    };
+    let top = parsed_stages(stages, options)?;
+    if let Some((name, _)) = top.iter().find(|(name, _)| {
+        STAGES_NOT_PERMITTED.contains(name)
+            || (options.version >= mql::Version::V8_0 && STAGES_NOT_PERMITTED_8_0.contains(name))
+    }) {
+        return refusal(format!(
+            "Operation not permitted in transaction :: caused by :: Aggregation stage {name} cannot run within a \
+             multi-document transaction."
+        ));
+    }
+    if let Some(name) = writing_stage(&top, options) {
+        return refusal(format!("{name} cannot be used in a transaction"));
+    }
+    if let Some(name) = first_statistics_stage(&top, options) {
+        return refusal(format!("Stage not supported inside of a multi-document transaction: {name}"));
+    }
+    None
+}
+
+/// The stages of a pipeline by name, each with its value: `None` unless each is a document of one
+/// field that names a stage the server knows.
+fn parsed_stages<'a>(stages: &'a RawArray, options: &mql::Options) -> Option<Vec<(&'a str, RawBsonRef<'a>)>> {
+    stages
+        .into_iter()
+        .map(|stage| {
+            let RawBsonRef::Document(stage) = stage.ok()? else { return None };
+            let mut fields = stage.iter();
+            let (Some(Ok((name, value))), None) = (fields.next(), fields.next()) else { return None };
+            // `$out` and `$merge` take a name or a document (else 14, as they parse).
+            let writes = matches!(name.as_str(), "$out" | "$merge");
+            if writes && !matches!(value, RawBsonRef::String(_) | RawBsonRef::Document(_)) {
+                return None;
+            }
+            mql::pipeline::is_known_stage(name.as_str(), options).then_some((name.as_str(), value))
+        })
+        .collect()
+}
+
+/// The pipelines inside a stage that the server parses with it: a `$lookup`'s or `$unionWith`'s
+/// `pipeline`, and a `$facet`'s.
+fn inner_pipelines<'a>(name: &str, value: RawBsonRef<'a>) -> Vec<&'a RawArray> {
+    let RawBsonRef::Document(spec) = value else { return Vec::new() };
+    match name {
+        "$lookup" | "$unionWith" => match spec.get("pipeline") {
+            Ok(Some(RawBsonRef::Array(pipeline))) => vec![pipeline],
+            _ => Vec::new(),
+        },
+        "$facet" => spec
+            .iter()
+            .filter_map(|field| match field {
+                Ok((_, RawBsonRef::Array(pipeline))) => Some(pipeline),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The first `$out` or `$merge` of a pipeline, its inner pipelines' included.
+fn writing_stage(stages: &[(&str, RawBsonRef<'_>)], options: &mql::Options) -> Option<String> {
+    stages.iter().find_map(|(name, value)| {
+        if matches!(*name, "$out" | "$merge") {
+            return Some((*name).to_owned());
+        }
+        let inner = inner_pipelines(name, *value);
+        inner.into_iter().find_map(|pipeline| writing_stage(&parsed_stages(pipeline, options)?, options))
+    })
+}
+
+/// `$collStats`, `$indexStats` or `$listCatalog` first in a pipeline, or in the pipeline of a
+/// `$lookup` or a `$unionWith` in it.
+fn first_statistics_stage(stages: &[(&str, RawBsonRef<'_>)], options: &mql::Options) -> Option<String> {
+    let statistics = |name: &str| matches!(name, "$collStats" | "$indexStats" | "$listCatalog");
+    if let Some((name, _)) = stages.first()
+        && statistics(name)
+    {
+        return Some((*name).to_owned());
+    }
+    stages.iter().filter(|(name, _)| matches!(*name, "$lookup" | "$unionWith")).find_map(|(name, value)| {
+        let inner = inner_pipelines(name, *value);
+        inner.into_iter().find_map(|pipeline| first_statistics_stage(&parsed_stages(pipeline, options)?, options))
+    })
 }
 
 /// Whether MongoDB refuses a command with `error` as it parses it, before the command runs in
@@ -2612,6 +2780,7 @@ impl Backend for MemoryBackend {
                 .map_err(engine_error)
         });
         let mut command = Command::read("aggregate", Some(namespace), Retry::Read);
+        command.stages = Some(&stages);
         command.max_time = request.max_time;
         command.read_concern = self.read_concern.as_deref();
         let found = self
@@ -2696,25 +2865,7 @@ impl Backend for MemoryBackend {
                 Some(Err(error)) => return Step::Done(Err(error)),
                 None => return Step::Done(Err(Error::new(ErrorKind::Other, "internal error: indexes built twice"))),
             };
-            if state.collection(namespace).is_none()
-                && let Err(error) = namespaces::creates_buckets(namespace, self.engine().version)
-            {
-                return Step::Done(Err(error));
-            }
-            let mut built = built;
-            if let Some(series) = timeseries::of(state, namespace) {
-                if let Some(error) = indexes.iter().find_map(|spec| timeseries::check_index(series, spec)) {
-                    return Step::Done(Err(error));
-                }
-                if self.engine().version < mql::Version::V8_0 {
-                    for (index, spec) in built.iter_mut().zip(&indexes) {
-                        if timeseries::sphere_of_measurements(series, spec) {
-                            index.forget_sphere_version();
-                        }
-                    }
-                }
-            }
-            Step::Done(commands::add_indexes(state, namespace, built))
+            Step::Done(commands::create_indexes(state, namespace, built, &indexes, self.engine(), Writer::Direct))
         })
         .await
     }

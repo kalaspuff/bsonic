@@ -158,6 +158,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a GraphQL union holds object types only, so neither `str` nor an enum can stand beside the
   `datetime`: declare the field with a resolver of its own, or split the model's field in two.
 
+- **The in-memory MongoDB answers commands in a transaction as servers do**: in a transaction,
+  `create` of a collection that exists failed with 48 as servers do, but a view or a time series
+  collection was created where servers refuse it (263, which aborts the transaction);
+  `explain`, `renameCollection`, `validate`, `collStats`, `listDatabases`, `serverStatus` and
+  the like ran or failed as unsupported where servers refuse them with 263 and the transaction
+  goes on; an aggregation with `$out`, `$merge`, `$collStats`, `$indexStats`, `$currentOp`,
+  `$listLocalSessions` and their kin failed as unsupported, without aborting the transaction,
+  where servers refuse it with 263 and abort it; and `createIndexes` through
+  `database.command()` was not implemented. It now runs, as on a server, in a transaction too: on
+  a collection the transaction created and that holds no document, and refused with 263 (which
+  aborts the transaction) on any other ([#552](https://github.com/kalaspuff/bsonic/issues/552)).
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
