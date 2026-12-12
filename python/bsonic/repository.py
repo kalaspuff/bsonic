@@ -1158,13 +1158,17 @@ class Repository[M: _Persistence]:
         return instance
 
     def _located(self, error: DocumentDecodeError, *, policy: bool = True) -> DocumentDecodeError:
-        """``error`` with the document's ``_id`` and collection, and how to go on, in its message.
+        """``error`` with the document's collection, and how to go on, in its message.
 
-        The ``_id`` is a value of the document, so it is in the message of the error a read raises
-        (which the application handles) and never in the event of a skipped document. ``policy``:
-        the read has an ``on_decode_error`` to say (queries; not ``get()``, which always raises).
+        The ``_id`` is a value of the document (an email address, say), so it stays in ``.id`` and
+        out of the message, which ends up in logs. ``policy``: the read has an ``on_decode_error``
+        to say (queries; not ``get()``, which always raises).
         """
-        where = f"document {error.id!r} of {self.collection.full_name}" if error.id is not None else "a document"
+        where = (
+            f"a document of {self.collection.full_name}; its _id is in .id"
+            if error.id is not None
+            else f"a document of {self.collection.full_name}"
+        )
         how = 'read past such documents with .on_decode_error("skip"), or repair them' if policy else "repair it"
         return DocumentDecodeError(
             f"{error.message} ({where}; {how})",

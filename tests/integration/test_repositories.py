@@ -1235,8 +1235,12 @@ async def test_decode_errors_raise_skip_or_call_a_function(models: bsonic.Client
     with pytest.raises(bsonic.DocumentDecodeError) as caught:
         await notes.find().all()
     assert caught.value.id == bad
-    with pytest.raises(bsonic.DocumentDecodeError):
+    # The id is a value of the document: in .id, never in the message (errors.py's promise).
+    assert str(bad) not in str(caught.value)
+    assert f"a document of {notes.collection.full_name}; its _id is in .id" in str(caught.value)
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
         await notes.get(bad)
+    assert str(bad) not in str(caught.value)
     skipped: list[bsonic.Event] = []
     models.on("document.skipped", skipped.append)
     assert [note.id for note in await notes.find().on_decode_error("skip").all()] == [good.id]
@@ -1281,8 +1285,8 @@ async def test_a_string_that_is_not_valid_utf8_fails_only_its_document(models: b
         message = str(caught.value)
         assert caught.value.id == bad
         assert [error.path for error in caught.value.errors] == ["title"]
-        assert str(bad) in message
-        assert notes.collection.full_name in message
+        assert str(bad) not in message  # in .id: the message never quotes a value
+        assert f"a document of {notes.collection.full_name}; its _id is in .id" in message
         assert "\ufffd" not in message
         # get() has no policy to name; queries do.
         assert ('on_decode_error("skip")' in message) == (position < 4)

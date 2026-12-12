@@ -412,7 +412,7 @@ def test_literals_of_enum_members_store_their_values() -> None:
 
 def test_encoding_refuses_operator_keys_inside_any_values() -> None:
     instance = Everything(anything={"ok": {"$where": "1"}})
-    with pytest.raises(InvalidDocumentError, match=r"Everything\.anything\.ok: keys must not start with '\$'"):
+    with pytest.raises(InvalidDocumentError, match=r"Everything\.anything\[…\]: keys must not start with '\$'"):
         instance.to_document()
     instance.anything = {"a.b": 1}
     with pytest.raises(InvalidDocumentError, match=r"Everything\.anything: keys must not contain '\.'"):
@@ -917,7 +917,7 @@ def test_the_path_of_an_error_in_a_deeply_nested_document_is_cut_in_the_middle()
     with pytest.raises(InvalidDocumentError) as refused:
         Holder(data=nested).to_document()
     message = str(refused.value)
-    assert message.startswith("Holder.data.a.a.a.a.a")
+    assert message.startswith("Holder.data[…][…][…][…][…]")  # keys of a dict, which may be data
     assert "more levels)…" in message
     assert message.endswith("nest more than 100 levels deep")
     assert len(message) < 150

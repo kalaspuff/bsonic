@@ -251,6 +251,28 @@ async def test_a_change_that_does_not_fit_raises_and_the_stream_goes_on(client: 
     assert stream.resume_token == {"_data": "after"}
 
 
+async def test_a_change_that_does_not_fit_masks_the_keys_of_dicts_in_its_message(client: bsonic.Client) -> None:
+    # A key of a dict field may be data (an email address): the message shows [...], as reads do.
+    key = "-".join(("ada", "example", "com"))
+    updated = {
+        f"labels.{key}": "seven",
+        "labels": {key: "eight"},
+        "address.city": 5,
+        "tags.1": 6,
+    }
+    bad = event(1, "update", updateDescription={"updatedFields": updated, "removedFields": []})
+    stream, _ = scripted(client.model(Order).watch(), ([bad], None))
+    with pytest.raises(bsonic.ChangeDecodeError) as caught:
+        await anext(stream)
+    assert key not in str(caught.value)
+    assert str(caught.value) == (
+        "a change of Order does not fit the model: labels[…]: expected int, got BSON string; "
+        "labels[…]: expected int, got BSON string; address.city: expected str, got BSON int; "
+        "tags.1: expected str, got BSON int"
+    )
+    assert caught.value.errors[0].path == f"labels.{key}"  # the attributes keep it
+
+
 async def test_the_fragments_of_a_split_event_are_joined(client: bsonic.Client) -> None:
     first = event(1, "insert", splitEvent={"fragment": 1, "of": 3})
     second = {

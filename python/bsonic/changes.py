@@ -24,6 +24,7 @@ changed fields typed by the model's fields. Built on the low-level change stream
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -32,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self, TypedDict, cast, ov
 
 from bsonic import _core
 from bsonic._core import ConfigurationError, RawBatch, ValueKind
-from bsonic._schema import schema_of
+from bsonic._schema import mask_keys, schema_of
 from bsonic.change_stream import (
     FullDocument,
     FullDocumentBeforeChange,
@@ -252,6 +253,60 @@ def _hidden(cls: type, path: str) -> bool:
             return any(_secret_inside(item.type) is not None for item in fields)
         current = fields[0].type
     return _secret_inside(current) is not None
+
+
+#: The steps of a problem's path: a name (``.name``), or what brackets hold (``[2]``, ``['key']``).
+_STEPS: Final = re.compile(r"\[[^\]]*\]|[^.\[]+")
+
+
+def _shown_path(cls: type, path: str) -> str:
+    """The path of a problem with a change of ``cls``, as its message shows it: keys of data masked.
+
+    The path is a stored path (``prefs.ada@example.com``: what the change set), and what decoding
+    the value found inside it (``['key']``, ``.name``, ``[2]``). The names of fields stay, and
+    every other key (of a dict, an ``Any`` value, or a document's undeclared one) shows as
+    ``[…]``: keys may hold personal data, and messages end up in logs.
+    """
+    shown = ""
+    current: TypeSpec | None = None
+    known = True  # whether ``current`` says what the next step is
+    for position, step in enumerate(_STEPS.findall(mask_keys(path))):
+        if position == 0:
+            found = schema_of(cls).by_stored.get(step) or schema_of(cls).fields.get(step)
+            shown, current, known = step, None if found is None else found.type, found is not None
+            continue
+        while current is not None and current.form == "optional" and current.inner is not None:
+            current = current.inner
+        form = None if current is None else current.form
+        if step.startswith("["):  # an index, or a key decoding masked
+            shown += step
+            current = current.element if current is not None and form in _CONTAINERS else None
+            known = current is not None
+        elif known and form in ("list", "tuple", "set", "frozenset") and step.isdigit():
+            shown += f".{step}"
+            current = current.element if current is not None else None
+        elif known and form == "dict":
+            shown += "[…]"
+            current = current.element if current is not None else None
+        elif known and form == "document" and current is not None:
+            fields = [
+                schema_of(document).by_stored.get(step) or schema_of(document).fields.get(step)
+                for document in current.documents
+            ]
+            fields = [item for item in fields if item is not None]
+            if fields:
+                shown += f".{step}"
+                current = fields[0].type if len(fields) == 1 else None
+                known = len(fields) == 1
+            else:
+                shown, current, known = shown + "[…]", None, False
+        else:  # inside a value of no declared shape (Any, a codec's): every key is data
+            shown, current, known = shown + ("[…]" if not step.isdigit() else f".{step}"), None, False
+    return shown
+
+
+#: The forms whose values hold elements (of a list, a tuple, a set or a dict's values).
+_CONTAINERS: Final = frozenset({"list", "tuple", "set", "frozenset", "dict"})
 
 
 def _type_at(cls: type, path: str) -> TypeSpec | None:
@@ -557,7 +612,7 @@ class ModelChangeStream[M](_Stream[RawBatch]):
             problems = [FieldError(path, message) for path, message in errors]
             raise ChangeDecodeError(
                 f"a change of {cls.__name__} does not fit the model: "
-                + "; ".join(problem_text(problem.path, problem.message) for problem in problems),
+                + "; ".join(problem_text(_shown_path(cls, problem.path), problem.message) for problem in problems),
                 resume_token=token,
                 model=cls,
                 id=keys.get("_id"),

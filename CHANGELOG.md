@@ -8,6 +8,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Security
+
+- **bsonic's own error messages no longer quote values, ids or the keys of data**: as `errors.py`
+  and the architecture promise, since messages end up in logs. A read's `DocumentDecodeError`
+  named the document's `_id` (now: "a document of db.coll; its _id is in .id"); the encoder quoted
+  a `Decimal` it could not store exactly, a key holding NUL and the `repr()` of a key that is not a
+  `str`; the paths of refusals showed the keys of dict fields and of `Any` values that a model
+  writes or `from_document()` is given (`Profile.scores.ada@example.com: ...`, now
+  `Profile.scores[…]: ...`, as reads already showed them); a `ChangeDecodeError` showed the keys of
+  dict fields in the stored paths a change set; and `bsonic.ObjectId(text)` quoted the text it
+  refused. The values stay in the errors' attributes (`.id`, `.errors`). A raw document's keys
+  (`Collection.insert_one({...})`) are still shown: the application wrote them.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
