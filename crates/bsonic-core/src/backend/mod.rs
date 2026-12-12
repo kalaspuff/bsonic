@@ -698,9 +698,10 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
 
     /// Why no server could be selected for an operation that failed with
     /// [`ErrorKind::ServerSelection`](crate::error::ErrorKind::ServerSelection), in words: what
-    /// each server was found to be, or why it could not be reached. `None` (the default): the
-    /// error's own message says it.
-    fn explain_selection(&self) -> Option<String> {
+    /// each server was found to be, or why it could not be reached. `cursor`: the operation was a
+    /// cursor's next batch, which only the server that opened the cursor can answer. `None` (the
+    /// default): the error's own message says it.
+    fn explain_selection(&self, _cursor: bool) -> Option<String> {
         None
     }
 

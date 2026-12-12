@@ -284,6 +284,13 @@ conditions one at a time takes linear time.
   the element by its index (`{0: null}`), where MongoDB 7.0 and 8.0 print it with no name
   (`{: null}`). The code and the outcome were the same ([#575](https://github.com/kalaspuff/bsonic/pull/575), [#543](https://github.com/kalaspuff/bsonic/issues/543)).
 
+- **A cursor whose server is gone is no longer said to need a primary**: when the member that
+  opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
+  read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
+  the members that answered, the new primary among them, suited the operation because "a read of
+  the primary needs a primary". It now says that a cursor reads its next batch only from the
+  server that opened it, and to read again from the start (PRNUM).
+
 ### Documentation
 
 - **Every API that sends what it is given says how user input goes in**: `raw_update()`,

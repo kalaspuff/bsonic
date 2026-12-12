@@ -1008,13 +1008,14 @@ impl Client {
                 }
             });
         }
-        result.map_err(|error| self.explained(error).with_operation(operation.as_str()))
+        result.map_err(|error| self.explained(error, operation).with_operation(operation.as_str()))
     }
 
-    /// `error`, with the backend's account of the servers when no server could be selected.
-    fn explained(&self, mut error: Error) -> Error {
+    /// `error`, with the backend's account of the servers when no server could be selected for
+    /// `operation`.
+    fn explained(&self, mut error: Error, operation: Operation) -> Error {
         if error.kind == ErrorKind::ServerSelection
-            && let Some(why) = self.inner.backend.explain_selection()
+            && let Some(why) = self.inner.backend.explain_selection(operation == Operation::GetMore)
         {
             error.message = format!("no suitable server was found within server_selection_timeout: {why}");
         }
