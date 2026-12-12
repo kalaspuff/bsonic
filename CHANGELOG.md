@@ -8,6 +8,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Security
+
+- **`PydanticModel.model_validate()` refuses the fields bsonic sets under a path alias and from
+  attributes**: a request body could still set `created_at`, `updated_at` or `version` through a
+  field's `validation_alias` that is an `AliasPath` (alone or among `AliasChoices`), whose value
+  the check of input keys never looked for, and through `model_validate(obj, from_attributes=True)`
+  of an object that holds them (a request body validated into a plain model with
+  `extra="allow"`, a dataclass), which it never checked. `put()` kept such a `created_at`. Both
+  are refused now with the `ValidationError` that a key of the input gets; an instance of a bsonic
+  model, which is code, is taken from attributes as before.
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the

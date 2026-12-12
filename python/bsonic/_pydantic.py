@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast, da
 import annotated_types
 from pydantic import (
     AliasChoices,
+    AliasPath,
     AwareDatetime,
     BaseModel,
     BeforeValidator,
@@ -854,29 +855,55 @@ def _own_validators(decorators: Any) -> list[str]:
     return [name for name in decorators.model_validators if name != _INPUT_CHECK]
 
 
-def _automatic_inputs(cls: type) -> dict[str, str]:
-    """The input keys of the fields bsonic sets (``created_at``, ``updated_at``, ``version``): key -> field name.
+def _automatic_inputs(cls: type) -> tuple[tuple[str, AliasPath | None, str], ...]:
+    """The input keys of the fields bsonic sets (``created_at``, ``updated_at``, ``version``).
 
-    Each field's name and its aliases: whichever the model takes, none of them is input. Kept on
-    the class (``__bsonic_automatic_inputs__``), found the first time it validates input.
+    Each is ``(key, path, field name)``: the field's name and its aliases, whichever the model takes,
+    none of them is input. An ``AliasPath`` (``path``, shown as ``key``: ``"meta.created"``) reads
+    the field from inside the input. Kept on the class (``__bsonic_automatic_inputs__``), found the
+    first time it validates input.
     """
     found = type.__getattribute__(cls, "__dict__").get("__bsonic_automatic_inputs__")
     if found is not None:
         return found
-    keys: dict[str, str] = {}
+    keys: dict[str, tuple[str, AliasPath | None, str]] = {}
     fields = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
     for name, declared in _infos(cls, is_model=True).items():
         if declared.info.role not in _AUTOMATIC_ROLES:
             continue
-        keys[name] = name
+        keys[name] = (name, None, name)
         field = fields[name]
         alias = field.validation_alias if field.validation_alias is not None else field.alias
         choices = alias.choices if isinstance(alias, AliasChoices) else (alias,)
         for choice in choices:
             if isinstance(choice, str):
-                keys[choice] = name
-    type.__setattr__(cls, "__bsonic_automatic_inputs__", keys)
-    return keys
+                keys[choice] = (choice, None, name)
+            elif isinstance(choice, AliasPath):
+                shown = ".".join(str(part) for part in choice.path)
+                keys[shown] = (shown, choice, name)
+    found = tuple(keys.values())
+    type.__setattr__(cls, "__bsonic_automatic_inputs__", found)
+    return found
+
+
+def _given(data: Any, key: str, path: AliasPath | None, *, attributes: bool) -> Any:
+    """The value of the input ``data`` under ``key`` or ``path`` (``None`` where it has none).
+
+    ``attributes``: ``data`` is an object whose attributes pydantic reads (``from_attributes``), as
+    it reads them: attributes, and the items of the mappings and sequences they hold.
+    """
+    value = data
+    for part in path.path if path is not None else (key,):
+        if isinstance(value, str | bytes):  # pydantic never indexes into text
+            return None
+        try:
+            if isinstance(part, str) and attributes and not isinstance(value, collections.abc.Mapping):
+                value = getattr(value, part)
+            else:
+                value = value[part]
+        except Exception:  # noqa: BLE001 - no value there: pydantic finds none either
+            return None
+    return value
 
 
 #: The validation context of what bsonic read or wrote (``bsonic.is_stored_validation()`` tells it):
@@ -1955,9 +1982,13 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         # instance of the class (its whole state, the fields bsonic set included) is code.
         if info.context is _TRUSTED or _ASSIGNING.get() is cls:
             return data
-        if type(data) is not dict and not isinstance(data, collections.abc.Mapping):
+        attributes = type(data) is not dict and not isinstance(data, collections.abc.Mapping)
+        # An instance of a bsonic model is code (what bsonic set, or code did); another object is
+        # input that `from_attributes` reads as it reads a dict (a request body validated into a
+        # model with extra="allow", a dataclass).
+        if attributes and isinstance(data, _Persistence | str | bytes | bytearray):
             return data
-        if "_id" in data and not _takes_input_key(cls, "_id"):
+        if not attributes and "_id" in data and not _takes_input_key(cls, "_id"):
             try:
                 # The key that validation reads the id from: its alias, unless the model takes names too.
                 field = next(iter(_infos(cls, is_model=True)))
@@ -1970,8 +2001,8 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                 "name), or `{model}.from_document()` for a stored document",
                 {"field": name, "model": cls.__name__},
             )
-        for key, name in _automatic_inputs(cls).items():
-            if key in data and data[key] is not None:
+        for key, path, name in _automatic_inputs(cls):
+            if _given(data, key, path, attributes=attributes) is not None:
                 raise PydanticCustomError(
                     "automatic_field",
                     "`{key}` is not input: bsonic sets {model}.{name} when it writes the document. Leave it out "
@@ -1980,6 +2011,8 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                     "`{model}.from_document()`",
                     {"key": key, "model": cls.__name__, "name": name},
                 )
+        if attributes:  # (None in a field that refuses it is refused by the write)
+            return data
         # None given to a field stored by a codec whose type takes none (its own schema may).
         # The field's name counts where no alias is given: a call may validate by name (by_name=True).
         for keys, by_name_keys, name, shown in type.__getattribute__(cls, "__dict__").get("__bsonic_none_inputs__", ()):
