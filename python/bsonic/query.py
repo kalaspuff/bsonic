@@ -29,6 +29,7 @@ from bsonic.errors import (
     DocumentNotFoundError,
     FieldError,
     InvalidCursorError,
+    InvalidDocumentError,
 )
 from bsonic.expressions import (
     _ABSOLUTE,
@@ -464,7 +465,8 @@ class Query[M: _Persistence]:
 
         Raises:
             InvalidCursorError: The cursor is not one that a page of this order returned (a
-                ``ValueError``).
+                ``ValueError``). One whose values are too deep for the filter of this query (its
+                conditions nest them) is refused by the read that sends it.
             TypeError: The order has a field that pages cannot follow (see :meth:`page`).
         """
         if cursor is None:
@@ -477,9 +479,9 @@ class Query[M: _Persistence]:
         try:
             for (_, _, path), value in zip(keys, values, strict=True):
                 _check_cursor_value(path if path is not None else id_path, value)
-            # The filter the values go in, under the most that a read nests it in (the query's
-            # conditions and the model's scope): a value too deep for it is no page's.
-            _core.encode({"filter": {"$and": [{"$and": [_after_filter(keys, values)]}]}})
+            # The filter the values go in, alone: a value too deep for it is no page's. (The read
+            # checks it again under the conditions and the scope it nests in: _filter().)
+            _core.encode(_after_filter(keys, values))
         except BsonicError:
             raise InvalidCursorError(_NOT_A_CURSOR) from None
         return self._replace(_after=(_fingerprint(keys, self._collation), values))
@@ -1005,7 +1007,12 @@ class Query[M: _Persistence]:
                 raise self._repository._located(error) from error.__cause__
         return self._load_batch(_core.RawBatch.from_documents([data]), "raise")[0]
 
-    def _filter(self, conditions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def _filter(self, conditions: list[dict[str, Any]] | None = None, *, below: int = 0) -> dict[str, Any]:
+        """The filter the query sends, ``below`` levels below the root of its command (a find's: 0).
+
+        Raises:
+            InvalidCursorError: The values of :meth:`after`'s cursor make it too deep to send there.
+        """
         parts = list(self._conditions) if conditions is None else conditions
         if self._after is not None:
             fingerprint, values = self._after
@@ -1015,13 +1022,26 @@ class Query[M: _Persistence]:
                     "after(): the cursor is of a page in another order; call sort() and collation() before after()"
                 )
             parts.append(_after_filter(keys, values))
-        if not parts:
-            document: dict[str, Any] = {}
-        elif len(parts) == 1:
-            document = parts[0]
-        else:
-            document = {"$and": parts}
-        return self._repository._scoped(document)
+            document = self._repository._scoped(_joined(parts))
+            self._fits(document, below, lambda: self._repository._scoped(_joined(parts[:-1])))
+            return document
+        return self._repository._scoped(_joined(parts))
+
+    def _fits(self, document: dict[str, Any], below: int, without: Callable[[], dict[str, Any]] | None) -> None:
+        """Refuses the cursor of :meth:`after` whose values make ``document`` too deep ``below`` levels down.
+
+        A cursor's value too deep for the filter of this query (its conditions, its scope and where
+        the read nests it) is no page's: :class:`InvalidCursorError`, unless the filter without it
+        (``without``) cannot be sent either, which raises its own error.
+        """
+        if self._after is None:
+            return
+        try:
+            _core.encode(_below(document, below))
+        except InvalidDocumentError:
+            if without is not None:
+                _core.encode(_below(without(), below))
+            raise InvalidCursorError(_NOT_A_CURSOR) from None
 
     def _sort_document(self, *, keyset: bool = False) -> dict[str, Any] | None:
         if keyset or self._after is not None:  # the order of pages, which after()'s filter follows
@@ -1617,7 +1637,7 @@ class Query[M: _Persistence]:
                 "aggregation (Model.aggregate(client).match(...).lookup(...)) with Database.command()"
             )
         return await self._repository.collection.explain(
-            self._filter(),
+            self._filter(below=2),  # {"explain": {"find": ..., "filter": ...}}
             projection=self._projection(),
             sort=self._sort_document(),
             skip=self._skip,
@@ -2215,6 +2235,20 @@ def _check_cursor_value(path: Path[Any], value: Any) -> None:
     allowed = {_SORTS_AS.get(name, name) for name in spec.bson}
     if _SORTS_AS.get(kind, kind) not in allowed:
         raise InvalidCursorError(_NOT_A_CURSOR)
+
+
+def _below(document: dict[str, Any], levels: int) -> dict[str, Any]:
+    """``document`` as deep in a document as ``levels`` levels below its root."""
+    for _ in range(levels):
+        document = {"x": document}
+    return document
+
+
+def _joined(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """The filter of all ``parts`` (each a compiled filter)."""
+    if not parts:
+        return {}
+    return parts[0] if len(parts) == 1 else {"$and": parts}
 
 
 def _after_filter(keys: Sequence[tuple[str, int, Path[Any] | None]], values: Sequence[Any]) -> dict[str, Any]:
