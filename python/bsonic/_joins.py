@@ -674,7 +674,7 @@ def _scoped_joins(query: Query[Any], filtering: Sequence[Join]) -> dict[str, Any
         if scope is not None and scope not in scopes:
             scopes.append(scope)
     scoped = _scoped_all(dict(document), scopes)  # (a copy: the query keeps its filter's parts)
-    if scoped.keys() != document.keys():  # (nested one level deeper: the cursor's values too)
+    if scopes:  # (which may nest the filter, and the cursor's values in it, deeper)
         query._fits(scoped, 1, None)
     return scoped
 

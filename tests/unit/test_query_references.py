@@ -331,3 +331,55 @@ async def test_a_cursor_too_deep_for_the_pipeline_of_a_join_is_refused_as_a_curs
     ):
         with pytest.raises(bsonic.InvalidCursorError, match="not a page cursor"):
             await joined.after(cursor(95)).page()
+
+
+class Ball(bsonic.Model, collection="balls"):
+    color: Attr[str] = field(default="")
+
+
+class Yarn(bsonic.Model, collection="yarns"):
+    color: Attr[str] = field(default="")
+
+
+class Critter(bsonic.Model, collection="critters"):
+    name: Attr[str] = field(default="")
+    meta: Attr[dict[str, Any]] = field(default_factory=dict)
+
+
+class Hound(Critter, entity="hound"):
+    toy: Attr[Ref[Ball] | None] = field(default=None)
+
+
+class Kitty(Critter, entity="kitty"):
+    yarn: Attr[Ref[Yarn] | None] = field(default=None)
+
+
+async def test_a_cursor_too_deep_for_the_scopes_of_joins_is_refused_as_a_cursor(client: bsonic.Client) -> None:
+    # Joins on the paths of two subclasses scope the filter with an $and of its own: every depth of
+    # a cursor either reads or raises InvalidCursorError.
+    import base64
+
+    from bsonic.query import _fingerprint
+
+    critters = client.model(Critter)
+
+    def query() -> bsonic.Query[Critter]:
+        return (
+            critters.find(Critter.name != "z")
+            .sort(Critter.meta)
+            .join(Hound.toy, Ball.color == "r")
+            .join(Kitty.yarn, Yarn.color == "r")
+        )
+
+    fingerprint = _fingerprint(query()._keyset())
+    refused = 0
+    for levels in range(85, 97):
+        deep: dict[str, Any] = {"x": 1}
+        for _ in range(levels):
+            deep = {"x": deep}
+        data = base64.urlsafe_b64encode(_core.encode({"f": fingerprint, "v": [deep, ObjectId()]})).decode()
+        try:
+            await query().after(data.rstrip("=")).page()
+        except bsonic.InvalidCursorError:
+            refused += 1
+    assert 0 < refused < 12
