@@ -431,9 +431,13 @@ async def test_a_failing_hook_is_reported_by_its_class_and_frames_never_its_mess
     def broken_too(event: bsonic.Event) -> None:
         raise LookupError(f"no user {email!r}")
 
+    async def broken_later(event: bsonic.Event) -> None:  # fails in a task of its own
+        raise LookupError(f"no user {email!r}")
+
     client.on("client.connected", broken)
     client.on("hook.failed", failures.append)
     client.on("hook.failed", broken_too)
+    client.on("hook.failed", broken_later)
     with caplog.at_level(logging.ERROR, logger="bsonic"):
         await client.connect()
     await client.close()
@@ -445,6 +449,7 @@ async def test_a_failing_hook_is_reported_by_its_class_and_frames_never_its_mess
     assert not any(email in text for text in logged)
     assert any("in broken\n" in text and text.endswith("LookupError") for text in logged)
     assert any("broken_too failed for hook.failed: LookupError" in text for text in logged)
+    assert any("broken_later failed while handling hook.failed: LookupError" in text for text in logged)
 
 
 def test_unknown_event_patterns_are_refused() -> None:
