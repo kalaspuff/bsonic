@@ -1329,9 +1329,10 @@ def _swaps(values: dict[str, Any]) -> Meddler:
     return Meddler(swap)
 
 
-#: Without the GIL, a dict is written from a copy of its items: keys swapped for others (the same
-#: size) and values changed as it is written are not seen.
-_WITHOUT_GIL = not getattr(sys, "_is_gil_enabled", lambda: True)()
+#: Without the GIL on Python 3.13, a dict is written from a copy of its items: keys swapped for
+#: others (the same size) and values changed as it is written are not seen. From 3.14 on, it is
+#: walked in a critical section, and these are seen as with the GIL.
+_COPIED = not getattr(sys, "_is_gil_enabled", lambda: True)() and sys.version_info < (3, 14)
 
 
 @pytest.mark.parametrize(
@@ -1339,7 +1340,7 @@ _WITHOUT_GIL = not getattr(sys, "_is_gil_enabled", lambda: True)()
     [
         _adds,
         _removes,
-        pytest.param(_swaps, marks=pytest.mark.skipif(_WITHOUT_GIL, reason="written from a copy without the GIL")),
+        pytest.param(_swaps, marks=pytest.mark.skipif(_COPIED, reason="written from a copy without the GIL on 3.13")),
     ],
 )
 def test_a_dict_changed_while_it_is_encoded_is_refused_not_a_panic(change: Any) -> None:
@@ -1379,7 +1380,7 @@ def test_a_dict_changed_as_its_last_item_is_encoded_is_refused(change: str) -> N
         _core.encode({"value": only})
 
 
-@pytest.mark.skipif(_WITHOUT_GIL, reason="written from a copy without the GIL")
+@pytest.mark.skipif(_COPIED, reason="written from a copy without the GIL on 3.13")
 def test_a_dict_whose_values_change_while_it_is_encoded_is_written_as_it_is_then() -> None:
     values: dict[str, Any] = {}
     values.update(first=Meddler(lambda: values.update(last=5)), last=1)
@@ -1421,4 +1422,51 @@ def test_a_dict_another_thread_changes_while_it_is_encoded_is_refused_or_written
         thread.join()
     stop.set()
     changing.join()
+    assert seen == []
+
+
+def test_dicts_other_threads_change_while_codecs_wait_are_refused_or_written_never_a_panic() -> None:
+    # Without the GIL, a dict is walked in a critical section, which is released while an item's
+    # encoding waits (a codec that sleeps, or the lock of a nested dict that another thread holds):
+    # another thread may then change the dict, and the walk goes on with what it finds.
+    inner = [{f"i{index}": index for index in range(20)} for _ in range(4)]
+    values: dict[str, Any] = {f"k{index}": inner[index % 4] for index in range(40)}
+    for index in range(0, 40, 8):
+        values[f"m{index}"] = Meddler(lambda: time.sleep(0))
+    stop = threading.Event()
+    seen: list[str] = []
+
+    def change() -> None:
+        index = 0
+        while not stop.is_set():
+            values[f"x{index % 10}"] = index
+            values.pop(f"x{(index + 5) % 10}", None)
+            nested = inner[index % 4]
+            nested[f"y{index % 6}"] = index
+            nested.pop(f"y{(index + 3) % 6}", None)
+            values[f"k{index % 40}"] = inner[(index + 1) % 4]  # the same keys, other values
+            index += 1
+
+    def encode() -> None:
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline:
+            try:
+                _core.encode({"value": values})
+            except InvalidDocumentError as error:
+                if "the dict changed while it was encoded" not in str(error):
+                    seen.append(str(error))
+                    return
+            except BaseException as error:
+                seen.append(f"{type(error).__name__}: {error}")
+                return
+
+    changing = [threading.Thread(target=change) for _ in range(2)]
+    encoding = [threading.Thread(target=encode) for _ in range(3)]
+    for thread in (*changing, *encoding):
+        thread.start()
+    for thread in encoding:
+        thread.join()
+    stop.set()
+    for thread in changing:
+        thread.join()
     assert seen == []

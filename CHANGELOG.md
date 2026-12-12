@@ -212,6 +212,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `killCursors` ran with a session, which the driver refuses; and a `getMore` of a cursor that
   does not exist (43) left the transaction going, where servers abort it.
 
+### Performance
+
+- **Encoding dicts on free-threaded Python no longer copies their items**: since 0.7.1, a dict was
+  written from a copy of its items on 3.14t and 3.15t, so that another thread changing it meanwhile
+  was refused rather than crashing the encoder; the copy cost 12% of encoding a dict of 50 keys.
+  The encoder now walks the dict in a critical section on it, as CPython's own dict methods do, and
+  still refuses a dict that another thread (or a codec) changes the keys of while it is written,
+  with `InvalidDocumentError`; it now also sees keys swapped for others and values changed as it is
+  written, as with the GIL. Inserting 1,000 dicts in one call takes ~5% less CPU on 3.15t; the GIL
+  builds are unchanged ([#547](https://github.com/kalaspuff/bsonic/issues/547)).
+
 ## [0.7.1] - 2026-12-11
 
 bsonic 0.7.1 is a release of bug fixes and documentation, from what the trial ports of 0.7.0 and the
