@@ -2645,7 +2645,18 @@ def _written(hint: Any, node: Any, evaluate: Callable[[Any], Any]) -> Any:
         if members is None:
             return hint
         values = [_written(evaluate(member), member, evaluate) for member in members]
-        return functools.reduce(lambda left, right: left | right, values)  # (Python flattens and deduplicates)
+        if sys.version_info >= (3, 14) or isinstance(hint, types.UnionType):
+            return functools.reduce(lambda left, right: left | right, values)  # (Python flattens and deduplicates)
+        # A typing.Union before 3.14: `|` and Union[...] go through typing's cache, which would hand back
+        # the alias another module made (Annotated[int | str, ...] | None). Flattened and deduplicated
+        # as Union[...] does, and made by the uncached copy_with() of typing's aliases.
+        flat: list[Any] = []
+        for value in values:
+            if value is None:
+                value = type(None)
+            inner = typing.get_args(value) if typing.get_origin(value) in (typing.Union, types.UnionType) else (value,)
+            flat.extend(item for item in inner if item not in flat)
+        return typing._GenericAlias.copy_with(hint, tuple(flat))  # type: ignore[attr-defined]
     if origin is Literal:
         return evaluate(node)  # (its values, as a tuple, are a key of typing's cache in their order)
     arguments = typing.get_args(hint)
