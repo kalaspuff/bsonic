@@ -695,3 +695,85 @@ async def test_a_standalone_server_refuses_transactions(
     assert isinstance(caught.value, bsonic.ConfigurationError)
     assert runs == []
     assert await collection.count_documents({}) == 0
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_concerns_and_cursors_of_commands_in_a_transaction_are_refused_as_on_a_server(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # The in-memory MongoDB ran a command's own read concern in a transaction (which the driver
+    # refuses) and its write concern (which servers refuse), ran killCursors with a session, and
+    # kept a transaction going after a getMore of a cursor that does not exist.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    no_concern = "Command does not support writeConcern"
+    not_allowed = "writeConcern is not allowed within a multi-statement transaction"
+    concern = {"w": 1}
+    refused: list[tuple[dict[str, Any], int, str]] = [
+        ({"distinct": "items", "key": "_id", "writeConcern": concern}, 72, no_concern),
+        # Before the collection that exists (48).
+        ({"create": "items", "writeConcern": concern}, 72, not_allowed),
+        # Before the indexes of a collection the transaction did not create (263).
+        (
+            {"createIndexes": "items", "indexes": [{"key": {"a": 1}, "name": "a_1"}], "writeConcern": concern},
+            72,
+            not_allowed,
+        ),
+        # After what a transaction does not run.
+        ({"drop": "items", "writeConcern": concern}, 263, "Cannot run 'drop' in a multi-document transaction."),
+    ]
+    async with client.start_session() as session:
+        await session.start_transaction(read_concern="local")
+        await items.insert_one({"_id": 1}, session=session)
+        with pytest.raises(bsonic.ValidationError, match="Cannot set read concern after starting a transaction"):
+            await database.command(
+                {"distinct": "items", "key": "_id", "readConcern": {"level": "local"}}, session=session
+            )
+        for command, code, message in refused:
+            with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+                await database.command(command, session=session)
+            assert caught.value.code == code, command
+        with pytest.raises(bsonic.ValidationError, match="killCursors does not support sessions"):
+            await database.command({"killCursors": "items", "cursors": []}, session=session)
+        await session.commit_transaction()
+    assert await items.count_documents({}) == 2
+    # As the transaction's first command: a server's refusal of the write concern never starts the
+    # transaction, whose later commands fail with 251, and a getMore that fails aborts it.
+    first: list[tuple[dict[str, Any], int, str]] = [
+        *refused[:2],
+        ({"getMore": 2**40, "collection": "items"}, 43, f"cursor id {2**40} not found"),
+    ]
+    for command, code, message in first:
+        async with client.start_session() as session:
+            await session.start_transaction(read_concern="local")
+            await _refused_and_aborted(items, session, database.command(command, session=session), code, message)
+    # A getMore in a transaction that was aborted answers for the transaction first.
+    get_more = {"getMore": 2**40, "collection": "items"}
+    async with client.start_session() as session:
+        await session.start_transaction(read_concern="local")
+        await items.insert_one({"x": 0}, session=session)
+        with pytest.raises(bsonic.CommandError) as caught:
+            await database.command({"create": "items"}, session=session)
+        assert caught.value.code == 48
+        with pytest.raises(bsonic.CommandError) as caught:
+            await database.command(get_more, session=session)
+        assert caught.value.code == 251  # NoSuchTransaction
+    # The driver refuses a read concern before anything else: the transaction starts with the next
+    # command. It refuses killCursors with a session once it has counted the transaction as started,
+    # which the server never started.
+    async with client.start_session() as session:
+        await session.start_transaction()
+        with pytest.raises(bsonic.ValidationError, match="Cannot set read concern after starting a transaction"):
+            await database.command({"find": "items", "readConcern": {"level": "local"}}, session=session)
+        await items.insert_one({"_id": 2}, session=session)
+        await session.commit_transaction()
+    assert await items.count_documents({}) == 3
+    async with client.start_session() as session:
+        await session.start_transaction()
+        with pytest.raises(bsonic.ValidationError, match="killCursors does not support sessions"):
+            await database.command({"killCursors": "items", "cursors": []}, session=session)
+        with pytest.raises(bsonic.CommandError) as caught:
+            await items.insert_one({"_id": 3}, session=session)
+        assert caught.value.code == 251  # NoSuchTransaction
