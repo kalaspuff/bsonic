@@ -30,10 +30,12 @@ const CANNOT_BACKFILL_ARRAY: i32 = 34;
 /// The array filters of an update, by identifier.
 pub(crate) type ArrayFilters = BTreeMap<String, Filter>;
 
-/// The elements an update padded arrays with to reach an index, by path (each array index as
-/// a number): the server makes them as nulls with an empty field name (`maybePadTo`), which
-/// they keep for the rest of the update, and its messages print them so (`{: null}`).
-pub(crate) type Padded = BTreeSet<Vec<String>>;
+/// The elements an update padded arrays with to reach an index: the ranges of indexes, by the
+/// path of the array (each array index in it as a number). The server makes them as nulls with
+/// an empty field name (`maybePadTo`), which they keep for the rest of the update, and its
+/// messages print them so (`{: null}`). One range per padding, however many elements it made
+/// (up to [`MAX_PADDING`]).
+pub(crate) type Padded = BTreeMap<Vec<String>, Vec<std::ops::Range<usize>>>;
 
 /// A node of the tree.
 #[derive(Clone, Debug)]
@@ -299,7 +301,11 @@ fn lost() -> Error {
 /// the update padded an array with, which have none ([`Padded`]).
 fn element_name(root: &Bson, path: &[String], padded: &Padded) -> String {
     let Some((last, parents)) = path.split_last() else { return String::new() };
-    if !padded.is_empty() && padded.contains(&canonical(root, path)) {
+    if !padded.is_empty()
+        && let Some(index) = parse_index(last)
+        && let Some(ranges) = padded.get(&canonical(root, parents))
+        && ranges.iter().any(|range| range.contains(&index))
+    {
         return String::new();
     }
     match resolve(root, parents) {
@@ -324,14 +330,8 @@ fn canonical(root: &Bson, path: &[String]) -> Vec<String> {
 
 /// Records the elements that [`create_path_at`] padded the array at `path` with.
 fn record_padding(root: &Bson, path: &[String], range: std::ops::Range<usize>, padded: &mut Padded) {
-    if range.is_empty() {
-        return;
-    }
-    let base = canonical(root, path);
-    for index in range {
-        let mut element = base.clone();
-        element.push(index.to_string());
-        padded.insert(element);
+    if !range.is_empty() {
+        padded.entry(canonical(root, path)).or_default().push(range);
     }
 }
 
@@ -940,6 +940,23 @@ mod tests {
         let mut names = vec!["b", "10", "9", "a", "09", "", "1a", "100"];
         names.sort_by(|a, b| field_order(a, b));
         assert_eq!(names, vec!["", "09", "9", "10", "1a", "100", "a", "b"]);
+    }
+
+    #[test]
+    fn padding_records_one_range_per_array() {
+        let mut root = Bson::Document(bson::doc! {"a": []});
+        let mut padded = Padded::new();
+        let parts = vec!["1500000".to_owned()];
+        let element = resolve_mut(&mut root, &["a".to_owned()]).unwrap();
+        let range = create_path_at(element, "a", &parts, Bson::Int32(1)).unwrap();
+        record_padding(&root, &["a".to_owned()], range, &mut padded);
+        assert_eq!(padded.len(), 1);
+        assert_eq!(padded[&vec!["a".to_owned()]], vec![0..1_500_000]);
+        let name = |index: &str| element_name(&root, &["a".to_owned(), index.to_owned()], &padded);
+        assert_eq!(name("0"), "");
+        assert_eq!(name("01"), "");
+        assert_eq!(name("1499999"), "");
+        assert_eq!(name("1500000"), "1500000");
     }
 
     #[test]
