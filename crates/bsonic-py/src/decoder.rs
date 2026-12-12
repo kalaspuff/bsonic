@@ -112,6 +112,12 @@ fn problem<T>(message: impl Into<String>) -> Decoded<T> {
     Err(Problem::Fields(vec![FieldProblem { path: Vec::new(), message: message.into() }]))
 }
 
+/// A document nested deeper than a model reads (another writer stored it, or a raw update): that
+/// document's problem, so that a query's `on_decode_error` applies to it, never the read's.
+fn too_deep<T>() -> Decoded<T> {
+    problem(format!("documents and arrays nest more than {MAX_DEPTH} levels deep"))
+}
+
 fn mismatch<T>(kind: &Kind, tag: u8) -> Decoded<T> {
     problem(format!("expected {}, got BSON {}", kind.describe(), reader::type_name(tag)))
 }
@@ -386,7 +392,7 @@ impl<'py> Decoder<'py> {
             reader::DOCUMENT => self.dict(value, depth + 1, None)?.into_any(),
             reader::ARRAY => {
                 if depth > MAX_DEPTH {
-                    return Err(Invalid("documents and arrays nest too deep").into());
+                    return too_deep();
                 }
                 let list = PyList::empty(py);
                 let mut elements = Elements::new(value);
@@ -470,7 +476,7 @@ impl<'py> Decoder<'py> {
     /// A document as a dict, its values decoded as `kind` (any value when `None`).
     fn dict(&mut self, doc: &[u8], depth: usize, kind: Option<&Kind>) -> Decoded<Bound<'py, PyDict>> {
         if depth > MAX_DEPTH {
-            return Err(Invalid("documents and arrays nest too deep").into());
+            return too_deep();
         }
         let dict = PyDict::new(self.py);
         let mut elements = Elements::new(doc);
@@ -493,7 +499,7 @@ impl<'py> Decoder<'py> {
     /// The elements of an array, decoded as `kind`.
     fn elements(&mut self, array: &[u8], kind: &Kind, depth: usize) -> Decoded<Vec<Bound<'py, PyAny>>> {
         if depth > MAX_DEPTH {
-            return Err(Invalid("documents and arrays nest too deep").into());
+            return too_deep();
         }
         let mut items = Vec::new();
         let mut problems = Vec::new();
@@ -674,7 +680,7 @@ impl<'py> Decoder<'py> {
             Kind::Document(plan) => match tag {
                 reader::DOCUMENT => {
                     if depth > MAX_DEPTH {
-                        return Err(Invalid("documents and arrays nest too deep").into());
+                        return too_deep();
                     }
                     self.instance(plan.bind(py), value, None, depth + 1, false)
                 }
@@ -726,7 +732,7 @@ impl<'py> Decoder<'py> {
                         }
                     };
                     if depth > MAX_DEPTH {
-                        return Err(Invalid("documents and arrays nest too deep").into());
+                        return too_deep();
                     }
                     return self.instance(plan.bind(py), value, None, depth + 1, false);
                 }
@@ -754,7 +760,7 @@ impl<'py> Decoder<'py> {
                     return match Tag::of(&chosen)?.and_then(|found| tagged.plans.get(&found)) {
                         Some(plan) => {
                             if depth > MAX_DEPTH {
-                                return Err(Invalid("documents and arrays nest too deep").into());
+                                return too_deep();
                             }
                             self.instance(plan.bind(py), value, None, depth + 1, false)
                         }
@@ -775,7 +781,7 @@ impl<'py> Decoder<'py> {
                 match Tag::read(element.tag, element.value).and_then(|found| tagged.plans.get(&found)) {
                     Some(plan) => {
                         if depth > MAX_DEPTH {
-                            return Err(Invalid("documents and arrays nest too deep").into());
+                            return too_deep();
                         }
                         self.instance(plan.bind(py), value, None, depth + 1, false)
                     }

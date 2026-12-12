@@ -34,9 +34,10 @@ A ``datetime`` field is a ``DateTime``: bsonic declares a ``PydanticModel``'s pl
 fields pydantic's ``AwareDatetime``, which Strawberry has no scalar of (an input still refuses naive
 values, as the model does).
 
-GraphQL has no ``Literal``: a ``strawberry.auto`` field of one (or of a PEP 695 alias of one, alone or
-in an optional or a list) is refused when the class is declared, with what to write instead (``str``,
-or an enum in the model), rather than failing when the schema is built.
+GraphQL has no ``Literal``: a ``strawberry.auto`` field of one (or of a PEP 695 alias of one, alone,
+in an optional or a list, or beside another type) is refused when the class is declared, with what
+to write instead (``str``, or an enum in the model; beside another type, a resolver of its own or a
+split of the model's field), rather than failing when the schema is built.
 
 A reference is exposed as the id of what it refers to, as it is in JSON; the object itself is a
 resolver that reads it in one query for all the references a request asks for
@@ -64,7 +65,7 @@ import operator
 import sys
 import types
 import typing
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Final, Union
 
 try:
     import pydantic
@@ -169,11 +170,43 @@ def _literal_in(annotation: Any, seen: frozenset[int] = frozenset()) -> Any:
     return next((found for found in (_literal_in(argument, seen) for argument in arguments) if found is not None), None)
 
 
+def _beside_literal(annotation: Any, seen: frozenset[int] = frozenset()) -> bool:
+    """Whether a union in an annotation holds a type but ``None`` beside its ``Literal`` (``datetime | Literal``)."""
+    if id(annotation) in seen:
+        return False
+    seen = seen | {id(annotation)}
+    if isinstance(annotation, typing.TypeAliasType):
+        return _beside_literal(annotation.__value__, seen)
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is Union or origin is types.UnionType:
+        return any(argument is not types.NoneType and _literal_in(argument) is None for argument in arguments) or any(
+            _beside_literal(argument, seen) for argument in arguments
+        )
+    if origin is typing.Annotated:
+        return _beside_literal(arguments[0], seen)
+    if origin in _SEQUENCES or origin is tuple:
+        return any(_beside_literal(argument, seen) for argument in arguments)
+    return False
+
+
 def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> None:
     """Raises when ``strawberry.auto`` would have to give a ``Literal`` a GraphQL type, which Strawberry cannot read."""
     literal = _literal_in(annotation)
     if literal is None:
         return
+    shown = (
+        f"bsonic.strawberry: {model.__qualname__}.{name} is a Literal ({annotation!r}), which strawberry.auto cannot "
+        "give a GraphQL type: GraphQL has no Literal"
+    )
+    if _beside_literal(annotation):
+        # (a GraphQL union holds object types only: a str or an enum beside a datetime fails as the Literal does)
+        raise TypeError(
+            f"{shown}, and a GraphQL union holds object types only, so no scalar or enum can stand beside the "
+            "field's other types either: Strawberry would fail when the schema is built. In the Strawberry type, "
+            f"declare {name} with a type and a resolver of its own (a str made of either kind of value, say), or "
+            "split the model's field in two (its other types, with None, and a field of the Literal's values)."
+        )
     values = typing.get_args(literal)
     kinds = {value.__class__ for value in values}
     plain = next(iter(kinds)).__name__ if len(kinds) == 1 and kinds <= {str, int, bool} else None
@@ -184,9 +217,8 @@ def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> No
         else "declare it with the type of its values, or "
     )
     raise TypeError(
-        f"bsonic.strawberry: {model.__qualname__}.{name} is a Literal ({annotation!r}), which strawberry.auto cannot "
-        "give a GraphQL type: GraphQL has no Literal, and Strawberry would fail when the schema is built, naming "
-        f"the type it cannot read. In the Strawberry type, {declare}make the model's field an enum.Enum, which "
+        f"{shown}, and Strawberry would fail when the schema is built, naming the type it cannot read. "
+        f"In the Strawberry type, {declare}make the model's field an enum.Enum, which "
         "Strawberry turns into a GraphQL enum."
     )
 
@@ -349,11 +381,10 @@ def _decorate(
                 )
             replaced = _graphql(info.annotation)
             if replaced is _MISSING:
+                _refuse_literal(model, name, info.annotation)  # (beside a datetime too: datetime | Literal["never"])
                 plain = _plain_datetimes(info.annotation)
                 if plain is not info.annotation:
                     annotations[name] = plain  # (the model's own validation still refuses a naive datetime)
-                    continue
-                _refuse_literal(model, name, info.annotation)
                 continue
             annotations[name] = _plain_datetimes(replaced)
             changed[name] = info.annotation
@@ -363,9 +394,54 @@ def _decorate(
         if changed:
             _convert_ids(built, changed)
         _keep_source(built, model, changed)
+        if options.get("is_input", False) or wrap is _strawberry_input:
+            _fresh_defaults(built, fields)
         return built
 
     return decorate
+
+
+#: Default factories whose every value is the same (an empty container): a schema may show it.
+_SAME_EVERY_TIME: Final = (list, dict, set, frozenset, tuple)
+
+
+def _fresh_defaults(cls: builtins.type[Any], fields: Mapping[str, Any]) -> None:
+    """Has an input type's fields whose model default comes from a factory take a new one for each input.
+
+    Strawberry shows a field's default in the schema, calling its ``default_factory`` once when the
+    type is made, and GraphQL fills that one value in for every request that leaves the field out:
+    every new document would get the same id (which ``put()`` then overwrites) or the same
+    timestamp. Such a field is optional in the schema, without a default; left out, it takes the
+    factory's value when the input is made, and given ``null``, ``to_pydantic()`` calls the factory.
+    A factory of an empty container (``list``) keeps its default in the schema.
+    """
+    from strawberry.types.base import StrawberryOptional
+    from strawberry.types.unset import UNSET
+
+    fresh: dict[str, Callable[[], Any]] = {}
+    for field in cls.__strawberry_definition__.fields:
+        info = fields.get(field.python_name)
+        factory = getattr(info, "default_factory", None)
+        if factory is None or any(factory is kind for kind in _SAME_EVERY_TIME) or field.base_resolver is not None:
+            continue
+        if getattr(info, "default_factory_takes_data", False):  # (Strawberry cannot call one either)
+            continue
+        field.default_value = UNSET
+        if not isinstance(field.type, StrawberryOptional):
+            field.type = StrawberryOptional(field.type)
+            fresh[field.python_name] = factory
+    if not fresh:
+        return
+    original = cls.to_pydantic
+
+    def to_pydantic(self: Any, **kwargs: Any) -> Any:
+        if getattr(self, "_bsonic_source", None) is None:  # not an edit of a stored instance
+            for name, factory in fresh.items():
+                if name not in kwargs and getattr(self, name, None) is None:
+                    kwargs[name] = factory()  # null: the model's default, as when it is left out
+        return original(self, **kwargs)
+
+    cls.to_pydantic = to_pydantic
 
 
 #: What ``refs=`` maps a field to: a Strawberry type of a ``PydanticModel`` target (made by
@@ -934,7 +1010,11 @@ def input[M: PydanticModel](
     """``strawberry.experimental.pydantic.input`` for a :class:`bsonic.PydanticModel`: :func:`type` of an input type.
 
     ``to_pydantic()`` hands a reference's ``ID`` to the model, which validates it as it validates
-    the id in a request body.
+    the id in a request body. A field whose model default comes from a factory (the id, a
+    timestamp) is optional in the schema, without a default: each input that leaves it out, or
+    gives ``null``, takes a new value of the factory (Strawberry alone shows one value, made when
+    the schema is built, which every request would get). A factory of an empty container keeps its
+    default.
     """
     return _decorate(
         _strawberry_input,

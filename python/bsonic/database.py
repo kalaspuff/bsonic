@@ -239,8 +239,9 @@ class Database:
         ``writeConcern`` in the command document.
 
         Args:
-            command: The command document. Values from user input must be checked first, as in
-                any filter (see the guide on untrusted values).
+            command: The command document, sent as given: none of bsonic's checks apply to it.
+                Values from user input go in ``{"$eq": value}`` in its filters and in
+                ``{"$literal": value}`` in its expressions, and never in its keys.
             session: Run it in this session (and its transaction, if one is in progress).
 
         Returns:
@@ -295,7 +296,9 @@ class Database:
         Args:
             pipeline: Stages after ``$changeStream`` that filter or reshape the events
                 (``$match``, ``$project``, ``$addFields``, ...); they must keep ``_id``, the
-                resume token. Values from user input go in ``{"$eq": value}``.
+                resume token. They are sent as given: values from user input go in
+                ``{"$eq": value}`` in a ``$match``, and in ``{"$literal": value}`` in the
+                expressions of ``$project`` and ``$addFields``.
             full_document: What update events carry as ``fullDocument``: ``"update_lookup"``
                 (the document as it is when the event is read), ``"when_available"`` or
                 ``"required"`` (the post-image, which the collection must keep:
@@ -319,7 +322,9 @@ class Database:
         Raises:
             TypeError: An argument of the wrong type.
             ValueError: More than one of ``resume_after``, ``start_after`` and
-                ``start_at_operation_time``, or an unknown ``full_document``.
+                ``start_at_operation_time``, an unknown ``full_document``, or a resume token
+                without its ``_data`` text or with a key that starts with ``$`` (a token from a
+                request: answer 400).
         """
         stages, options = watch_arguments(
             pipeline,
@@ -353,7 +358,8 @@ class Database:
     ) -> RawBatchChangeStream:
         """The changes of :meth:`watch` as the server sent them: batches of BSON change events, not decoded.
 
-        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch`::
+        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch` (the
+        pipeline is sent as given, as there)::
 
             async with database.watch_raw_batches() as stream:
                 async for batch in stream:

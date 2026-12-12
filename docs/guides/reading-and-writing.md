@@ -80,7 +80,10 @@ async for batch in events.find_raw_batches({"day": {"$eq": day}}, batch_size=10_
 A `bsonic.RawDocument` is a read-only mapping over one document's BSON: indexing, `get()`, `in`,
 `len()` and iteration read the BSON as they go, `items()` and `values()` decode it in one pass,
 `raw.decode()` gives a dict (faster than `dict(raw)`, which looks up each key), and `bytes(raw)`
-is the BSON.
+is the BSON. `bsonic.RawDocument(data)` makes one of BSON bytes, which must be one valid document
+that nests documents and arrays no more than 200 levels deep, as a server reads them
+(`InvalidDocumentError` otherwise); it is written as it is wherever it goes, and the levels of
+what holds it count with its own.
 Queries of models read them with `raw()` ([partial and shaped reads](repositories.md#partial-and-shaped-reads)).
 
 `sort` takes a mapping (`{"age": -1, "name": 1}`) or `(field, direction)` pairs, in order of
@@ -92,7 +95,9 @@ the cursor of `find()` (and of `find_raw_batches()`) takes `sort()`, `skip()` an
 is first read, each replacing what `find()` was given: `sort("age", -1)`, `sort("name")`
 (ascending), `sort([("age", -1), ("name", 1)])` or `sort(["name", "age"])` (names alone are
 ascending). `cursor.sort()` takes field names and `1` or `-1`
-only, so that a field or a direction a request chose is never read as an operator; `find(sort=...)`
+only, so that a field or a direction a request chose is never read as an operator (the order still
+tells the values of the field it sorts by: take a name from a request from an allowlist of the
+fields clients may sort by); `find(sort=...)`
 takes the rest (`{"score": {"$meta": "textScore"}}`, `$natural`). Setting them once the cursor has
 been read raises `RuntimeError`, and an aggregation's cursor refuses them (its pipeline has stages
 for them).
@@ -225,5 +230,7 @@ stats = await client["app"].command({"dbStats": 1})
 ```
 
 `Database.command` sends a command document as given and returns the reply; `"ok": 0` raises
-`CommandError`. `list_collection_names()`, `Collection.drop()`, `Database.drop()` and
+`CommandError`. None of bsonic's checks apply to it: values from user input go in `{"$eq": value}`
+in its filters and in `{"$literal": value}` in its expressions, as in [any raw
+filter](#values-from-user-input). `list_collection_names()`, `Collection.drop()`, `Database.drop()` and
 `Client.drop_database(name)` cover the usual administration.

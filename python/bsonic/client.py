@@ -1478,7 +1478,9 @@ class Client:
                 <bsonic.Repository.watch>`; else those below.
             pipeline: Stages after ``$changeStream`` that filter or reshape the events
                 (``$match``, ``$project``, ``$addFields``, ...); they must keep ``_id``, the
-                resume token. Values from user input go in ``{"$eq": value}``.
+                resume token. They are sent as given: values from user input go in
+                ``{"$eq": value}`` in a ``$match``, and in ``{"$literal": value}`` in the
+                expressions of ``$project`` and ``$addFields``.
             full_document: What update events carry as ``fullDocument``: ``"update_lookup"``
                 (the document as it is when the event is read), ``"when_available"`` or
                 ``"required"`` (the post-image, which the collection must keep:
@@ -1503,7 +1505,9 @@ class Client:
             TypeError: An argument of the wrong type; models whose documents overlap (a model and
                 its subclass).
             ValueError: More than one of ``resume_after``, ``start_after`` and
-                ``start_at_operation_time``, or an unknown ``full_document``.
+                ``start_at_operation_time``, an unknown ``full_document``, or a resume token
+                without its ``_data`` text or with a key that starts with ``$`` (a token from a
+                request: answer 400).
             ConfigurationError: For models: what :meth:`Repository.watch()
                 <bsonic.Repository.watch>` raises.
         """
@@ -1560,7 +1564,8 @@ class Client:
     ) -> RawBatchChangeStream:
         """The changes of :meth:`watch` as the server sent them: batches of BSON change events, not decoded.
 
-        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch`::
+        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch` (the
+        pipeline is sent as given, as there)::
 
             async with client.watch_raw_batches() as stream:
                 async for batch in stream:

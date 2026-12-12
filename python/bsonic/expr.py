@@ -338,7 +338,11 @@ class Expression[T](_Operand[T]):
         spec: TypeSpec | None,
         shape: Literal["list", "one", "fields", "variable"] = "list",
     ) -> None:
-        """An operator and its arguments (``bsonic.expr`` and the operators of paths build these)."""
+        """An operator and its arguments (``bsonic.expr`` and the operators of paths build these).
+
+        The arguments are sent as given, unchecked: build expressions with the functions of
+        :mod:`bsonic.expr` and the operators of paths, which encode constants as ``$literal``.
+        """
         self._operator = operator
         self._arguments = arguments
         self._type = spec
@@ -929,6 +933,11 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
     else:
         guard = path._parent_guard()
     guarded = path._key_room(guard, "set")
+    depth = path._depth()
+    for constant in _constants(operand):
+        # A constant that the value holds is stored at the path's level and below: limited as a
+        # write of the whole document limits its nesting, as set() of a value is.
+        _ANY.encode(constant.value.decode(), path, depth)
     target_type = path._type()
     if target_type is not None and target_type.holds_choices():
         # The constants it stores (a branch of cond(), the default of if_null()) were encoded as
@@ -947,6 +956,21 @@ def _set(path: Path[Any], value: object) -> UpdateAction:
         else:
             stored = Expression("$ifNull", (operand, None), result.spec)
     return UpdateAction("$set", path, _Computed(stored), guarded)
+
+
+def _constants(operand: object) -> Iterator[_Literal]:
+    """Every constant of ``operand`` (its arguments', at any depth), but those of conditions."""
+    if isinstance(operand, _Literal):
+        yield operand
+    elif isinstance(operand, Expression):
+        for child in operand._children():
+            yield from _constants(child)
+    elif isinstance(operand, (list, tuple)):
+        for item in cast("list[Any] | tuple[Any, ...]", operand):
+            yield from _constants(item)
+    elif isinstance(operand, dict):
+        for item in cast("dict[str, Any]", operand).values():
+            yield from _constants(item)
 
 
 def _stored_constants(operand: object) -> Iterator[_Literal]:

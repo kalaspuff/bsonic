@@ -10,6 +10,7 @@
 
 use bson::Bson;
 
+use super::display::{self, Length};
 use super::error::{Error, Result, codes};
 use super::value::{Arr, Doc, Value};
 
@@ -32,15 +33,36 @@ pub fn check(document: Doc<'_>, field: &str) -> Result<()> {
     check_value(Value::Document(document), field)
 }
 
+/// [`check`] of a document to insert, which stands at the root of its own (the driver sends
+/// the documents of an `insert` in a document sequence): the error names the document by its
+/// `_id`, as the server's does.
+pub fn check_insert(document: Doc<'_>) -> Result<()> {
+    check_named(Value::Document(document), "", || {
+        match document.get("_id") {
+            // An `_id` that nests too deep itself is not written out (the walk would recurse
+            // as deep as it goes).
+            Some(id) if !nests(id) || check_value(id, "").is_ok() => {
+                format!("_id: {}", display::value(id, Length::Short))
+            }
+            _ => "unknown _id".to_owned(),
+        }
+    })
+}
+
 /// [`check`] of any value: an array (the pipeline of a pipeline-style update), or a value that
 /// nests nothing.
 pub fn check_value(value: Value<'_>, field: &str) -> Result<()> {
+    check_named(value, field, || "unknown _id".to_owned())
+}
+
+/// [`check_value`], whose error names the object by `id` (`_id: 1`, or `unknown _id`).
+fn check_named(value: Value<'_>, field: &str, id: impl FnOnce() -> String) -> Result<()> {
     if !nests(value) {
         return Ok(());
     }
     let base = if field.is_empty() { 0 } else { field.split('.').count() };
     if base > MAX_DEPTH {
-        return Err(too_deep(field, &[]));
+        return Err(too_deep(field, &[], &id()));
     }
     let deep = match value {
         // A raw document too short to nest that deep needs no reading.
@@ -58,7 +80,7 @@ pub fn check_value(value: Value<'_>, field: &str) -> Result<()> {
     }
     walk(value, base).map_err(|mut keys| {
         keys.reverse();
-        too_deep(field, &keys)
+        too_deep(field, &keys, &id())
     })
 }
 
@@ -118,7 +140,7 @@ enum Key<'a> {
     Index(usize),
 }
 
-fn too_deep(field: &str, keys: &[Key<'_>]) -> Error {
+fn too_deep(field: &str, keys: &[Key<'_>], id: &str) -> Error {
     let mut path = field.to_owned();
     for (position, key) in keys.iter().enumerate() {
         if position > 0 || !field.is_empty() {
@@ -131,9 +153,7 @@ fn too_deep(field: &str, keys: &[Key<'_>]) -> Error {
     }
     Error::server(
         codes::OVERFLOW,
-        format!(
-            "BSONObj exceeds maximum nested object depth in element with field name '{path}' in object with unknown _id"
-        ),
+        format!("BSONObj exceeds maximum nested object depth in element with field name '{path}' in object with {id}"),
     )
 }
 
@@ -225,6 +245,44 @@ mod tests {
         assert!(error.message().ends_with(".a.x..a' in object with unknown _id"), "{}", error.message());
         // A value that nests nothing.
         assert!(check_value(Value::Int32(1), &field(MAX_DEPTH + 1)).is_ok());
+    }
+
+    #[test]
+    fn a_document_to_insert_is_a_root_of_its_own_and_named_by_its_id() {
+        // `filter(n)` nests n - 1 documents below its root.
+        assert!(check_insert(filter(201).as_ref().into()).is_ok());
+        let error = check_insert(filter(202).as_ref().into()).unwrap_err();
+        assert_eq!(error.code(), Some(codes::OVERFLOW));
+        let path = format!("x{}", ".a".repeat(200));
+        assert_eq!(
+            error.message(),
+            format!(
+                "BSONObj exceeds maximum nested object depth in element with field name '{path}' in object with \
+                 unknown _id"
+            )
+        );
+        let with_id = |id: bson::RawBson| {
+            let mut document = RawDocumentBuf::new();
+            document.append(bson::cstr!("_id"), id);
+            for (key, value) in filter(202).iter().flatten() {
+                document.append(key, bson::RawBson::from(value));
+            }
+            document
+        };
+        let named = check_insert(with_id(bson::RawBson::Int32(7)).as_ref().into()).unwrap_err();
+        assert!(named.message().ends_with("' in object with _id: 7"), "{}", named.message());
+        let id = bson::RawBson::Document(bson::rawdoc! {"k": "v"});
+        let named = check_insert(with_id(id).as_ref().into()).unwrap_err();
+        assert!(named.message().ends_with("' in object with _id: { k: \"v\" }"), "{}", named.message());
+        // An `_id` that nests too deep itself is not written out.
+        let deep_id = bson::RawBson::Document(filter(10_000));
+        let unnamed = check_insert(with_id(deep_id).as_ref().into()).unwrap_err();
+        assert!(
+            unnamed
+                .message()
+                .starts_with("BSONObj exceeds maximum nested object depth in element with field name '_id.x.a")
+        );
+        assert!(unnamed.message().ends_with("' in object with unknown _id"), "{}", unnamed.message());
     }
 
     #[test]

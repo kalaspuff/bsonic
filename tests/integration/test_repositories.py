@@ -480,6 +480,41 @@ async def test_key_actions_keep_the_max_length_of_a_dict(models: bsonic.Client) 
     assert result.modified_count == 2
 
 
+class Holder(bsonic.Document):
+    extra: Attr[Any] = field(default=None)
+
+
+class Settings(bsonic.Model, collection="settings"):
+    values: Attr[Any] = field(default=None)
+    holders: Attr[list[Holder]] = field(default_factory=list)
+
+
+async def test_keys_of_values_of_any_type_never_name_elements_of_an_array(models: bsonic.Client) -> None:
+    # A key that a request chooses ("1000", digits) is a key of a document: where the value is an
+    # array (of documents too), the update is refused rather than read as an index that pads it.
+    settings = models.model(Settings)
+    listed = await settings.create(Settings(values=[{"theme": "dark"}], holders=[Holder(extra=[1]), Holder(extra={})]))
+    with pytest.raises(bsonic.ValidationError, match=r"Settings\.values\[…\]: the value that holds the key is missing"):
+        await settings.update(listed.id, Settings.values["1000"].set("x"))
+    result = await settings.update_many(Settings.id == listed.id, Settings.values["0"].set("x"))
+    assert result.modified_count == 0
+    # Also a key further up the path, which an element's key of that name would let through.
+    keyed_elements = await settings.create(Settings(values=[{"1000": {"a": 1}}]))
+    with pytest.raises(bsonic.ValidationError, match="the value that holds the key is missing"):
+        await settings.update(keyed_elements.id, Settings.values["1000"]["b"].set("x"))
+    assert (await stored(models, Settings, keyed_elements.id))["values"] == [{"1000": {"a": 1}}]
+    # each() changes the elements whose value is a document, and leaves the arrays as they are.
+    await settings.update(listed.id, Settings.holders.each().extra["1000"].set("x"), returning=False)
+    await settings.update(listed.id, Settings.holders.each().extra["2000"]["b"].set("y"), returning=False)
+    document = await stored(models, Settings, listed.id)
+    assert document["values"] == [{"theme": "dark"}]
+    assert document["holders"] == [{"extra": [1]}, {"extra": {"1000": "x", "2000": {"b": "y"}}}]
+    # A document takes the key.
+    keyed = await settings.create(Settings(values={"theme": "dark"}))
+    await settings.update(keyed.id, Settings.values["1000"].set("x"), returning=False)
+    assert (await stored(models, Settings, keyed.id))["values"] == {"theme": "dark", "1000": "x"}
+
+
 async def test_upserts_of_a_key_of_a_dict_with_max_length_are_refused(models: bsonic.Client) -> None:
     # The room for the key is counted by $expr, which MongoDB refuses in the filter of an upsert:
     # such upserts are refused before anything is sent.
@@ -1225,6 +1260,49 @@ async def test_pages_read_in_a_session(models: bsonic.Client) -> None:
 
 
 # ---- documents that do not fit -------------------------------------------------------------------
+
+
+class _Holder(bsonic.Document):
+    data: Attr[Any] = field(default=None)
+
+
+class Crate(bsonic.Model, collection="crates"):
+    name: Attr[str] = field(default="")
+    holder: Attr[_Holder | None] = field(default=None)
+    holders: Attr[list[_Holder]] = field(default_factory=list)
+
+
+def _nested(levels: int) -> dict[str, Any]:
+    value: dict[str, Any] = {"a": 1}
+    for _ in range(levels - 1):
+        value = {"a": value}
+    return value
+
+
+async def test_an_update_refuses_a_value_too_deep_for_the_documents_that_models_read(models: bsonic.Client) -> None:
+    # One request's value, set through a path inside an embedded document, would otherwise store
+    # a document nested deeper than a write of the whole document takes, which every model read
+    # of the collection then failed on.
+    crates = models.model(Crate)
+    crate = await crates.create(Crate(name="c", holder=_Holder(), holders=[_Holder()]))
+    for path in (Crate.holder.data, Crate.holders.each().data):
+        with pytest.raises(bsonic.InvalidDocumentError, match="nest more than 100 levels deep"):
+            await crates.find(Crate.id == crate.id).update(path.set(_nested(99)))
+    await crates.find(Crate.id == crate.id).update(Crate.holder.data.set(_nested(98)))
+    assert [found.name for found in await crates.find().all()] == ["c"]
+
+
+async def test_a_document_too_deep_for_models_is_a_decode_error_of_its_own(models: bsonic.Client) -> None:
+    crates = models.model(Crate)
+    good = await crates.create(Crate(name="good"))
+    deep = await crates.create(Crate(name="deep", holder=_Holder(data={})))
+    # Another writer's raw update stores more levels than a model reads (100).
+    path = "holder.data." + ".".join(["a"] * 50)
+    await crates.collection.update_one({"_id": {"$eq": deep.id}}, {"$set": {path: _nested(60)}})
+    with pytest.raises(bsonic.DocumentDecodeError, match="nest more than 100 levels deep") as caught:
+        await crates.find().all()
+    assert caught.value.id == deep.id
+    assert [crate.id for crate in await crates.find().on_decode_error("skip").all()] == [good.id]
 
 
 async def test_decode_errors_raise_skip_or_call_a_function(models: bsonic.Client) -> None:

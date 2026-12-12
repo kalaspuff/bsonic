@@ -18,7 +18,7 @@ use pyo3::types::{
     PyList, PyModule, PySet, PyString, PyTuple,
 };
 
-use crate::codec::{At, Encoded, Encoder, MAX_DEPTH, Segment, millis_of, python, refuse, type_name};
+use crate::codec::{At, Encoded, Encoder, MAX_DEPTH, MAX_READ_DEPTH, Segment, millis_of, python, refuse, type_name};
 use crate::errors::{InvalidDocumentError, InvalidResponseError};
 use crate::instance::{Builder, get_field};
 use crate::plan::{DocumentPlan, Kind, Tag};
@@ -928,13 +928,19 @@ impl PyRawDocument {
 
 #[pymethods]
 impl PyRawDocument {
-    /// A raw document of `data`, which must be one valid BSON document.
+    /// A raw document of `data`, which must be one valid BSON document that nests documents and
+    /// arrays no more than a server reads (200 levels below its root).
     #[new]
     fn new(data: &[u8]) -> PyResult<Self> {
         let invalid = |error: reader::Invalid| InvalidDocumentError::new_err(format!("invalid BSON: {error}"));
         reader::check_document(data).map_err(invalid)?;
-        let mut elements = Elements::new(data);
-        while elements.next().map_err(invalid)?.is_some() {}
+        // Every embedded document is walked too, without recursion: a document nested deeper
+        // than any server reads would only overflow the stack of what reads it later.
+        if reader::depth(data, MAX_READ_DEPTH).map_err(invalid)? > MAX_READ_DEPTH {
+            return Err(InvalidDocumentError::new_err(format!(
+                "documents and arrays nest more than {MAX_READ_DEPTH} levels deep (a server refuses them)"
+            )));
+        }
         Ok(Self { bytes: data.to_vec() })
     }
 
@@ -1060,12 +1066,16 @@ impl PyValueKind {
     }
 
     /// Encodes `value` as the kind stores it, with keys checked; `what` names it in errors (a
-    /// `str`, or an object whose `repr()` does, taken only when there is an error).
+    /// `str`, or an object whose `repr()` does, taken only when there is an error). `depth` is
+    /// the level the value is stored at, as a write of a whole document counts it: `1` for a
+    /// field of the document, one more for each document or array that holds it (an update of
+    /// `address.city`, `2`), so that an update never stores what a write would refuse.
     ///
-    /// Raises `InvalidDocumentError` (a `ValidationError`) for a value that is not of the kind, or
-    /// that holds a key MongoDB would read as an operator or a path.
-    fn encode(&self, value: &Bound<'_, PyAny>, what: &Bound<'_, PyAny>) -> PyResult<PyEncodedValue> {
-        self.encode_with(value, what, None)
+    /// Raises `InvalidDocumentError` (a `ValidationError`) for a value that is not of the kind,
+    /// that holds a key MongoDB would read as an operator or a path, or that nests too deep.
+    #[pyo3(signature = (value, what, depth = 1))]
+    fn encode(&self, value: &Bound<'_, PyAny>, what: &Bound<'_, PyAny>, depth: usize) -> PyResult<PyEncodedValue> {
+        self.encode_with(value, what, None, depth)
     }
 
     /// Encodes `value` as [`encode`](Self::encode) does, for an update that stores it (never for a
@@ -1074,8 +1084,14 @@ impl PyValueKind {
     ///
     /// Raises `InvalidDocumentError` as `encode` does, and for a value that a discriminator
     /// function would read back as another member, or as none.
-    fn encode_stored(&self, value: &Bound<'_, PyAny>, what: &Bound<'_, PyAny>) -> PyResult<PyEncodedValue> {
-        self.encode_with(value, what, Some(crate::codec::Check::All))
+    #[pyo3(signature = (value, what, depth = 1))]
+    fn encode_stored(
+        &self,
+        value: &Bound<'_, PyAny>,
+        what: &Bound<'_, PyAny>,
+        depth: usize,
+    ) -> PyResult<PyEncodedValue> {
+        self.encode_with(value, what, Some(crate::codec::Check::All), depth)
     }
 }
 
@@ -1085,11 +1101,12 @@ impl PyValueKind {
         value: &Bound<'_, PyAny>,
         what: &Bound<'_, PyAny>,
         check: Option<crate::codec::Check>,
+        depth: usize,
     ) -> PyResult<PyEncodedValue> {
         let py = value.py();
         let mut encoder = Encoder::new(py, true)?;
         encoder.check = check;
-        match encoder.typed(&self.kind, value, 1) {
+        match encoder.typed(&self.kind, value, depth.max(1)) {
             Ok(tag) => Ok(PyEncodedValue { tag, bytes: encoder.buffer }),
             Err(error) => {
                 let name = match what.cast::<PyString>() {
