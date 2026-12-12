@@ -154,14 +154,31 @@ async def test_an_unknown_commit_result_commits_again_without_running_the_functi
     assert retries[0].message.startswith("retrying the commit after NetworkError")
 
 
-async def test_an_outcome_still_unknown_at_the_deadline_raises_write_outcome_unknown() -> None:
-    _, session, native = scripted(*[failure(errors.NetworkError, UNKNOWN, code=6, code_name="HostUnreachable")] * 1000)
+async def test_an_outcome_still_unknown_at_the_deadline_raises_write_outcome_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The loop's clock is a fake one that each commit moves on by 20 ms, and the waits between
+    # commits are none: the 50 ms deadline passes after a fixed number of commits, however loaded
+    # the machine is (a slow runner spent the 50 ms before the second commit).
+    clock = [0.0]
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock[0])
+    monkeypatch.setattr("bsonic.session._backoff", lambda attempt: 0.0)
+    unknown = failure(errors.NetworkError, UNKNOWN, code=6, code_name="HostUnreachable")
+
+    class Unanswered(ScriptedSession):
+        async def commit_transaction(self, *, stats: object = None) -> None:
+            clock[0] += 0.02
+            await super().commit_transaction(stats=stats)
+
+    _, session, _ = scripted()
+    native = Unanswered(*[unknown] * 1000)
+    session._native = native  # type: ignore[assignment]
     function = Function()
     with pytest.raises(errors.WriteOutcomeUnknownError, match="may have been applied") as raised:
         await session.run_transaction(function, timeout=0.05)
     assert function.runs == 1
     assert native.calls.count("start") == 1
-    assert native.calls.count("commit") >= 2
+    assert native.calls.count("commit") == 3  # at 20 ms and 40 ms it commits again, at 60 ms the deadline has passed
     error = raised.value
     assert not error.retryable
     assert (error.code, error.code_name) == (6, "HostUnreachable")

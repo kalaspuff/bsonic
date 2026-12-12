@@ -88,6 +88,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   raw document inside a document counts its levels with those that hold it; and every document
   the driver converts is checked first, without recursion.
 
+- **A `save()` no longer walks the changes it sends to count their levels**: since the fix above,
+  every raw document written inside another was walked to count its levels when it was larger
+  than about 1.4 KB, the changes `save()` sends among them (bsonic's own encoding, which never
+  nests past its limit), so a save cost more with every byte it changed (a list of 2,000 strings:
+  663 µs a save, 641 µs in 0.7.1, on the in-memory MongoDB). A raw document keeps the depth it is
+  known to have (one that bsonic encoded, or that `RawDocument(data)` walked) and is walked only
+  when that is not known (a document read) or would not fit; the save is as fast as in 0.7.1.
+
 - **`hook.failed` and a middleware's `Response` no longer carry payloads**: the event of a hook
   that raised, and its log line, held the exception's `repr()` and its traceback, whose message can
   quote a document or the server's error message (a hook that ran a query, say); they now name the
@@ -119,6 +127,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   document, which the server refused with a `CommandError`, so a web API that hands tokens to its
   clients could not tell a client's bad token from a failure of the server. A token without its
   `_data` text, or with a key that starts with `$`, raises `ValueError`.
+
+- **A child forked while other threads start event loops never hangs on its first call**: on
+  free-threaded Python, bsonic's registry of event loops (a Python dict that each thread locks as
+  its loop makes its first call) could be left locked by a thread that `fork()` did not copy, and
+  the child then waited forever as it made its first call. A forked child now has a registry of
+  its own ([#586](https://github.com/kalaspuff/bsonic/issues/586)).
 
 - **A crafted page cursor too deep for its filter raises `InvalidCursorError`**: `Query.after()`
   took a cursor whose sort value was a document nested so deep that the filter it goes in could
@@ -248,6 +262,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   with `InvalidDocumentError`; it now also sees keys swapped for others and values changed as it is
   written, as with the GIL. Inserting 1,000 dicts in one call takes ~5% less CPU on 3.15t; the GIL
   builds are unchanged ([#547](https://github.com/kalaspuff/bsonic/issues/547)).
+
+- **A child that another thread's `fork()` makes never hangs on a dict bsonic was encoding**: since
+  the change above, the critical section held on a dict for the whole of its encoding stayed
+  locked in a child process forked by another thread meanwhile (CPython does not release it at
+  `fork()`), and the child hung as soon as it touched that dict (every one of 20 forks of a
+  probe on 3.15t, none before). Free-threaded builds write a dict from a copy of its items again,
+  as 0.7.1 did, at the cost of the copy that the change above saved: the dict is locked only while
+  its items are copied, as Python's own dict methods lock it (a child forked at that very moment
+  can still find it locked, as with any object another thread touches then: CPython's free-threaded
+  builds do not release such locks at `fork()`).
 
 ## [0.7.1] - 2026-12-11
 
