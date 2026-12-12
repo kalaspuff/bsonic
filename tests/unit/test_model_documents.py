@@ -127,6 +127,32 @@ def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> No
     assert user.tags == ["$gt", "a.b"]
 
 
+def test_documents_that_from_document_upgrades_cannot_hold_operators_or_paths() -> None:
+    # An upgrade may make keys of the given document's values (pairs into a dict): what it returns
+    # is checked as the given document is, since the instance keeps it as what is stored.
+    class Account(bsonic.Model, collection="accounts"):
+        prefs: Attr[dict[str, str]] = field(default_factory=dict)
+
+        @bsonic.upgrade
+        @classmethod
+        def pairs(cls, document: dict[str, Any]) -> dict[str, Any]:
+            if isinstance(document.get("prefs"), list):
+                document["prefs"] = dict(document["prefs"])
+                document["legacy"] = dict(document["prefs"])
+            return document
+
+    base = {"_id": ObjectId()}
+    for pairs, message in [
+        ([["$where", "1"]], r"document\.prefs: keys must not start with '\$'"),
+        ([["a.b", "1"]], r"document\.prefs: keys must not contain '\.'"),
+    ]:
+        with pytest.raises(bsonic.InvalidDocumentError, match=message):
+            Account.from_document({**base, "prefs": pairs})
+    account = Account.from_document({**base, "prefs": [["theme", "$dark"]]})
+    assert account.prefs == {"theme": "$dark"}
+    assert undeclared(account) == {"legacy": {"theme": "$dark"}}
+
+
 def test_forbidden_undeclared_keys_fail_reads() -> None:
     with pytest.raises(DocumentDecodeError, match='the key "extra" that no field declares'):
         Strict.from_document({"_id": ObjectId(), "name": "x", "extra": 1})

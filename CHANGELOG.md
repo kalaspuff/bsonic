@@ -32,6 +32,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   default: left out or `null`, it takes a new value of the model's factory for each input. A factory
   of an empty container (`list`, `dict`) keeps its default.
 
+- **`from_document()` checks the keys of the document that an upgrade returns**: a model's
+  `@bsonic.upgrade` methods run when a document given to `Model.from_document()` (or a
+  `PydanticModel`'s) does not fit, and what they returned was kept unchecked as the instance's
+  stored document, so an upgrade that makes keys of values (a list of pairs into a dict) let keys
+  that start with `$` or contain `.` reach what `put()` and `create()` write. They raise
+  `InvalidDocumentError`, as in the given document.
+
 - **`rename_from()` and `rename_to()` refuse the keys of a subclass's fields**: on a polymorphic
   model, `Person.nick.rename_from("token")` checked only the fields of `Person`, so an update
   through the base could move the value of a field that a subclass declares (a `secret=True` one
