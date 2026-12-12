@@ -354,13 +354,22 @@ async def test_a_cancelled_write_not_sent_yet_is_never_sent(
         client.on("operation.cancelled", reported.append)
         collection = client[database.name]["items"]
         await collection.find_one({})  # the pool's only connection is open
-        async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=400):
-            # The find holds the only connection: the insert waits for it, and is cancelled first.
+        # The find holds the only connection: the insert waits for it, and is cancelled first. It
+        # is cancelled once it waits, not after a fixed time: on a loaded runner the wait for the
+        # fail point ended so late that the find's block ended within the insert's 100 ms.
+        async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=1000):
             reading = asyncio.create_task(collection.find_one({}))
             await fail_points.entered()
-            with pytest.raises(TimeoutError):
-                async with asyncio.timeout(0.1):
-                    await collection.insert_one({"_id": 1})
+            inserting = asyncio.create_task(collection.insert_one({"_id": 1}))
+            async with asyncio.timeout(30):
+                while not any(pool.pending for pool in client.metrics().pools):
+                    if reading.done():
+                        break
+                    await asyncio.sleep(0.001)
+            assert not reading.done(), "the find no longer holds the connection: the insert did not wait for it"
+            inserting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await inserting
             await reading
         assert await collection.count_documents({"_id": 1}) == 0
         assert reported == []
