@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import inspect
 import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -985,6 +986,181 @@ def test_a_base_path_of_a_field_the_model_narrows_is_taken() -> None:
     assert str(caught.value) == "NarrowedPost.marks is a path of NarrowedPost, not of NarrowedNote"
 
 
+async def test_an_update_through_a_base_path_checks_values_with_the_type_of_the_model() -> None:
+    # The base's path checks the base's wider type: an update of the model checks the model's too,
+    # on every update path and before any I/O, as the model's own path does (#553).
+    from bsonic.testing import memory_client
+
+    async with memory_client() as client:
+        post = await NarrowedPost.create(client)
+        posts = client.model(NarrowedPost)
+        tx = client.transaction()
+        batch = client.batch_writer()
+        refused = re.escape("NarrowedPost.kind: expected Literal['a', 'b']")  # (as NarrowedPost.kind.set() refuses)
+        zzz = NarrowedBase.kind.set("zzz")
+        for write in (
+            lambda: NarrowedPost.find(client, NarrowedPost.id == post.id).update(zzz),
+            lambda: posts.update_many(NarrowedPost.id == post.id, zzz),
+            lambda: posts.find_one_and_update(NarrowedPost.id == post.id, zzz),
+            lambda: posts.update(post.id, zzz),
+            lambda: posts.update(post, zzz),
+            lambda: post.update(client, zzz),
+            lambda: posts.update_many(NarrowedPost.id == ObjectId(), NarrowedBase.kind.set_on_insert("z"), upsert=True),
+        ):
+            with pytest.raises(ValidationError, match=refused):
+                await write()
+        for register in (
+            lambda: batch.update(post, zzz),
+            lambda: tx.update(post, zzz),
+            lambda: tx.update(post.id, zzz, model=NarrowedPost),
+            lambda: tx.update_many(NarrowedPost.id == post.id, zzz),
+            lambda: tx.update_many(bsonic.raw_filter({"_id": post.id}), zzz, model=NarrowedPost),
+        ):
+            with pytest.raises(ValidationError, match=refused):
+                register()
+        # Every kind of action, and paths into the field, as the model's own path takes or refuses them.
+        for action, message in (
+            (lambda: NarrowedBase.count.set(None), "NarrowedPost.count: expected int, got None"),
+            (lambda: NarrowedBase.tags.append(iter(["y", "z"])), "NarrowedPost.tags[*]: expected Literal['x', 'y']"),
+            (lambda: NarrowedBase.status.set("ajar"), "NarrowedPost.status: expected NarrowedStatus"),
+            (lambda: NarrowedBase.either.set(date(2026, 1, 1)), "NarrowedPost.either: expected int"),
+            (lambda: NarrowedBase.payload.set("x"), "NarrowedPost.payload: expected int, got str"),
+            (lambda: NarrowedBase.home.set(Town(city="x")), "NarrowedPost.home: expected NarrowedTown, got Town"),
+        ):
+            with pytest.raises((ValidationError, ValueError, TypeError), match=re.escape(message)):
+                await posts.update(post, action())
+        assert await NarrowedPost.get(client, post.id) == post  # nothing was written
+        await posts.update(
+            post,
+            NarrowedBase.kind.set("b"),
+            NarrowedBase.tags.append(iter(["y"])),
+            NarrowedBase.count.increment(2),
+            NarrowedBase.status.set("shut"),
+            NarrowedBase.home.set(NarrowedTown(city="x")),
+        )
+        await posts.update(post, NarrowedBase.home.city.set("y"), NarrowedBase.tags.each().set("x"))
+        found = await NarrowedPost.get(client, post.id)
+        assert found is not None
+        assert (found.kind, found.tags, found.count, found.status) == ("b", ["x"], 2, NarrowedStatus.SHUT)
+        assert found.home == NarrowedTown(city="y")
+
+
+def test_every_update_action_of_paths_records_how_it_was_built() -> None:
+    # An update builds an action again through the path of a model that narrows its field (#553):
+    # a method of Path that builds actions and is not recorded would raise there.
+    from bsonic.expressions import _ACTIONS, Path
+
+    built = {
+        name
+        for name, method in vars(Path).items()
+        if not name.startswith("_")
+        and callable(method)
+        and "UpdateAction" in str(inspect.signature(getattr(method, "__wrapped__", method)).return_annotation)
+    }
+    assert built == set(_ACTIONS)
+    assert all(hasattr(vars(Path)[name], "__wrapped__") for name in _ACTIONS)
+    assert NarrowedBase.kind.set("a")._call[1] == ("a",)
+
+
+class WideLine(bsonic.Document):
+    sku: Attr[str] = field(default="")
+    qty: Attr[int] = field(default=1)
+
+
+class NarrowLine(WideLine):
+    qty: Attr[Literal[1, 2]] = field(default=1)  # pyrefly: ignore[bad-override]
+
+
+class LinesBase(bsonic.Model, abstract=True):
+    lines: Attr[list[WideLine]] = field(default_factory=list)
+    note: Attr[str] = field(default="")
+
+
+class NarrowLines(LinesBase, collection="unit_narrow_lines"):
+    lines: Attr[list[NarrowLine]] = field(default_factory=list)  # pyrefly: ignore[bad-override]
+    note: Attr[Literal["", "x"]] = field(default="")  # pyrefly: ignore[bad-override]
+
+
+async def test_actions_into_a_narrowed_field_are_built_again_through_the_models_path() -> None:
+    # Paths into the field (where(), each(), an index), and the actions that take conditions,
+    # sorts or keys, as NarrowLines's own paths build them (#553).
+    from bsonic.testing import memory_client
+
+    async with memory_client() as client:
+        doc = await NarrowLines.create(client, lines=[NarrowLine(sku="a"), NarrowLine(sku="b")])
+        many = client.model(NarrowLines)
+        refused = re.escape("expected Literal[1, 2]")
+        for action in (
+            lambda: LinesBase.lines.where(WideLine.sku == "a").qty.set(3),
+            lambda: LinesBase.lines.each().qty.set(3),
+            lambda: LinesBase.lines[0].qty.set(3),
+        ):
+            with pytest.raises(ValidationError, match=refused):
+                await many.update(doc, action())
+        for action in (
+            lambda: LinesBase.lines.append([WideLine(sku="d")]),
+            lambda: LinesBase.lines.push(NarrowLine(sku="c"), WideLine(sku="d"), slice=-5),
+        ):
+            with pytest.raises(ValidationError, match=r"NarrowLines\.lines\[\*\]: expected NarrowLine, got WideLine"):
+                await many.update(doc, action())
+        await many.update(doc, LinesBase.lines.where(WideLine.sku == "a").qty.set(2))
+        await many.update(doc, LinesBase.lines.pull(WideLine.sku == "b"))
+        await many.update(doc, LinesBase.lines.push(NarrowLine(sku="c"), slice=-5, sort=WideLine.qty.desc()))
+        await many.update(doc, LinesBase.note.rename_to("old_note"))
+        found = await NarrowLines.get(client, doc.id)
+        assert found is not None
+        assert [(line.sku, line.qty) for line in found.lines] == [("a", 2), ("c", 1)]
+
+
+class PurrPet(bsonic.Document):
+    kind: Attr[Literal["cat"]] = field(default="cat")
+    purr: Attr[int] = field(default=0)
+
+
+class BarkPet(bsonic.Document):
+    kind: Attr[Literal["dog"]] = field(default="dog")
+    bark: Attr[int] = field(default=0)
+
+
+class PetHome(bsonic.Model, collection="unit_pet_homes"):
+    pet: Attr[PurrPet | BarkPet | None] = field(default=None, discriminator="kind")
+
+
+class CatHome(PetHome, entity="cat_home"):
+    pet: Attr[PurrPet | None] = field(default=None)  # pyrefly: ignore[bad-override]
+
+
+def test_a_path_into_a_member_that_a_subclass_reached_leaves_out_is_refused() -> None:
+    # CatHome's documents hold no BarkPet: the base's update would write a key their pet never reads.
+    client = bsonic.Client("mongodb://127.0.0.1:1/app")
+    with pytest.raises(AttributeError) as caught:
+        client.model(PetHome)._plan_update_many(PetHome.id == ObjectId(), (PetHome.pet.bark.set(1),), False, "update")
+    assert str(caught.value) == (
+        "update() of PetHome: PetHome.pet.bark writes the documents of CatHome too, whose pet is PurrPet | None "
+        "(CatHome.pet has no field stored as 'bark' (PetHome.pet.bark)): update them through client.model(CatHome), "
+        "and the others through the model of each"
+    )
+    plan = client.model(PetHome)._plan_update_many(PetHome.id == ObjectId(), (PetHome.pet.purr.set(1),), False, "x")
+    assert plan is not None
+
+
+async def test_an_update_of_a_pydantic_model_checks_values_with_its_type() -> None:
+    from bsonic.testing import memory_client
+
+    class PKindBase(bsonic.PydanticModel, abstract=True):
+        kind: str = "a"
+
+    class PKinds(PKindBase, collection="unit_p_kinds"):
+        kind: Literal["a", "b"] = "a"  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    async with memory_client() as client:
+        doc = await PKinds.create(client)
+        with pytest.raises(ValidationError, match=r"PKinds\.kind: Input should be 'a' or 'b'"):
+            await PKinds.find(client, bsonic.attr(PKinds.id) == doc.id).update(bsonic.attr(PKindBase.kind).set("z"))
+        await client.model(PKinds).update(doc, bsonic.attr(PKindBase.kind).set("b"))
+        assert (await PKinds.get(client, doc.id)) == PKinds(id=doc.id, kind="b")
+
+
 def test_a_pydantic_model_names_its_own_path_of_a_field_it_declares_again() -> None:
     from typing import Annotated
 
@@ -1302,6 +1478,64 @@ def test_guards_keep_embedded_documents_whole() -> None:
     assert guards(User.lines.each().qty.set(1)) == []
 
 
+class Extra(bsonic.Document):
+    extra: Attr[Any] = field(default=None)
+
+
+class Profile(bsonic.Model, collection="profiles"):
+    settings: Attr[Any] = field(default=None)
+    data: Attr[dict[str, Any]] = field(default_factory=dict)
+    items: Attr[list[Extra]] = field(default_factory=list)
+
+
+def test_keys_of_values_of_any_type_never_name_elements_of_an_array() -> None:
+    # A key of a value of any type ("5", which a request may choose) is a key of a document: on an
+    # array, MongoDB would read it as an index (and pad the array up to it). The guard takes only a
+    # document, which an array of documents also matches by its elements unless it says it is not one.
+    document = {"$type": "object", "$not": {"$type": "array"}}
+    message = "the value that holds the key is missing, null or not a document (an array, say)"
+    assert guards(Profile.settings["5"].set(1)) == [({"settings": document}, "settings['5']", message)]
+    assert guards(Profile.data["k"]["5"].increment()) == [({"data.k": document}, "data['k']['5']", message)]
+    assert guards(Profile.items[0].extra["5"].remove()) == [
+        ({"items.0.extra": document}, "items[0].extra['5']", message)
+    ]
+    # A document that a field declares holds its fields as before.
+    assert guards(Profile.data["k"].set(1)) == [
+        ({"data": {"$type": "object"}}, "data['k']", "the document that holds the field is missing or null")
+    ]
+    # each() and where() change the elements whose value is not an array.
+    compiled = compile_update([Profile.items.each().extra["5"].set(1)])
+    assert plain(compiled.update) == {"$set": {"items.$[l0].extra.5": 1}}
+    assert plain(compiled.array_filters) == [{"l0.extra": {"$not": {"$type": "array"}}}]
+    assert compiled.guards == []
+    compiled = compile_update([Profile.items.where(Extra.extra == 1).extra["5"].set(1)])
+    assert plain(compiled.update) == {"$set": {"items.$[l0].extra.5": 1}}
+    assert plain(compiled.array_filters) == [{"l0.extra": {"$eq": 1, "$not": {"$type": "array"}}}]
+    compiled = compile_update([Profile.settings.each()["5"].set(1)])
+    assert plain(compiled.update) == {"$set": {"settings.$[l0].5": 1}}
+    assert plain(compiled.array_filters) == [{"l0": {"$not": {"$type": "array"}}}]
+    # A field of the elements is as before.
+    assert plain(compile_update([Profile.items.each().extra.set(1)]).update) == {"$set": {"items.$[].extra": 1}}
+    # Every value of any type on the way holds a key, which an array would read as an index too.
+    assert guards(Profile.settings["5"]["b"].set(1)) == [
+        ({"$and": [{"settings": document}, {"settings.5": document}]}, "settings['5']['b']", message)
+    ]
+    compiled = compile_update([Profile.items.each().extra["5"]["b"].set(1)])
+    assert plain(compiled.update) == {"$set": {"items.$[l0].extra.5.b": 1}}
+    assert plain(compiled.array_filters) == [
+        {"l0.extra": {"$not": {"$type": "array"}}, "l0.extra.5": {"$not": {"$type": "array"}}}
+    ]
+    compiled = compile_update([Profile.settings["5"].each()["b"].set(1)])
+    assert plain(compiled.update) == {"$set": {"settings.5.$[l0].b": 1}}
+    assert plain(compiled.array_filters) == [{"l0": {"$not": {"$type": "array"}}}]
+    assert [condition.to_filter() for condition, _ in compiled.guards] == [{"settings": document}]
+    # F() names keys that no field declares, whose values bsonic knows nothing of: as before.
+    compiled = compile_update([bsonic.F("legacy").each().qty.set(1)])
+    assert plain(compiled.update) == {"$set": {"legacy.$[].qty": 1}}
+    assert compiled.array_filters == []
+    assert compiled.guards == []
+
+
 class Wallet(bsonic.Model, collection="wallets"):
     payments: Attr[list[Card | Invoice]] = field(default_factory=list)  # the discriminator kind, inferred
     by_name: Attr[dict[str, Card | Invoice]] = field(default_factory=dict)
@@ -1554,8 +1788,17 @@ def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
     assert updated(User.email.rename_from("mail")) == {"$rename": {"mail": "email"}}
 
 
+class RenamedTown(bsonic.Document):
+    name: Attr[str] = field(default="")
+
+
+class SecretTown(RenamedTown):
+    pin: Attr[str] = field(default="", secret=True)
+
+
 class RenamedPet(bsonic.Model, collection="unit_renamed_pets", type_attribute="kind"):
     nick: Attr[str]
+    town: Attr[RenamedTown | None] = field(default=None)
 
 
 class RenamedDog(RenamedPet, entity="dog"):
@@ -1570,6 +1813,26 @@ def test_rename_refuses_the_type_attribute_of_a_polymorphic_model() -> None:
         RenamedPet.nick.rename_from("kind")
     renamed = compile_update([RenamedPet.nick.rename_from("_type")], RenamedPet)  # not this model's
     assert renamed.update == {"$rename": {"_type": "nick"}}
+
+
+class RenamedAdmin(RenamedPet, entity="admin"):
+    token: Attr[str] = field(default="", secret=True, stored_name="tok")
+
+
+def test_rename_refuses_the_keys_that_subclasses_declare() -> None:
+    # An update through the base writes the documents of its subclasses too, where the key is a
+    # field (a secret one, say): renaming into it or out of it would move a value it holds.
+    with pytest.raises(ValueError, match=r"'tok' is the stored name of RenamedAdmin\.token"):
+        RenamedPet.nick.rename_from("tok")
+    with pytest.raises(ValueError, match=r"'tok' is the stored name of RenamedAdmin\.token"):
+        RenamedPet.nick.rename_to("tok")
+    # A sibling's documents are not the subclass's: its updates never write them.
+    assert compile_update([RenamedDog.nick.rename_from("tok")], RenamedDog).update == {"$rename": {"tok": "nick"}}
+    # An embedded document's field may hold an instance of a subclass, which stores its own fields beside.
+    with pytest.raises(ValueError, match=r"'pin' is the stored name of SecretTown\.pin"):
+        RenamedPet.town.name.rename_from("pin")
+    with pytest.raises(ValueError, match=r"'pin' is the stored name of SecretTown\.pin"):
+        RenamedPet.town.name.rename_to("pin")
 
 
 class Town(bsonic.Document):

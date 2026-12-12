@@ -338,7 +338,11 @@ class Expression[T](_Operand[T]):
         spec: TypeSpec | None,
         shape: Literal["list", "one", "fields", "variable"] = "list",
     ) -> None:
-        """An operator and its arguments (``bsonic.expr`` and the operators of paths build these)."""
+        """An operator and its arguments (``bsonic.expr`` and the operators of paths build these).
+
+        The arguments are sent as given, unchecked: build expressions with the functions of
+        :mod:`bsonic.expr` and the operators of paths, which encode constants as ``$literal``.
+        """
         self._operator = operator
         self._arguments = arguments
         self._type = spec
