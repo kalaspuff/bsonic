@@ -15,6 +15,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   not be sent (or raised `InvalidDocumentError` itself), and the read then failed with
   `InvalidDocumentError`, which a web API that answers 400 on `InvalidCursorError` turned into a
   500. `after()` refuses such a cursor as one that no page returned.
+- **An update through a base's path checks its value against the type of each model it writes**:
+  where a model narrows a field of its base (`kind: Literal["a", "b"]` over the base's `kind: str`),
+  `Sub.find(...).update(Base.kind.set("zzz"))` checked `"zzz"` against the base's `str` and wrote a
+  value that `Sub` could not read back. Each update action is now built again through the path of
+  every model the update reaches that declares the field with another type, and refused before any
+  I/O as that path refuses it (`Sub.kind.set("zzz")`), on every update path: `find().update()`,
+  `update_many()`, `find_one_and_update()`, updates by id or instance, batches and transactions.
+  The update of a polymorphic base reaches its subclasses' documents too: a value that a subclass
+  declares a narrower type for is refused there (update that subclass through `client.model()`);
+  an update of one instance checks its own class only
+  ([#553](https://github.com/kalaspuff/bsonic/issues/553)).
 - **The in-memory MongoDB bounds what `$concat` and `$concatArrays` make**: an aggregation or a
   pipeline update whose stages each doubled a string or an array grew it without bound, until the
   process ran out of memory. `$concat` now refuses a string of 16 MiB or more with `16493`, as

@@ -76,6 +76,7 @@ from bsonic.expressions import (
     _condition,
     _subclass_scope,
     _unwrap,
+    check_reached,
     compile_filter,
     compile_sort,
     compile_update,
@@ -2411,7 +2412,9 @@ class Repository[M: _Persistence]:
             _refuse_stored(kind, cls, f"{method}() by id")
         unwritten: list[tuple[str, Any]] = []
         pinned = pinned_values(condition) if upsert and isinstance(condition, Condition) else None
-        update, array_filters, guards = self._compile_update(actions, cls, kind, unwritten, method, pinned)
+        update, array_filters, guards = self._compile_update(
+            actions, cls, kind, unwritten, method, pinned, instance is not None
+        )
         write = _Prepared(
             "update",
             self,
@@ -2597,12 +2600,15 @@ class Repository[M: _Persistence]:
         unwritten: list[tuple[str, Any]] | None = None,
         method: str = "update",
         pinned: Mapping[str, Any] | None = None,
+        exact: bool = False,
     ) -> tuple[Any, list[dict[str, Any]], list[tuple[Condition, FieldError]]]:
         """The update document (or pipeline), with ``updated_at`` and a new version, its array filters and guards.
 
         Actions that hold a reference to an instance never written are refused, or (with
         ``unwritten``, a list) handed back in it for the caller to refuse when it sends the write.
         ``pinned``: what an upsert's filter gives the fields of ``chosen_by=`` pairs (``compile_update()``).
+        ``exact``: the update is of one instance of ``cls``, whose document is no subclass's
+        (``check_reached()``).
 
         Raises:
             TypeError: An action is neither an update action nor a ``raw_pipeline()`` (``method``
@@ -2636,6 +2642,7 @@ class Repository[M: _Persistence]:
                 raise ValueError(f"update() of {cls.__name__} needs an action (it has no updated_at or version to set)")
             return {"$set": stamps}, [], []
         compiled = compile_update(typing.cast("Sequence[UpdateAction]", actions), cls, pinned=pinned)
+        check_reached(actions, cls, exact, method, kind.schema)
         update = compiled.update
         if isinstance(update, list):  # an action sets an expression: a pipeline
             if stamps:
