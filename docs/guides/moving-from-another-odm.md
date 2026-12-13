@@ -498,6 +498,141 @@ about 1.3 µs more per document, and the validators fill the fields of documents
 existed, which `save()` then writes. A model without such validators pays that and gains nothing:
 derive only the models that need it from the base, or turn it on for the fields that need it.
 
+The models a document embeds need it too. An old library's embedded-model base often validated
+defaults as its document base did, and its natural port, a plain `pydantic.BaseModel` that bsonic
+embeds as it is, does not: its validators of fields left to their defaults stop running, with no
+error, and the documents a write stores change. Give the embedded classes that rely on it a base of
+their own:
+
+<!-- check: alone -->
+```python
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+import bsonic
+
+
+class Embedded(BaseModel):
+    model_config = ConfigDict(validate_default=True)
+
+
+class Line(Embedded):  # was an embedded model of the old library, which validated defaults
+    sku: str
+    code: str = ""
+
+    @field_validator("code")
+    @classmethod
+    def fill_code(cls, value: str) -> str:
+        return value or "default-code"
+
+
+class Order(bsonic.PydanticModel, collection="orders"):
+    lines: list[Line] = Field(default_factory=list)
+
+
+order = await Order.create(client, lines=[Line(sku="A")])
+assert order.lines[0].code == "default-code"  # "" with a plain BaseModel base
+stored = await client.collection("orders").find_one({"_id": order.id})
+assert stored is not None and stored["lines"][0]["code"] == "default-code"
+```
+
+The cost stays with the documents that hold such values: their reads validate the defaults of
+those values, while the document model itself stays exact (`Order` above is read without pydantic's
+validation of the document), and documents without them pay nothing.
+
+To find every class that relies on it before the first write, list the fields that have a default
+and that a validator covers, where pydantic skips that validator: the field validators that name
+them (or `"*"`), and the validators in their `Annotated` metadata or in that of the type aliases
+they name. Run it over the old library's classes, or over the ported ones, which then show what
+still lacks the base:
+
+<!-- check: alone -->
+```python
+from collections.abc import Iterable, Iterator
+from typing import Annotated, get_args, get_origin
+
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, PlainValidator, WrapValidator
+from pydantic import field_validator
+from pydantic.fields import FieldInfo
+
+import bsonic
+
+VALIDATORS = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
+
+
+def subclasses(cls: type[BaseModel]) -> Iterator[type[BaseModel]]:
+    """Every subclass of ``cls`` that is defined (import the application's modules first)."""
+    for subclass in cls.__subclasses__():
+        yield subclass
+        yield from subclasses(subclass)
+
+
+def annotated_validator(info: FieldInfo) -> bool:
+    """Whether the field's ``Annotated`` metadata holds a validator, or that of the type aliases its type names."""
+    items: list[object] = list(info.metadata)
+    annotation: object = info.annotation
+    while True:
+        if type(annotation).__name__ == "TypeAliasType":  # `type X = ...` (typing's or typing_extensions')
+            annotation = getattr(annotation, "__value__")  # noqa: B009
+        elif get_origin(annotation) is Annotated:
+            annotation, *metadata = get_args(annotation)
+            items.extend(metadata)
+        else:
+            return any(isinstance(item, VALIDATORS) for item in items)
+
+
+def validators_of_defaults(classes: Iterable[type[BaseModel]]) -> dict[str, list[str]]:
+    """The fields of each class that have a default which a validator covers and pydantic does not validate."""
+    found: dict[str, list[str]] = {}
+    for cls in classes:
+        fields = cls.model_fields
+        covered: set[str] = set()
+        for decorator in cls.__pydantic_decorators__.field_validators.values():
+            covered.update(fields if "*" in decorator.info.fields else decorator.info.fields)
+        for name, info in fields.items():
+            if info.is_required():
+                continue
+            validates = info.validate_default
+            if validates is None:
+                validates = bool(cls.model_config.get("validate_default"))
+            if not validates and (name in covered or annotated_validator(info)):
+                found.setdefault(f"{cls.__module__}.{cls.__qualname__}", []).append(name)
+    return found
+
+
+type Stripped = Annotated[str, AfterValidator(str.strip)]
+
+
+class Item(BaseModel):
+    sku: str
+    code: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("*")
+    @classmethod
+    def checked(cls, value: object) -> object:
+        return value
+
+
+class Labeled(BaseModel):  # validators in the types only
+    note: Annotated[str, AfterValidator(str.strip)] = ""
+    label: Stripped = ""
+    title: str = ""
+
+
+class CheckedItem(Item):
+    model_config = ConfigDict(validate_default=True)
+
+
+class Basket(bsonic.PydanticModel, collection="baskets"):
+    items: list[Item] = Field(default_factory=list)
+
+
+found = validators_of_defaults(subclasses(BaseModel))
+assert found[f"{__name__}.Item"] == ["code", "tags"]  # sku is required: validated whenever given
+assert found[f"{__name__}.Labeled"] == ["note", "label"]
+assert f"{__name__}.CheckedItem" not in found and f"{__name__}.Basket" not in found
+```
+
 ### Computed values and what changed
 
 A field that a pre-save hook kept in step with others, so
