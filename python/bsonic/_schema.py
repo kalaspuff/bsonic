@@ -710,6 +710,92 @@ class _IndistinguishableError(TypeError):
         return (type(self), (self.base, self.advice, self.first))
 
 
+def _spelled(value: Any) -> str:
+    """A key of a ``chosen_by=`` mapping as code writes it (``1``, ``"grid"``)."""
+    return f'"{value}"' if isinstance(value, str) else repr(value)
+
+
+def with_chosen_by(
+    error: _IndistinguishableError, annotation: Any, where: str, earlier: Sequence[FieldSpec], *, pydantic: bool
+) -> _IndistinguishableError:
+    """``error`` with the advice of a field declared before the union that chooses its member.
+
+    For a model's field whose value is a union of embedded documents, the other way to tell its
+    members apart is a field declared before it that says which member it is (``chosen_by=``,
+    ``bsonic.ChosenBy``): the advice names the fields that could (#627). ``error`` as it is for any
+    other field (a union inside a list, a member's own field).
+    """
+    while True:
+        if isinstance(annotation, typing.TypeAliasType):
+            annotation = annotation.__value__
+        elif typing.get_origin(annotation) is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+        else:
+            break
+    origin = typing.get_origin(annotation)
+    members = list(typing.get_args(annotation)) if origin is types.UnionType or origin is typing.Union else []
+    nullable = type(None) in members
+    members = [member for member in members if member is not type(None)]
+    if len(members) < 2 or not all(_is_document_class(member) for member in members):
+        return error
+
+    def choices(spec: FieldSpec) -> list[Any]:  # the values of a Literal or an enum
+        return list(spec.type.kind[3].values())  # pyrefly: ignore[missing-attribute] - an enum's or a literal's kind
+
+    # What chosen_union() takes, of the fields the model declares itself (not its id or its timestamps): an
+    # int or a str, or a Literal or an enum with a value for each member (every member must be chosen).
+    able = [
+        spec
+        for spec in earlier
+        if spec.role is None
+        and (
+            spec.type.kind in ("int", "str")
+            or (spec.type.form in ("literal", "enum") and len(choices(spec)) >= len(members))
+        )
+    ]
+    # The example: a version number first, then a Literal or an enum (whose values it lists), then a str.
+    first = next(
+        (
+            spec
+            for rank in ("int", "closed", "str")
+            for spec in able
+            if (spec.type.kind == rank if rank != "closed" else spec.type.form in ("literal", "enum"))
+        ),
+        None,
+    )
+    chooser = first.name if first is not None else "version"
+    if first is None or first.type.kind == "int":
+        pairs = [(index, member) for index, member in enumerate(members, 1)]
+    elif first.type.kind == "str":
+        pairs = [(member.__name__.lower(), member) for member in members]
+    else:  # each of its values gives a member: the members in order, and the last for the values left
+        pairs = [(value, members[min(index, len(members) - 1)]) for index, value in enumerate(choices(first))]
+    keys = ", ".join(
+        f"{f'{type(value).__name__}.{value.name}' if isinstance(value, enum.Enum) else _spelled(value)}: "
+        f"{member.__name__}"
+        for value, member in pairs
+    )
+    candidates = [spec.name for spec in able]
+    union = " | ".join(member.__name__ for member in members) + (" | None" if nullable else "")
+    spelled = (
+        f'Annotated[{union}, bsonic.ChosenBy("{chooser}", {{{keys}}})]'
+        if pydantic
+        else f'field(chosen_by=("{chooser}", {{{keys}}}))'
+    )
+    if candidates:
+        named = ", ".join(candidates)
+        fields = f"the field{'s' if len(candidates) > 1 else ''} declared before it that can: {named}"
+    else:
+        fields = "an int, a str, a Literal or an enum declared before the union"
+    chosen = (
+        f"; or, when another field of the model says which member it is (a version number), let it choose: "
+        f"{spelled} ({fields}; bsonic guide modeling, Unions)"
+    )
+    advice, codec = error.advice.rsplit("; or store one of them differently", 1)
+    advice = f"{advice}{chosen}; or store one of them differently{codec}"
+    return _IndistinguishableError(error.base, advice, error.first)
+
+
 def _union_spec(members: list[TypeSpec], where: str, *, pydantic: bool = False) -> TypeSpec:
     name = " | ".join(member.name for member in members)
     codec = "bsonic.UseCodec(...)" if pydantic else "codec="
@@ -2873,7 +2959,10 @@ def _build_fields(cls: type, models: Any) -> Schema:
         if info.chosen_by is not None:
             spec, chosen = chosen_union(annotation, where, info, specs, pydantic=False)
         else:
-            spec = resolve_type(annotation, where, info)
+            try:
+                spec = resolve_type(annotation, where, info)
+            except _IndistinguishableError as error:
+                raise with_chosen_by(error, annotation, where, specs, pydantic=False) from None
         stored = "_id" if role == "id" else (info.stored_name or attr)
         problem = check_key(stored)
         if problem is not None:

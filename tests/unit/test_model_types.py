@@ -818,8 +818,10 @@ def test_ambiguous_unions_of_documents_are_refused() -> None:
             r"^Bad\.item: Point \| Line: Point and Line are both stored as BSON object, so a stored value cannot tell "
             r"them apart\. Give the field a discriminator: field\(discriminator=\"kind\"\) names a Literal field that "
             r"each member declares with a value of its own, and field\(discriminator=function\) takes a function that "
-            r"returns the class of a stored document, given it as a dict; or store one of them differently "
-            r"\(codec=\)$"
+            r"returns the class of a stored document, given it as a dict; or, when another field of the model says "
+            r"which member it is \(a version number\), let it choose: field\(chosen_by=\(\"version\", \{1: Point, 2: "
+            r"Line\}\)\) \(an int, a str, a Literal or an enum declared before the union; bsonic guide modeling, "
+            r"Unions\); or store one of them differently \(codec=\)$"
         ),
     ):
 
