@@ -1039,8 +1039,10 @@ else:
 ```
 
 It works on pydantic models (`bsonic.PydanticModel` and the plain `pydantic.BaseModel`s they embed)
-and keeps everything else as `model_dump_json()` wrote it; a field whose own serializer reshapes a
-reference is not walked into. A reference whose document is gone is refused too: the old ODM would
+and keeps everything else as `model_dump_json()` wrote it, but a reference is replaced by its
+document whatever a serializer of its field (`@field_serializer`, `PlainSerializer`) wrote, and a
+serializer that changes the length of a list of references makes it raise `ValueError`: leave such
+fields out of what it walks, or adapt it to them. A reference whose document is gone is refused too: the old ODM would
 have failed to load it or dumped `null`, so decide which the stored hashes saw before you recompute
 any. Fetch what the hash covers in the read that loads the model (`.fetch(bsonic.attr(Order.customer))`, or
 `bsonic.fetch_refs()` for many instances; [above](#references-that-loaded-themselves)), then compare a few
