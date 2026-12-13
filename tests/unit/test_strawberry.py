@@ -538,7 +538,7 @@ async def test_reference_objects_load_through_one_loader_per_request(client: bso
     result = await strawberry.Schema(ByHandQuery).execute("{ note { writer { name } } }", context_value={})
     assert result.errors is not None
     assert "NoteObjectsType.writer resolves the references from_pydantic() kept" in str(result.errors[0])
-    assert "NoteObjectsType.from_pydantic(instance)" in str(result.errors[0])
+    assert "bsonic.strawberry.from_pydantic(NoteObjectsType, instance)" in str(result.errors[0])
     # to_pydantic() gives the kept references back to the model (the resolver fields hold none).
     note = await Note.find().sort(bsonic.attr(Note.text)).first()
     assert note is not None
