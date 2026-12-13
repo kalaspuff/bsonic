@@ -88,6 +88,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   lists every class whose validators cover a defaulted field that pydantic does not validate
   ([#625](https://github.com/kalaspuff/bsonic/issues/625)).
 
+- **Hashes that covered loaded references**: `bsonic guide moving-from-another-odm` has a checked
+  recipe that dumps a model with each fetched reference replaced by its document's JSON, at any
+  depth, for content hashes that an ODM computed over loaded references, and refuses a reference
+  that is not fetched or whose document is gone rather than fall back to its id; the traps section
+  says to compare recomputed hashes with stored ones on documents that hold references
+  ([#634](https://github.com/kalaspuff/bsonic/issues/634)).
+
 ### Tests
 
 - **bsonic is checked with ty** (Astral's type checker, 1.4) beside pyright, mypy and pyrefly: the
