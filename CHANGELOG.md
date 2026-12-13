@@ -140,6 +140,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   PayloadV2})]` on a pydantic model, `field(chosen_by=...)` on a native one, naming the model's
   own `int`, `str`, `Literal` and enum fields declared before it, which could
   ([#627](https://github.com/kalaspuff/bsonic/issues/627)).
+- **`pull()` of a negated condition on an array of values is taken by servers**: `Item.tags.pull(lambda
+  tag: ~(tag == "x"))` was sent as `{"$pull": {"tags": {"$not": {"$eq": "x"}}}}`, which servers (and
+  the in-memory MongoDB) refuse with "unknown top level operator: $not": they read a `$pull`
+  condition that starts with `$not` as a query on the fields of document elements. Another of the
+  condition's operators now goes first, or `$nin` of no values (which every element passes) when
+  `$not` is its only one, so the same elements are removed ([#639](https://github.com/kalaspuff/bsonic/issues/639)).
 
 ### Documentation
 

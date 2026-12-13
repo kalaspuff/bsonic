@@ -4807,6 +4807,22 @@ class _Unchosen:
         self.picked = picked
 
 
+def _pull_condition(compiled: dict[str, Any]) -> dict[str, Any]:
+    """A ``$pull`` condition servers take: one on the element itself must not start with ``$not``.
+
+    A server reads a ``$pull`` condition whose first key is an operator it knows as one on the
+    element itself, and any other as a query on the fields of document elements, where ``$not``
+    at the top is refused ("unknown top level operator: $not"; #639). Another of the condition's
+    operators goes first, or, when ``$not`` is its only one, ``$nin`` of no values, which every
+    element passes: the same elements, as a condition servers and the in-memory MongoDB take.
+    """
+    if next(iter(compiled), None) != "$not":
+        return compiled
+    if len(compiled) == 1:
+        return {"$nin": [], **compiled}
+    return {**{key: value for key, value in compiled.items() if key != "$not"}, "$not": compiled["$not"]}
+
+
 class _Pull:
     """The condition of a ``pull()``, compiled relative to the elements."""
 
@@ -5047,7 +5063,7 @@ def compile_update(
         if lenient and _hides(path):
             value = _SECRET
         elif isinstance(value, _Pull):
-            value = _compile(value.condition, context.inside(value.element))
+            value = _pull_condition(_compile(value.condition, context.inside(value.element)))
         elif isinstance(value, dict) and isinstance(value.get("$sort"), _PushSort):
             value = {**value, "$sort": value["$sort"].compile(context)}
         update.setdefault(action.operator, {})[key] = value
