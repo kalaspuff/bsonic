@@ -46,7 +46,7 @@ AuthorType})`` writes that resolver: ``author: strawberry.auto`` is then the ``A
 through a loader kept in the request's context. A native model's target takes a Strawberry type
 written by hand and the function that builds it: ``refs={"venue": (VenueType, venue_type)}``.
 The field is as nullable as the model's: a required reference is non-null, and fails with
-:class:`~bsonic.DocumentNotFoundError` (naming the model and the id) when its document is gone; an
+:class:`~bsonic.DocumentNotFoundError` (naming the model, and an ``ObjectId`` id) when its document is gone; an
 optional one is ``null`` then, and a list leaves it out.
 
 A reference to one of several models (``bsonic.Ref[Post] | bsonic.Ref[Photo]``) takes a type for
@@ -687,15 +687,19 @@ def _ref_resolver(
     Of a union of references, each reference is read through the loader of the model it names,
     and the field's type is the GraphQL union of the entries' types. The field is as nullable as the
     model's: a required reference is a non-null field, whose resolver raises
-    :class:`~bsonic.DocumentNotFoundError` when the document is gone (GraphQL then nulls the
+    :class:`~bsonic.DocumentNotFoundError` when the document is gone (naming an ``ObjectId`` id, never
+    another; GraphQL then nulls the
     parent), and an optional one resolves to ``null`` then. A list leaves the documents that are gone out.
     """
     from bsonic.errors import DocumentNotFoundError
 
     def present(ref: Ref[Any], value: Any) -> Any:
         if value is None and not optional:
+            # An ObjectId is never personal data; any other id is a value the application chose (an
+            # email address), which stays in .id and out of the message that GraphQL sends the client.
+            which = f" (id {ref.id})" if isinstance(ref.id, ObjectId) else ""
             raise DocumentNotFoundError(
-                f"{owner}.{name} refers to {with_article(ref.model.__name__)} that does not exist (id {ref.id}), "
+                f"{owner}.{name} refers to {with_article(ref.model.__name__)} that does not exist{which}, "
                 f"and the field is required: was it deleted?",
                 model=ref.model,
                 id=ref.id,

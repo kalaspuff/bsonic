@@ -395,7 +395,7 @@ adas = await (
   'bsonic[strawberry]'`) make them an `ID`, and `bsonic.strawberry.ref_loader(CustomerType.from_pydantic)`
   is the DataLoader of the objects (one query per model for a request: never `fetch()` in a resolver).
   `type(model=Order, refs={"customer": CustomerType})` makes `customer: strawberry.auto` the
-  `CustomerType` (`CustomerType!` for a required reference, an error naming the model and id when its
+  `CustomerType` (`CustomerType!` for a required reference, an error naming the model (and an ObjectId id) when its
   document is gone; nullable for an optional one; a list leaves deleted targets out), resolved through a `ref_loader()`
   kept in the request's context (`context_value={}`; FastAPI's router gives one). Without `refs=`
   it is the `ID`. `to_pydantic()` of an object made by `from_pydantic(stored)` returns `stored` with

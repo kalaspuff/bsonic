@@ -52,7 +52,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   AuthorType` and a port's public schema changed for every required reference. The field now
   follows the model's annotation: a required reference is `AuthorType!`, and `Ref[Author] | None`
   stays `AuthorType`. When the document of a required reference is gone, the field fails with a
-  `DocumentNotFoundError` that names the model and the id, and GraphQL nulls the nearest nullable
+  `DocumentNotFoundError` that names the model (and the id when it is an `ObjectId`; another id stays
+  in `.id`, out of what the client sees), and GraphQL nulls the nearest nullable
   field above it; an optional reference resolves to `null` then, as before
   ([#615](https://github.com/kalaspuff/bsonic/issues/615)).
 - **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the

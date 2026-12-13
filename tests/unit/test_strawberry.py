@@ -584,6 +584,57 @@ async def test_a_required_reference_whose_document_is_gone_is_an_error_naming_th
     assert result.data == {"note": {"text": "orphan", "reviewer": None, "editors": []}}
 
 
+class Member(bsonic.PydanticModel, collection="gql_members"):
+    id: str  # an email address: personal data
+    name: str
+
+
+class Badge(bsonic.PydanticModel, collection="gql_badges"):
+    label: str
+    holder: bsonic.Ref[Member]
+
+
+@bsonic_strawberry.type(model=Member)
+class MemberType:
+    name: strawberry.auto
+
+
+@bsonic_strawberry.type(model=Badge, refs={"holder": MemberType})
+class BadgeType:
+    label: strawberry.auto
+    holder: strawberry.auto
+
+
+@in_memory_client
+async def test_a_required_reference_whose_document_is_gone_names_an_id_the_application_chose_nowhere(
+    client: bsonic.Client,
+) -> None:
+    # An id that is not an ObjectId may be personal data (an email address): the error GraphQL sends
+    # the client names the model alone, and keeps the id in .id for the application.
+    gone = await Member.create(id="ada@example.com", name="Ada")
+    await Badge.create(label="gold", holder=bsonic.Ref(gone))
+    await gone.delete()
+
+    @strawberry.type
+    class BadgeQuery:
+        @strawberry.field
+        async def badge(self) -> BadgeType | None:
+            found = await Badge.find().first()
+            return None if found is None else BadgeType.from_pydantic(found)
+
+    result = await strawberry.Schema(BadgeQuery).execute("{ badge { label holder { name } } }", context_value={})
+    assert result.data == {"badge": None}
+    assert result.errors is not None
+    (error,) = result.errors
+    assert (
+        error.message
+        == "Badge.holder refers to a Member that does not exist, and the field is required: was it deleted?"
+    )
+    assert "ada@example.com" not in error.message
+    assert isinstance(error.original_error, bsonic.DocumentNotFoundError)
+    assert error.original_error.id == "ada@example.com"
+
+
 class Venue(bsonic.Model, collection="gql_venues"):
     name: bsonic.Attr[str]
 

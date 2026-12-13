@@ -527,8 +527,9 @@ the model's: a required `Ref[Author]` is `AuthorType!`, an optional `Ref[Author]
 `AuthorType` (`null` when there is none, or when the author was deleted), and a list of references
 a list without the deleted ones; references that `fetch()` loaded with the read need no query at
 all. When the author of a required reference was deleted, the field fails with a
-`bsonic.DocumentNotFoundError` that names the model and the id (`Comment.author refers to an Author
-that does not exist (id ...)`), and GraphQL nulls the nearest nullable field above it, as for any
+`bsonic.DocumentNotFoundError` that names the model, and the id when it is an `ObjectId`
+(`Comment.author refers to an Author that does not exist (id ...)`; another id, which may be
+personal data, stays in its `.id`), and GraphQL nulls the nearest nullable field above it, as for any
 non-null field that fails: [delete rules](modeling.md#delete-rules)
 keep references from outliving their documents, or declare the reference optional where its target
 may go. The field keeps the GraphQL name and description it has without `refs=`

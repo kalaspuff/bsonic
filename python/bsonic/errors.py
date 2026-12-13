@@ -344,9 +344,8 @@ class RefNotFetchedError(BsonicError, LookupError):
 class DocumentNotFoundError(BsonicError):
     """No document of the model has the id: ``get_or_raise()``, ``refresh()``, and writes that need one.
 
-    The message names the model, never the id, except the one of a required reference field of
-    ``bsonic.strawberry``'s ``refs=`` whose document is gone: that message goes to the GraphQL client,
-    which can read the id from the reference anyway.
+    The message names the model, never the id (a required reference field of ``bsonic.strawberry``'s
+    ``refs=`` whose document is gone names an ``ObjectId`` id, which is never personal data).
 
     Attributes:
         model: The model class.
