@@ -71,6 +71,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`tx.without_hooks("audit")`), or write through `session.run_transaction()` and
   `session.model()` ([#602](https://github.com/kalaspuff/bsonic/issues/602)).
 
+- **Validators of defaulted fields in embedded models, when moving from another ODM**: the guide
+  for moving from another ODM showed a `validate_default=True` base for document models only, and
+  the natural port of an old library's embedded model, a plain `pydantic.BaseModel`, silently
+  stopped running its validators of fields left to their defaults, changing what writes store. The
+  guide now gives embedded classes a base of their own, says what it costs, and shows a check that
+  lists every class whose validators cover a defaulted field that pydantic does not validate
+  ([#625](https://github.com/kalaspuff/bsonic/issues/625)).
+
 ### Tests
 
 - **bsonic is checked with ty** (Astral's type checker, 1.4) beside pyright, mypy and pyrefly: the
