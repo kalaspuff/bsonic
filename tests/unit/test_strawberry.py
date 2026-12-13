@@ -391,10 +391,11 @@ def test_refs_makes_a_reference_field_the_object_type_of_its_target() -> None:
     class Everything:
         note: NoteEverythingType | None = None
 
-    assert "  writer: WriterType\n  editors: [ID!]!\n" in str(strawberry.Schema(Everything))
+    assert "  writer: WriterType!\n  editors: [ID!]!\n" in str(strawberry.Schema(Everything))
     assert "  editors: [ID!]!\n" in str(strawberry.Schema(Everything))  # the others stay ids
     printed = str(objects_schema)
-    assert "  writer: WriterType\n" in printed
+    # As nullable as the model's field (#615): a required reference is non-null, an optional one nullable.
+    assert "  writer: WriterType!\n" in printed
     assert "  editors: [WriterType!]!\n" in printed
     assert "  reviewer: WriterType\n" in printed
     assert "type NoteIds {\n  writer: ID!\n}" in str(schema)  # without refs=, the id as before
@@ -449,11 +450,11 @@ def test_refs_keeps_the_graphql_name_and_description_strawberry_gives_the_field(
     assert "  assistants: [ID!]!\n}" in printed
     # refs= makes it the target's type under the same name, with the same description.
     described = '  """Who placed the order."""\n'
-    assert f"type OrderObjects {{\n  orderNo: String!\n\n{described}  customer: WriterType\n" in printed
+    assert f"type OrderObjects {{\n  orderNo: String!\n\n{described}  customer: WriterType!\n" in printed
     assert "  assistants: [WriterType!]!\n}" in printed
-    assert '  """Who placed the order."""\n  customer: WriterType\n  assistants: [ID!]!\n}' in printed  # all_fields
+    assert '  """Who placed the order."""\n  customer: WriterType!\n  assistants: [ID!]!\n}' in printed  # all_fields
     # use_pydantic_alias=False names it by its Python name (in camel case), like the other fields.
-    assert 'type OrderNames {\n  orderNo: String!\n\n  """Who placed the order."""\n  buyer: WriterType\n}' in printed
+    assert 'type OrderNames {\n  orderNo: String!\n\n  """Who placed the order."""\n  buyer: WriterType!\n}' in printed
 
 
 @in_memory_client
@@ -474,12 +475,12 @@ async def test_reference_objects_load_through_one_loader_per_request(client: bso
     ada = await Writer.create(name="Ada")
     grace = await Writer.create(name="Grace")
     gone = await Writer.create(name="Gone")
-    for number, writer in enumerate([ada, grace, ada, gone]):
+    for number, writer in enumerate([ada, grace, ada, grace]):
         await Note.create(
             text=f"n{number}",
             writer=bsonic.Ref(writer),
             editors=[bsonic.Ref(grace), bsonic.Ref(gone)],
-            reviewer=bsonic.Ref(ada) if number % 2 else None,
+            reviewer=bsonic.Ref(gone) if number == 3 else bsonic.Ref(ada) if number % 2 else None,
         )
     await gone.delete()
     query = "{ notes { text writer { name } editors { name } reviewer { name } } }"
@@ -488,9 +489,14 @@ async def test_reference_objects_load_through_one_loader_per_request(client: bso
     assert result.errors is None
     assert result.data is not None
     notes = result.data["notes"]
-    assert [note["writer"] for note in notes] == [{"name": "Ada"}, {"name": "Grace"}, {"name": "Ada"}, None]
+    assert [note["writer"] for note in notes] == [
+        {"name": "Ada"},
+        {"name": "Grace"},
+        {"name": "Ada"},
+        {"name": "Grace"},
+    ]
     assert all(note["editors"] == [{"name": "Grace"}] for note in notes)  # a deleted document is left out
-    assert [note["reviewer"] for note in notes] == [None, {"name": "Ada"}, None, {"name": "Ada"}]
+    assert [note["reviewer"] for note in notes] == [None, {"name": "Ada"}, None, None]  # optional: null when gone
     # The notes, and the writers of every field and note in one query.
     assert [record.collection for record in usage.records] == ["gql_notes", "gql_writers"]
     # References fetch() loaded with the read need no further query.
@@ -502,7 +508,7 @@ async def test_reference_objects_load_through_one_loader_per_request(client: bso
         {"name": "Ada"},
         {"name": "Grace"},
         {"name": "Ada"},
-        None,
+        {"name": "Grace"},
     ]
     assert [record.collection for record in usage.records] == ["gql_notes", "gql_writers"]  # fetch()'s own read
     # A context object (Strawberry's FastAPI BaseContext, ...) keeps the loaders as an attribute.
@@ -538,6 +544,44 @@ async def test_reference_objects_load_through_one_loader_per_request(client: bso
     assert note is not None
     back = NoteObjectsType.from_pydantic(note).to_pydantic()
     assert (back.writer, back.editors, back.reviewer) == (note.writer, note.editors, note.reviewer)
+
+
+@in_memory_client
+async def test_a_required_reference_whose_document_is_gone_is_an_error_naming_the_model_and_the_id(
+    client: bsonic.Client,
+) -> None:
+    # A required reference is a non-null field (#615): when its document is gone, the field fails
+    # with an error that names the model and the id, and GraphQL nulls the parent, as for any
+    # non-null field that fails. Whether the loader read it, or fetch() did with the read.
+    gone = await Writer.create(name="Gone")
+    note = await Note.create(text="orphan", writer=bsonic.Ref(gone))
+    await gone.delete()
+
+    @strawberry.type
+    class OneQuery:
+        @strawberry.field
+        async def note(self, fetched: bool = False) -> NoteObjectsType | None:
+            query = Note.find(bsonic.attr(Note.id) == note.id)
+            found = await (query.fetch(bsonic.attr(Note.writer)) if fetched else query).first()
+            return None if found is None else NoteObjectsType.from_pydantic(found)
+
+    one_schema = strawberry.Schema(OneQuery)
+    for query in ("{ note { text writer { name } } }", "{ note(fetched: true) { text writer { name } } }"):
+        result = await one_schema.execute(query, context_value={})
+        assert result.data == {"note": None}
+        assert result.errors is not None
+        (error,) = result.errors
+        assert error.path == ["note", "writer"]
+        assert str(error.message) == (
+            f"Note.writer refers to a Writer that does not exist (id {gone.id}), and the field is required: "
+            "was it deleted?"
+        )
+        assert isinstance(error.original_error, bsonic.DocumentNotFoundError)
+        assert (error.original_error.model, error.original_error.id) == (Writer, gone.id)
+    # Nothing else of the note fails: its other fields resolve.
+    result = await one_schema.execute("{ note { text reviewer { name } editors { name } } }", context_value={})
+    assert result.errors is None
+    assert result.data == {"note": {"text": "orphan", "reviewer": None, "editors": []}}
 
 
 class Venue(bsonic.Model, collection="gql_venues"):
@@ -1102,7 +1146,7 @@ async def test_refs_of_a_union_makes_a_graphql_union_read_through_each_models_lo
     schema = strawberry.Schema(CorkboardQuery)
     printed = str(schema)
     assert "union WriterTypeNoteTextShow = WriterType | NoteText | Show" in printed
-    assert "  pinned: WriterTypeNoteTextShow\n" in printed  # None for a deleted document, as one model's
+    assert "  pinned: WriterTypeNoteTextShow!\n" in printed  # required, as one model's
     assert "  seen: [WriterTypeNoteTextShow!]!\n" in printed
     assert "  backup: WriterTypeNoteTextShow\n" in printed
     members = "__typename ... on WriterType { name } ... on NoteText { text } ... on Show { title }"
