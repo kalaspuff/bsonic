@@ -285,11 +285,15 @@ def test_with_index_modules_models_declared_later_get_their_indexes_and_a_failed
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     pytester.makeconftest('pytest_plugins = ["bsonic.testing.pytest"]\n')
     pytester.makeini(
-        "[pytest]\nasyncio_mode = auto\nasyncio_default_fixture_loop_scope = function\nbsonic_index_modules =\n    *\n"
+        "[pytest]\nasyncio_mode = auto\nasyncio_default_fixture_loop_scope = function\n"
+        "bsonic_index_modules =\n    plugin_package_models\n"
     )
-    pytester.makepyfile(
-        plugin_first_models=SHARED_MODELS,
-        plugin_later_models=textwrap.dedent(
+    # A package whose submodule a test imports after the first test (`*` would take the models of
+    # every module this process imported, bsonic's own tests' among them).
+    package = pytester.mkpydir("plugin_package_models")
+    (package / "__init__.py").write_text(SHARED_MODELS)
+    (package / "later.py").write_text(
+        textwrap.dedent(
             """
             import bsonic
             from bsonic import Attr
@@ -297,24 +301,26 @@ def test_with_index_modules_models_declared_later_get_their_indexes_and_a_failed
             class Badge(bsonic.Model, collection="plugin_later_badges"):
                 code: Attr[str] = bsonic.field(unique=True)
             """
-        ),
+        )
+    )
+    pytester.makepyfile(
         test_later=textwrap.dedent(
             """
             import importlib
             import pytest
             import bsonic
             from bsonic.testing import pytest as plugin
-            from plugin_first_models import Account
+            from plugin_package_models import Account
 
             async def test_first(bsonic_client):
                 await Account.create(bsonic_client, email="ada@example.com")
 
             async def test_imports_more_models(bsonic_client):
                 # Declared after the first test: the next test's client has their indexes too.
-                importlib.import_module("plugin_later_models")
+                importlib.import_module("plugin_package_models.later")
 
             async def test_later_models_have_their_indexes(bsonic_client):
-                from plugin_later_models import Badge
+                from plugin_package_models.later import Badge
                 await Badge.create(bsonic_client, code="a")
                 with pytest.raises(bsonic.UniqueConstraintError):
                     await Badge.create(bsonic_client, code="a")
