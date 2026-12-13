@@ -8,17 +8,73 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-13
+
+bsonic 0.7.3 is a release of fixes, from two trials of 0.7.2 (a web backend on a replica set, with
+FastAPI and Strawberry's GraphQL, and the port of an application from another ODM) and from
+bringing the in-memory MongoDB closer to servers. A batch or a transaction refuses a document too
+large before sending it, every `ValidationError` says what is wrong in `.errors`, `bsonic.or_()`
+of no conditions matches nothing, required references are non-null in GraphQL schemas, the
+classes of `bsonic.strawberry` are types to every type checker, the pytest plugin no longer grows
+a replica set by gigabytes, and the in-memory MongoDB refuses what it used to answer wrongly or
+crash on. The only new API is `bsonic.strawberry.from_pydantic()` and `to_pydantic()`, typed
+helpers that give pyright users back what the fix of the classes' types took from them.
+
+**Upgrading from 0.7.2.** Nothing needs changing for code that works as it should; check these
+(details below):
+
+- **`bsonic.or_()` of no conditions matches no document**, where it raised `ValueError`: `a |
+  or_()` is `a`, and `a & or_()` matches nothing. `bsonic.and_()` of no conditions is still
+  refused.
+- **A document over 16 MiB is refused on its own, before anything is sent**: a batch reports it
+  alone in `BatchWriteError.failed` and sends its other writes (`batch_create()` creates the
+  others, where it raised `DocumentTooLargeError` and created none); in a transaction it is a
+  `TransactionCanceledError` with the `DocumentTooLargeError` in `.errors`, on servers as on the
+  in-memory MongoDB (servers raised a bare `DocumentTooLargeError`), so a handler that answers 413
+  looks there; `update()` and `find_one_and_update()` refuse an update document over 16 MiB.
+- **`ValidationError.errors` lists the problem** of the errors where it was empty
+  (`InvalidDocumentError`, `DocumentTooLargeError`, a refused argument): one `FieldError` at its
+  path within the document, or at `"__model__"`. A handler that answers with `.errors` answers
+  one entry where it answered `[]`. Errors that set their own field errors, `DocumentDecodeError`
+  among them, are as before.
+- **GraphQL schemas of `bsonic.strawberry`'s `refs=`**: a required reference (`Ref[Author]`) is
+  non-null, `author: AuthorType!`, where it was nullable, which clients generated from the schema
+  see; `Ref[Author] | None` stays `AuthorType`. A required reference whose document was deleted
+  fails its field with `DocumentNotFoundError`, where 0.7.2 answered `author: null`, and GraphQL
+  nulls the nearest nullable field above it, as for any non-null field: for a post in a `posts:
+  [PostType!]!` list, the whole `posts` field (or further up, when that is non-null too).
+- **What type checkers see of `bsonic.strawberry.type()` and `input()`**: pyright, mypy, pyrefly
+  and ty all see the class you wrote, with a keyword-only `__init__` of the fields it declares (a
+  declared field whose model gives it a default stays required to them, and an `all_fields=True`
+  class takes no arguments). pyright no longer sees the `from_pydantic()` and `to_pydantic()` that
+  the decorator adds: call `bsonic.strawberry.from_pydantic(AuthorType, author)` and
+  `bsonic.strawberry.to_pydantic(given, Author)`, new in 0.7.3 and typed for every checker, or mark
+  the calls `# type: ignore[attr-defined]`.
+- **Messages and API errors**: an invalid `bsonic.ObjectId` path or query parameter gives FastAPI
+  one 422 error at the parameter, `"type": "object_id"`, where it gave two at pydantic's
+  internals. Messages say "an Order" and "on its only attempt"; the `ServerSelectionError` of a
+  cursor whose server is gone says that a cursor reads its next batch only from the server that
+  opened it; and the refusal of a typed condition in a raw collection call says what to write
+  instead. Tests that match on message text need to follow.
+- **The pytest plugin on a server, with `bsonic_index_modules`**: the tests of a worker share one
+  database, `bsonic_test_<worker>_...`, whose indexes are made once and which is put back as new
+  after each test, rather than a database named for each test; and the fixture's `createIndexes`
+  commands come from a client of the plugin's own, which a test's telemetry and middleware no
+  longer see. Without `bsonic_index_modules`, with a `default_database`, or on the in-memory
+  MongoDB, nothing changes.
+- **The in-memory MongoDB refuses more, and answers with servers' codes**: a command that brings a
+  string or a field name that is not valid UTF-8 is refused whole (`UnsupportedFeatureError`; an
+  `insert_many()` or a batch with one such document inserts none), so a test of how an
+  application reads such stored documents needs a server; a pipeline that keeps more than 256 MiB
+  for one document, or an `$unwind` that makes more than 256 MiB of copies of one, is
+  `UnsupportedFeatureError` (an array of small values that `$concatArrays` doubles reaches this
+  before its own 64 MiB limit); `create` with an option no server knows fails with 40415, an
+  unknown stage after one it does not run with 40324, `$out` and `$merge` of a value that is
+  neither a name nor a document with 16990 and 14, `getParameter` outside `admin` with 13, and a
+  collectionless `$listCatalog` there with 73. Servers are unchanged.
+
 ### Bug fixes
 
-- **A raw collection call given a typed condition says what to write instead**: a `bsonic.Condition`
-  passed where a raw `client.collection(...)` call takes a filter (`count_documents()`, `find()`,
-  `update_one()`, an aggregation stage or `$match`) was refused as "must be a dict (or another
-  mapping), got _And", naming a class of bsonic's own. The refusal now says that it is a bsonic
-  condition, that a raw call takes its MongoDB filter (`condition.to_filter()`), and how to read and
-  write through the model instead (`Model.find(client, condition)` and `.count()`, `.ids()`,
-  `.distinct(path)`, `.update(...)`, `.delete()`). An update action given as a raw update, and a
-  sort key or a path given as a raw sort, say the same of themselves
-  ([#626](https://github.com/kalaspuff/bsonic/issues/626)).
 - **A document too large is refused before a batch or a transaction sends it**: bsonic refused an
   insert or a replacement over 16 MiB before sending it only in single writes and `insert_many()`.
   In a batch on MongoDB 8.0 and later, a write over 16 MiB and 16 KiB made the server refuse the
@@ -30,7 +86,130 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   backend: a batch reports it alone in `BatchWriteError.failed` and sends its other writes
   (`batch_create()` included, which used to raise `DocumentTooLargeError` and create none), and a
   transaction raises `TransactionCanceledError` with it in `.errors`. `update()` and
-  `find_one_and_update()` refuse an update document over 16 MiB the same way ([#601](https://github.com/kalaspuff/bsonic/issues/601)).
+  `find_one_and_update()` refuse an update document over 16 MiB the same way ([#606](https://github.com/kalaspuff/bsonic/pull/606), [#601](https://github.com/kalaspuff/bsonic/issues/601)).
+- **Every `ValidationError` lists its problem in `.errors`**: an `InvalidDocumentError` (a `dict`
+  key that starts with `$` or holds `.`, documents nested too deep, an integer over 64 bits), a
+  `DocumentTooLargeError` and the refusals of arguments had an empty `.errors`, so a handler that
+  answers with it (the web applications guide's 422 handler) answered `{"detail": []}`. Such an
+  error now lists the one problem it names as a `FieldError`: at its path within the document
+  (`metadata`, `metadata[…]`, without the model's name), or at `"__model__"` when it is the whole
+  document's or request's; values stay out, as in the messages. The web applications guide answers
+  a `DocumentTooLargeError` with a 413 ([#607](https://github.com/kalaspuff/bsonic/pull/607), [#600](https://github.com/kalaspuff/bsonic/issues/600)).
+- **`bsonic.or_()` of no conditions matches no document**: it raised `ValueError`, so a filter
+  layer that builds alternatives from a list that may be empty
+  (`or_(*(Order.customer == c for c in visible))`) had to check for the empty list first, and had
+  no way to say "match nothing" (the guides now give this one, sent as `{"_id": {"$in": []}}`). It
+  goes away when combined (`a | or_()` is `a`, `a & or_()` matches nothing), and works wherever a
+  condition goes: queries, `elem_match()`, `pull()`, `where()`'s array filters and `expr.cond()`.
+  `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
+  match every document (or none) by mistake more often than on purpose; their messages now say to
+  use `or_()` to match nothing and `find()` without a condition to match everything ([#628](https://github.com/kalaspuff/bsonic/pull/628), [#641](https://github.com/kalaspuff/bsonic/pull/641), [#620](https://github.com/kalaspuff/bsonic/issues/620)).
+- **`pull()` of a negated condition on an array of values is taken by servers**: `Item.tags.pull(lambda
+  tag: ~(tag == "x"))` was sent as `{"$pull": {"tags": {"$not": {"$eq": "x"}}}}`, which servers (and
+  the in-memory MongoDB) refuse with "unknown top level operator: $not": they read a `$pull`
+  condition that starts with `$not` as a query on the fields of document elements. Another of the
+  condition's operators now goes first, or `$nin` of no values (which every element passes) when
+  `$not` is its only one, so the same elements are removed ([#645](https://github.com/kalaspuff/bsonic/pull/645), [#639](https://github.com/kalaspuff/bsonic/issues/639)).
+- **A required reference of `bsonic.strawberry`'s `refs=` is non-null in the GraphQL schema**:
+  `refs=` made every reference field nullable, so a required `Ref[Author]` became `author:
+  AuthorType` and a port's public schema changed for every required reference. The field now
+  follows the model's annotation: a required reference is `AuthorType!`, and `Ref[Author] | None`
+  stays `AuthorType`. When the document of a required reference is gone, the field fails with a
+  `DocumentNotFoundError` that names the model (and the id when it is an `ObjectId`; another id stays
+  in `.id`, out of what the client sees), and GraphQL nulls the nearest nullable
+  field above it; an optional reference resolves to `null` then, as before
+  ([#623](https://github.com/kalaspuff/bsonic/pull/623), [#615](https://github.com/kalaspuff/bsonic/issues/615)).
+- **Papercuts of a web backend**: an invalid `bsonic.ObjectId` path or query parameter (which
+  FastAPI validates in pydantic's Python mode) gave two 422 errors, one for each choice of its
+  schema, at locations that named pydantic's internals; it is now one error at the parameter's
+  location (`"type": "object_id"`, "Input should be an ObjectId: 24 hexadecimal digits"). Messages
+  put "an" before a name that takes it ("create() of an Order", "an int") rather than "a Order". A
+  transaction that conflicted on its only attempt says "on its only attempt" rather than "on each of
+  1 attempts". A client used in a parent process says in the child that it "was used before
+  fork()", and the deployment guide says that a client the parent created and never used is not
+  refused. The guides' FastAPI lifespans are annotated `AsyncGenerator[None]` (pyright's strict
+  mode refuses `AsyncIterator` with `@asynccontextmanager`), and their codec recipes mark their
+  methods `@override` ([#609](https://github.com/kalaspuff/bsonic/pull/609), [#604](https://github.com/kalaspuff/bsonic/issues/604)).
+- **A cursor whose server is gone is no longer said to need a primary**: when the member that
+  opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
+  read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
+  the members that answered, the new primary among them, suited the operation because "a read of
+  the primary needs a primary". It now says that a cursor reads its next batch only from the
+  server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
+- **A raw collection call given a typed condition says what to write instead**: a `bsonic.Condition`
+  passed where a raw `client.collection(...)` call takes a filter (`count_documents()`, `find()`,
+  `update_one()`, an aggregation stage or `$match`) was refused as "must be a dict (or another
+  mapping), got _And", naming a class of bsonic's own. The refusal now says that it is a bsonic
+  condition, that a raw call takes its MongoDB filter (`condition.to_filter()`), and how to read and
+  write through the model instead (`Model.find(client, condition)` and `.count()`, `.ids()`,
+  `.distinct(path)`, `.update(...)`, `.delete()`). An update action given as a raw update, and a
+  sort key or a path given as a raw sort, say the same of themselves
+  ([#632](https://github.com/kalaspuff/bsonic/pull/632), [#626](https://github.com/kalaspuff/bsonic/issues/626)).
+- **The refusal of a union whose documents look alike names a field that could choose its member**:
+  a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
+  PayloadV2`) was refused with the discriminator and the codec as the ways out, which add a field
+  to each stored document or duplicate what a sibling field already says. The refusal now also
+  gives the way of a field declared before the union that says which member it is (a schema
+  version): `Annotated[PayloadV1 | PayloadV2, bsonic.ChosenBy("schema_version", {1: PayloadV1, 2:
+  PayloadV2})]` on a pydantic model, `field(chosen_by=...)` on a native one, naming the model's
+  own `int`, `str`, `Literal` and enum fields declared before it, which could
+  ([#633](https://github.com/kalaspuff/bsonic/pull/633), [#627](https://github.com/kalaspuff/bsonic/issues/627)).
+
+### Typing
+
+- **Classes made by `bsonic.strawberry.type()` and `input()` work as types under every type
+  checker**: the decorators were annotated as returning Strawberry's
+  `type[StrawberryTypeFromPydantic[M]]`, so ty 1.x refused every annotation that named a decorated
+  class (`-> AuthorType | None` in a resolver: `invalid-type-form`), and pyright read the name as
+  Strawberry's protocol, without the class's own fields. They now return the class they are given,
+  which pyright, mypy, pyrefly and ty all see as the class you wrote, with a keyword-only
+  `__init__` of the fields it declares (`dataclass_transform`, as `strawberry.type` has; mypy and
+  pyrefly took no arguments before, and a declared field whose model gives it a default stays
+  required to them). No checker sees the `from_pydantic()` and `to_pydantic()` methods that the
+  decorator adds when the class is created, which pyright accepted in 0.7.2, so two functions call
+  them with types that pyright, mypy (with pydantic's plugin too), pyrefly and ty see:
+  `bsonic.strawberry.from_pydantic(AuthorType, author)` gives an `AuthorType`, and
+  `bsonic.strawberry.to_pydantic(given, Author)` an `Author` (the model the class was made for, or
+  a base class of it); a class that no decorator of `bsonic.strawberry` made is refused with a
+  `TypeError`. The guides call them without ignore marks. The methods are unchanged, and a call of
+  one needs `# type: ignore[attr-defined]` (`# ty: ignore[missing-attribute]` for ty) under a
+  checker ([#610](https://github.com/kalaspuff/bsonic/pull/610), [#643](https://github.com/kalaspuff/bsonic/pull/643), [#603](https://github.com/kalaspuff/bsonic/issues/603), [#637](https://github.com/kalaspuff/bsonic/issues/637)).
+- **pydantic's mypy plugin types a `PydanticModel` that extends a plain pydantic model**: with
+  `plugins = pydantic.mypy`, mypy refused the fields a stored model inherits from a plain
+  `pydantic.BaseModel` base (`class StoredEvent(Event, bsonic.PydanticModel)`) in its constructor
+  and `create()` ("Unexpected keyword argument"), since the plugin turns off the
+  `dataclass_transform` of pydantic's metaclass only, not of the one bsonic derives from it. Type
+  checkers now see pydantic's metaclass; nothing changes at runtime
+  ([#644](https://github.com/kalaspuff/bsonic/pull/644), [#638](https://github.com/kalaspuff/bsonic/issues/638)).
+- **bsonic is checked with ty** (Astral's type checker, 1.4) beside pyright, mypy and pyrefly: the
+  typing suite and the examples (`scripts/check_typing.py`: each `assert_type` holds and refusals
+  fall on exactly the marked lines) and the guides' code (`scripts/check_guides.py`), in CI. Where
+  ty reads code differently from the others, the suite records it: ty keeps literal types in an
+  inferred type variable (`expr.cond(..., then="bulk", otherwise="single")` is an
+  `Expression[Literal["bulk", "single"]]`, still an `Expression[str]` where one is wanted), does not
+  refuse a keyword that a `**kwargs: Unpack[TypedDict]` leaves undeclared
+  (`client.watch(Order, pipeline=[])`), and, as pyright does, checks a model's class keywords ([#613](https://github.com/kalaspuff/bsonic/pull/613)).
+
+### Testing and the in-memory MongoDB
+
+- **The pytest plugin no longer grows a replica set by gigabytes**: on a server, `bsonic_client`
+  made a new database for every test, ensured the indexes of every model of `bsonic_index_modules`
+  there and dropped it after the test, which took about half a second a test for 40 models and
+  made each member of a replica set grow past 2 GiB within a hundred tests. With
+  `bsonic_index_modules`, each worker now has a database of its own whose collections and indexes
+  are made once, and which is put back after each test: emptied, with the collections the test made
+  dropped and those it dropped or changed made again, so each test still finds it as new (about
+  4 ms a test; 1,000 tests kept each member under 300 MiB). The database is named
+  `bsonic_test_<worker>_...` rather than for the test, and dropped as the run ends. The testing
+  guide says what a run costs a replica set, and how `minSnapshotHistoryWindowInSeconds=0` helps
+  ([#640](https://github.com/kalaspuff/bsonic/pull/640), [#635](https://github.com/kalaspuff/bsonic/issues/635)).
+- **The in-memory MongoDB refuses strings and field names that are not valid UTF-8**: a document
+  built from bytes (`bsonic.RawDocument`) whose strings or field names are not valid UTF-8 was
+  stored, and the query engine then read such an element as missing, where a server reads it as a
+  string of its bytes: `{"s": {"$exists": True}}` counted 0 where a server counts 1, and
+  `$objectToArray` left the field out. The in-memory MongoDB now refuses a command that brings
+  such a string or name (a document to insert, a replacement, an update, a filter, a pipeline)
+  with `UnsupportedFeatureError` naming where it is, before it runs; servers are unchanged ([#621](https://github.com/kalaspuff/bsonic/pull/621), [#582](https://github.com/kalaspuff/bsonic/issues/582)).
 - **The in-memory MongoDB answers more commands with servers' codes**: `create` with an option
   no server knows (`{"create": "c", "bogus": 1}`) is refused with 40415 (`IDLUnknownField`), as
   servers refuse it before anything else, rather than as an unsupported option (options servers
@@ -42,42 +221,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   8.0, 263, as before), and a collectionless `$listCatalog` there with 73, which aborts a
   transaction, rather than 263; each refusal that a server makes as it parses a command leaves the transaction as a server does
   (a first command never starts it, a later one leaves it running)
-  ([#583](https://github.com/kalaspuff/bsonic/issues/583), [#588](https://github.com/kalaspuff/bsonic/issues/588)).
-- **Papercuts of a web backend**: an invalid `bsonic.ObjectId` path or query parameter (which
-  FastAPI validates in pydantic's Python mode) gave two 422 errors, one for each choice of its
-  schema, at locations that named pydantic's internals; it is now one error at the parameter's
-  location (`"type": "object_id"`, "Input should be an ObjectId: 24 hexadecimal digits"). Messages
-  put "an" before a name that takes it ("create() of an Order", "an int") rather than "a Order". A
-  transaction that conflicted on its only attempt says "on its only attempt" rather than "on each of
-  1 attempts". A client used in a parent process says in the child that it "was used before
-  fork()", and the deployment guide says that a client the parent created and never used is not
-  refused. The guides' FastAPI lifespans are annotated `AsyncGenerator[None]` (pyright's strict
-  mode refuses `AsyncIterator` with `@asynccontextmanager`), and their codec recipes mark their
-  methods `@override` ([#604](https://github.com/kalaspuff/bsonic/issues/604)).
-- **The in-memory MongoDB refuses strings and field names that are not valid UTF-8**: a document
-  built from bytes (`bsonic.RawDocument`) whose strings or field names are not valid UTF-8 was
-  stored, and the query engine then read such an element as missing, where a server reads it as a
-  string of its bytes: `{"s": {"$exists": True}}` counted 0 where a server counts 1, and
-  `$objectToArray` left the field out. The in-memory MongoDB now refuses a command that brings
-  such a string or name (a document to insert, a replacement, an update, a filter, a pipeline)
-  with `UnsupportedFeatureError` naming where it is, before it runs; servers are unchanged ([#582](https://github.com/kalaspuff/bsonic/issues/582)).
-- **The pytest plugin no longer grows a replica set by gigabytes**: on a server, `bsonic_client`
-  made a new database for every test, ensured the indexes of every model of `bsonic_index_modules`
-  there and dropped it after the test, which took about half a second a test for 40 models and
-  made each member of a replica set grow past 2 GiB within a hundred tests. With
-  `bsonic_index_modules`, each worker now has a database of its own whose collections and indexes
-  are made once, and which is put back after each test: emptied, with the collections the test made
-  dropped and those it dropped or changed made again, so each test still finds it as new (about
-  4 ms a test; 1,000 tests kept each member under 300 MiB). The database is named
-  `bsonic_test_<worker>_...` rather than for the test, and dropped as the run ends. The testing
-  guide says what a run costs a replica set, and how `minSnapshotHistoryWindowInSeconds=0` helps
-  (#635).
-- **A cursor whose server is gone is no longer said to need a primary**: when the member that
-  opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
-  read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
-  the members that answered, the new primary among them, suited the operation because "a read of
-  the primary needs a primary". It now says that a cursor reads its next batch only from the
-  server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
+  ([#622](https://github.com/kalaspuff/bsonic/pull/622), [#583](https://github.com/kalaspuff/bsonic/issues/583), [#588](https://github.com/kalaspuff/bsonic/issues/588)).
 - **The in-memory MongoDB refuses pipelines that multiply a document, rather than aborting**:
   stages that copy a document several times each (`$map`, array and object literals, a `$let`
   variable read twice, many fields of a `$set` that read `$$ROOT`), repeated or nested, grew one
@@ -87,84 +231,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   values (64 bytes a value, and what its data holds; what an expression only reads, such as an
   array `$filter` walks, is not counted), and `$unwind` may make 256 MiB of copies of one
   document; past that, `UnsupportedFeatureError`. Servers stream what stages make and take such
-  pipelines (#581).
-- **Every `ValidationError` lists its problem in `.errors`**: an `InvalidDocumentError` (a `dict`
-  key that starts with `$` or holds `.`, documents nested too deep, an integer over 64 bits), a
-  `DocumentTooLargeError` and the refusals of arguments had an empty `.errors`, so a handler that
-  answers with it (the web applications guide's 422 handler) answered `{"detail": []}`. Such an
-  error now lists the one problem it names as a `FieldError`: at its path within the document
-  (`metadata`, `metadata[…]`, without the model's name), or at `"__model__"` when it is the whole
-  document's or request's; values stay out, as in the messages. The web applications guide answers
-  a `DocumentTooLargeError` with a 413 ([#600](https://github.com/kalaspuff/bsonic/issues/600)).
-- **A required reference of `bsonic.strawberry`'s `refs=` is non-null in the GraphQL schema**:
-  `refs=` made every reference field nullable, so a required `Ref[Author]` became `author:
-  AuthorType` and a port's public schema changed for every required reference. The field now
-  follows the model's annotation: a required reference is `AuthorType!`, and `Ref[Author] | None`
-  stays `AuthorType`. When the document of a required reference is gone, the field fails with a
-  `DocumentNotFoundError` that names the model (and the id when it is an `ObjectId`; another id stays
-  in `.id`, out of what the client sees), and GraphQL nulls the nearest nullable
-  field above it; an optional reference resolves to `null` then, as before
-  ([#615](https://github.com/kalaspuff/bsonic/issues/615)).
-- **`bsonic.strawberry.from_pydantic()` and `to_pydantic()` convert with types every checker sees**:
-  since classes made by `bsonic.strawberry.type()` and `input()` are the classes written (below),
-  pyright no longer saw their `from_pydantic()` and `to_pydantic()` methods, which it accepted in
-  0.7.2, and refused every call. `bsonic.strawberry.from_pydantic(AuthorType, author)` (an
-  `AuthorType`) and `bsonic.strawberry.to_pydantic(given, Author)` (an `Author`; the model the class
-  was made for, or a base class of it) call those methods and are typed for pyright, mypy (with
-  pydantic's plugin too), pyrefly and ty; a class no decorator of `bsonic.strawberry` made is refused
-  with a `TypeError`. The methods are unchanged, and the guides call the functions without ignore
-  marks ([#637](https://github.com/kalaspuff/bsonic/issues/637)).
-- **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
-  decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
-  1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
-  `invalid-type-form`), and pyright read the name as Strawberry's protocol, without the class's
-  own fields. They now return the class they are given, which pyright, mypy, pyrefly and ty all
-  see as the class you wrote, with a keyword-only `__init__` of the fields it declares
-  (`dataclass_transform`, as `strawberry.type` has; mypy and pyrefly took no arguments before, and
-  a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
-  decorator adds when the class is created: pyright users mark the calls as the guides do
-  (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
-- **`bsonic.or_()` of no conditions matches no document**: it raised `ValueError`, so a filter
-  layer that builds alternatives from a list that may be empty
-  (`or_(*(Order.customer == c for c in visible))`) had to check for the empty list first, and had
-  no way to say "match nothing" (the guides now give this one, sent as `{"_id": {"$in": []}}`). It
-  goes away when combined (`a | or_()` is `a`, `a & or_()` matches nothing), and works wherever a
-  condition goes: queries, `elem_match()`, `pull()`, `where()`'s array filters and `expr.cond()`.
-  `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
-  match every document (or none) by mistake more often than on purpose; their messages now say to
-  use `or_()` to match nothing and `find()` without a condition to match everything ([#620](https://github.com/kalaspuff/bsonic/issues/620)).
-- **pydantic's mypy plugin types a `PydanticModel` that extends a plain pydantic model**: with
-  `plugins = pydantic.mypy`, mypy refused the fields a stored model inherits from a plain
-  `pydantic.BaseModel` base (`class StoredEvent(Event, bsonic.PydanticModel)`) in its constructor
-  and `create()` ("Unexpected keyword argument"), since the plugin turns off the
-  `dataclass_transform` of pydantic's metaclass only, not of the one bsonic derives from it. Type
-  checkers now see pydantic's metaclass; nothing changes at runtime
-  ([#638](https://github.com/kalaspuff/bsonic/issues/638)).
-- **The refusal of a union whose documents look alike names a field that could choose its member**:
-  a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
-  PayloadV2`) was refused with the discriminator and the codec as the ways out, which add a field
-  to each stored document or duplicate what a sibling field already says. The refusal now also
-  gives the way of a field declared before the union that says which member it is (a schema
-  version): `Annotated[PayloadV1 | PayloadV2, bsonic.ChosenBy("schema_version", {1: PayloadV1, 2:
-  PayloadV2})]` on a pydantic model, `field(chosen_by=...)` on a native one, naming the model's
-  own `int`, `str`, `Literal` and enum fields declared before it, which could
-  ([#627](https://github.com/kalaspuff/bsonic/issues/627)).
-- **`pull()` of a negated condition on an array of values is taken by servers**: `Item.tags.pull(lambda
-  tag: ~(tag == "x"))` was sent as `{"$pull": {"tags": {"$not": {"$eq": "x"}}}}`, which servers (and
-  the in-memory MongoDB) refuse with "unknown top level operator: $not": they read a `$pull`
-  condition that starts with `$not` as a query on the fields of document elements. Another of the
-  condition's operators now goes first, or `$nin` of no values (which every element passes) when
-  `$not` is its only one, so the same elements are removed ([#639](https://github.com/kalaspuff/bsonic/issues/639)).
+  pipelines ([#629](https://github.com/kalaspuff/bsonic/pull/629), [#581](https://github.com/kalaspuff/bsonic/issues/581)).
 
 ### Documentation
 
-- **A `PydanticModel` declares its indexes as `ClassVar[bsonic.Index]`**: pydantic's mypy plugin
-  (`plugins = ["pydantic.mypy"]`) refuses every class attribute of a pydantic model without an
-  annotation, so each `by_city = bsonic.Index("address.city")` written as the guides wrote it was an
-  error ("Untyped fields disallowed"). The pydantic, modeling and moving-from-another-ODM guides and
-  the pydantic example annotate them `ClassVar[bsonic.Index]` (and a shard key
-  `ClassVar[bsonic.ShardKey]`), which bsonic declares as it does the bare form, and the typing suite
-  runs mypy with pydantic's plugin on that form ([#624](https://github.com/kalaspuff/bsonic/issues/624)).
 - **Hooks of `client.transaction()` writes run after the commit, outside the transaction**: the
   usage guide's audit-log recipe and the outbox of the repositories guide wrote their entry with
   `(context.session or context.client)`, "in the write's transaction, if any", but the writes of a
@@ -174,33 +244,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (usage, repositories, transactions) now say so, and show how to keep the entry in the
   transaction: register it in the block with the hook skipped for that write
   (`tx.without_hooks("audit")`), or write through `session.run_transaction()` and
-  `session.model()` ([#602](https://github.com/kalaspuff/bsonic/issues/602)).
-
+  `session.model()` ([#608](https://github.com/kalaspuff/bsonic/pull/608), [#602](https://github.com/kalaspuff/bsonic/issues/602)).
 - **Validators of defaulted fields in embedded models, when moving from another ODM**: the guide
   for moving from another ODM showed a `validate_default=True` base for document models only, and
   the natural port of an old library's embedded model, a plain `pydantic.BaseModel`, silently
   stopped running its validators of fields left to their defaults, changing what writes store. The
   guide now gives embedded classes a base of their own, says what it costs, and shows a check that
   lists every class whose validators cover a defaulted field that pydantic does not validate
-  ([#625](https://github.com/kalaspuff/bsonic/issues/625)).
-
+  ([#630](https://github.com/kalaspuff/bsonic/pull/630), [#625](https://github.com/kalaspuff/bsonic/issues/625)).
+- **A `PydanticModel` declares its indexes as `ClassVar[bsonic.Index]`**: pydantic's mypy plugin
+  (`plugins = ["pydantic.mypy"]`) refuses every class attribute of a pydantic model without an
+  annotation, so each `by_city = bsonic.Index("address.city")` written as the guides wrote it was an
+  error ("Untyped fields disallowed"). The pydantic, modeling and moving-from-another-ODM guides and
+  the pydantic example annotate them `ClassVar[bsonic.Index]` (and a shard key
+  `ClassVar[bsonic.ShardKey]`), which bsonic declares as it does the bare form, and the typing suite
+  runs mypy with pydantic's plugin on that form ([#631](https://github.com/kalaspuff/bsonic/pull/631), [#624](https://github.com/kalaspuff/bsonic/issues/624)).
 - **Hashes that covered loaded references**: `bsonic guide moving-from-another-odm` has a checked
   recipe that dumps a model with each fetched reference replaced by its document's JSON, at any
   depth, for content hashes that an ODM computed over loaded references, and refuses a reference
   that is not fetched or whose document is gone rather than fall back to its id; the traps section
   says to compare recomputed hashes with stored ones on documents that hold references
-  ([#634](https://github.com/kalaspuff/bsonic/issues/634)).
-
-### Tests
-
-- **bsonic is checked with ty** (Astral's type checker, 1.4) beside pyright, mypy and pyrefly: the
-  typing suite and the examples (`scripts/check_typing.py`: each `assert_type` holds and refusals
-  fall on exactly the marked lines) and the guides' code (`scripts/check_guides.py`), in CI. Where
-  ty reads code differently from the others, the suite records it: ty keeps literal types in an
-  inferred type variable (`expr.cond(..., then="bulk", otherwise="single")` is an
-  `Expression[Literal["bulk", "single"]]`, still an `Expression[str]` where one is wanted), does not
-  refuse a keyword that a `**kwargs: Unpack[TypedDict]` leaves undeclared
-  (`client.watch(Order, pipeline=[])`), and, as pyright does, checks a model's class keywords.
+  ([#636](https://github.com/kalaspuff/bsonic/pull/636), [#634](https://github.com/kalaspuff/bsonic/issues/634)).
 
 ## [0.7.2] - 2026-12-12
 
