@@ -103,6 +103,7 @@ from bsonic._schema import (
     _check_datetime,
     _check_timedelta,
     _chosen_by_in,
+    _IndistinguishableError,
     _is_immutable,
     check_key,
     check_same_id,
@@ -121,6 +122,7 @@ from bsonic._schema import (
     stored_hint,
     stored_values,
     takes_none,
+    with_chosen_by,
 )
 from bsonic.attributes import (
     MISSING,
@@ -1666,7 +1668,10 @@ def build_schema(cls: type) -> Schema:
                 annotation, where, info, specs, pydantic=True, validate=_chooser_validation(cls, info.chosen_by[0])
             )
         else:
-            spec = resolve_type(annotation, where, info, fallback=fallback)
+            try:
+                spec = resolve_type(annotation, where, info, fallback=fallback)
+            except _IndistinguishableError as error:
+                raise with_chosen_by(error, annotation, where, specs, pydantic=True) from None
         if fallback.secret:
             info.secret = True
         stored = "_id" if role == "id" else (info.stored_name or attr)
