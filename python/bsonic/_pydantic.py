@@ -1903,7 +1903,17 @@ def discriminator_of(cls: type, name: str, where: str) -> tuple[str, Any] | None
 # ---- the model class -----------------------------------------------------------------------------
 
 
-class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
+if TYPE_CHECKING:
+    # Type checkers see pydantic's own metaclass: pydantic's mypy plugin turns its
+    # `dataclass_transform` off and types the model itself (fields inherited from plain pydantic
+    # bases included), which it does for no other metaclass (#638); every other checker reads the
+    # same `dataclass_transform` from it as from `_ModelMetaclass`.
+    _Metaclass = ModelMetaclass
+else:
+    _Metaclass = _ModelMetaclass
+
+
+class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     """A pydantic model whose documents bsonic stores in a collection.
 
     It is a real pydantic model (validation, ``model_dump()``, JSON schema, FastAPI) and has the
