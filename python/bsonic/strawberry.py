@@ -732,7 +732,7 @@ def _ref_resolver(
             raise TypeError(
                 f"bsonic.strawberry: {builtins.type(self).__name__}.{name} resolves the references from_pydantic() "
                 f"kept, and this instance was made otherwise: make it with "
-                f"{builtins.type(self).__name__}.from_pydantic(instance)"
+                f"bsonic.strawberry.from_pydantic({builtins.type(self).__name__}, instance)"
             )
         if held is None:
             return None
@@ -1143,7 +1143,9 @@ def ref_loader[M, T](
     The resolvers of a request ask ``await loader.load(ref)`` for each reference they meet, and
     the loader reads all of those of one pass of the event loop with :func:`bsonic.fetch_refs`
     (one query for each model, each id once). ``convert`` turns a document into what the resolver
-    returns (``AuthorType.from_pydantic``); a reference whose document is gone loads ``None``.
+    returns (``functools.partial(bsonic.strawberry.from_pydantic, AuthorType)``, which type checkers
+    type, where ``AuthorType.from_pydantic`` is a method none of them sees); a reference whose
+    document is gone loads ``None``.
     Make one loader per request, as a loader caches what it loaded.
 
     Args:
