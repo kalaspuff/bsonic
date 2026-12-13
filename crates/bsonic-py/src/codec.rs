@@ -144,6 +144,14 @@ pub(crate) fn type_name(value: &Bound<'_, PyAny>) -> String {
     value.get_type().name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
 }
 
+/// What a refusal calls a typed object of bsonic's (a condition, an update action, a sort key)
+/// given where a document or a value goes, and what to write instead
+/// (`bsonic.expressions._typed`): `None` for any other value. Asked on the way to an error only.
+fn typed(value: &Bound<'_, PyAny>) -> Option<(String, String)> {
+    let typed = value.py().import("bsonic.expressions").and_then(|module| module.getattr("_typed")).ok()?;
+    typed.call1((value,)).and_then(|advice| advice.extract::<Option<(String, String)>>()).ok().flatten()
+}
+
 /// A value as messages name it without quoting it (it may be data): `None`, a class by its name
 /// (code), anything else by its type (`a str`, `an int`).
 pub(crate) fn described(value: &Bound<'_, PyAny>) -> String {
@@ -525,7 +533,10 @@ impl<'py> Encoder<'py> {
                 self.element(&key, &item, depth)?;
             }
         } else {
-            return Err(refuse(format!("must be a dict (or another mapping), got {}", type_name(value))));
+            return Err(refuse(match typed(value) {
+                Some((name, advice)) => format!("must be a dict (or another mapping), got {name}: {advice}"),
+                None => format!("must be a dict (or another mapping), got {}", type_name(value)),
+            }));
         }
         self.buffer.push(0);
         self.patch_length(start)
@@ -922,6 +933,9 @@ impl<'py> Encoder<'py> {
         // Last: a value that would be refused is stored by the codec of its type, if it has one.
         if let Some(tag) = self.by_type_codec(value, depth)? {
             return Ok(tag);
+        }
+        if let Some((name, advice)) = typed(value) {
+            return Err(refuse(format!("cannot store {name} as BSON: {advice}")));
         }
         Err(refuse(format!(
             "cannot store a value of type {} as BSON; use str, int, float, bool, None, dict, list, tuple, bytes, \

@@ -291,6 +291,7 @@ async def test_events_over_16_mib_are_joined(ready: bsonic.Client) -> None:
     assert stream.resume_token == change.resume_token or stream.resume_token is not None
 
 
+@pytest.mark.server("strings that are not valid UTF-8, which it refuses")
 async def test_a_change_whose_string_is_not_valid_utf8_raises_for_it_alone(ready: bsonic.Client) -> None:
     notes = ready.model(Note)
     marker = "MARKER"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 from datetime import UTC, datetime
 from typing import Any
@@ -47,6 +48,64 @@ async def test_insert_many_takes_any_iterable_but_not_one_document(collection: b
         await collection.insert_many({"n": 1})  # type: ignore[arg-type]
     with pytest.raises(bsonic.ValidationError, match="at least one document"):
         await collection.insert_many([])
+
+
+class _Order(bsonic.Model, collection="orders"):
+    customer: bsonic.Attr[str]
+    total: bsonic.Attr[int]
+
+
+async def test_raw_calls_given_typed_conditions_say_what_to_write_instead(collection: bsonic.Collection) -> None:
+    # A port moves to typed conditions one call at a time, and hands them to raw calls (#626): the
+    # refusal says what they are, and what a raw call takes instead, never bsonic's internal classes.
+    await collection.insert_one({"_id": 1, "customer": "ada", "total": 3})
+    condition = (_Order.total > 1) & (_Order.customer == "ada")
+    # Any: raw calls are typed to take dicts, and an application that type-checks loosely passes these anyway.
+    typed: Any = condition
+    one: Any = _Order.total > 1
+    told = r"got a bsonic condition: a raw collection takes its MongoDB filter, condition\.to_filter\(\); or read and"
+    for call in (
+        lambda: collection.count_documents(typed),
+        lambda: collection.count_documents(one),
+        lambda: collection.find_one(typed),
+        lambda: collection.find(typed).to_list(),
+        lambda: collection.distinct("total", typed),
+        lambda: collection.update_one(typed, {"$set": {"total": 1}}),
+        lambda: collection.delete_many(typed),
+        lambda: collection.find_one_and_update(typed, {"$set": {"total": 1}}),
+        lambda: collection.aggregate([typed]).to_list(),
+    ):
+        with pytest.raises(bsonic.InvalidDocumentError, match=told) as refused:
+            await call()
+        assert "_And" not in str(refused.value)
+        assert "_Field" not in str(refused.value)
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"\$match: cannot store a bsonic condition as BSON: a raw"):
+        await collection.aggregate([{"$match": typed}]).to_list()
+    # What the message says works, and finds the document.
+    assert await collection.count_documents(condition.to_filter()) == 1
+    action: Any = _Order.total.set(2)
+    with pytest.raises(TypeError, match=r"got a bsonic update action: update through the model, Model\.find"):
+        await collection.update_one({}, action)
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"update\[0\]: .* got a bsonic update action"):
+        await collection.update_many({}, [action])
+    advice = re.escape(
+        ': sort through the model, Model.find(client).sort(key); or give a raw collection a dict ({"field": -1})'
+    )
+    keys: list[tuple[Any, str]] = [
+        (_Order.total.desc(), "a bsonic sort key"),
+        (_Order.total, "a bsonic path"),
+        ([_Order.total.desc(), _Order.customer.asc()], "a bsonic sort key in a list"),
+        ([("customer", 1), _Order.total], "a bsonic path in a list"),
+        ((_Order.total,), "a bsonic path in a list"),
+    ]
+    for key, got in keys:
+        with pytest.raises(
+            TypeError, match=rf"^sort must be a mapping or a sequence of \(field, value\) pairs, got {got}{advice}$"
+        ):
+            await collection.find({}, sort=key).to_list()
+        with pytest.raises(TypeError, match=rf"^sort\(\) takes .*, got {got}{advice}$"):
+            collection.find({}).sort(key)
+    assert await collection.count_documents({}) == 1
 
 
 async def test_find_one_returns_none_when_nothing_matches(collection: bsonic.Collection) -> None:
@@ -439,6 +498,62 @@ async def test_inserts_of_documents_nested_too_deep_are_refused(collection: bson
             _nested(levels, 6)
     assert await collection.distinct("_id") == [1, 3, 5]
     assert len(await collection.find({}, sort={"x": 1}).to_list()) == 3
+
+
+def _raw(*elements: bytes) -> bsonic.RawDocument:
+    """A raw document of ``elements``, each its type, its name, a 0 and its value, as bytes."""
+    body = b"".join(elements)
+    return bsonic.RawDocument(struct.pack("<i", len(body) + 5) + body + b"\x00")
+
+
+def _string(name: bytes, value: bytes) -> bytes:
+    return b"\x02" + name + b"\x00" + struct.pack("<i", len(value) + 1) + value + b"\x00"
+
+
+def _int(name: bytes, value: int) -> bytes:
+    return b"\x10" + name + b"\x00" + struct.pack("<i", value)
+
+
+def _embedded(name: bytes, document: bsonic.RawDocument) -> bytes:
+    return b"\x03" + name + b"\x00" + bytes(document)
+
+
+async def test_strings_and_field_names_that_are_not_valid_utf8_read_as_servers_read_them_or_are_refused(
+    collection: bsonic.Collection, backend: str
+) -> None:
+    # A server stores them as they are and reads such a string as a string of its bytes; the
+    # in-memory MongoDB, which reads strings and names as UTF-8, refuses them rather than read
+    # them as missing (#582).
+    invalid = b"\xff\xfe"
+    documents = [
+        _raw(_int(b"_id", 1), _string(b"s", invalid)),
+        _raw(_int(b"_id", 2), _embedded(b"e", _raw(_string(b"s", invalid)))),
+        _raw(_int(b"_id", 3), _int(invalid, 1)),
+    ]
+    if backend == "memory":
+        for document in documents:
+            with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+                await collection.insert_one(document)
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=r"a string that is not valid UTF-8 \(in `e\.s`\)"):
+            await collection.insert_many([{"_id": 4}, documents[1]])
+        await collection.insert_one({"_id": 1, "s": "x"})
+        # Nor as a value of an update, a replacement or a filter, which would compare as missing.
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+            await collection.update_one({"_id": 1}, {"$set": {"e": _raw(_string(b"s", invalid))}})
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+            await collection.replace_one({"_id": 1}, documents[0])
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+            await collection.count_documents({"e": _raw(_string(b"s", invalid))})
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+            await collection.aggregate([{"$set": {"e": {"$literal": _raw(_string(b"s", invalid))}}}]).to_list()
+        assert await collection.find({}).to_list() == [{"_id": 1, "s": "x"}]
+        return
+    await collection.insert_many(documents)
+    assert await collection.count_documents({"s": {"$exists": True}}) == 1
+    assert await collection.count_documents({"s": {"$type": "string"}}) == 1
+    assert await collection.count_documents({"e.s": {"$exists": True}}) == 1
+    sizes = collection.aggregate([{"$sort": {"_id": 1}}, {"$project": {"n": {"$size": {"$objectToArray": "$$ROOT"}}}}])
+    assert [document["n"] for document in await sizes.to_list()] == [2, 2, 2]
 
 
 async def test_a_pipeline_update_that_nests_too_deep_is_refused(collection: bsonic.Collection, backend: str) -> None:

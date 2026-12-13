@@ -199,6 +199,9 @@ def test_cond_translates_conditions_with_the_meaning_they_have_in_filters() -> N
         "$and": [{"$gt": ["$discount", None]}, {"$lt": ["$discount", {"$literal": 5.0}]}]
     }
     assert compiled(expr.cond(Order.qty < 5, then=1, otherwise=0))["$cond"]["if"] == {"$lt": ["$qty", {"$literal": 5}]}
+    # or_() of no conditions matches nothing: false (#620); ~ of it, true.
+    assert compiled(expr.cond(bsonic.or_(), then=1, otherwise=0))["$cond"]["if"] == {"$literal": False}
+    assert compiled(expr.cond(~bsonic.or_(), then=1, otherwise=0))["$cond"]["if"] == {"$not": [{"$literal": False}]}
     # == None matches null and missing.
     assert compiled(expr.cond(Order.note == None, then=1, otherwise=0))["$cond"]["if"] == {  # noqa: E711
         "$eq": [{"$ifNull": ["$note", None]}, None]

@@ -142,3 +142,42 @@ async def test_create_indexes_answers_as_a_server(database: bsonic.Database, top
     # None of the refused indexes was made (c_1 neither, with the plugin of d refused).
     names = [index["name"] for index in await database["items"].list_indexes()]
     assert names == ["_id_", "a_1", "b_-1"]
+
+
+async def test_create_refuses_an_option_no_server_knows(database: bsonic.Database) -> None:
+    # #583: the in-memory MongoDB refused it as an option it does not implement; servers refuse it
+    # as they parse the command, before the name of the collection and the options after it.
+    refused: list[tuple[dict[str, Any], str]] = [
+        ({"create": "items", "bogus": 1}, "bogus"),
+        ({"create": "items", "comment": "made", "Capped": True}, "Capped"),
+        ({"create": 1, "bogus": 1}, "bogus"),
+        ({"create": "items", "zap": 1, "capped": "no"}, "zap"),
+        ({"create": "items", "viewOn": "other", "pipeline": [], "bogus": 1}, "bogus"),
+        ({"create": "items", "writeConcern": {"w": 1}, "expireAfterSeconds": 5, "bogus": 1}, "bogus"),
+    ]
+    for command, key in refused:
+        with pytest.raises(
+            bsonic.CommandError, match=re.escape(f"BSON field 'create.{key}' is an unknown field.")
+        ) as caught:
+            await database.command(command)
+        assert (caught.value.code, caught.value.code_name) == (40415, "IDLUnknownField"), command
+    assert await database.list_collection_names() == []
+
+
+async def test_an_aggregation_checks_the_names_of_its_stages_before_it_refuses_one(database: bsonic.Database) -> None:
+    # #583: the in-memory MongoDB refused the first stage it does not run before it saw the
+    # unknown one, which a server refuses first (40324), as it does a stage of the wrong type.
+    items = database["items"]
+    await items.insert_one({"_id": 1})
+    refused: list[tuple[list[dict[str, Any]], int, str]] = [
+        ([{"$out": "o"}, {"$nope": {}}], 40324, "Unrecognized pipeline stage name: '$nope'"),
+        ([{"$merge": {"into": "o"}}, {"$nope": {}}], 40324, "Unrecognized pipeline stage name: '$nope'"),
+        ([{"$sample": {"size": 1}}, {"$nope": {}}], 40324, "Unrecognized pipeline stage name: '$nope'"),
+        ([{"$out": 5}, {"$nope": {}}], 16990, "$out only supports a string or object argument, but found int"),
+        ([{"$merge": 5}, {"$nope": {}}], 14, "$merge requires a string or object argument, but found int"),
+    ]
+    for pipeline, code, message in refused:
+        with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+            await items.aggregate(pipeline).to_list()
+        assert caught.value.code == code, pipeline
+    assert await database.list_collection_names() == ["items"]

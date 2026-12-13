@@ -245,6 +245,92 @@ async def test_a_refusal_as_the_first_operation_of_a_transaction_leaves_none_run
     assert await database.list_collection_names() == ["items"]
 
 
+@pytest.mark.usefixtures("replicated")
+async def test_commands_refused_as_they_parse_never_start_a_transaction_and_leave_one_running(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # #583, #588: the in-memory MongoDB refused an unknown option of create as unsupported, and
+    # getParameter on another database than admin in a 7.0 transaction with 263.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    seven = await client.server_version() < (8, 0)
+    parameter = {"getParameter": 1, "featureCompatibilityVersion": 1}
+    renamed = {"renameCollection": f"{database.name}.items", "to": f"{database.name}.other"}
+    refused: list[tuple[dict[str, Any], int, str]] = [
+        ({"create": "created", "bogus": 1}, 40415, "BSON field 'create.bogus' is an unknown field."),
+        (
+            {"create": "created", "writeConcern": {"w": 1}, "bogus": 1},
+            40415,
+            "BSON field 'create.bogus' is an unknown field.",
+        ),
+        # MongoDB 7.0 checks the database first, 8.0 what a transaction does not run.
+        (
+            parameter,
+            13 if seven else 263,
+            "getParameter may only be run against the admin database."
+            if seven
+            else "Cannot run 'getParameter' in a multi-document transaction.",
+        ),
+    ]
+    if seven:
+        refused.append((renamed, 13, "renameCollection may only be run against the admin database."))
+    for command, code, message in refused:
+        # The first command: the transaction never starts.
+        async with client.start_session() as session:
+            await session.start_transaction()
+            with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+                await database.command(command, session=session)
+            assert caught.value.code == code, command
+            with pytest.raises(bsonic.CommandError) as caught:
+                await items.insert_one({"x": 1}, session=session)
+            assert caught.value.code == 251, command  # NoSuchTransaction
+        # A later one: the transaction goes on.
+        async with client.start_session() as session:
+            await session.start_transaction()
+            await items.insert_one({"x": 2}, session=session)
+            with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+                await database.command(command, session=session)
+            assert caught.value.code == code, command
+            await items.insert_one({"x": 3}, session=session)
+            await session.commit_transaction()
+    assert await items.count_documents({}) == 1 + 2 * len(refused)
+    assert await database.list_collection_names() == ["items"]
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_a_collectionless_list_catalog_outside_the_admin_database_is_refused_and_aborts_the_transaction(
+    client: bsonic.Client, database: bsonic.Database, topology: str
+) -> None:
+    # #588: the in-memory MongoDB refused it with 263, as a $listCatalog of a collection.
+    if topology == "sharded":
+        pytest.skip("probed on replica sets")
+    items = database["items"]
+    await items.insert_one({"_id": 0})
+    message = "Collectionless $listCatalog must be run against the 'admin' database with {aggregate: 1}"
+    for pipeline in ([{"$listCatalog": {}}], [{"$match": {}}, {"$listCatalog": {}}]):
+        raw = {"aggregate": 1, "pipeline": pipeline, "cursor": {}}
+        with pytest.raises(bsonic.CommandError, match=re.escape(message)) as caught:
+            await database.command(raw)
+        assert caught.value.code == 73
+        for first in (True, False):
+            async with client.start_session() as session:
+                await session.start_transaction()
+                if not first:
+                    await items.insert_one({"x": 0}, session=session)
+                await _refused_and_aborted(items, session, database.command(raw, session=session), 73, message)
+        # In a transaction that was aborted, the transaction answers first.
+        async with client.start_session() as session:
+            await session.start_transaction()
+            with pytest.raises(bsonic.CommandError):
+                await items.aggregate([{"$listCatalog": {}}], session=session).to_list()
+            with pytest.raises(bsonic.CommandError) as caught:
+                await database.command(raw, session=session)
+            assert caught.value.code == 251
+    assert await items.count_documents({}) == 1
+
+
 async def _refused_and_aborted(
     items: bsonic.Collection, session: bsonic.Session, run: Awaitable[Any], code: int, message: str
 ) -> None:
