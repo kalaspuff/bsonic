@@ -646,7 +646,9 @@ async def test_closing_again_after_a_close_cancelled_once_it_wrote_the_file_retu
     upload = bucket.open_upload("again")
     await upload.write(content)
     # close() writes the chunks, then the files document: it is cancelled while the server holds the second.
-    async with fail_points.fail(["insert"], times=2, blockConnection=True, blockTimeMS=300):
+    # The cancellation lands within the hold only if the server's answer to waitForFailPoint (which polls)
+    # and the event loop's turn take less than it: 300 ms was too short for a loaded runner (#611).
+    async with fail_points.fail(["insert"], times=2, blockConnection=True, blockTimeMS=1000):
         await cancel_once_held(upload.close(), fail_points, commands=2)
     file = await upload.close()  # the file is stored: closing again returns it
     assert (file.id, file.length, upload.file) == (upload.id, len(content), file)
@@ -664,7 +666,7 @@ async def test_a_cancelled_write_took_the_bytes_that_length_counts_and_the_uploa
     content = data(20 * MIB)
     upload = bucket.open_upload("partial", chunk_size=MIB)
     # write() sends a batch of chunks once about 8 MiB are ready: it is cancelled while the server holds it.
-    async with fail_points.fail(["insert"], times=1, blockConnection=True, blockTimeMS=300):
+    async with fail_points.fail(["insert"], times=1, blockConnection=True, blockTimeMS=1000):  # as above
         await cancel_once_held(upload.write(content), fail_points)
     taken = upload.length
     assert 0 < taken < len(content)  # part of it: not all, not nothing
