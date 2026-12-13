@@ -129,7 +129,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `pydantic.BaseModel` base (`class StoredEvent(Event, bsonic.PydanticModel)`) in its constructor
   and `create()` ("Unexpected keyword argument"), since the plugin turns off the
   `dataclass_transform` of pydantic's metaclass only, not of the one bsonic derives from it. Type
-  checkers now see pydantic's metaclass, as at runtime nothing changes
+  checkers now see pydantic's metaclass; nothing changes at runtime
   ([#638](https://github.com/kalaspuff/bsonic/issues/638)).
 - **The refusal of a union whose documents look alike names a field that could choose its member**:
   a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
