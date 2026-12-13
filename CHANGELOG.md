@@ -57,6 +57,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
   decorator adds when the class is created: pyright users mark the calls as the guides do
   (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
+- **The refusal of a union whose documents look alike names a field that could choose its member**:
+  a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
+  PayloadV2`) was refused with the discriminator and the codec as the ways out, which add a field
+  to each stored document or duplicate what a sibling field already says. The refusal now also
+  gives the way of a field declared before the union that says which member it is (a schema
+  version): `Annotated[PayloadV1 | PayloadV2, bsonic.ChosenBy("schema_version", {1: PayloadV1, 2:
+  PayloadV2})]` on a pydantic model, `field(chosen_by=...)` on a native one, naming the model's
+  own `int`, `str`, `Literal` and enum fields declared before it, which could
+  ([#627](https://github.com/kalaspuff/bsonic/issues/627)).
 
 ### Documentation
 

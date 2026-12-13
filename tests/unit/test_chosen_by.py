@@ -1294,3 +1294,86 @@ async def test_pydantic_refusals_never_quote_the_value_that_chooses() -> None:
     with pytest.raises(pydantic.ValidationError) as caught:
         Shipment.model_validate({"address": {"street": "x"}, "kind": SENTINEL, "box": {"count": 2}})
     assert SENTINEL not in caught.value.errors()[0]["msg"]
+
+
+class _PayloadV1(pydantic.BaseModel):
+    a: int
+
+
+class _PayloadV2(pydantic.BaseModel):
+    a: int
+    b: int
+
+
+class _Card(bsonic.Document):
+    a: Attr[int]
+
+
+class _Tile(bsonic.Document):
+    a: Attr[int]
+
+
+def test_a_union_whose_documents_look_alike_names_a_field_that_could_choose_its_member() -> None:
+    # A port whose member was picked by a sibling field (a schema version) is pointed at ChosenBy,
+    # with the fields declared before the union that could choose it (#627).
+    with pytest.raises(TypeError) as refused:
+
+        class Event(bsonic.PydanticModel, collection="chosen_events"):
+            schema_version: int
+            payload: _PayloadV1 | _PayloadV2 | None = None
+
+    message = str(refused.value)
+    assert message.startswith("Event.payload: _PayloadV1 | _PayloadV2: _PayloadV1 and _PayloadV2 are both stored")
+    assert (
+        "with each member Annotated[_PayloadV1, Tag(...)]; or, when another field of the model says which member it "
+        'is (a version number), let it choose: Annotated[_PayloadV1 | _PayloadV2 | None, bsonic.ChosenBy("schema_'
+        'version", {1: _PayloadV1, 2: _PayloadV2})] (the field declared before it that can: schema_version; bsonic '
+        "guide modeling, Unions); or store one of them differently (bsonic.UseCodec(...))"
+    ) in message
+
+    # What it says works, as it is written there.
+    class Chosen(bsonic.PydanticModel, collection="chosen_events"):
+        schema_version: int
+        payload: Annotated[
+            _PayloadV1 | _PayloadV2 | None, bsonic.ChosenBy("schema_version", {1: _PayloadV1, 2: _PayloadV2})
+        ] = None
+
+    assert type(Chosen.model_validate({"schema_version": 2, "payload": {"a": 1, "b": 2}}).payload) is _PayloadV2
+
+    # Without such a field, it says what kind of field could; the model's id and timestamps never could.
+    told = r'ChosenBy\("version", \{1: _PayloadV1, 2: _PayloadV2\}\)\] \(an int, a str, a Literal or an enum declared'
+    with pytest.raises(TypeError, match=told):
+
+        class Untold(bsonic.PydanticModel, collection="chosen_events"):
+            id: str = pydantic.Field(default="x")
+            payload: _PayloadV1 | _PayloadV2
+
+    # A union inside a list is not one that a field chooses: the advice is as before.
+    with pytest.raises(TypeError) as refused:
+
+        class Listed(bsonic.PydanticModel, collection="chosen_events"):
+            schema_version: int
+            payloads: list[_PayloadV1 | _PayloadV2]
+
+    assert "ChosenBy" not in str(refused.value)
+
+
+def test_a_native_union_whose_documents_look_alike_names_a_field_that_could_choose_its_member() -> None:
+    with pytest.raises(TypeError) as refused:
+
+        class Board(bsonic.Model, collection="chosen_boards"):
+            kind: Attr[Literal["card", "tile"]]
+            size: Attr[str]
+            item: Attr[_Card | _Tile]
+
+    assert (
+        'let it choose: field(chosen_by=("kind", {"card": _Card, "tile": _Tile})) (the fields declared before it '
+        "that can: kind, size; bsonic guide modeling, Unions); or store one of them differently (codec=)"
+    ) in str(refused.value)
+
+    class Chosen(bsonic.Model, collection="chosen_boards"):
+        kind: Attr[Literal["card", "tile"]]
+        size: Attr[str]
+        item: Attr[_Card | _Tile] = field(chosen_by=("kind", {"card": _Card, "tile": _Tile}))
+
+    assert type(Chosen(kind="tile", size="s", item=_Tile(a=1)).item) is _Tile
