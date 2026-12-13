@@ -47,6 +47,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`metadata`, `metadata[…]`, without the model's name), or at `"__model__"` when it is the whole
   document's or request's; values stay out, as in the messages. The web applications guide answers
   a `DocumentTooLargeError` with a 413 ([#600](https://github.com/kalaspuff/bsonic/issues/600)).
+- **A required reference of `bsonic.strawberry`'s `refs=` is non-null in the GraphQL schema**:
+  `refs=` made every reference field nullable, so a required `Ref[Author]` became `author:
+  AuthorType` and a port's public schema changed for every required reference. The field now
+  follows the model's annotation: a required reference is `AuthorType!`, and `Ref[Author] | None`
+  stays `AuthorType`. When the document of a required reference is gone, the field fails with a
+  `DocumentNotFoundError` that names the model (and the id when it is an `ObjectId`; another id stays
+  in `.id`, out of what the client sees), and GraphQL nulls the nearest nullable
+  field above it; an optional reference resolves to `null` then, as before
+  ([#615](https://github.com/kalaspuff/bsonic/issues/615)).
 - **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
   decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
   1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
