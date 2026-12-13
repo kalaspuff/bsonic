@@ -31,6 +31,7 @@ mod oplog;
 mod session;
 mod state;
 mod timeseries;
+mod utf8;
 mod views;
 
 use std::fmt;
@@ -1970,6 +1971,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<RawDocumentBuf> {
         let session = self.session(session)?;
+        utf8::check(&command)?;
         commands::run(self, database, &command, session).await
     }
 
@@ -2012,6 +2014,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<()> {
         let session = self.session(session)?;
+        utf8::check(&document)?;
         let document: Stored = Arc::new(id_first(document));
         let oversized = too_large([document.as_bytes().len()]).or_else(|| too_deep([&**document]));
         let mut command = self.write_command("insert", Some(namespace), Retry::Write);
@@ -2040,6 +2043,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<()> {
         let session = self.session(session)?;
+        utf8::check(&documents)?;
         let documents: Vec<Stored> = documents.into_iter().map(|document| Arc::new(id_first(document))).collect();
         let oversized = too_large(documents.iter().map(|document| document.as_bytes().len()))
             .or_else(|| too_deep(documents.iter().map(|document| &***document)));
@@ -2103,6 +2107,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<CursorPage> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let limit = request.limit.unwrap_or(0);
         let single_batch = limit < 0;
         let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
@@ -2197,6 +2202,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<UpdateOutput> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let engine = self.engine();
         // The lite parse of a pipeline's stages fails the command, not the statement.
         if let Update::Pipeline(stages) = &request.update {
@@ -2247,6 +2253,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<UpdateOutput> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let engine = self.engine();
         let parsed = check_collation(request.options.collation.as_ref())
             .and_then(|()| {
@@ -2291,6 +2298,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<u64> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let parsed = check_collation(request.options.collation.as_ref())
             .and_then(|()| parse_write_find(&request.filter, None, None, request.many, self.engine()))
             .map_err(|error| as_write_error(error, None));
@@ -2318,6 +2326,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<BulkWriteOutput> {
         let session = self.session(session)?;
+        utf8::check(&writes)?;
         let count = writes.len();
         // Each write is parsed as the server parses it when its turn comes: an error of one is its
         // outcome. What the in-memory MongoDB does not implement refuses the whole bulk write
@@ -2593,6 +2602,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<Option<RawDocumentBuf>> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let engine = self.engine();
         let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
             // The server parses the update before the query.
@@ -2746,6 +2756,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<RawArrayBuf> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let version = self.engine().version;
         let parsed = if request.options.hint.is_some() && version < mql::Version::V8_0 {
             // MongoDB 7.0's distinct has no hint (7.1 added it).
@@ -2784,6 +2795,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<CursorPage> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let mut stages = RawArrayBuf::new();
         for stage in &request.pipeline {
             stages.push(stage.as_ref());
@@ -2872,6 +2884,7 @@ impl Backend for MemoryBackend {
     }
 
     async fn create_indexes(&self, namespace: &Namespace, indexes: Vec<IndexSpec>) -> Result<Vec<String>> {
+        utf8::check(&indexes)?;
         let built: Result<Vec<Index>> = indexes.iter().map(|spec| Index::new(spec, self.engine())).collect();
         let command = self.write_command("createIndexes", Some(namespace), Retry::Never);
         let mut built = Some(built);
@@ -2919,6 +2932,7 @@ impl Backend for MemoryBackend {
         if self.store.options.topology == Topology::Standalone {
             return Err(Error::standalone_change_streams());
         }
+        utf8::check(&request)?;
         check_collation(request.collation.as_ref())?;
         Ok(Box::new(change_stream::MemoryChangeStream::open(self.clone(), target, request).await?))
     }

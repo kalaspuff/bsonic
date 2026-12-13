@@ -33,6 +33,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refused. The guides' FastAPI lifespans are annotated `AsyncGenerator[None]` (pyright's strict
   mode refuses `AsyncIterator` with `@asynccontextmanager`), and their codec recipes mark their
   methods `@override` ([#604](https://github.com/kalaspuff/bsonic/issues/604)).
+- **The in-memory MongoDB refuses strings and field names that are not valid UTF-8**: a document
+  built from bytes (`bsonic.RawDocument`) whose strings or field names are not valid UTF-8 was
+  stored, and the query engine then read such an element as missing, where a server reads it as a
+  string of its bytes: `{"s": {"$exists": True}}` counted 0 where a server counts 1, and
+  `$objectToArray` left the field out. The in-memory MongoDB now refuses a command that brings
+  such a string or name (a document to insert, a replacement, an update, a filter, a pipeline)
+  with `UnsupportedFeatureError` naming where it is, before it runs; servers are unchanged ([#582](https://github.com/kalaspuff/bsonic/issues/582)).
 - **A cursor whose server is gone is no longer said to need a primary**: when the member that
   opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
   read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of

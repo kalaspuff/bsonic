@@ -1356,6 +1356,7 @@ async def test_a_decode_error_never_quotes_an_id_the_application_chose(models: b
         assert f"a document of {places.collection.full_name}; its _id is in .id" in str(caught.value)
 
 
+@pytest.mark.server("strings that are not valid UTF-8, which it refuses")
 async def test_a_string_that_is_not_valid_utf8_fails_only_its_document(models: bsonic.Client) -> None:
     notes = models.model(Note)
     good = await notes.create(Note(title="good"))
@@ -1405,6 +1406,7 @@ async def test_a_string_that_is_not_valid_utf8_fails_only_its_document(models: b
     assert len(await notes.find().raw().all()) == 2
 
 
+@pytest.mark.server("strings that are not valid UTF-8, which it refuses")
 async def test_a_string_that_is_not_valid_utf8_in_a_nested_value_names_its_path(models: bsonic.Client) -> None:
     class Tagged(bsonic.Model, collection="tagged_notes"):
         tags: Attr[list[str]] = field(default_factory=list)
@@ -2504,6 +2506,7 @@ class Upgradable(bsonic.Model, collection="upgradable_notes"):
         return document
 
 
+@pytest.mark.server("strings that are not valid UTF-8, which it refuses")
 async def test_a_string_that_is_not_valid_utf8_is_skipped_by_models_with_upgrades(models: bsonic.Client) -> None:
     notes = models.model(Upgradable)
     good = await notes.create(Upgradable(title="good"))
@@ -2518,6 +2521,7 @@ async def test_a_string_that_is_not_valid_utf8_is_skipped_by_models_with_upgrade
     assert [note.id for note in await notes.find().on_decode_error("skip").all()] == [good.id]
 
 
+@pytest.mark.server("strings that are not valid UTF-8, which it refuses")
 async def test_a_string_that_is_not_valid_utf8_in_an_undeclared_key_keeps_the_other_problems(
     models: bsonic.Client,
 ) -> None:

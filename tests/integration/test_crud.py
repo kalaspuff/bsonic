@@ -441,6 +441,62 @@ async def test_inserts_of_documents_nested_too_deep_are_refused(collection: bson
     assert len(await collection.find({}, sort={"x": 1}).to_list()) == 3
 
 
+def _raw(*elements: bytes) -> bsonic.RawDocument:
+    """A raw document of ``elements``, each its type, its name, a 0 and its value, as bytes."""
+    body = b"".join(elements)
+    return bsonic.RawDocument(struct.pack("<i", len(body) + 5) + body + b"\x00")
+
+
+def _string(name: bytes, value: bytes) -> bytes:
+    return b"\x02" + name + b"\x00" + struct.pack("<i", len(value) + 1) + value + b"\x00"
+
+
+def _int(name: bytes, value: int) -> bytes:
+    return b"\x10" + name + b"\x00" + struct.pack("<i", value)
+
+
+def _embedded(name: bytes, document: bsonic.RawDocument) -> bytes:
+    return b"\x03" + name + b"\x00" + bytes(document)
+
+
+async def test_strings_and_field_names_that_are_not_valid_utf8_read_as_servers_read_them_or_are_refused(
+    collection: bsonic.Collection, backend: str
+) -> None:
+    # A server stores them as they are and reads such a string as a string of its bytes; the
+    # in-memory MongoDB, which reads strings and names as UTF-8, refuses them rather than read
+    # them as missing (#582).
+    invalid = b"\xff\xfe"
+    documents = [
+        _raw(_int(b"_id", 1), _string(b"s", invalid)),
+        _raw(_int(b"_id", 2), _embedded(b"e", _raw(_string(b"s", invalid)))),
+        _raw(_int(b"_id", 3), _int(invalid, 1)),
+    ]
+    if backend == "memory":
+        for document in documents:
+            with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+                await collection.insert_one(document)
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=r"a string that is not valid UTF-8 \(in `e\.s`\)"):
+            await collection.insert_many([{"_id": 4}, documents[1]])
+        await collection.insert_one({"_id": 1, "s": "x"})
+        # Nor as a value of an update, a replacement or a filter, which would compare as missing.
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+            await collection.update_one({"_id": 1}, {"$set": {"e": _raw(_string(b"s", invalid))}})
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+            await collection.replace_one({"_id": 1}, documents[0])
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+            await collection.count_documents({"e": _raw(_string(b"s", invalid))})
+        with pytest.raises(bsonic.UnsupportedFeatureError, match="not valid UTF-8"):
+            await collection.aggregate([{"$set": {"e": {"$literal": _raw(_string(b"s", invalid))}}}]).to_list()
+        assert await collection.find({}).to_list() == [{"_id": 1, "s": "x"}]
+        return
+    await collection.insert_many(documents)
+    assert await collection.count_documents({"s": {"$exists": True}}) == 1
+    assert await collection.count_documents({"s": {"$type": "string"}}) == 1
+    assert await collection.count_documents({"e.s": {"$exists": True}}) == 1
+    sizes = collection.aggregate([{"$sort": {"_id": 1}}, {"$project": {"n": {"$size": {"$objectToArray": "$$ROOT"}}}}])
+    assert [document["n"] for document in await sizes.to_list()] == [2, 2, 2]
+
+
 async def test_a_pipeline_update_that_nests_too_deep_is_refused(collection: bsonic.Collection, backend: str) -> None:
     await collection.insert_one({"_id": 1, "x": 1})
 
