@@ -3027,6 +3027,35 @@ class Condition:
             return f"<Condition: {error}>"
 
 
+def _typed(value: object, *, sort: bool = False) -> tuple[str, str] | None:
+    """What a refusal of a typed object of bsonic's where a document goes calls it, and what to write.
+
+    A condition, an update action or a sort key: a port that moves to typed conditions one call at
+    a time hands them to raw collection calls, which take MongoDB's documents (#626). ``None`` for
+    anything else. A path counts where a sort goes (``sort``), where it is a sort key.
+
+    The native encoder asks it as it refuses a value, never on the way of a value it takes.
+    """
+    if isinstance(value, Condition):
+        return (
+            "a bsonic condition",
+            "a raw collection takes its MongoDB filter, condition.to_filter(); or read and write through the "
+            "model: Model.find(client, condition) and .count(), .ids(), .distinct(path), .update(...) or .delete()",
+        )
+    if isinstance(value, UpdateAction):
+        return (
+            "a bsonic update action",
+            "update through the model, Model.find(client, condition).update(action); or give a raw collection an "
+            'update document ({"$set": {"field": value}})',
+        )
+    if isinstance(value, SortKey) or (sort and isinstance(value, Path)):
+        return (
+            "a bsonic sort key" if isinstance(value, SortKey) else "a bsonic path",
+            'sort through the model, Model.find(client).sort(key); or give a raw collection a dict ({"field": -1})',
+        )
+    return None
+
+
 def _condition(value: object) -> Condition:
     if isinstance(value, Condition):
         return value
