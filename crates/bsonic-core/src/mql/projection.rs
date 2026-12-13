@@ -353,7 +353,7 @@ impl Projection {
                 let mut out = Fields::new();
                 self.root.include(document, &mut out);
                 if self.root.computes {
-                    self.root.compute(document, &mut out, context, false)?;
+                    self.root.compute_document(document, &mut out, context, false)?;
                 }
                 out
             }
@@ -361,13 +361,13 @@ impl Projection {
                 let mut out = Fields::from_doc(document);
                 self.root.exclude(document, &mut out);
                 if self.root.computes {
-                    self.root.compute(document, &mut out, context, true)?;
+                    self.root.compute_document(document, &mut out, context, true)?;
                 }
                 out
             }
             Kind::Addition => {
                 let mut out = Fields::from_doc(document);
-                self.root.compute(document, &mut out, context, false)?;
+                self.root.compute_document(document, &mut out, context, false)?;
                 out
             }
         };
@@ -1097,6 +1097,13 @@ impl Node {
             Value::Array(items) => Val::Array(items.iter().map(|item| self.exclude_value(item)).collect()),
             other => Val::from_value(other),
         }
+    }
+
+    /// [`Node::compute`] of the root: what the expressions copy for the document, every field
+    /// and element they compute together, is charged to an allowance of its own
+    /// ([`super::budget`]).
+    fn compute_document(&self, root: Doc<'_>, out: &mut Fields, context: &Context, exclusion: bool) -> Result<()> {
+        super::budget::document(|| self.compute(root, out, context, exclusion))
     }
 
     /// `applyExpressions`: the computed fields and sub-nodes, in order, each set in its place or

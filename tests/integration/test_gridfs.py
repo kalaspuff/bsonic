@@ -646,9 +646,7 @@ async def test_closing_again_after_a_close_cancelled_once_it_wrote_the_file_retu
     upload = bucket.open_upload("again")
     await upload.write(content)
     # close() writes the chunks, then the files document: it is cancelled while the server holds the second.
-    # The cancellation lands within the hold only if the server's answer to waitForFailPoint (which polls)
-    # and the event loop's turn take less than it: 300 ms was too short for a loaded runner (#611).
-    async with fail_points.fail(["insert"], times=2, blockConnection=True, blockTimeMS=1000):
+    async with fail_points.fail(["insert"], times=2, blockConnection=True, blockTimeMS=300):
         await cancel_once_held(upload.close(), fail_points, commands=2)
     file = await upload.close()  # the file is stored: closing again returns it
     assert (file.id, file.length, upload.file) == (upload.id, len(content), file)
@@ -666,7 +664,7 @@ async def test_a_cancelled_write_took_the_bytes_that_length_counts_and_the_uploa
     content = data(20 * MIB)
     upload = bucket.open_upload("partial", chunk_size=MIB)
     # write() sends a batch of chunks once about 8 MiB are ready: it is cancelled while the server holds it.
-    async with fail_points.fail(["insert"], times=1, blockConnection=True, blockTimeMS=1000):  # as above
+    async with fail_points.fail(["insert"], times=1, blockConnection=True, blockTimeMS=300):
         await cancel_once_held(upload.write(content), fail_points)
     taken = upload.length
     assert 0 < taken < len(content)  # part of it: not all, not nothing
@@ -874,7 +872,7 @@ async def test_a_cancelled_read_leaves_chunks_to_iterate(
     # In a session, no batch is read ahead: the read's second batch is the getMore the server holds.
     async with client.start_session() as session:
         download = bucket.download(file_id, session=session)
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
             reading = asyncio.ensure_future(download.read())
             await fail_points.entered()
             reading.cancel()
@@ -894,7 +892,7 @@ async def test_a_read_after_a_cancelled_read_returns_every_byte_left(
     file_id = await bucket.upload("big", content, chunk_size=MIB)
     async with client.start_session() as session:
         download = bucket.download(file_id, session=session)
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
             reading = asyncio.ensure_future(download.read())
             await fail_points.entered()
             reading.cancel()
@@ -910,7 +908,7 @@ async def test_a_read_ended_by_close_keeps_nothing(
     file_id = await bucket.upload("big", data(40 * MIB), chunk_size=MIB)
     async with client.start_session() as session:
         download = bucket.download(file_id, session=session)
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
             reading = asyncio.ensure_future(download.read())
             await fail_points.entered()
             await download.close()
@@ -929,7 +927,7 @@ async def test_a_download_closed_while_it_reads_reads_nothing_more(
     async with client.start_session() as session, bucket.download(file_id, session=session) as download:
         core = download._core
         assert core is not None
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
             reading = asyncio.ensure_future(core.next_chunks())
             await fail_points.entered()
             core.close()

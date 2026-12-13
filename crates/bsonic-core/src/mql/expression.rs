@@ -12,6 +12,7 @@ use std::sync::Arc;
 use bson::{Bson, DateTime, Decimal128, Document};
 
 use super::accumulator::{Accumulator, Kind};
+use super::budget;
 use super::collation::Collator;
 use super::compare::compare;
 use super::decimal::{Dec, Precision};
@@ -329,7 +330,7 @@ impl Expression {
             version: self.version,
             constants: &self.constants.variables,
         };
-        scope.eval_val(&self.node)
+        budget::evaluation(|| scope.eval_val(&self.node))
     }
 
     /// The field path this expression reads, if it is one (`"$a.b"` is `a.b`).
@@ -350,7 +351,7 @@ impl Expression {
             version: self.version,
             constants: &self.constants.variables,
         };
-        scope.eval(&self.node)
+        budget::evaluation(|| scope.eval(&self.node))
     }
 }
 
@@ -1064,14 +1065,26 @@ impl ArrayUsage {
 /// string, binary data, regular expression, code and scope, pointer, document or array holds.
 /// Every kind of value is named, so that none that holds data of any size counts as 16 bytes.
 fn approximate_size(value: &Bson) -> usize {
-    16 + match value {
+    size_of_value(value, 16)
+}
+
+/// What the engine holds of a copy of a value, as [`super::budget`] counts it: what
+/// [`approximate_size`] counts, with [`budget::VALUE_BYTES`] for each value rather than 16 (a
+/// `Bson` and its place in a document or an array take several times 16 bytes).
+pub(crate) fn footprint(value: &Bson) -> usize {
+    size_of_value(value, budget::VALUE_BYTES)
+}
+
+/// What `value` holds, with `each` bytes for it and for each value it holds.
+fn size_of_value(value: &Bson, each: usize) -> usize {
+    each + match value {
         Bson::String(text) | Bson::Symbol(text) | Bson::JavaScriptCode(text) => text.len(),
         Bson::Binary(binary) => binary.bytes.len(),
         Bson::RegularExpression(regex) => regex.pattern.as_str().len() + regex.options.as_str().len(),
-        Bson::JavaScriptCodeWithScope(code) => code.code.len() + document_size(&code.scope),
+        Bson::JavaScriptCodeWithScope(code) => code.code.len() + size_of_document(&code.scope, each),
         Bson::DbPointer(pointer) => DbPointerRef::Owned(pointer).bytes().len(),
-        Bson::Document(document) => document_size(document),
-        Bson::Array(items) => items.iter().map(approximate_size).sum(),
+        Bson::Document(document) => size_of_document(document, each),
+        Bson::Array(items) => items.iter().map(|item| size_of_value(item, each)).sum(),
         Bson::Double(_)
         | Bson::Boolean(_)
         | Bson::Null
@@ -1087,9 +1100,24 @@ fn approximate_size(value: &Bson) -> usize {
     }
 }
 
-/// What the fields of a document take, as [`approximate_size`] counts them.
-fn document_size(document: &Document) -> usize {
-    document.iter().map(|(key, value)| key.len() + approximate_size(value)).sum()
+/// What the fields of a document hold, as [`size_of_value`] counts them.
+fn size_of_document(document: &Document, each: usize) -> usize {
+    document.iter().map(|(key, value)| key.len() + size_of_value(value, each)).sum()
+}
+
+/// What the engine holds of the fields of a document a stage built, as [`footprint`] counts
+/// them.
+pub(crate) fn fields_footprint(fields: &Fields) -> usize {
+    fields.iter().map(|(key, value)| key.len() + val_footprint(value)).sum()
+}
+
+/// What the engine holds of a value of a document a stage built, as [`footprint`] counts it.
+fn val_footprint(value: &Val) -> usize {
+    match value {
+        Val::Bson(value) => footprint(value),
+        Val::Doc(fields) => budget::VALUE_BYTES + fields_footprint(fields),
+        Val::Array(items) => budget::VALUE_BYTES + items.iter().map(val_footprint).sum::<usize>(),
+    }
 }
 
 /// The state of one evaluation.
@@ -1297,10 +1325,20 @@ fn compare_values(a: &Option<Bson>, b: &Option<Bson>, collator: &Collator) -> Or
 impl<'a> Scope<'a, '_> {
     fn eval(&mut self, node: &Node) -> Result<Option<Bson>> {
         match node {
-            Node::Constant(value) => Ok(Some(value.clone())),
+            Node::Constant(value) => {
+                budget::charge(footprint(value))?;
+                Ok(Some(value.clone()))
+            }
             Node::Missing => Ok(None),
-            Node::Folded(value) => Ok(Some(value.to_bson())),
-            Node::Path(variable, path) => self.path(*variable, path),
+            Node::Folded(value) => {
+                budget::charge(val_footprint(value))?;
+                Ok(Some(value.to_bson()))
+            }
+            Node::Path(variable, path) => {
+                let value = self.path(*variable, path)?;
+                budget::charge(value.as_ref().map_or(0, footprint))?;
+                Ok(value)
+            }
             Node::Object(fields) => {
                 let mut out = Document::new();
                 for (name, node) in fields {
@@ -1570,7 +1608,11 @@ impl<'a> Scope<'a, '_> {
     /// Evaluates a node keeping the removed fields of the documents it builds or reads.
     fn eval_val(&mut self, node: &Node) -> Result<Option<Val>> {
         Ok(match node {
-            Node::Path(variable, path) => self.path_val(*variable, path)?,
+            Node::Path(variable, path) => {
+                let value = self.path_val(*variable, path)?;
+                budget::charge(value.as_ref().map_or(0, val_footprint))?;
+                value
+            }
             Node::Object(fields) => {
                 let mut out = Fields::new();
                 for (name, node) in fields {
@@ -1586,7 +1628,10 @@ impl<'a> Scope<'a, '_> {
                 }
                 Some(Val::Array(out))
             }
-            Node::Folded(value) => Some(value.clone()),
+            Node::Folded(value) => {
+                budget::charge(val_footprint(value))?;
+                Some(value.clone())
+            }
             Node::Op(op) => match &**op {
                 Op::Cond(condition, then, otherwise) => {
                     if truthy(&self.eval(condition)?) {

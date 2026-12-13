@@ -39,6 +39,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the members that answered, the new primary among them, suited the operation because "a read of
   the primary needs a primary". It now says that a cursor reads its next batch only from the
   server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
+- **The in-memory MongoDB refuses pipelines that multiply a document, rather than aborting**:
+  stages that copy a document several times each (`$map`, array and object literals, a `$let`
+  variable read twice, many fields of a `$set` that read `$$ROOT`), repeated or nested, grew one
+  document until the process aborted on a failed allocation (eleven `$set` stages of a four-element
+  `$map` of `$$ROOT` did). Each document a stage computes, and each evaluation of an `$expr` or an
+  accumulator's argument, may now copy 128 MiB of values as the engine holds them (64 bytes a
+  value, and what its data holds), and `$unwind` may make 128 MiB of copies of one document; past
+  that, `UnsupportedFeatureError`. Servers stream what stages make and take such pipelines
+  (#581).
 - **Every `ValidationError` lists its problem in `.errors`**: an `InvalidDocumentError` (a `dict`
   key that starts with `$` or holds `.`, documents nested too deep, an integer over 64 bits), a
   `DocumentTooLargeError` and the refusals of arguments had an empty `.errors`, so a handler that

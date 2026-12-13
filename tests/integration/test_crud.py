@@ -475,8 +475,49 @@ async def test_strings_and_arrays_that_double_with_each_stage_are_refused(
         await collection.aggregate([*doubled, {"$project": {"n": {"$strLenBytes": "$s"}}}]).to_list()
     assert refused.value.code in (16493, 10334)  # a string of 16 MiB (MongoDB 9.0: BSONObjectTooLarge)
     if backend == "memory":  # servers take arrays of up to 2 GiB, which the in-memory MongoDB refuses
+        # An array of small values reaches what a document may copy (128 MiB as the engine holds
+        # values) before what $concatArrays makes (64 MiB as a server counts them).
+        refused = r"copy more than 134217728 bytes of values to build one document"
         doubled = [{"$set": {"a": {"$concatArrays": ["$a", "$a"]}}} for _ in range(40)]
-        with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$concatArrays of arrays that take more than"):
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=refused):
             await collection.aggregate([*doubled, {"$project": {"n": {"$size": "$a"}}}]).to_list()
-        with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$concatArrays of arrays that take more than"):
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=refused):
             await collection.update_one({"_id": 1}, doubled)
+        # Large values reach what $concatArrays makes first.
+        await collection.insert_one({"_id": 2, "a": ["x" * (1024 * 1024)] * 15})
+        concat = {"$project": {"n": {"$size": {"$concatArrays": ["$a"] * 5}}}}
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$concatArrays of arrays that take more than"):
+            await collection.aggregate([{"$match": {"_id": 2}}, concat]).to_list()
+
+
+async def test_documents_that_multiply_with_each_stage_are_refused_by_the_in_memory_mongodb(
+    collection: bsonic.Collection, backend: str
+) -> None:
+    # #581: these made the in-memory MongoDB copy a document past the process's memory, and it
+    # aborted on a failed allocation. Servers stream what stages make and take intermediate
+    # documents of any size; the in-memory MongoDB refuses past 128 MiB of copies for a document
+    # (counted as it holds them).
+    if backend != "memory":
+        pytest.skip("servers take intermediate documents of any size")
+    await collection.insert_many([{"_id": 1, "s": "x" * 100}, {"_id": 2, "s": "x" * 200_000, "u": list(range(1000))}])
+    first = {"$match": {"_id": 1}}
+    refused = r"copy more than 134217728 bytes of values to build one document"
+    for stage in (
+        {"$set": {"a": {"$map": {"input": [1, 2, 3, 4], "in": "$$ROOT"}}}},
+        {"$set": {"a": ["$$ROOT", "$$ROOT", "$$ROOT", "$$ROOT"]}},
+    ):
+        size = {"$project": {"n": {"$size": "$a"}}}
+        assert await collection.aggregate([first, *[stage] * 9, size]).to_list() == [{"_id": 1, "n": 4}]
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=refused):
+            await collection.aggregate([first, *[stage] * 11, size]).to_list()
+        with pytest.raises(bsonic.UnsupportedFeatureError, match=refused):
+            await collection.update_one({"_id": 1}, [stage] * 11)
+    inner: object = "$$ROOT"
+    for _ in range(12):
+        inner = {"$let": {"vars": {"v": [inner, inner]}, "in": ["$$v", "$$v"]}}
+    with pytest.raises(bsonic.UnsupportedFeatureError, match=refused):
+        await collection.aggregate([first, {"$project": {"a": {"$size": [inner]}}}]).to_list()
+    # $unwind makes a copy of the rest of the document for each element at once.
+    with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$unwind of an array of 1000 elements"):
+        await collection.aggregate([{"$unwind": "$u"}]).to_list()
+    assert len(await collection.aggregate([{"$unset": "s"}, {"$unwind": "$u"}]).to_list()) == 1000

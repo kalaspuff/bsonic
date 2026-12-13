@@ -7,11 +7,12 @@ use super::group::Group;
 use super::lookup::Lookup;
 use super::{Item, Stream};
 use crate::mql::Options;
+use crate::mql::budget;
 use crate::mql::dependencies::{Changes, Dependencies};
 use crate::mql::display;
 use crate::mql::document::Val;
 use crate::mql::error::{Error, Result};
-use crate::mql::expression::{Context, Expression};
+use crate::mql::expression::{Context, Expression, fields_footprint};
 use crate::mql::field_path;
 use crate::mql::filter::{Filter, integer_to_long};
 use crate::mql::order::{SortSource, SortSpec};
@@ -163,10 +164,13 @@ impl Unwind {
     /// not an array passes as it is, and null, a missing value or an empty array only with
     /// `preserveNullAndEmptyArrays` (an empty array removed). The index is a long, or null for
     /// a document that was not unwound.
-    pub fn apply<'a>(&self, item: Item<'a>, out: &mut Vec<Item<'a>>) {
+    ///
+    /// The documents of one document are made at once: refused (as what the engine does not
+    /// implement) when its copies would take more than [`MAX_UNWOUND_BYTES`].
+    pub fn apply<'a>(&self, item: Item<'a>, out: &mut Vec<Item<'a>>) -> Result<()> {
         let empty = match nested(item.doc(), &self.parts) {
             Some(Value::Array(items)) => items.iter().next().is_none(),
-            Some(Value::Null | Value::Undefined) | None if !self.preserve => return,
+            Some(Value::Null | Value::Undefined) | None if !self.preserve => return Ok(()),
             _ => {
                 // Not an array, or null or missing and preserved.
                 match &self.index {
@@ -177,7 +181,7 @@ impl Unwind {
                         out.push(Item::Fields(fields));
                     }
                 }
-                return;
+                return Ok(());
             }
         };
         if empty {
@@ -189,7 +193,7 @@ impl Unwind {
                 }
                 out.push(Item::Fields(fields));
             }
-            return;
+            return Ok(());
         }
         // The array leaves the document before it is copied for each element, and the last
         // element takes the document itself.
@@ -199,8 +203,16 @@ impl Unwind {
             Some(Val::Bson(Bson::Array(items))) => items.into_iter().map(Val::Bson).collect(),
             _ => Vec::new(),
         };
-        out.reserve(elements.len());
         let last = elements.len().saturating_sub(1);
+        if last > 0 && last.saturating_mul(fields_footprint(&base)) > MAX_UNWOUND_BYTES {
+            return Err(Error::not_implemented(format!(
+                "$unwind of an array of {} elements in a document whose other fields take {} bytes: more than \
+                 {MAX_UNWOUND_BYTES} bytes of copies of one document (servers stream the documents $unwind makes)",
+                elements.len(),
+                fields_footprint(&base)
+            )));
+        }
+        out.reserve(elements.len());
         for (position, element) in elements.into_iter().enumerate() {
             let mut fields = if position == last { std::mem::take(&mut base) } else { base.clone() };
             fields.set_nested(&self.parts, Some(element));
@@ -209,8 +221,14 @@ impl Unwind {
             }
             out.push(Item::Fields(fields));
         }
+        Ok(())
     }
 }
+
+/// The most bytes, as MongoDB counts them, of the copies of one document that `$unwind` makes
+/// for the elements of its array after the first: the in-memory MongoDB makes them at once and
+/// holds them, where servers stream them ([`budget::MAX_BUILT_BYTES`]).
+const MAX_UNWOUND_BYTES: usize = budget::MAX_BUILT_BYTES;
 
 /// The value at a dotted path, through documents only (`Document::getNestedField`).
 fn nested<'d>(document: Doc<'d>, parts: &[String]) -> Option<Value<'d>> {
