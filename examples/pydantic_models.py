@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
@@ -44,7 +44,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
     updated_at: Annotated[datetime | None, bsonic.UpdatedAt()] = None
     version: Annotated[str | None, bsonic.Version()] = None
 
-    by_city = bsonic.Index("address.city")
+    by_city: ClassVar[bsonic.Index] = bsonic.Index("address.city")  # ClassVar: pydantic's mypy plugin needs it
 
     @field_validator("email")
     @classmethod
