@@ -78,6 +78,15 @@ the server does there is on record:
   an element, before they refuse with `146`), and `$concat` of more than 64 MiB in 8.0's
   slot-based engine, which has no bound of its own: an expression that doubles a value at each
   stage would otherwise take all the memory there is.
+- Expressions that keep more than 256 MiB of values to build one document, counted as the engine
+  holds them (64 bytes a value, and what its strings and other data hold): what array and object
+  literals and `$map` hold, and what a stage keeps of each expression (a field of `$project` or
+  `$set`, every field and array element of one document together; a new root; an accumulator's
+  argument), so that `$map`, literals and `$let` variables that repeat a value, stage after stage,
+  cannot grow a document past the memory there is. What an expression only reads (`$filter`,
+  `$size`, comparisons) is not counted. Servers stream what stages make and take intermediate
+  documents of any size. And `$unwind` whose copies of the rest of one document, for the elements
+  after the first, take more than 256 MiB together: the engine makes them at once.
 
 ## Where the releases differ
 
