@@ -238,6 +238,74 @@ def test_every_pinned_release_downloads_for_every_platform(mongodb_script: Modul
     assert all(len(sha256) == 64 for sha256 in mongodb_script.CHECKSUMS.values())
 
 
+def test_a_deployment_that_does_not_start_in_time_is_started_again_once(
+    mongodb_script: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A runner whose disk stalls can keep a replica set from electing a primary in time (#598): the
+    # harness deletes that deployment and starts a new one, once, rather than fail the job.
+    monkeypatch.setattr(mongodb_script, "binaries", lambda version: Path("/nowhere"))
+    roots: list[Path] = []
+    stopped: list[Path] = []
+    outcomes = ["timeout", "started"]
+
+    def start(self: object) -> None:
+        roots.append(self.root)  # type: ignore[attr-defined]
+        if outcomes.pop(0) == "timeout":
+            raise mongodb_script.StartupTimeoutError("replica set rs0 has no primary and 2 secondaries within 120 s")
+        self.uri = "mongodb://started/"  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(mongodb_script.Deployment, "start", start)
+    monkeypatch.setattr(mongodb_script.Deployment, "stop", lambda self: stopped.append(self.root))
+    with mongodb_script.deployment("replset") as running:
+        assert running.uri == "mongodb://started/"
+        assert running.root == roots[1] != roots[0]
+    assert stopped == roots
+    assert not any(root.exists() for root in roots), "each deployment's data is deleted"
+    assert "starting a new replset deployment in its place, once" in capsys.readouterr().err
+
+    # Twice in a row is an error, and other errors (a server that exits) are not retried.
+    outcomes[:] = ["timeout", "timeout"]
+    with pytest.raises(mongodb_script.StartupTimeoutError), mongodb_script.deployment("replset"):
+        pass
+    assert len(roots) == 4
+
+    def exits(self: object) -> None:
+        roots.append(self.root)  # type: ignore[attr-defined]
+        raise mongodb_script.MongoDBError("rs0-0 exited with code 100 while starting")
+
+    monkeypatch.setattr(mongodb_script.Deployment, "start", exits)
+    with pytest.raises(mongodb_script.MongoDBError, match="exited with code 100"), mongodb_script.deployment("replset"):
+        pass
+    assert len(roots) == 5
+
+
+def test_a_replica_set_without_a_primary_in_time_says_what_each_member_was(mongodb_script: ModuleType) -> None:
+    status = {
+        "members": [
+            {"name": "127.0.0.1:1", "stateStr": "PRIMARY", "health": 1.0},
+            {
+                "name": "127.0.0.1:2",
+                "stateStr": "STARTUP2",
+                "health": 1.0,
+                "lastHeartbeatMessage": "",
+                "infoMessage": "initial sync is running",
+            },
+            {
+                "name": "127.0.0.1:3",
+                "stateStr": "(not reachable/healthy)",
+                "health": 0.0,
+                "lastHeartbeatMessage": "timed out",
+            },
+        ]
+    }
+    assert mongodb_script.member_states(status).splitlines() == [
+        "  127.0.0.1:1: PRIMARY (health 1.0)",
+        "  127.0.0.1:2: STARTUP2 (health 1.0), initial sync is running",
+        "  127.0.0.1:3: (not reachable/healthy) (health 0.0), last heartbeat: timed out",
+    ]
+    assert "did not answer" in mongodb_script.member_states({})
+
+
 def test_a_release_without_an_ubuntu_2404_build_falls_back_on_2204(
     mongodb_script: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:

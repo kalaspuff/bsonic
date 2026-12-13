@@ -116,6 +116,14 @@ class MongoDBError(RuntimeError):
     """A deployment could not be downloaded, started or set up."""
 
 
+class StartupTimeoutError(MongoDBError):
+    """A deployment's servers did not start, or its replica set elect a primary, within ``STARTUP_TIMEOUT``.
+
+    A CI runner whose disk stalls for tens of seconds can do that to a deployment that starts in
+    seconds otherwise (#598): :func:`deployment` starts a new one, once.
+    """
+
+
 # ---------------------------------------------------------------------------------------------
 # Binaries
 
@@ -443,7 +451,7 @@ class Server:
                     connection.command("admin", {"hello": 1})
             except OSError:
                 if time.monotonic() > deadline:
-                    raise MongoDBError(f"{self.name} did not start in time:\n{self.log_tail()}") from None
+                    raise StartupTimeoutError(f"{self.name} did not start in time:\n{self.log_tail()}") from None
                 time.sleep(0.1)
             else:
                 return
@@ -513,6 +521,7 @@ class Deployment:
         with Connection(servers[0].port) as connection:
             connection.command("admin", {"replSetInitiate": config})
             deadline = time.monotonic() + STARTUP_TIMEOUT
+            status: dict[str, Any] = {}
             while True:
                 with contextlib.suppress(CommandError):
                     status = connection.command("admin", {"replSetGetStatus": 1})
@@ -523,7 +532,11 @@ class Deployment:
                         # Rather than wait for the election timeout (10 s).
                         connection.command("admin", {"replSetStepUp": 1})
                 if time.monotonic() > deadline:
-                    raise MongoDBError(f"replica set {name} has no primary in time:\n{servers[0].log_tail()}")
+                    raise StartupTimeoutError(
+                        f"replica set {name} has no primary and {members - 1} secondaries within "
+                        f"{STARTUP_TIMEOUT:.0f} s:\n{member_states(status)}\n"
+                        + "\n".join(f"the log of {server.name} ends with:\n{server.log_tail()}" for server in servers)
+                    )
                 time.sleep(0.2)
         return servers
 
@@ -556,19 +569,45 @@ class Deployment:
         self.servers.clear()
 
 
+def member_states(status: Mapping[str, Any]) -> str:
+    """Each member of a ``replSetGetStatus`` reply, a line each: its state, health and what its
+    last heartbeat said (what shows which member was behind when a replica set has no primary)."""
+    lines = []
+    for member in status.get("members", []):
+        line = f"  {member.get('name')}: {member.get('stateStr')} (health {member.get('health')})"
+        if member.get("lastHeartbeatMessage"):
+            line += f", last heartbeat: {member['lastHeartbeatMessage']}"
+        if member.get("infoMessage"):
+            line += f", {member['infoMessage']}"
+        lines.append(line)
+    return "\n".join(lines) or "  (no member states: replSetGetStatus did not answer)"
+
+
 @contextlib.contextmanager
 def deployment(topology: str = "standalone", version: str | None = None) -> Generator[Deployment]:
     """Starts a deployment of MongoDB :func:`release` ``(version)`` and stops it (and deletes its
-    data) on exit."""
+    data) on exit.
+
+    A deployment that does not start in time (:class:`StartupTimeoutError`) is stopped and deleted, and
+    a new one is started in its place, once: a machine stalled for a minute rarely is for two.
+    """
     bin_directory = binaries(version)
-    root = Path(tempfile.mkdtemp(prefix=f"bsonic-{topology}-"))
-    started = Deployment(topology, root, bin_directory)
-    try:
-        started.start()
-        yield started
-    finally:
-        started.stop()
-        shutil.rmtree(root, ignore_errors=True)
+    for attempt in (1, 2):
+        root = Path(tempfile.mkdtemp(prefix=f"bsonic-{topology}-"))
+        started = Deployment(topology, root, bin_directory)
+        try:
+            try:
+                started.start()
+            except StartupTimeoutError as error:
+                if attempt == 2:
+                    raise
+                print(f"{error}\nstarting a new {topology} deployment in its place, once", file=sys.stderr)
+                continue
+            yield started
+            return
+        finally:
+            started.stop()
+            shutil.rmtree(root, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------------------------
