@@ -66,9 +66,34 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
   decorator adds when the class is created: pyright users mark the calls as the guides do
   (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
+- **`bsonic.or_()` of no conditions matches no document**: it raised `ValueError`, so a filter
+  layer that builds alternatives from a list that may be empty
+  (`or_(*(Order.customer == c for c in visible))`) had to check for the empty list first, and had
+  no way to say "match nothing" (the guides now give this one, sent as `{"_id": {"$in": []}}`). It
+  goes away when combined (`a | or_()` is `a`, `a & or_()` matches nothing), and works wherever a
+  condition goes: queries, `elem_match()`, `pull()`, `where()`'s array filters and `expr.cond()`.
+  `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
+  match every document (or none) by mistake more often than on purpose; their messages now say to
+  use `or_()` to match nothing and `find()` without a condition to match everything ([#620](https://github.com/kalaspuff/bsonic/issues/620)).
+- **The refusal of a union whose documents look alike names a field that could choose its member**:
+  a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
+  PayloadV2`) was refused with the discriminator and the codec as the ways out, which add a field
+  to each stored document or duplicate what a sibling field already says. The refusal now also
+  gives the way of a field declared before the union that says which member it is (a schema
+  version): `Annotated[PayloadV1 | PayloadV2, bsonic.ChosenBy("schema_version", {1: PayloadV1, 2:
+  PayloadV2})]` on a pydantic model, `field(chosen_by=...)` on a native one, naming the model's
+  own `int`, `str`, `Literal` and enum fields declared before it, which could
+  ([#627](https://github.com/kalaspuff/bsonic/issues/627)).
 
 ### Documentation
 
+- **A `PydanticModel` declares its indexes as `ClassVar[bsonic.Index]`**: pydantic's mypy plugin
+  (`plugins = ["pydantic.mypy"]`) refuses every class attribute of a pydantic model without an
+  annotation, so each `by_city = bsonic.Index("address.city")` written as the guides wrote it was an
+  error ("Untyped fields disallowed"). The pydantic, modeling and moving-from-another-ODM guides and
+  the pydantic example annotate them `ClassVar[bsonic.Index]` (and a shard key
+  `ClassVar[bsonic.ShardKey]`), which bsonic declares as it does the bare form, and the typing suite
+  runs mypy with pydantic's plugin on that form ([#624](https://github.com/kalaspuff/bsonic/issues/624)).
 - **Hooks of `client.transaction()` writes run after the commit, outside the transaction**: the
   usage guide's audit-log recipe and the outbox of the repositories guide wrote their entry with
   `(context.session or context.client)`, "in the write's transaction, if any", but the writes of a

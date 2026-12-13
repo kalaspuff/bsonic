@@ -13,7 +13,7 @@ The snippets share one program (the models of the page), and run on the in-memor
 import hashlib
 import json
 from datetime import datetime
-from typing import Annotated, Any, cast, override
+from typing import Annotated, Any, ClassVar, cast, override
 
 import bsonic
 from bsonic import Attr, field
@@ -51,7 +51,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
     created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
     version: Annotated[str | None, bsonic.Version()] = None
 
-    by_name = bsonic.Index("name")
+    by_name: ClassVar[bsonic.Index] = bsonic.Index("name")  # ClassVar: pydantic's mypy plugin needs it
 
     @field_validator("email")  # pydantic's validators are the model's: they run on construction and assignment
     @classmethod
@@ -359,6 +359,13 @@ An application whose filter layer builds a dict filter from a request and edits 
    `repr()` of the list of conditions, which is stable and shows the values, not the conditions
    themselves, which compare by identity.
 
+"Match nothing", where a dict filter had `{"_id": {"$in": []}}` (the caller may see no group, an
+empty page was asked for), is `bsonic.or_()` of no conditions: `or_()` of a list that turns out
+empty matches no document, and goes away beside other alternatives. "Match everything" is no
+condition at all. `False`, `True` and `bsonic.and_()` of no conditions are refused rather than read
+as constants: each is more often a mistake (`age == 3` for `Customer.age == 3`, a list of access
+conditions left empty) than meant.
+
 <!-- check -->
 ```python
 def customer_filter(name: str | None, emails: list[str], exclude_ada: bool) -> list[bsonic.Condition]:
@@ -384,6 +391,8 @@ try:
     bsonic.path(Customer, "credit", allow=(bsonic.attr(Customer.name),))  # a name the request chose
 except ValueError:
     pass  # refused: not in the allowlist
+groups: list[str] = []  # the groups the caller may see: none
+assert await Customer.find(client, bsonic.or_(*(bsonic.attr(Customer.name) == g for g in groups))).count() == 0
 ```
 
 ## Validators, hooks and types
