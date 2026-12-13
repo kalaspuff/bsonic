@@ -49,6 +49,51 @@ async def test_insert_many_takes_any_iterable_but_not_one_document(collection: b
         await collection.insert_many([])
 
 
+class _Order(bsonic.Model, collection="orders"):
+    customer: bsonic.Attr[str]
+    total: bsonic.Attr[int]
+
+
+async def test_raw_calls_given_typed_conditions_say_what_to_write_instead(collection: bsonic.Collection) -> None:
+    # A port moves to typed conditions one call at a time, and hands them to raw calls (#626): the
+    # refusal says what they are, and what a raw call takes instead, never bsonic's internal classes.
+    await collection.insert_one({"_id": 1, "customer": "ada", "total": 3})
+    condition = (_Order.total > 1) & (_Order.customer == "ada")
+    # Any: raw calls are typed to take dicts, and an application that type-checks loosely passes these anyway.
+    typed: Any = condition
+    one: Any = _Order.total > 1
+    told = r"got a bsonic condition: a raw collection takes its MongoDB filter, condition\.to_filter\(\); or read and"
+    for call in (
+        lambda: collection.count_documents(typed),
+        lambda: collection.count_documents(one),
+        lambda: collection.find_one(typed),
+        lambda: collection.find(typed).to_list(),
+        lambda: collection.distinct("total", typed),
+        lambda: collection.update_one(typed, {"$set": {"total": 1}}),
+        lambda: collection.delete_many(typed),
+        lambda: collection.find_one_and_update(typed, {"$set": {"total": 1}}),
+        lambda: collection.aggregate([typed]).to_list(),
+    ):
+        with pytest.raises(bsonic.InvalidDocumentError, match=told) as refused:
+            await call()
+        assert "_And" not in str(refused.value)
+        assert "_Field" not in str(refused.value)
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"\$match: cannot store a bsonic condition as BSON: a raw"):
+        await collection.aggregate([{"$match": typed}]).to_list()
+    # What the message says works, and finds the document.
+    assert await collection.count_documents(condition.to_filter()) == 1
+    action: Any = _Order.total.set(2)
+    with pytest.raises(TypeError, match=r"got a bsonic update action: update through the model, Model\.find"):
+        await collection.update_one({}, action)
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"update\[0\]: .* got a bsonic update action"):
+        await collection.update_many({}, [action])
+    keys: tuple[Any, ...] = (_Order.total.desc(), _Order.total)
+    for key in keys:
+        with pytest.raises(TypeError, match=r"sort must be .* got a bsonic (sort key|path): sort through the model"):
+            await collection.find({}, sort=key).to_list()
+    assert await collection.count_documents({}) == 1
+
+
 async def test_find_one_returns_none_when_nothing_matches(collection: bsonic.Collection) -> None:
     assert await collection.find_one({"missing": True}) is None
     assert await collection.find_one() is None

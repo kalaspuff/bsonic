@@ -10,6 +10,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A raw collection call given a typed condition says what to write instead**: a `bsonic.Condition`
+  passed where a raw `client.collection(...)` call takes a filter (`count_documents()`, `find()`,
+  `update_one()`, an aggregation stage or `$match`) was refused as "must be a dict (or another
+  mapping), got _And", naming a class of bsonic's own. The refusal now says that it is a bsonic
+  condition, that a raw call takes its MongoDB filter (`condition.to_filter()`), and how to read and
+  write through the model instead (`Model.find(client, condition)` and `.count()`, `.ids()`,
+  `.distinct(path)`, `.update(...)`, `.delete()`). An update action given as a raw update, and a
+  sort key or a path given as a raw sort, say the same of themselves
+  ([#626](https://github.com/kalaspuff/bsonic/issues/626)).
 - **A document too large is refused before a batch or a transaction sends it**: bsonic refused an
   insert or a replacement over 16 MiB before sending it only in single writes and `insert_many()`.
   In a batch on MongoDB 8.0 and later, a write over 16 MiB and 16 KiB made the server refuse the
