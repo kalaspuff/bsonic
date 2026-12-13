@@ -102,6 +102,37 @@ pub fn cases() -> Vec<Case> {
         }),
         pipeline("parse/internal-stage", &docs, vec![doc! {"$_internalInhibitOptimization": {}}]).refused(),
         pipeline("parse/unimplemented-stage", &docs, vec![doc! {"$facet": {"a": []}}]).refused(),
+        // The names of every stage are checked before any stage is parsed: an unknown one after a
+        // stage the engine does not run is refused as the server refuses it (#583).
+        pipeline(
+            "parse/names-are-checked-before-unimplemented-stages",
+            &docs,
+            vec![doc! {"$sample": {"size": 1}}, doc! {"$nope": 1}],
+        ),
+        pipeline("parse/names-are-checked-before-out", &docs, vec![doc! {"$out": "o"}, doc! {"$nope": 1}]),
+        pipeline(
+            "parse/names-are-checked-before-merge",
+            &docs,
+            vec![doc! {"$merge": {"into": "o"}}, doc! {"$nope": 1}],
+        ),
+        pipeline(
+            "parse/stages-are-parsed-in-order-before-unimplemented-ones",
+            &docs,
+            vec![doc! {"$match": 1}, doc! {"$sample": {"size": 1}}],
+        ),
+        pipeline("parse/out-takes-a-name-or-a-document", &docs, vec![doc! {"$out": 5}, doc! {"$nope": 1}]),
+        pipeline("parse/merge-takes-a-name-or-a-document", &docs, vec![doc! {"$merge": 5}, doc! {"$nope": 1}]),
+        pipeline(
+            "parse/names-are-checked-after-out-to-a-database",
+            &docs,
+            vec![doc! {"$out": {"db": "d", "coll": "o"}}, doc! {"$nope": 1}],
+        ),
+        pipeline(
+            "parse/a-stage-that-checks-its-specification-is-refused-at-once",
+            &docs,
+            vec![doc! {"$unionWith": 5}, doc! {"$nope": 1}],
+        )
+        .refused(),
         // $match.
         pipeline("match/not-an-object", &docs, vec![doc! {"$match": 1}]),
         pipeline("match/where-is-refused", &docs, vec![doc! {"$match": {"$where": "true"}}]),
