@@ -738,26 +738,44 @@ def with_chosen_by(
     members = [member for member in members if member is not type(None)]
     if len(members) < 2 or not all(_is_document_class(member) for member in members):
         return error
-    candidates = [
-        spec.name
+
+    def choices(spec: FieldSpec) -> list[Any]:  # the values of a Literal or an enum
+        return list(spec.type.kind[3].values())  # pyrefly: ignore[missing-attribute] - an enum's or a literal's kind
+
+    # What chosen_union() takes, of the fields the model declares itself (not its id or its timestamps): an
+    # int or a str, or a Literal or an enum with a value for each member (every member must be chosen).
+    able = [
+        spec
         for spec in earlier
-        # What chosen_union() takes, of the fields the model declares itself (not its id or its timestamps).
-        if spec.role is None and (spec.type.form in ("literal", "enum") or spec.type.kind in ("int", "str"))
+        if spec.role is None
+        and (
+            spec.type.kind in ("int", "str")
+            or (spec.type.form in ("literal", "enum") and len(choices(spec)) >= len(members))
+        )
     ]
-    chooser = candidates[0] if candidates else "version"
-    first = next((spec for spec in earlier if spec.name == chooser), None)
-    values: list[Any] = []
+    # The example: a version number first, then a Literal or an enum (whose values it lists), then a str.
+    first = next(
+        (
+            spec
+            for rank in ("int", "closed", "str")
+            for spec in able
+            if (spec.type.kind == rank if rank != "closed" else spec.type.form in ("literal", "enum"))
+        ),
+        None,
+    )
+    chooser = first.name if first is not None else "version"
     if first is None or first.type.kind == "int":
-        values = list(range(1, len(members) + 1))
-    elif first.type.form in ("literal", "enum"):
-        values = list(first.type.kind[3].values())  # pyrefly: ignore[missing-attribute] - an enum's or a literal's kind
-    if len(values) < len(members):
-        values = [member.__name__.lower() for member in members]
+        pairs = [(index, member) for index, member in enumerate(members, 1)]
+    elif first.type.kind == "str":
+        pairs = [(member.__name__.lower(), member) for member in members]
+    else:  # each of its values gives a member: the members in order, and the last for the values left
+        pairs = [(value, members[min(index, len(members) - 1)]) for index, value in enumerate(choices(first))]
     keys = ", ".join(
         f"{f'{type(value).__name__}.{value.name}' if isinstance(value, enum.Enum) else _spelled(value)}: "
         f"{member.__name__}"
-        for value, member in zip(values, members, strict=False)
+        for value, member in pairs
     )
+    candidates = [spec.name for spec in able]
     union = " | ".join(member.__name__ for member in members) + (" | None" if nullable else "")
     spelled = (
         f'Annotated[{union}, bsonic.ChosenBy("{chooser}", {{{keys}}})]'

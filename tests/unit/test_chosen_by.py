@@ -1377,3 +1377,44 @@ def test_a_native_union_whose_documents_look_alike_names_a_field_that_could_choo
         item: Attr[_Card | _Tile] = field(chosen_by=("kind", {"card": _Card, "tile": _Tile}))
 
     assert type(Chosen(kind="tile", size="s", item=_Tile(a=1)).item) is _Tile
+
+
+class _Variant(enum.Enum):
+    one = "one"
+    two = "two"
+    three = "three"
+
+
+def test_the_field_a_look_alike_union_is_told_of_is_one_whose_example_works() -> None:
+    # A version number before a str (a title), and every value of an enum, each giving a member: the
+    # example builds as it is written. A Literal of fewer values than members cannot choose them all.
+    with pytest.raises(TypeError) as refused:
+
+        class Titled(bsonic.PydanticModel, collection="chosen_events"):
+            title: str
+            only: Literal["only"]
+            schema_version: int
+            payload: _PayloadV1 | _PayloadV2
+
+    assert 'ChosenBy("schema_version", {1: _PayloadV1, 2: _PayloadV2})' in str(refused.value)
+    assert "(the fields declared before it that can: title, schema_version;" in str(refused.value)
+    with pytest.raises(TypeError) as refused:
+
+        class Varied(bsonic.PydanticModel, collection="chosen_events"):
+            variant: _Variant
+            payload: _PayloadV1 | _PayloadV2
+
+    told = 'ChosenBy("variant", {_Variant.one: _PayloadV1, _Variant.two: _PayloadV2, _Variant.three: _PayloadV2})'
+    assert told in str(refused.value)
+
+    class Chosen(bsonic.PydanticModel, collection="chosen_events"):
+        variant: _Variant
+        payload: Annotated[
+            _PayloadV1 | _PayloadV2,
+            bsonic.ChosenBy(
+                "variant", {_Variant.one: _PayloadV1, _Variant.two: _PayloadV2, _Variant.three: _PayloadV2}
+            ),
+        ]
+
+    chosen = Chosen.model_validate({"variant": "three", "payload": {"a": 1, "b": 2}})
+    assert type(chosen.payload) is _PayloadV2
