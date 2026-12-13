@@ -1096,7 +1096,6 @@ fn images_option(command: &RawDocument) -> Result<Option<bool>> {
     }
 }
 
-/// Refuses the fields of a command that the in-memory deployment does not implement.
 /// The options of `create` that MongoDB 7.0 and 8.0 know (`CreateCommand`), whether or not the
 /// in-memory MongoDB implements them; 8.0 adds `recordIdsReplicated`.
 const CREATE_OPTIONS: &[&str] = &[
@@ -1265,6 +1264,7 @@ fn collectionless_list_catalog(
     None
 }
 
+/// Refuses the fields of a command that the in-memory deployment does not implement.
 fn check_fields(command: &RawDocument, known: &[&str]) -> Result<()> {
     for element in command.iter() {
         let (key, _) = element.map_err(|error| bad_value(format!("invalid command: {error}")))?;
