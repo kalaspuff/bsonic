@@ -47,7 +47,7 @@ import types
 import typing
 import warnings
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast, dataclass_transform, override
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast, override
 
 import annotated_types
 from pydantic import (
@@ -65,7 +65,6 @@ from pydantic import (
     PastDate,
     PastDatetime,
     PlainValidator,
-    PrivateAttr,
     PydanticSchemaGenerationError,
     PydanticUndefinedAnnotation,
     SecretBytes,
@@ -229,10 +228,7 @@ _BUILDING: ContextVar[bool] = ContextVar("bsonic_pydantic_building", default=Fal
 _REBUILDING: ContextVar[frozenset[type]] = ContextVar("bsonic_pydantic_rebuilding", default=frozenset())
 
 
-# Type checkers apply a metaclass's `dataclass_transform` only to classes built by that very
-# metaclass, not by a subclass of it: without repeating pydantic's, pyright and mypy would type the
-# constructor (and `create()`) of every `PydanticModel` as `(**data: Any)`.
-@dataclass_transform(kw_only_default=True, field_specifiers=(Field, PrivateAttr))
+# Type checkers never see this metaclass: `PydanticModel` names pydantic's for them (`_Metaclass`).
 class _ModelMetaclass(ModelMetaclass):
     """Pydantic's metaclass, with the field paths of base classes hidden while it builds a class.
 
@@ -1903,7 +1899,19 @@ def discriminator_of(cls: type, name: str, where: str) -> tuple[str, Any] | None
 # ---- the model class -----------------------------------------------------------------------------
 
 
-class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
+if TYPE_CHECKING:
+    # Type checkers see pydantic's own metaclass: pydantic's mypy plugin turns its
+    # `dataclass_transform` off and types the model itself (fields inherited from plain pydantic
+    # bases included), which it does for no other metaclass (#638), and every other checker applies
+    # its `dataclass_transform` to the classes it builds. A metaclass derived from it would have to
+    # repeat that `dataclass_transform` (checkers apply a metaclass's only to the classes built by
+    # that very metaclass), which the plugin would not turn off.
+    _Metaclass = ModelMetaclass
+else:
+    _Metaclass = _ModelMetaclass
+
+
+class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     """A pydantic model whose documents bsonic stores in a collection.
 
     It is a real pydantic model (validation, ``model_dump()``, JSON schema, FastAPI) and has the
