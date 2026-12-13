@@ -509,11 +509,20 @@ def test_or_of_no_conditions_matches_nothing_and_goes_away_when_combined() -> No
     assert bsonic.and_(a, nothing, b) is nothing
     assert bsonic.and_(nothing) is nothing
     # ~ of it matches every document, and ~~ gives it back.
-    assert where(~nothing) == where(bsonic.not_(nothing)) == {"_id": {"$not": {"$in": []}}}
+    assert where(~nothing) == where(bsonic.not_(nothing)) == {"_id": {"$nin": []}}
     assert ~~nothing is nothing
-    assert where(a | ~nothing) == {"$or": [{"age": {"$gt": 1}}, {"_id": {"$not": {"$in": []}}}]}
+    assert where(a | ~nothing) == {"$or": [{"age": {"$gt": 1}}, {"_id": {"$nin": []}}]}
     # Inside elem_match() too: no element is in an empty list.
     assert where(User.lines.elem_match(bsonic.or_())) == {"lines": {"$elemMatch": {"_id": {"$in": []}}}}
+    assert where(User.lines.elem_match(~nothing)) == {"lines": {"$elemMatch": {"_id": {"$nin": []}}}}
+    # On an array of values, the element itself: the field form would match no value, nor ~ of it every one.
+    assert where(User.tags.elem_match(nothing)) == {"tags": {"$elemMatch": {"$in": []}}}
+    assert where(User.tags.elem_match(~nothing)) == {"tags": {"$elemMatch": {"$nin": []}}}
+    assert where(User.tags.elem_match(lambda tag: tag > "a", nothing)) == {"tags": {"$elemMatch": {"$in": []}}}
+    assert where(User.tags.elem_match(lambda tag: tag > "a", ~nothing)) == {
+        "tags": {"$elemMatch": {"$gt": "a", "$nin": []}}
+    }
+    assert compile_update([User.tags.pull(lambda tag: ~nothing)], User).update == {"$pull": {"tags": {"$nin": []}}}
     # In an array filter, whose keys start with the element's identifier, it matches no element.
     assert compile_update([User.lines.where(nothing).qty.set(5)], User).array_filters == [{"l0": {"$in": []}}]
 

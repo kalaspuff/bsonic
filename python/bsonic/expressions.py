@@ -1404,6 +1404,8 @@ class Path[T](_Operand[T]):
         inner = _Context(None).inside(element._type())
         for part in parts:
             _compile(part, inner)  # refuse what conditions on an element cannot be ($expr) now
+        if any(part is _NOTHING for part in parts):  # every condition, one of them or_(): no element
+            parts = [_NOTHING]
         return _ElemMatch(path, tuple(parts), element._type())
 
     def starts_with(self: _Value[str], text: str, *, ignore_case: bool = False) -> Condition:
@@ -4343,6 +4345,8 @@ class _Not(Condition):
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         inner = self.inner
+        if inner is _NOTHING:  # every document or element: $nin of none, which $pull takes too (not $not)
+            return _Nothing._form(context, "$nin")
         if _has(inner, _TextSearch):
             raise TypeError(
                 "MongoDB takes no bsonic.text_search() under ~ (or not_()): exclude words in the search itself "
@@ -4384,16 +4388,28 @@ class _Nothing(Condition):
     """The condition that no document matches: :func:`or_` of no conditions (there is one, :data:`_NOTHING`).
 
     Its filter matches nothing on every server and on the in-memory MongoDB, at the top of a
-    filter as inside ``elem_match()``, ``pull()`` and the array filters of ``where()``: no value
-    is in an empty list.
+    filter as inside ``elem_match()``, ``pull()`` and the array filters of ``where()``, on arrays
+    of documents as of values: no value is in an empty list.
     """
 
     __slots__ = ()
 
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
-        # An array filter's keys start with its identifier (the element, as `prefix`).
-        return {context.prefix or "_id": {"$in": []}}
+        return self._form(context, "$in")
+
+    @staticmethod
+    def _form(context: _Context, operator: str) -> dict[str, Any]:
+        """``$in`` of no values (nothing), or ``$nin`` of none (everything: what ``~`` of it is)."""
+        if context.prefix:  # an array filter, whose keys start with the element's identifier
+            return {context.prefix: {operator: []}}
+        if context.documents is not None:  # the elements of an array (elem_match(), pull())
+            spec = _unwrap(context.element)
+            if not context.documents or spec is None or spec.form not in ("document", "tagged"):
+                # Elements that are (or may be) values: the element itself, which the field form
+                # (of documents only) would never match, nor ~ of it every element.
+                return {operator: []}
+        return {"_id": {operator: []}}
 
     def _expression(self, context: object, hide: bool) -> Any:
         """Its form in an expression (``expr.cond()``): false."""

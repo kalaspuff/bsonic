@@ -136,6 +136,25 @@ async def test_or_of_no_conditions_matches_nothing_wherever_a_condition_goes(col
     assert await collection.count_documents({}) == 3
 
 
+async def test_or_of_no_conditions_matches_no_element_of_an_array_of_values(collection: bsonic.Collection) -> None:
+    # The element itself, not a field of it: ~ of it matches every element, of values as of documents.
+    await store(collection, Item(name="a", tags=["x", "y"]), Item(name="b", tags=[]), raw("c"))
+    nothing = bsonic.or_()
+    assert await names(collection, Item.tags.elem_match(nothing)) == []
+    assert await names(collection, Item.tags.elem_match(~nothing)) == ["a"]
+    assert await names(collection, Item.tags.elem_match(lambda tag: tag > "x", ~nothing)) == ["a"]
+    assert await names(collection, Item.tags.elem_match(lambda tag: tag > "x", nothing)) == []
+    keep = compile_update([Item.tags.pull(lambda tag: nothing)], Item).update
+    assert (await collection.update_many({"name": "a"}, keep)).modified_count == 0
+    every = compile_update([Item.tags.pull(lambda tag: ~nothing)], Item).update
+    assert (await collection.update_many({"name": "a"}, every)).modified_count == 1
+    assert [document["tags"] async for document in collection.find({"name": "a"})] == [[]]
+    none = compile_update([Item.tags.where(lambda tag: nothing).set("z")], Item)
+    assert (
+        await collection.update_many({"name": "b"}, none.update, array_filters=none.array_filters)
+    ).modified_count == 0
+
+
 async def test_a_query_of_or_of_no_conditions_finds_counts_and_deletes_nothing(models: bsonic.Client) -> None:
     for name, age in (("a", 30), ("b", None)):
         await Item.create(models, name=name, age=age)
