@@ -4534,8 +4534,9 @@ def and_(*conditions: Condition | bool) -> Condition:
     parts = [_condition(item) for item in conditions]
     if len(parts) == 1:
         return parts[0]
-    if any(part is _NOTHING for part in parts):
-        return _NOTHING
+    for part in parts:  # (a plain loop: any() of a generator costs ~150 ns of each query's and_())
+        if part is _NOTHING:
+            return _NOTHING
     return _And(parts)
 
 
@@ -4551,7 +4552,11 @@ def or_(*conditions: Condition | bool) -> Condition:
         InvalidDocumentError: The conditions nest more than 100 levels deep (``|`` inside ``&``
             inside ``|`` ...), deeper than a filter can be.
     """
-    parts = [part for part in (_condition(item) for item in conditions) if part is not _NOTHING]
+    parts = [_condition(item) for item in conditions]
+    for part in parts:  # (a plain loop, as in and_())
+        if part is _NOTHING:
+            parts = [kept for kept in parts if kept is not _NOTHING]
+            break
     if not parts:
         return _NOTHING
     return parts[0] if len(parts) == 1 else _Or(parts)
