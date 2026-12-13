@@ -453,14 +453,14 @@ answers with a guess.
   documents and other values hold; a server takes up to 2 GiB), and, in MongoDB 8.0's slot-based
   engine (a leading `$group`), `$concat` of strings longer than 64 MiB, which servers make of any
   length. (`$concat` of 16 MiB or more in the classic engine is refused with a server's `16493`.)
-  Expressions that copy more than 128 MiB of values to build one document, counted as the engine
+  Expressions that keep more than 256 MiB of values to build one document, counted as the engine
   holds them (64 bytes a value, and what its strings and other data hold; an array of small values
-  reaches it before `$concatArrays` reaches its 64 MiB as a server counts them): each field path,
-  variable and constant an expression reads is a copy, so array and object literals, `$map` and
-  `$let` variables that repeat a value, and many fields of a `$project` or `$set` that read the
-  same one, add up (counted for each document a stage computes, every field together, and for
-  each evaluation of an `$expr` or an accumulator's argument). And `$unwind` of
-  an array whose copies of the rest of the document take more than 128 MiB together (the elements
+  reaches it before `$concatArrays` reaches its 64 MiB as a server counts them): what array and
+  object literals and `$map` hold, and what a stage keeps of each expression (the fields of a
+  `$project` or `$set`, every field and array element of one document together; a new root; an
+  accumulator's argument), so `$map`, literals and `$let` variables that repeat a value add up.
+  What an expression only reads (`$filter`, `$size`, comparisons) is not counted. And `$unwind` of
+  an array whose copies of the rest of the document take more than 256 MiB together (the elements
   after the first times what the other fields take). Servers stream what stages make and take
   intermediate documents of any size; the in-memory MongoDB makes them at once.
 - Through `database.command()`: the commands bsonic sends through its own methods (`find`,

@@ -4,13 +4,16 @@
 //! memory, where it would abort on a failed allocation.
 //!
 //! Servers stream what stages make and take intermediate documents of any size; the in-memory
-//! MongoDB copies every value an expression reads, and holds what a pipeline makes. Each value
-//! that an evaluation reads (a field path, a variable, a constant) is charged, as
-//! `expression::footprint` counts what the engine holds of it, against an
-//! allowance of [`MAX_BUILT_BYTES`] for each document a stage computes (every field of a
-//! `$project` or a `$set` together, and every element of an array they compute in), or for each
-//! evaluation of an expression outside such a stage (`$expr`, an accumulator's argument). Past
-//! it, the command is refused as what the engine does not implement.
+//! MongoDB copies every value an expression keeps, and holds what a pipeline makes. Each value
+//! that an evaluation keeps in what it builds (an element or a field of an array or object
+//! literal, an element of `$map`'s result, what an expression gives a stage: a field of a
+//! `$project` or `$set`, a new root, an accumulator's argument) is charged, as
+//! `expression::footprint` counts what the engine holds of it, against an allowance of
+//! [`MAX_BUILT_BYTES`] for each document a stage computes (every field of a `$project` or a `$set`
+//! together, and every element of an array they compute in), or for each evaluation of an
+//! expression outside such a stage. What an evaluation only reads (an array `$filter` or `$size`
+//! walks, the operands of a comparison) is not charged. Past the allowance, the command is refused
+//! as what the engine does not implement.
 //!
 //! The allowance is the calling thread's: the engine runs a command on one thread, without
 //! awaiting, as [`super::deadline`] says.
@@ -19,12 +22,12 @@ use std::cell::Cell;
 
 use super::error::{Error, Result};
 
-/// The most bytes of values the engine copies to build one document, or for one evaluation
-/// outside a stage that builds documents, counted as the engine holds them (a value counts
-/// [`VALUE_BYTES`], and what its strings, binary data and other data hold): what a few copies of
-/// the largest document a server stores take, and more than the operations that refuse what they
-/// make past their own limits (`$concat`, `$concatArrays`) read to make it.
-pub const MAX_BUILT_BYTES: usize = 128 * 1024 * 1024;
+/// The most bytes of values the engine keeps to build one document, or for one evaluation outside
+/// a stage that builds documents, counted as the engine holds them (a value counts
+/// [`VALUE_BYTES`], and what its strings, binary data and other data hold): a few copies of the
+/// largest array a stored document may hold (16 MiB of small values take about 90 MiB so
+/// counted).
+pub const MAX_BUILT_BYTES: usize = 256 * 1024 * 1024;
 
 /// What the engine holds of a value besides its data: a `Bson` and its place in a document or an
 /// array take about this much (a server counts 16 bytes).
@@ -71,9 +74,9 @@ pub fn charge(bytes: usize) -> Result<()> {
 /// The refusal of a document whose values take more than [`MAX_BUILT_BYTES`].
 pub fn exceeded() -> Error {
     Error::not_implemented(format!(
-        "expressions that copy more than {MAX_BUILT_BYTES} bytes of values to build one document ({VALUE_BYTES} \
-         bytes a value and what its data holds: array and object literals, $map, $let variables and field paths \
-         that repeat a value add up; servers stream what stages make and take intermediate documents of any size)"
+        "expressions that keep more than {MAX_BUILT_BYTES} bytes of values to build one document ({VALUE_BYTES} \
+         bytes a value and what its data holds: array and object literals, $map, $let variables and fields that \
+         repeat a value add up; servers stream what stages make and take intermediate documents of any size)"
     ))
 }
 

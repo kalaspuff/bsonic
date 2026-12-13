@@ -869,7 +869,7 @@ mod tests {
     fn stages_that_multiply_a_document_are_refused_before_they_take_the_memory() {
         // #581: each stage copies the document four times over; the 11th made ~1.4 GiB of values,
         // and the process aborted on a failed allocation. A stage refuses once it copied more
-        // than 128 MiB for one document: the 10th, whose input takes ~40 MB.
+        // than 256 MiB for one document: the 10th, whose input takes ~77 MB so counted.
         let stored = doc! {"_id": 1, "s": "x".repeat(100)};
         let copy = |stages: Vec<Bson>| run_on(stored.clone(), stages);
         let map = Bson::Document(doc! {"$set": {"a": {"$map": {"input": [1, 2, 3, 4], "in": "$$ROOT"}}}});
@@ -903,7 +903,7 @@ mod tests {
             run_on(stored, vec![Bson::Document(doc! {"$set": {"arr.f": "$s"}})])
         };
         assert_eq!(elements(1000).unwrap().len(), 1);
-        assert!(copies_too_much(&elements(2000), "bytes of values to build one document"));
+        assert!(copies_too_much(&elements(3000), "bytes of values to build one document"));
         // An expression outside a stage that builds documents has an allowance of its own.
         let compare = |levels| {
             let size = Bson::Document(doc! {"$size": [nested_let(levels)]});
@@ -914,6 +914,21 @@ mod tests {
     }
 
     #[test]
+    fn what_an_expression_only_reads_is_not_charged() {
+        // A large stored array read once, or kept twice: nothing multiplies it, and servers answer.
+        let stored = doc! {"_id": 1, "a": (0..1_400_000).collect::<Vec<i32>>()};
+        let filter = doc! {"$size": {"$filter": {"input": "$a", "cond": {"$gt": ["$$this", 0]}}}};
+        let mapped = doc! {"$size": {"$map": {"input": "$a", "in": {"$add": ["$$this", 1]}}}};
+        let stages = vec![
+            Bson::Document(doc! {"$set": {"n": filter.clone(), "m": mapped}}),
+            Bson::Document(doc! {"$match": {"$expr": {"$gt": [filter, 0]}}}),
+            Bson::Document(doc! {"$set": {"b": "$a", "c": "$a"}}),
+            Bson::Document(doc! {"$project": {"n": 1, "m": 1}}),
+        ];
+        assert_eq!(run_on(stored, stages).unwrap(), vec![doc! {"_id": 1, "n": 1_399_999, "m": 1_400_000}]);
+    }
+
+    #[test]
     fn an_unwind_that_copies_a_large_document_for_each_element_is_refused() {
         // #581: one copy of the document for each element after the first, made at once.
         let unwind = Bson::Document(doc! {"$unwind": "$u"});
@@ -921,7 +936,7 @@ mod tests {
             |elements: i32, size: usize| doc! {"_id": 1, "s": "x".repeat(size), "u": (0..elements).collect::<Vec<_>>()};
         assert_eq!(run_on(stored(1000, 10_000), vec![unwind.clone()]).unwrap().len(), 1000);
         assert_eq!(run_on(stored(1, 100 << 20), vec![unwind.clone()]).unwrap().len(), 1); // no copy
-        let refused = run_on(stored(1000, 200_000), vec![unwind.clone()]);
+        let refused = run_on(stored(1000, 300_000), vec![unwind.clone()]);
         assert!(copies_too_much(&refused, "$unwind of an array of 1000 elements"), "{refused:?}");
         // A small document unwinds a large array.
         assert_eq!(run_on(stored(100_000, 0), vec![unwind]).unwrap().len(), 100_000);

@@ -330,7 +330,13 @@ impl Expression {
             version: self.version,
             constants: &self.constants.variables,
         };
-        budget::evaluation(|| scope.eval_val(&self.node))
+        budget::evaluation(|| {
+            let value = scope.eval_val(&self.node)?;
+            if let Some(value) = &value {
+                keep_val(&self.node, value)?;
+            }
+            Ok(value)
+        })
     }
 
     /// The field path this expression reads, if it is one (`"$a.b"` is `a.b`).
@@ -1105,6 +1111,28 @@ fn size_of_document(document: &Document, each: usize) -> usize {
     document.iter().map(|(key, value)| key.len() + size_of_value(value, each)).sum()
 }
 
+/// Whether what `node` evaluates to was charged as it was built ([`keep`]): an array or object
+/// literal, or a `$map`, charged for each value it holds.
+fn built(node: &Node) -> bool {
+    match node {
+        Node::Array(_) | Node::Object(_) => true,
+        Node::Op(op) => matches!(&**op, Op::Map { .. }),
+        _ => false,
+    }
+}
+
+/// Charges `value`, which `node` evaluated to, as it is kept in what an evaluation builds (an
+/// element or a field of a literal, an element of `$map`'s result, the result of an expression
+/// a stage keeps), unless `node` built it and charged its values already.
+fn keep(node: &Node, value: &Bson) -> Result<()> {
+    if built(node) { Ok(()) } else { budget::charge(footprint(value)) }
+}
+
+/// [`keep`] of a value of a document a stage built.
+fn keep_val(node: &Node, value: &Val) -> Result<()> {
+    if built(node) { Ok(()) } else { budget::charge(val_footprint(value)) }
+}
+
 /// What the engine holds of the fields of a document a stage built, as [`footprint`] counts
 /// them.
 pub(crate) fn fields_footprint(fields: &Fields) -> usize {
@@ -1325,24 +1353,15 @@ fn compare_values(a: &Option<Bson>, b: &Option<Bson>, collator: &Collator) -> Or
 impl<'a> Scope<'a, '_> {
     fn eval(&mut self, node: &Node) -> Result<Option<Bson>> {
         match node {
-            Node::Constant(value) => {
-                budget::charge(footprint(value))?;
-                Ok(Some(value.clone()))
-            }
+            Node::Constant(value) => Ok(Some(value.clone())),
             Node::Missing => Ok(None),
-            Node::Folded(value) => {
-                budget::charge(val_footprint(value))?;
-                Ok(Some(value.to_bson()))
-            }
-            Node::Path(variable, path) => {
-                let value = self.path(*variable, path)?;
-                budget::charge(value.as_ref().map_or(0, footprint))?;
-                Ok(value)
-            }
+            Node::Folded(value) => Ok(Some(value.to_bson())),
+            Node::Path(variable, path) => self.path(*variable, path),
             Node::Object(fields) => {
                 let mut out = Document::new();
                 for (name, node) in fields {
                     if let Some(value) = self.eval(node)? {
+                        keep(node, &value)?;
                         out.insert(name.clone(), value);
                     }
                 }
@@ -1351,7 +1370,9 @@ impl<'a> Scope<'a, '_> {
             Node::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval(item)?.unwrap_or(Bson::Null));
+                    let value = self.eval(item)?.unwrap_or(Bson::Null);
+                    keep(item, &value)?;
+                    out.push(value);
                 }
                 Ok(Some(Bson::Array(out)))
             }
@@ -1540,7 +1561,9 @@ impl<'a> Scope<'a, '_> {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     self.variables[*variable] = Some(item);
-                    out.push(self.eval(body)?.unwrap_or(Bson::Null));
+                    let value = self.eval(body)?.unwrap_or(Bson::Null);
+                    keep(body, &value)?;
+                    out.push(value);
                 }
                 Some(Bson::Array(out))
             }
@@ -1608,15 +1631,14 @@ impl<'a> Scope<'a, '_> {
     /// Evaluates a node keeping the removed fields of the documents it builds or reads.
     fn eval_val(&mut self, node: &Node) -> Result<Option<Val>> {
         Ok(match node {
-            Node::Path(variable, path) => {
-                let value = self.path_val(*variable, path)?;
-                budget::charge(value.as_ref().map_or(0, val_footprint))?;
-                value
-            }
+            Node::Path(variable, path) => self.path_val(*variable, path)?,
             Node::Object(fields) => {
                 let mut out = Fields::new();
                 for (name, node) in fields {
                     let value = self.eval_val(node)?;
+                    if let Some(value) = &value {
+                        keep_val(node, value)?;
+                    }
                     out.add(name, value);
                 }
                 Some(Val::Doc(out))
@@ -1624,14 +1646,13 @@ impl<'a> Scope<'a, '_> {
             Node::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval_val(item)?.unwrap_or(Val::Bson(Bson::Null)));
+                    let value = self.eval_val(item)?.unwrap_or(Val::Bson(Bson::Null));
+                    keep_val(item, &value)?;
+                    out.push(value);
                 }
                 Some(Val::Array(out))
             }
-            Node::Folded(value) => {
-                budget::charge(val_footprint(value))?;
-                Some(value.clone())
-            }
+            Node::Folded(value) => Some(value.clone()),
             Node::Op(op) => match &**op {
                 Op::Cond(condition, then, otherwise) => {
                     if truthy(&self.eval(condition)?) {
