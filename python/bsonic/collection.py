@@ -84,6 +84,15 @@ def _pairs(value: Mapping[str, Any] | Sequence[tuple[str, Any]], what: str) -> M
         typed = _typed(value, sort=True) if what == "sort" else None
         got = f"{typed[0]}: {typed[1]}" if typed else type(value).__name__
         raise TypeError(f"{what} must be a mapping or a sequence of (field, value) pairs, got {got}")
+    if what == "sort":
+        # A list of a model's sort keys ([Order.total.desc(), Order.customer]): a path would be taken
+        # for a pair of its own elements (it has __getitem__).
+        for item in value:
+            if (typed := _typed(item, sort=True)) is not None:
+                raise TypeError(
+                    "sort must be a mapping or a sequence of (field, value) pairs, got "
+                    f"{typed[0]} in a list: {typed[1]}"
+                )
     return dict(value)
 
 
