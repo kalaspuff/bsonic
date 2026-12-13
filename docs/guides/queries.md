@@ -70,6 +70,7 @@ Repositories take conditions, sort keys and update actions
 | `Cafe.area.intersects(geometry)` | `{"area": {"$geoIntersects": {"$geometry": <geometry>}}}` |
 | `a & b`, `bsonic.and_(a, b)` | `{"$and": [a, b]}` |
 | `a \| b`, `bsonic.or_(a, b)` | `{"$or": [a, b]}` |
+| `bsonic.or_()` (of no conditions) | `{"_id": {"$in": []}}`: no document |
 | `~(User.age > 3)`, `bsonic.not_(...)` | `{"age": {"$not": {"$gt": 3}}}`, which also matches a missing key |
 | `~(a \| b)` | `{"$nor": [a, b]}`: neither |
 | `~(a & b)` | `{"$nor": [{"$and": [a, b]}]}`: not both |
@@ -88,6 +89,25 @@ loop makes the same filter, in time linear in the number of parts. Conditions ne
 levels deep (`|` inside `&` inside `|` ...), which is more than a filter can hold when it is sent:
 a deeper one raises `InvalidDocumentError` as it is combined. Bound how many terms a request may
 give all the same: MongoDB limits the size of the filter it is sent.
+
+A list that may be empty needs a word on what it means then. `bsonic.or_()` of no conditions
+matches no document: `bsonic.or_(*(Order.customer == c for c in visible))` finds nothing for a
+user who may see no customer, and it is the condition to use wherever a filter layer must match
+nothing. It goes away when combined (`a | bsonic.or_()` is `a`, and `a & bsonic.or_()` matches
+nothing) and is sent as `{"_id": {"$in": []}}`. To match every document, call `find()` without a
+condition. `bsonic.and_()` of no conditions raises `ValueError` rather than match every document,
+and `True` and `False` are not conditions (`TypeError`, as `User.age == 3` mistyped as `age == 3`
+would be): an empty list of access conditions must never open every document.
+
+<!-- check -->
+```python
+visible: list[str] = []  # the e-mail addresses a user may see: none
+condition = bsonic.or_(*(User.email == email for email in visible))
+condition.to_filter()
+# {"_id": {"$in": []}}
+((User.age >= 18) | condition).to_filter()
+# {"age": {"$gte": 18}}
+```
 
 `to_filter()` gives the filter with values as bsonic reads them back, for logs and tests, and
 `repr(condition)` shows it.

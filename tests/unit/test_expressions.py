@@ -493,6 +493,52 @@ def test_conditions_combine() -> None:
         bsonic.and_(a, User.age)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
 
 
+def test_or_of_no_conditions_matches_nothing_and_goes_away_when_combined() -> None:
+    # A filter layer builds or_() from a list that may be empty (#620): it matches no document.
+    a, b = User.age > 1, User.email == "x"
+    nothing = bsonic.or_()
+    assert where(nothing) == {"_id": {"$in": []}}
+    assert where(bsonic.or_(*(User.email == email for email in []))) == {"_id": {"$in": []}}
+    assert where(a | nothing) == where(nothing | a) == where(bsonic.or_(a, nothing)) == where(a)
+    assert where((a & b) | nothing) == where(a & b)
+    assert where(bsonic.or_(nothing, a, nothing, b)) == where(a | b)
+    assert bsonic.or_(nothing, nothing) is nothing
+    assert a & nothing is nothing
+    assert nothing & a is nothing
+    assert (a | b) & nothing is nothing
+    assert bsonic.and_(a, nothing, b) is nothing
+    assert bsonic.and_(nothing) is nothing
+    # ~ of it matches every document, and ~~ gives it back.
+    assert where(~nothing) == where(bsonic.not_(nothing)) == {"_id": {"$not": {"$in": []}}}
+    assert ~~nothing is nothing
+    assert where(a | ~nothing) == {"$or": [{"age": {"$gt": 1}}, {"_id": {"$not": {"$in": []}}}]}
+    # Inside elem_match() too: no element is in an empty list.
+    assert where(User.lines.elem_match(bsonic.or_())) == {"lines": {"$elemMatch": {"_id": {"$in": []}}}}
+    # In an array filter, whose keys start with the element's identifier, it matches no element.
+    assert compile_update([User.lines.where(nothing).qty.set(5)], User).array_filters == [{"l0": {"$in": []}}]
+
+
+def test_no_condition_and_bools_are_refused_with_how_to_match_nothing_or_everything() -> None:
+    # and_() of none would match every document: a list of conditions left empty by mistake (of
+    # what a user may see) must never open every document, so it stays refused (#620).
+    with pytest.raises(
+        ValueError, match=r"^and_\(\) needs at least one condition: .* call find\(\) without a condition"
+    ):
+        bsonic.and_()
+    with pytest.raises(ValueError, match=r"bsonic\.or_\(\) of no conditions matches no document"):
+        bsonic.and_(*[])
+    # A bool is most likely a comparison of two values (3 == 3): refused, saying what to use instead.
+    for value in (True, False):
+        for build in (bsonic.and_, bsonic.or_, bsonic.not_, lambda value: (User.age > 1) | value):
+            with pytest.raises(
+                TypeError,
+                match=r"got bool; did you compare two values rather than a path \(User\.age == 3\)\? To match no "
+                r"document, pass bsonic\.or_\(\) \(of no conditions\); to match every document, call find\(\) "
+                r"without a condition$",
+            ):
+                build(value)  # type: ignore[arg-type,operator]
+
+
 def test_conditions_combined_one_at_a_time_take_linear_time() -> None:
     # Each & or | copied every part before it: 100,000 terms took 31 s, blocking the event loop.
     terms = [User.age == number for number in range(50_000)]

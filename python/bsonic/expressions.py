@@ -3045,7 +3045,12 @@ def _not_a_condition(value: object) -> TypeError:
         )
     if isinstance(value, Path):
         return TypeError(f"expected a bsonic condition, got the path {value!r}: compare it ({value!r} == value)")
-    hint = "; did you compare two values rather than a path (User.age == 3)?" if isinstance(value, bool) else ""
+    hint = (
+        "; did you compare two values rather than a path (User.age == 3)? To match no document, pass bsonic.or_() "
+        "(of no conditions); to match every document, call find() without a condition"
+        if isinstance(value, bool)
+        else ""
+    )
     return TypeError(f"expected a bsonic condition, got {type(value).__name__}{hint}")
 
 
@@ -4290,11 +4295,15 @@ class _Or(_Junction):
         return {"$or": parts}
 
 
-def _joined[J: _Junction](kind: type[J], left: Condition, right: Condition) -> J:
+def _joined(kind: type[_Junction], left: Condition, right: Condition) -> Condition:
     """``kind((left, right))``, as ``&`` and ``|`` make it: without its loops where ``right`` is not of ``kind``.
 
-    The operators' common case is a few conditions combined one at a time (``a & b & c``).
+    The operators' common case is a few conditions combined one at a time (``a & b & c``). The
+    condition that matches nothing (:func:`or_` of none) goes away: ``x & nothing`` is nothing,
+    ``x | nothing`` is ``x``.
     """
+    if right is _NOTHING:  # (a left one combines in its own methods)
+        return right if kind is _And else left
     if isinstance(right, kind):
         return kind((left, right))
     if isinstance(left, kind):
@@ -4369,6 +4378,49 @@ class _Raw(Condition):
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         return dict(self.document)
+
+
+class _Nothing(Condition):
+    """The condition that no document matches: :func:`or_` of no conditions (there is one, :data:`_NOTHING`).
+
+    Its filter matches nothing on every server and on the in-memory MongoDB, at the top of a
+    filter as inside ``elem_match()``, ``pull()`` and the array filters of ``where()``: no value
+    is in an empty list.
+    """
+
+    __slots__ = ()
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        # An array filter's keys start with its identifier (the element, as `prefix`).
+        return {context.prefix or "_id": {"$in": []}}
+
+    def _expression(self, context: object, hide: bool) -> Any:
+        """Its form in an expression (``expr.cond()``): false."""
+        return {"$literal": False}
+
+    # Combined with another condition, it goes away (and _joined() for one on the right).
+    @override
+    def __and__(self, other: Condition | bool) -> Condition:
+        _condition(other)
+        return self
+
+    @override
+    def __rand__(self, other: Condition | bool) -> Condition:
+        _condition(other)
+        return self
+
+    @override
+    def __or__(self, other: Condition | bool) -> Condition:
+        return _condition(other)
+
+    @override
+    def __ror__(self, other: Condition | bool) -> Condition:
+        return _condition(other)
+
+
+#: The condition that no document matches: what :func:`or_` of no conditions returns.
+_NOTHING: Final = _Nothing()
 
 
 class _Shorter(Condition):
@@ -4448,28 +4500,44 @@ def raw_filter(document: Mapping[str, Any]) -> Condition:
 def and_(*conditions: Condition | bool) -> Condition:
     """Every condition holds (``a & b & ...``).
 
+    ``and_()`` of no conditions is refused rather than matching every document: a list of
+    conditions (of what a user may see, say) left empty by mistake must never open every
+    document. To match every document on purpose, call ``find()`` without a condition.
+
     Raises:
         ValueError: No condition is given.
         InvalidDocumentError: The conditions nest more than 100 levels deep (``|`` inside ``&``
             inside ``|`` ...), deeper than a filter can be.
     """
     if not conditions:
-        raise ValueError("and_() needs at least one condition")
+        raise ValueError(
+            "and_() needs at least one condition: and_() of none would match every document, which a list of "
+            "conditions left empty by mistake must never do. To match every document on purpose, call find() "
+            "without a condition (bsonic.or_() of no conditions matches no document)"
+        )
     parts = [_condition(item) for item in conditions]
-    return parts[0] if len(parts) == 1 else _And(parts)
+    if len(parts) == 1:
+        return parts[0]
+    if any(part is _NOTHING for part in parts):
+        return _NOTHING
+    return _And(parts)
 
 
 def or_(*conditions: Condition | bool) -> Condition:
     """Some condition holds (``a | b | ...``).
 
+    ``or_()`` of no conditions matches no document, as no condition holds: a filter built from
+    a list that may be empty (``or_(*(Order.customer == c for c in visible))``) then finds
+    nothing when the list is. It goes away when combined: ``x | or_()`` is ``x``, and
+    ``x & or_()`` matches nothing.
+
     Raises:
-        ValueError: No condition is given.
         InvalidDocumentError: The conditions nest more than 100 levels deep (``|`` inside ``&``
             inside ``|`` ...), deeper than a filter can be.
     """
-    if not conditions:
-        raise ValueError("or_() needs at least one condition")
-    parts = [_condition(item) for item in conditions]
+    parts = [part for part in (_condition(item) for item in conditions) if part is not _NOTHING]
+    if not parts:
+        return _NOTHING
     return parts[0] if len(parts) == 1 else _Or(parts)
 
 
