@@ -124,6 +124,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
   match every document (or none) by mistake more often than on purpose; their messages now say to
   use `or_()` to match nothing and `find()` without a condition to match everything ([#620](https://github.com/kalaspuff/bsonic/issues/620)).
+- **pydantic's mypy plugin types a `PydanticModel` that extends a plain pydantic model**: with
+  `plugins = pydantic.mypy`, mypy refused the fields a stored model inherits from a plain
+  `pydantic.BaseModel` base (`class StoredEvent(Event, bsonic.PydanticModel)`) in its constructor
+  and `create()` ("Unexpected keyword argument"), since the plugin turns off the
+  `dataclass_transform` of pydantic's metaclass only, not of the one bsonic derives from it. Type
+  checkers now see pydantic's metaclass; nothing changes at runtime
+  ([#638](https://github.com/kalaspuff/bsonic/issues/638)).
 - **The refusal of a union whose documents look alike names a field that could choose its member**:
   a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
   PayloadV2`) was refused with the discriminator and the codec as the ways out, which add a field
