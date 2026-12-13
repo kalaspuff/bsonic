@@ -17,7 +17,8 @@ large before sending it, every `ValidationError` says what is wrong in `.errors`
 of no conditions matches nothing, required references are non-null in GraphQL schemas, the
 classes of `bsonic.strawberry` are types to every type checker, the pytest plugin no longer grows
 a replica set by gigabytes, and the in-memory MongoDB refuses what it used to answer wrongly or
-crash on. No feature is new.
+crash on. The only new API is `bsonic.strawberry.from_pydantic()` and `to_pydantic()`, typed
+helpers that give pyright users back what the fix of the classes' types took from them.
 
 **Upgrading from 0.7.2.** Nothing needs changing for code that works as it should; check these
 (details below):
@@ -46,7 +47,9 @@ crash on. No feature is new.
   and ty all see the class you wrote, with a keyword-only `__init__` of the fields it declares (a
   declared field whose model gives it a default stays required to them, and an `all_fields=True`
   class takes no arguments). pyright no longer sees the `from_pydantic()` and `to_pydantic()` that
-  the decorator adds: mark those calls `# type: ignore[attr-defined]`, as the guides did.
+  the decorator adds: call `bsonic.strawberry.from_pydantic(AuthorType, author)` and
+  `bsonic.strawberry.to_pydantic(given, Author)`, new in 0.7.3 and typed for every checker, or mark
+  the calls `# type: ignore[attr-defined]`.
 - **Messages and API errors**: an invalid `bsonic.ObjectId` path or query parameter gives FastAPI
   one 422 error at the parameter, `"type": "object_id"`, where it gave two at pydantic's
   internals. Messages say "an Order" and "on its only attempt"; the `ServerSelectionError` of a
@@ -154,16 +157,23 @@ crash on. No feature is new.
 
 ### Typing
 
-- **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
-  decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
-  1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
-  `invalid-type-form`), and pyright read the name as Strawberry's protocol, without the class's
-  own fields. They now return the class they are given, which pyright, mypy, pyrefly and ty all
-  see as the class you wrote, with a keyword-only `__init__` of the fields it declares
-  (`dataclass_transform`, as `strawberry.type` has; mypy and pyrefly took no arguments before, and
-  a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
-  decorator adds when the class is created: pyright users mark the calls as the guides do
-  (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#610](https://github.com/kalaspuff/bsonic/pull/610), [#603](https://github.com/kalaspuff/bsonic/issues/603)).
+- **Classes made by `bsonic.strawberry.type()` and `input()` work as types under every type
+  checker**: the decorators were annotated as returning Strawberry's
+  `type[StrawberryTypeFromPydantic[M]]`, so ty 1.x refused every annotation that named a decorated
+  class (`-> AuthorType | None` in a resolver: `invalid-type-form`), and pyright read the name as
+  Strawberry's protocol, without the class's own fields. They now return the class they are given,
+  which pyright, mypy, pyrefly and ty all see as the class you wrote, with a keyword-only
+  `__init__` of the fields it declares (`dataclass_transform`, as `strawberry.type` has; mypy and
+  pyrefly took no arguments before, and a declared field whose model gives it a default stays
+  required to them). No checker sees the `from_pydantic()` and `to_pydantic()` methods that the
+  decorator adds when the class is created, which pyright accepted in 0.7.2, so two functions call
+  them with types that pyright, mypy (with pydantic's plugin too), pyrefly and ty see:
+  `bsonic.strawberry.from_pydantic(AuthorType, author)` gives an `AuthorType`, and
+  `bsonic.strawberry.to_pydantic(given, Author)` an `Author` (the model the class was made for, or
+  a base class of it); a class that no decorator of `bsonic.strawberry` made is refused with a
+  `TypeError`. The guides call them without ignore marks. The methods are unchanged, and a call of
+  one needs `# type: ignore[attr-defined]` (`# ty: ignore[missing-attribute]` for ty) under a
+  checker ([#610](https://github.com/kalaspuff/bsonic/pull/610), [#643](https://github.com/kalaspuff/bsonic/pull/643), [#603](https://github.com/kalaspuff/bsonic/issues/603), [#637](https://github.com/kalaspuff/bsonic/issues/637)).
 - **pydantic's mypy plugin types a `PydanticModel` that extends a plain pydantic model**: with
   `plugins = pydantic.mypy`, mypy refused the fields a stored model inherits from a plain
   `pydantic.BaseModel` base (`class StoredEvent(Event, bsonic.PydanticModel)`) in its constructor
