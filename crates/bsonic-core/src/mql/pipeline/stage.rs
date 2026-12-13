@@ -360,31 +360,16 @@ const KNOWN_STAGES: [&str; 47] = [
 /// The stages MongoDB 8.0 adds.
 const KNOWN_STAGES_8_0: [&str; 4] = ["$querySettings", "$listClusterCatalog", "$searchBeta", "$rankFusion"];
 
-/// The stages the engine runs.
-const IMPLEMENTED_STAGES: [&str; 14] = [
-    "$addFields",
-    "$count",
-    "$group",
-    "$limit",
-    "$lookup",
-    "$match",
-    "$project",
-    "$replaceRoot",
-    "$replaceWith",
-    "$set",
-    "$skip",
-    "$sort",
-    "$unset",
-    "$unwind",
-];
-
 /// Whether the server knows a stage of the name (the lite parse refuses others, 40324).
 pub fn is_known(name: &str, options: &Options) -> bool {
     KNOWN_STAGES.contains(&name) || (options.version >= crate::mql::Version::V8_0 && KNOWN_STAGES_8_0.contains(&name))
 }
 
 /// The lite parse of one stage (`LiteParsedPipeline`): the stage is an object of one field
-/// whose name the server knows. Returns the stage's name and value.
+/// whose name the server knows. Returns the stage's name and value. A stage the engine does not
+/// run passes it, as on a server, which lite-parses every stage of a pipeline before it parses
+/// any: such a stage is refused as it is parsed ([`parse`]), after every name was checked, so that
+/// an unknown stage after it is refused as a server refuses it (40324).
 pub(super) fn lite_parse<'a>(stage: Doc<'a>, database: &str, options: &Options) -> Result<(&'a str, Value<'a>)> {
     let mut fields = stage.iter();
     let (Some((name, value)), None) = (fields.next(), fields.next()) else {
@@ -397,13 +382,69 @@ pub(super) fn lite_parse<'a>(stage: Doc<'a>, database: &str, options: &Options) 
         }
         return Err(Error::server(40324, format!("Unrecognized pipeline stage name: '{name}'")));
     }
-    if !IMPLEMENTED_STAGES.contains(&name) {
-        return Err(Error::not_implemented(format!("the {name} stage")));
-    }
     if name == "$lookup" {
         Lookup::lite_parse(value, database, options.version)?;
+    } else if !deferred(name, value)? {
+        return Err(Error::not_implemented(format!("the {name} stage")));
     }
     Ok((name, value))
+}
+
+/// The stages a server lite-parses with checks of their own (their specification, the namespace),
+/// besides `$lookup`, `$out` and `$merge`:
+/// probed on 7.0.48 and 8.0.38 with a number, a string, an empty object and an object of an
+/// unknown field, each followed by an unknown stage, which the others never refused before it; and
+/// the stages of 8.0 that were not probed.
+const OWN_LITE_PARSE: [&str; 19] = [
+    "$changeStream",
+    "$collStats",
+    "$currentOp",
+    "$facet",
+    "$graphLookup",
+    "$listCatalog",
+    "$listClusterCatalog",
+    "$listLocalSessions",
+    "$listSampledQueries",
+    "$listSearchIndexes",
+    "$listSessions",
+    "$queryStats",
+    "$querySettings",
+    "$rankFusion",
+    "$search",
+    "$searchBeta",
+    "$searchMeta",
+    "$unionWith",
+    "$vectorSearch",
+];
+
+/// Whether a stage the engine does not run passes its lite parse as on a server, to be refused
+/// as it is parsed (after the names of the stages after it were checked): `false` refuses it at
+/// once, where the server's lite parse may refuse what the engine does not check. `$out` and
+/// `$merge` refuse what is not a string or an object as a server does, and pass a plain name (or
+/// `{db, coll}` and `{into}` of plain names).
+fn deferred(name: &str, value: Value<'_>) -> Result<bool> {
+    let plain = |value: Option<Value<'_>>| {
+        matches!(value, Some(Value::String(name))
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    let fields = |spec: Doc<'_>| spec.iter().map(|(field, _)| field.to_owned()).collect::<Vec<_>>();
+    match (name, value) {
+        ("$out", Value::String(_)) => Ok(plain(Some(value))),
+        ("$out", Value::Document(spec)) => {
+            Ok(fields(spec) == ["db", "coll"] && plain(spec.get("db")) && plain(spec.get("coll")))
+        }
+        ("$out", _) => Err(Error::server(
+            16990,
+            format!("$out only supports a string or object argument, but found {}", type_name(value.element_type())),
+        )),
+        ("$merge", Value::String(_)) => Ok(plain(Some(value))),
+        ("$merge", Value::Document(spec)) => Ok(fields(spec) == ["into"] && plain(spec.get("into"))),
+        ("$merge", _) => Err(Error::type_mismatch(format!(
+            "$merge requires a string or object argument, but found {}",
+            type_name(value.element_type())
+        ))),
+        _ => Ok(!name.starts_with("$_") && !OWN_LITE_PARSE.contains(&name)),
+    }
 }
 
 /// Parses one stage whose lite parse passed (`$count` gives two stages).

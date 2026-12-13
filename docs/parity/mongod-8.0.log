@@ -2623,7 +2623,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 7, a: null }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 21, a: /ab/i }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') } ]
+answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 8 }, { _id: 12, a: [] }, { _id: 14, a: NaN }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -7410,6 +7410,11 @@ documents: as above
 update: { q: {}, u: [ { $nope: {} } ] }
 answer: error 40324: Unrecognized pipeline stage name: '$nope'
 
+### update/pipeline/unknown-stage-after-an-unimplemented-one
+documents: as above
+update: { q: {}, u: [ { $sample: { size: 1 } }, { $nope: {} } ] }
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
 ### update/pipeline/stage-of-two-fields
 documents: as above
 update: { q: {}, u: [ { $set: { t: 1 }, $unset: "a" } ] }
@@ -7592,6 +7597,47 @@ the engine refuses this on purpose
 documents: as above
 aggregate: [ { $facet: { a: [] } } ]
 answer: [ { a: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ] } ]
+the engine refuses this on purpose
+
+### pipeline/parse/names-are-checked-before-unimplemented-stages
+documents: as above
+aggregate: [ { $sample: { size: 1 } }, { $nope: 1 } ]
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### pipeline/parse/names-are-checked-before-out
+documents: as above
+aggregate: [ { $out: "o" }, { $nope: 1 } ]
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### pipeline/parse/names-are-checked-before-merge
+documents: as above
+aggregate: [ { $merge: { into: "o" } }, { $nope: 1 } ]
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### pipeline/parse/stages-are-parsed-in-order-before-unimplemented-ones
+documents: as above
+aggregate: [ { $match: 1 }, { $sample: { size: 1 } } ]
+answer: error 15959: the match filter must be an expression in an object
+
+### pipeline/parse/out-takes-a-name-or-a-document
+documents: as above
+aggregate: [ { $out: 5 }, { $nope: 1 } ]
+answer: error 16990: $out only supports a string or object argument, but found int
+
+### pipeline/parse/merge-takes-a-name-or-a-document
+documents: as above
+aggregate: [ { $merge: 5 }, { $nope: 1 } ]
+answer: error 14: $merge requires a string or object argument, but found int
+
+### pipeline/parse/names-are-checked-after-out-to-a-database
+documents: as above
+aggregate: [ { $out: { db: "d", coll: "o" } }, { $nope: 1 } ]
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### pipeline/parse/a-stage-that-checks-its-specification-is-refused-at-once
+documents: as above
+aggregate: [ { $unionWith: 5 }, { $nope: 1 } ]
+answer: error 9: the $unionWith stage specification must be an object or string, but found int
 the engine refuses this on purpose
 
 ### pipeline/match/not-an-object

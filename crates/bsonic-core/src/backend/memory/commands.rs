@@ -180,6 +180,24 @@ pub(super) async fn run(
         session.faulted(&mut backend.store.state.lock());
         return Err(Error::invalid_argument(format!("{name} does not support sessions")));
     }
+    // What a server refuses as it parses the command, before it looks at the transaction (whose
+    // first command it never starts, and which goes on): an option of `create` that no server
+    // knows (40415), and a command of the admin database on another (13; MongoDB 8.0 refuses what
+    // a transaction does not run first, 263).
+    let version = backend.engine().version;
+    let refused = match name {
+        "create" => unknown_create_option(command, version),
+        "getParameter" | "renameCollection" if database != "admin" && version < mql::Version::V8_0 => {
+            Some(unauthorized(&format!("{name} may only be run against the admin database.")))
+        }
+        _ => None,
+    };
+    if let Some(error) = refused {
+        if let Some(session) = session.as_deref_mut() {
+            session.faulted(&mut backend.store.state.lock());
+        }
+        return Err(error);
+    }
     if in_transaction {
         if let Some(error) = write_concern_in_a_transaction(name, command, backend.engine().version)
             && let Some(session) = session.as_deref_mut()
@@ -508,8 +526,19 @@ pub(super) async fn run(
                 .await
         }
         _ if NOT_IMPLEMENTED.contains(&name) => {
-            if name == "renameCollection" && database != "admin" && backend.engine().version < mql::Version::V8_0 {
-                return Err(unauthorized("renameCollection may only be run against the admin database."));
+            // A collectionless `$listCatalog` on a database other than `admin`: an error of the
+            // command, which aborts the transaction it runs in, once the transaction answered for
+            // itself (251 when it was aborted).
+            if name == "aggregate"
+                && database != "admin"
+                && let Some(error) = collectionless_list_catalog(argument.as_raw_bson_ref(), command, backend.engine())
+            {
+                return backend
+                    .run(call(Retry::Never), session, |state, session| match super::reader_of(state, session) {
+                        Ok(_) => Step::Done(Err(error.clone())),
+                        Err(error) => Step::Done(Err(error)),
+                    })
+                    .await;
             }
             // What a server refuses before it runs one: a command a transaction does not run, the
             // stages of an aggregation that a transaction does not run (which it aborts), a name.
@@ -520,6 +549,10 @@ pub(super) async fn run(
                 refused.stages = Some(stages);
             }
             backend.refuse(&refused, session)?;
+            // MongoDB 8.0, outside a transaction.
+            if name == "getParameter" && database != "admin" {
+                return Err(unauthorized("getParameter may only be run against the admin database."));
+            }
             Err(not_implemented(format!(
                 "the {name} command (bsonic sends the commands of documents, indexes and transactions through its own \
                  methods, which it implements)"
@@ -1061,6 +1094,174 @@ fn images_option(command: &RawDocument) -> Result<Option<bool>> {
         }
         _ => Err(type_mismatch("BSON field 'changeStreamPreAndPostImages' is the wrong type, expected type 'object'")),
     }
+}
+
+/// The options of `create` that MongoDB 7.0 and 8.0 know (`CreateCommand`), whether or not the
+/// in-memory MongoDB implements them; 8.0 adds `recordIdsReplicated`.
+const CREATE_OPTIONS: &[&str] = &[
+    "capped",
+    "autoIndexId",
+    "idIndex",
+    "size",
+    "max",
+    "storageEngine",
+    "validator",
+    "validationLevel",
+    "validationAction",
+    "indexOptionDefaults",
+    "viewOn",
+    "pipeline",
+    "collation",
+    "changeStreamPreAndPostImages",
+    "timeseries",
+    "clusteredIndex",
+    "expireAfterSeconds",
+    "encryptedFields",
+    "temp",
+    "flags",
+];
+
+/// The arguments every command of MongoDB 7.0 or 8.0 takes (`generic_argument.idl`), most of them
+/// for the servers of a cluster themselves.
+const SERVER_GENERIC_ARGUMENTS: &[&str] = &[
+    "apiVersion",
+    "apiStrict",
+    "apiDeprecationErrors",
+    "$db",
+    "maxTimeMS",
+    "readConcern",
+    "writeConcern",
+    "lsid",
+    "clientOperationKey",
+    "txnNumber",
+    "autocommit",
+    "startTransaction",
+    "stmtId",
+    "comment",
+    "$readPreference",
+    "$clusterTime",
+    "$audit",
+    "$client",
+    "$configServerState",
+    "allowImplicitCollectionCreation",
+    "$oplogQueryData",
+    "$queryOptions",
+    "$replData",
+    "databaseVersion",
+    "help",
+    "shardVersion",
+    "tracking_info",
+    "coordinator",
+    "maxTimeMSOpOnly",
+    "usesDefaultMaxTimeMS",
+    "$configTime",
+    "$topologyTime",
+    "txnRetryCounter",
+    "mayBypassWriteBlocking",
+    "$tenant",
+    "expectPrefix",
+    "placementConflictTime",
+    "requestGossipRoutingCache",
+    "startOrContinueTransaction",
+];
+
+/// A server's refusal of an option of `create` that it does not know (40415), as MongoDB 7.0.48
+/// and 8.0.38 refuse it while they parse the command, before anything else: the first such
+/// option, when every field before it parses as the server parses it (the name of the collection,
+/// whatever it is, a `comment`, and `viewOn`, `pipeline` and `expireAfterSeconds` of the right
+/// types, a `writeConcern` document). After another field, whose checks the in-memory MongoDB does
+/// not make in the server's order, the option is refused as not implemented.
+fn unknown_create_option(command: &RawDocument, version: mql::Version) -> Option<Error> {
+    let known = |key: &str| {
+        CREATE_OPTIONS.contains(&key)
+            || SERVER_GENERIC_ARGUMENTS.contains(&key)
+            || (key == "recordIdsReplicated" && version >= mql::Version::V8_0)
+    };
+    for element in command.iter() {
+        let (key, value) = element.ok()?;
+        let key = key.as_str();
+        if key != "create" && !known(key) {
+            return Some(Error::server(
+                40415,
+                Some("IDLUnknownField".to_owned()),
+                format!("BSON field 'create.{key}' is an unknown field."),
+            ));
+        }
+        let parsed = match key {
+            "create" | "comment" => true,
+            "writeConcern" => matches!(value, RawBsonRef::Document(_)),
+            "viewOn" => matches!(value, RawBsonRef::String(_)),
+            "expireAfterSeconds" => matches!(value, RawBsonRef::Int32(_) | RawBsonRef::Int64(_)),
+            "pipeline" => matches!(value, RawBsonRef::Array(stages)
+                if stages.into_iter().all(|stage| matches!(stage, Ok(RawBsonRef::Document(_))))),
+            _ => false,
+        };
+        if !parsed {
+            // An unknown option after it is refused as not implemented, before what the
+            // in-memory MongoDB checks of the command would answer in its place.
+            return command.iter().filter_map(|element| element.ok()).find_map(|(key, _)| {
+                let key = key.as_str();
+                (key != "create" && !known(key))
+                    .then(|| not_implemented(format!("the {key:?} option of the create command")))
+            });
+        }
+    }
+    None
+}
+
+/// A server's refusal of a collectionless aggregation (`{aggregate: 1}`) on a database other than
+/// `admin` whose pipeline has `$listCatalog` at the top (73), as MongoDB 7.0.48 and 8.0.38 refuse
+/// it as they parse its stages in order: after stages the in-memory MongoDB does not know to parse
+/// as a server does, `None`.
+fn collectionless_list_catalog(
+    argument: RawBsonRef<'_>,
+    command: &RawDocument,
+    options: &mql::Options,
+) -> Option<Error> {
+    let collectionless = match argument {
+        RawBsonRef::Int32(value) => value == 1,
+        RawBsonRef::Int64(value) => value == 1,
+        RawBsonRef::Double(value) => value == 1.0,
+        _ => false,
+    };
+    if !collectionless {
+        return None;
+    }
+    let stages = command.get_array("pipeline").ok()?;
+    for stage in stages {
+        let RawBsonRef::Document(stage) = stage.ok()? else { return None };
+        let mut fields = stage.iter();
+        let (Some(Ok((name, value))), None) = (fields.next(), fields.next()) else { return None };
+        let name = name.as_str();
+        if name == "$listCatalog" && matches!(value, RawBsonRef::Document(_)) {
+            return Some(Error::server(
+                73,
+                Some("InvalidNamespace".to_owned()),
+                "Collectionless $listCatalog must be run against the 'admin' database with {aggregate: 1}",
+            ));
+        }
+        // The stages whose lite parse checks nothing but their name.
+        let simple = matches!(
+            name,
+            "$match"
+                | "$sort"
+                | "$skip"
+                | "$limit"
+                | "$project"
+                | "$unset"
+                | "$set"
+                | "$addFields"
+                | "$count"
+                | "$group"
+                | "$replaceRoot"
+                | "$replaceWith"
+                | "$unwind"
+        );
+        if !simple || !mql::pipeline::is_known_stage(name, options) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Refuses the fields of a command that the in-memory deployment does not implement.

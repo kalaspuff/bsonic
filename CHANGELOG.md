@@ -31,6 +31,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`batch_create()` included, which used to raise `DocumentTooLargeError` and create none), and a
   transaction raises `TransactionCanceledError` with it in `.errors`. `update()` and
   `find_one_and_update()` refuse an update document over 16 MiB the same way ([#601](https://github.com/kalaspuff/bsonic/issues/601)).
+- **The in-memory MongoDB answers more commands with servers' codes**: `create` with an option
+  no server knows (`{"create": "c", "bogus": 1}`) is refused with 40415 (`IDLUnknownField`), as
+  servers refuse it before anything else, rather than as an unsupported option (options servers
+  have and the in-memory MongoDB does not, such as `capped`, stay `UnsupportedFeatureError`). An
+  aggregation checks the name of every stage before it refuses one it does not run, so
+  `[{"$out": "o"}, {"$nope": {}}]` fails with 40324 as on a server, and `$out` and `$merge` of a
+  value that is neither a name nor a document fail with the server's 16990 and 14.
+  `getParameter` on a database other than `admin` is refused with 13 (in a transaction on MongoDB
+  8.0, 263, as before), and a collectionless `$listCatalog` there with 73, which aborts a
+  transaction, rather than 263; each refusal that a server makes as it parses a command leaves the transaction as a server does
+  (a first command never starts it, a later one leaves it running)
+  ([#583](https://github.com/kalaspuff/bsonic/issues/583), [#588](https://github.com/kalaspuff/bsonic/issues/588)).
 - **Papercuts of a web backend**: an invalid `bsonic.ObjectId` path or query parameter (which
   FastAPI validates in pydantic's Python mode) gave two 422 errors, one for each choice of its
   schema, at locations that named pydantic's internals; it is now one error at the parameter's
