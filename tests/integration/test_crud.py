@@ -99,6 +99,10 @@ async def test_raw_calls_given_typed_conditions_say_what_to_write_instead(collec
             TypeError, match=r"sort must be .* got a bsonic (sort key|path)( in a list)?: sort through the model"
         ):
             await collection.find({}, sort=key).to_list()
+        with pytest.raises(
+            TypeError, match=r"sort\(\) takes .* got a bsonic (sort key|path)( in a list)?: sort through"
+        ):
+            collection.find({}).sort(key)
     assert await collection.count_documents({}) == 1
 
 
