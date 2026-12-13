@@ -158,6 +158,13 @@ crash on. No feature is new.
   a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
   decorator adds when the class is created: pyright users mark the calls as the guides do
   (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#610](https://github.com/kalaspuff/bsonic/pull/610), [#603](https://github.com/kalaspuff/bsonic/issues/603)).
+- **pydantic's mypy plugin types a `PydanticModel` that extends a plain pydantic model**: with
+  `plugins = pydantic.mypy`, mypy refused the fields a stored model inherits from a plain
+  `pydantic.BaseModel` base (`class StoredEvent(Event, bsonic.PydanticModel)`) in its constructor
+  and `create()` ("Unexpected keyword argument"), since the plugin turns off the
+  `dataclass_transform` of pydantic's metaclass only, not of the one bsonic derives from it. Type
+  checkers now see pydantic's metaclass; nothing changes at runtime
+  ([#644](https://github.com/kalaspuff/bsonic/pull/644), [#638](https://github.com/kalaspuff/bsonic/issues/638)).
 - **bsonic is checked with ty** (Astral's type checker, 1.4) beside pyright, mypy and pyrefly: the
   typing suite and the examples (`scripts/check_typing.py`: each `assert_type` holds and refusals
   fall on exactly the marked lines) and the guides' code (`scripts/check_guides.py`), in CI. Where

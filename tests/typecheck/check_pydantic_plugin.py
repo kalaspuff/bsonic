@@ -4,10 +4,14 @@ Applications on pydantic often run mypy with ``plugins = pydantic.mypy``, which 
 attribute of a pydantic model without an annotation (``Untyped fields disallowed``): a
 ``bsonic.PydanticModel`` declares its indexes as ``ClassVar[bsonic.Index]`` (#624). The script runs
 mypy with the plugin on this module too, and the other checkers check it with the rest of the suite.
+
+The plugin types a ``PydanticModel``'s constructor and ``create()`` from every field, those it inherits
+from a plain pydantic base included (#638).
 """
 
 from __future__ import annotations
 
+import datetime
 from typing import Annotated, ClassVar, assert_type
 
 from pydantic import BaseModel, Field
@@ -41,3 +45,19 @@ def indexes() -> None:
     assert_type(Order.by_customer, bsonic.Index)
     assert_type(Refund.by_reason, bsonic.Index)
     Refund(customer="ada", reason="late")
+
+
+class Event(BaseModel):  # a plain pydantic model, which a stored model extends
+    title: str
+    starts: datetime.datetime
+
+
+class StoredEvent(Event, bsonic.PydanticModel, collection="events"):
+    room: str = ""
+
+
+async def inherited_fields(client: bsonic.Client) -> None:
+    starts = datetime.datetime.now(datetime.UTC)
+    event = StoredEvent(title="launch", starts=starts, room="a")
+    assert_type(event.starts, datetime.datetime)
+    assert_type(await StoredEvent.create(client, title="launch", starts=starts), StoredEvent)
