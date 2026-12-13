@@ -1501,7 +1501,10 @@ Polymorphic subclasses of either model (`entity=`) stay in the collection of the
 ## Indexes
 
 A model declares the indexes of its collection: `field(unique=True)`, `field(index=True)` and
-`bsonic.ttl()` on one field, and `bsonic.Index` class attributes for the others.
+`bsonic.ttl()` on one field, and `bsonic.Index` class attributes for the others. A
+`bsonic.PydanticModel` annotates them `ClassVar[bsonic.Index]` (`by_city: ClassVar[bsonic.Index] =
+bsonic.Index("address.city")`), which pydantic's mypy plugin needs ([pydantic models](pydantic.md));
+a native model may too.
 
 <!-- check-setup
 from datetime import datetime
