@@ -541,6 +541,15 @@ class Deployment:
         return servers
 
     def start(self) -> None:
+        try:
+            self._start_topology()
+        except TimeoutError as error:  # a command (replSetInitiate, addShard, ...) past its socket's 30 s
+            raise StartupTimeoutError(
+                f"a server of the {self.topology} deployment did not answer a command within 30 s ({error}):\n"
+                + "\n".join(f"the log of {server.name} ends with:\n{server.log_tail()}" for server in self.servers)
+            ) from error
+
+    def _start_topology(self) -> None:
         if self.topology == "standalone":
             server = self._start("standalone", "mongod", [])
             self.uri = f"mongodb://127.0.0.1:{server.port}/"

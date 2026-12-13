@@ -279,6 +279,25 @@ def test_a_deployment_that_does_not_start_in_time_is_started_again_once(
     assert len(roots) == 5
 
 
+def test_a_command_that_times_out_while_a_deployment_starts_is_a_startup_timeout(
+    mongodb_script: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A stalled disk can hold replSetInitiate or addShard past the connection's 30 s, as well.
+    monkeypatch.setattr(mongodb_script, "binaries", lambda version: Path("/nowhere"))
+    monkeypatch.setattr(mongodb_script.Deployment, "stop", lambda self: None)
+    outcomes = ["timeout", "started"]
+
+    def start_topology(self: object) -> None:
+        if outcomes.pop(0) == "timeout":
+            raise TimeoutError("timed out")
+        self.uri = "mongodb://started/"  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(mongodb_script.Deployment, "_start_topology", start_topology)
+    with mongodb_script.deployment("sharded") as running:
+        assert running.uri == "mongodb://started/"
+    assert "did not answer a command within 30 s (timed out)" in capsys.readouterr().err
+
+
 def test_a_replica_set_without_a_primary_in_time_says_what_each_member_was(mongodb_script: ModuleType) -> None:
     status = {
         "members": [
