@@ -54,6 +54,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refused. The guides' FastAPI lifespans are annotated `AsyncGenerator[None]` (pyright's strict
   mode refuses `AsyncIterator` with `@asynccontextmanager`), and their codec recipes mark their
   methods `@override` ([#604](https://github.com/kalaspuff/bsonic/issues/604)).
+- **The in-memory MongoDB refuses strings and field names that are not valid UTF-8**: a document
+  built from bytes (`bsonic.RawDocument`) whose strings or field names are not valid UTF-8 was
+  stored, and the query engine then read such an element as missing, where a server reads it as a
+  string of its bytes: `{"s": {"$exists": True}}` counted 0 where a server counts 1, and
+  `$objectToArray` left the field out. The in-memory MongoDB now refuses a command that brings
+  such a string or name (a document to insert, a replacement, an update, a filter, a pipeline)
+  with `UnsupportedFeatureError` naming where it is, before it runs; servers are unchanged ([#582](https://github.com/kalaspuff/bsonic/issues/582)).
 - **The pytest plugin no longer grows a replica set by gigabytes**: on a server, `bsonic_client`
   made a new database for every test, ensured the indexes of every model of `bsonic_index_modules`
   there and dropped it after the test, which took about half a second a test for 40 models and

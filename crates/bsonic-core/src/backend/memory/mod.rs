@@ -31,6 +31,7 @@ mod oplog;
 mod session;
 mod state;
 mod timeseries;
+mod utf8;
 mod views;
 
 use std::fmt;
@@ -1970,6 +1971,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<RawDocumentBuf> {
         let session = self.session(session)?;
+        utf8::check(&command)?;
         commands::run(self, database, &command, session).await
     }
 
@@ -2012,6 +2014,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<()> {
         let session = self.session(session)?;
+        utf8::check(&document)?;
         let document: Stored = Arc::new(id_first(document));
         let oversized = too_large([document.as_bytes().len()]).or_else(|| too_deep([&**document]));
         let mut command = self.write_command("insert", Some(namespace), Retry::Write);
@@ -2040,6 +2043,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<()> {
         let session = self.session(session)?;
+        utf8::check(&documents)?;
         let documents: Vec<Stored> = documents.into_iter().map(|document| Arc::new(id_first(document))).collect();
         let oversized = too_large(documents.iter().map(|document| document.as_bytes().len()))
             .or_else(|| too_deep(documents.iter().map(|document| &***document)));
@@ -2103,6 +2107,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<CursorPage> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let limit = request.limit.unwrap_or(0);
         let single_batch = limit < 0;
         let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
@@ -2197,6 +2202,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<UpdateOutput> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let engine = self.engine();
         // The lite parse of a pipeline's stages fails the command, not the statement.
         if let Update::Pipeline(stages) = &request.update {
@@ -2247,6 +2253,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<UpdateOutput> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let engine = self.engine();
         let parsed = check_collation(request.options.collation.as_ref())
             .and_then(|()| {
@@ -2291,6 +2298,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<u64> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let parsed = check_collation(request.options.collation.as_ref())
             .and_then(|()| parse_write_find(&request.filter, None, None, request.many, self.engine()))
             .map_err(|error| as_write_error(error, None));
@@ -2318,6 +2326,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<BulkWriteOutput> {
         let session = self.session(session)?;
+        utf8::check(&writes)?;
         let count = writes.len();
         // Each write is parsed as the server parses it when its turn comes: an error of one is its
         // outcome. What the in-memory MongoDB does not implement refuses the whole bulk write
@@ -2593,6 +2602,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<Option<RawDocumentBuf>> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let engine = self.engine();
         let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
             // The server parses the update before the query.
@@ -2746,6 +2756,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<RawArrayBuf> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let version = self.engine().version;
         let parsed = if request.options.hint.is_some() && version < mql::Version::V8_0 {
             // MongoDB 7.0's distinct has no hint (7.1 added it).
@@ -2784,6 +2795,7 @@ impl Backend for MemoryBackend {
         session: Option<&mut dyn SessionPort>,
     ) -> Result<CursorPage> {
         let session = self.session(session)?;
+        utf8::check(&request)?;
         let mut stages = RawArrayBuf::new();
         for stage in &request.pipeline {
             stages.push(stage.as_ref());
@@ -2872,6 +2884,7 @@ impl Backend for MemoryBackend {
     }
 
     async fn create_indexes(&self, namespace: &Namespace, indexes: Vec<IndexSpec>) -> Result<Vec<String>> {
+        utf8::check(&indexes)?;
         let built: Result<Vec<Index>> = indexes.iter().map(|spec| Index::new(spec, self.engine())).collect();
         let command = self.write_command("createIndexes", Some(namespace), Retry::Never);
         let mut built = Some(built);
@@ -2919,6 +2932,7 @@ impl Backend for MemoryBackend {
         if self.store.options.topology == Topology::Standalone {
             return Err(Error::standalone_change_streams());
         }
+        utf8::check(&request)?;
         check_collation(request.collation.as_ref())?;
         Ok(Box::new(change_stream::MemoryChangeStream::open(self.clone(), target, request).await?))
     }
@@ -3252,5 +3266,87 @@ mod tests {
         assert_eq!(refusals(alone.outcomes), [wrapped]);
         let mixed = backend.bulk_write(vec![write(true), write(false)], false, None).await.expect("sent");
         assert_eq!(refusals(mixed.outcomes), ["", plain]);
+    }
+
+    /// Every command that brings a string that is not valid UTF-8 is refused before it runs, as
+    /// unsupported (`utf8.rs`): its writes, filters, updates, pipelines, indexes and streams.
+    #[tokio::test]
+    async fn every_command_that_brings_a_string_that_is_not_valid_utf8_is_refused() {
+        let options = MemoryOptions { topology: Topology::ReplicaSet, ..MemoryOptions::default() };
+        let store = MemoryStore::new(options).expect("a store");
+        let backend = store.backend(&crate::config::ClientConfig::default());
+        let namespace = Namespace::new("db", "items");
+        backend.insert_one(&namespace, bson::rawdoc! {"_id": 1, "s": "x"}, None).await.expect("inserted");
+        // `{s: "\xff"}`: a string whose one byte is not UTF-8.
+        let bad = RawDocumentBuf::from_bytes(b"\x0e\x00\x00\x00\x02s\x00\x02\x00\x00\x00\xff\x00\x00".to_vec())
+            .expect("a document");
+        let filter = || bad.clone();
+        let refused = |result: Result<()>| {
+            let error = result.expect_err("refused");
+            assert_eq!(error.kind, ErrorKind::Unsupported, "{}", error.message);
+            assert!(
+                error.message.contains("not valid UTF-8 (in `") && error.message.contains("s`)"),
+                "{}",
+                error.message
+            );
+        };
+        let set = || Update::Document(bson::rawdoc! {"$set": {"e": filter()}});
+        refused(
+            backend.command("db", bson::rawdoc! {"insert": "items", "documents": [filter()]}, None).await.map(drop),
+        );
+        refused(backend.insert_many(&namespace, vec![bson::rawdoc! {"_id": 2}, filter()], true, None).await);
+        let find = FindRequest { filter: filter(), ..FindRequest::default() };
+        refused(backend.find(&namespace, find, None).await.map(drop));
+        let sorted = FindRequest { sort: Some(filter()), ..FindRequest::default() };
+        refused(backend.find_one(&namespace, sorted, None).await.map(drop));
+        let update = UpdateRequest {
+            filter: bson::rawdoc! {},
+            update: set(),
+            many: false,
+            upsert: false,
+            array_filters: None,
+            options: crate::backend::QueryOptions::default(),
+        };
+        refused(backend.update(&namespace, update.clone(), None).await.map(drop));
+        let replace = ReplaceRequest {
+            filter: bson::rawdoc! {},
+            replacement: filter(),
+            upsert: false,
+            options: crate::backend::QueryOptions::default(),
+        };
+        refused(backend.replace_one(&namespace, replace, None).await.map(drop));
+        let delete = DeleteRequest { filter: filter(), many: true, options: crate::backend::QueryOptions::default() };
+        refused(backend.delete(&namespace, delete.clone(), None).await.map(drop));
+        let writes = vec![
+            crate::backend::Write { namespace: namespace.clone(), model: WriteModel::Insert(bson::rawdoc! {"_id": 3}) },
+            crate::backend::Write { namespace: namespace.clone(), model: WriteModel::Delete(delete) },
+        ];
+        refused(backend.bulk_write(writes, true, None).await.map(drop));
+        let modify = FindAndModifyRequest {
+            filter: bson::rawdoc! {},
+            modification: Modification::Update { update: set(), array_filters: None },
+            sort: None,
+            projection: None,
+            upsert: false,
+            return_after: false,
+            max_time: None,
+            options: crate::backend::QueryOptions::default(),
+        };
+        refused(backend.find_and_modify(&namespace, modify, None).await.map(drop));
+        let count = CountRequest { filter: filter(), ..CountRequest::default() };
+        refused(backend.count_documents(&namespace, count, None).await.map(drop));
+        let distinct = DistinctRequest { key: "s".to_owned(), filter: filter(), ..DistinctRequest::default() };
+        refused(backend.distinct(&namespace, distinct, None).await.map(drop));
+        let aggregate = AggregateRequest { let_vars: Some(filter()), ..AggregateRequest::default() };
+        refused(backend.aggregate(&namespace, aggregate, None).await.map(drop));
+        let index = IndexSpec { keys: bson::rawdoc! {"s": 1}, partial_filter: Some(filter()), ..IndexSpec::default() };
+        refused(backend.create_indexes(&namespace, vec![index]).await.map(drop));
+        let pipeline = vec![bson::rawdoc! {"$match": filter()}];
+        let watch = WatchRequest { pipeline, ..WatchRequest::default() };
+        refused(backend.watch(WatchTarget::Collection(namespace.clone()), watch).await.map(drop));
+        // Nothing was written.
+        let all = FindRequest { filter: bson::rawdoc! {}, ..FindRequest::default() };
+        let found = backend.find(&namespace, all, None).await.expect("found");
+        assert_eq!(found.batch.documents().expect("documents").into_iter().count(), 1);
     }
 }

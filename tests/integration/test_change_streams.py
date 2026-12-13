@@ -236,6 +236,7 @@ def invalid_utf8(id: int) -> bsonic.RawDocument:
     return bsonic.RawDocument(data.replace(b"MARKER", b"ab\xff\xfe!!"))
 
 
+@pytest.mark.server("strings that are not valid UTF-8, which it refuses")
 @pytest.mark.usefixtures("replicated")
 async def test_an_event_that_is_not_valid_utf8_fails_its_own_read_in_every_stream(items: bsonic.Collection) -> None:
     database, client = items.database, items.database.client

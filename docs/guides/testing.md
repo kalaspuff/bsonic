@@ -478,6 +478,10 @@ answers with a guess.
   documents and other values hold; a server takes up to 2 GiB), and, in MongoDB 8.0's slot-based
   engine (a leading `$group`), `$concat` of strings longer than 64 MiB, which servers make of any
   length. (`$concat` of 16 MiB or more in the classic engine is refused with a server's `16493`.)
+- Strings and field names that are not valid UTF-8, which only a document built from bytes
+  (`bsonic.RawDocument`) can hold: a command that brings one (a document to write, an update, a
+  filter, a pipeline) is refused before it runs. A server stores their bytes as they are and
+  compares them byte by byte, where the engine reads strings and names as UTF-8 text.
 - Through `database.command()`: the commands bsonic sends through its own methods (`find`,
   `insert`, `update`, `aggregate`, `dropIndexes`, ...), the options of `create` and `collMod`
   other than those above (`validator`, `capped`, `clusteredIndex`, `collation`, ...), and other
