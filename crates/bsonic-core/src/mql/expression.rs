@@ -12,6 +12,7 @@ use std::sync::Arc;
 use bson::{Bson, DateTime, Decimal128, Document};
 
 use super::accumulator::{Accumulator, Kind};
+use super::budget;
 use super::collation::Collator;
 use super::compare::compare;
 use super::decimal::{Dec, Precision};
@@ -329,7 +330,13 @@ impl Expression {
             version: self.version,
             constants: &self.constants.variables,
         };
-        scope.eval_val(&self.node)
+        budget::evaluation(|| {
+            let value = scope.eval_val(&self.node)?;
+            if let Some(value) = &value {
+                keep_val(&self.node, value)?;
+            }
+            Ok(value)
+        })
     }
 
     /// The field path this expression reads, if it is one (`"$a.b"` is `a.b`).
@@ -350,7 +357,7 @@ impl Expression {
             version: self.version,
             constants: &self.constants.variables,
         };
-        scope.eval(&self.node)
+        budget::evaluation(|| scope.eval(&self.node))
     }
 }
 
@@ -1064,14 +1071,26 @@ impl ArrayUsage {
 /// string, binary data, regular expression, code and scope, pointer, document or array holds.
 /// Every kind of value is named, so that none that holds data of any size counts as 16 bytes.
 fn approximate_size(value: &Bson) -> usize {
-    16 + match value {
+    size_of_value(value, 16)
+}
+
+/// What the engine holds of a copy of a value, as [`super::budget`] counts it: what
+/// [`approximate_size`] counts, with [`budget::VALUE_BYTES`] for each value rather than 16 (a
+/// `Bson` and its place in a document or an array take several times 16 bytes).
+pub(crate) fn footprint(value: &Bson) -> usize {
+    size_of_value(value, budget::VALUE_BYTES)
+}
+
+/// What `value` holds, with `each` bytes for it and for each value it holds.
+fn size_of_value(value: &Bson, each: usize) -> usize {
+    each + match value {
         Bson::String(text) | Bson::Symbol(text) | Bson::JavaScriptCode(text) => text.len(),
         Bson::Binary(binary) => binary.bytes.len(),
         Bson::RegularExpression(regex) => regex.pattern.as_str().len() + regex.options.as_str().len(),
-        Bson::JavaScriptCodeWithScope(code) => code.code.len() + document_size(&code.scope),
+        Bson::JavaScriptCodeWithScope(code) => code.code.len() + size_of_document(&code.scope, each),
         Bson::DbPointer(pointer) => DbPointerRef::Owned(pointer).bytes().len(),
-        Bson::Document(document) => document_size(document),
-        Bson::Array(items) => items.iter().map(approximate_size).sum(),
+        Bson::Document(document) => size_of_document(document, each),
+        Bson::Array(items) => items.iter().map(|item| size_of_value(item, each)).sum(),
         Bson::Double(_)
         | Bson::Boolean(_)
         | Bson::Null
@@ -1087,9 +1106,46 @@ fn approximate_size(value: &Bson) -> usize {
     }
 }
 
-/// What the fields of a document take, as [`approximate_size`] counts them.
-fn document_size(document: &Document) -> usize {
-    document.iter().map(|(key, value)| key.len() + approximate_size(value)).sum()
+/// What the fields of a document hold, as [`size_of_value`] counts them.
+fn size_of_document(document: &Document, each: usize) -> usize {
+    document.iter().map(|(key, value)| key.len() + size_of_value(value, each)).sum()
+}
+
+/// Whether what `node` evaluates to was charged as it was built ([`keep`]): an array or object
+/// literal, or a `$map`, charged for each value it holds.
+fn built(node: &Node) -> bool {
+    match node {
+        Node::Array(_) | Node::Object(_) => true,
+        Node::Op(op) => matches!(&**op, Op::Map { .. }),
+        _ => false,
+    }
+}
+
+/// Charges `value`, which `node` evaluated to, as it is kept in what an evaluation builds (an
+/// element or a field of a literal, an element of `$map`'s result, the result of an expression
+/// a stage keeps), unless `node` built it and charged its values already.
+fn keep(node: &Node, value: &Bson) -> Result<()> {
+    if built(node) { Ok(()) } else { budget::charge(footprint(value)) }
+}
+
+/// [`keep`] of a value of a document a stage built.
+fn keep_val(node: &Node, value: &Val) -> Result<()> {
+    if built(node) { Ok(()) } else { budget::charge(val_footprint(value)) }
+}
+
+/// What the engine holds of the fields of a document a stage built, as [`footprint`] counts
+/// them.
+pub(crate) fn fields_footprint(fields: &Fields) -> usize {
+    fields.iter().map(|(key, value)| key.len() + val_footprint(value)).sum()
+}
+
+/// What the engine holds of a value of a document a stage built, as [`footprint`] counts it.
+fn val_footprint(value: &Val) -> usize {
+    match value {
+        Val::Bson(value) => footprint(value),
+        Val::Doc(fields) => budget::VALUE_BYTES + fields_footprint(fields),
+        Val::Array(items) => budget::VALUE_BYTES + items.iter().map(val_footprint).sum::<usize>(),
+    }
 }
 
 /// The state of one evaluation.
@@ -1305,6 +1361,7 @@ impl<'a> Scope<'a, '_> {
                 let mut out = Document::new();
                 for (name, node) in fields {
                     if let Some(value) = self.eval(node)? {
+                        keep(node, &value)?;
                         out.insert(name.clone(), value);
                     }
                 }
@@ -1313,7 +1370,9 @@ impl<'a> Scope<'a, '_> {
             Node::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval(item)?.unwrap_or(Bson::Null));
+                    let value = self.eval(item)?.unwrap_or(Bson::Null);
+                    keep(item, &value)?;
+                    out.push(value);
                 }
                 Ok(Some(Bson::Array(out)))
             }
@@ -1502,7 +1561,9 @@ impl<'a> Scope<'a, '_> {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     self.variables[*variable] = Some(item);
-                    out.push(self.eval(body)?.unwrap_or(Bson::Null));
+                    let value = self.eval(body)?.unwrap_or(Bson::Null);
+                    keep(body, &value)?;
+                    out.push(value);
                 }
                 Some(Bson::Array(out))
             }
@@ -1575,6 +1636,9 @@ impl<'a> Scope<'a, '_> {
                 let mut out = Fields::new();
                 for (name, node) in fields {
                     let value = self.eval_val(node)?;
+                    if let Some(value) = &value {
+                        keep_val(node, value)?;
+                    }
                     out.add(name, value);
                 }
                 Some(Val::Doc(out))
@@ -1582,7 +1646,9 @@ impl<'a> Scope<'a, '_> {
             Node::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval_val(item)?.unwrap_or(Val::Bson(Bson::Null)));
+                    let value = self.eval_val(item)?.unwrap_or(Val::Bson(Bson::Null));
+                    keep_val(item, &value)?;
+                    out.push(value);
                 }
                 Some(Val::Array(out))
             }
