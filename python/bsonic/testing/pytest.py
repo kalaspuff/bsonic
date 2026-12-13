@@ -13,7 +13,9 @@ installed. What it provides:
 * ``bsonic_client``: a client of its own for each test, closed after it. It is an in-memory
   MongoDB (:func:`bsonic.testing.memory_client`) by default, or a real server when a connection
   string is given (``--bsonic-uri``, or the ``BSONIC_TEST_URI`` environment variable), with a
-  database of its own for each test, dropped after it.
+  database of its own for each test, dropped after it. With ``bsonic_index_modules`` the database
+  on a server is the worker's own instead, whose declared collections and indexes are made once
+  and emptied after each test (see :class:`_SharedDatabase`).
 * ``bsonic_use``: that client, inside :func:`bsonic.use`, so that model calls need no client.
   Set ``bsonic_use = true`` in the pytest configuration (or give ``--bsonic-use``) to run every
   test in it.
@@ -70,6 +72,22 @@ URI_ENV = "BSONIC_TEST_URI"
 
 #: What ``bsonic_index_modules`` ensured for the test's client, kept on the test by ``bsonic_client``.
 _ENSURED = pytest.StashKey[list[str]]()
+
+#: The options of ``bsonic.Client`` that a worker's own database is reached and named with (see
+#: :class:`_SharedDatabase`): how to connect, and which collections models have. The others
+#: (concerns, logging, telemetry, ...) are the test's, and its client's alone.
+_CONNECTION_OPTIONS = (
+    "username",
+    "password",
+    "auth_source",
+    "connect_timeout",
+    "server_selection_timeout",
+    "timeout",
+    "direct_connection",
+    "compressors",
+    "collection_prefix",
+    "collection_names",
+)
 
 #: The errors a unique index raises, as ``pytest.raises`` names them when nothing raised.
 _UNIQUE_ERRORS = ("UniqueConstraintError", "DuplicateKeyError")
@@ -254,11 +272,19 @@ def bsonic_client(request: pytest.FixtureRequest, bsonic_client_options: Mapping
     With a connection string (``--bsonic-uri`` or ``BSONIC_TEST_URI``) it is a client of that
     server whose default database is unique to the test and dropped after it (models that name
     another database with ``database=`` are not isolated; a ``default_database`` that
-    ``bsonic_client_options`` gives is used and never dropped). Without, it is a
-    :func:`~bsonic.testing.memory_client` of ``bsonic_store``. Either way it is closed after the
-    test, and the indexes of the models of ``bsonic_index_modules`` are ensured first.
+    ``bsonic_client_options`` gives is used and never dropped). With ``bsonic_index_modules`` the
+    default database is the worker's own instead, where the declared collections and their indexes
+    are made once, and which is put back after each test: emptied, with the collections the test
+    made dropped and those it dropped or changed made again (:class:`_SharedDatabase`). Without a
+    connection string, it is a :func:`~bsonic.testing.memory_client` of ``bsonic_store``. Either
+    way it is closed after the test, and the indexes of the models of ``bsonic_index_modules`` are
+    there when it starts.
     """
     uri = _setting(request.config, "bsonic_uri")
+    modules: list[str] = request.config.getini("bsonic_index_modules")
+    if uri is not None and modules and "default_database" not in bsonic_client_options:
+        yield from _client_of_shared_database(request, uri, modules, bsonic_client_options)
+        return
     generated = _database_name(request)
     options: dict[str, Any] = {"default_database": generated, **bsonic_client_options}
     if uri is None:
@@ -267,7 +293,6 @@ def bsonic_client(request: pytest.FixtureRequest, bsonic_client_options: Mapping
     else:
         client = bsonic.Client(uri, **options)
     try:
-        modules: list[str] = request.config.getini("bsonic_index_modules")
         request.node.stash[_ENSURED] = modules
         if modules:
             everything = "*" in modules
@@ -277,6 +302,163 @@ def bsonic_client(request: pytest.FixtureRequest, bsonic_client_options: Mapping
         yield client
     finally:
         _run(lambda: _close(client, drop=generated if uri is not None else None))
+
+
+def _client_of_shared_database(
+    request: pytest.FixtureRequest, uri: str, modules: list[str], client_options: Mapping[str, Any]
+) -> Iterator[bsonic.Client]:
+    """``bsonic_client`` on a server with ``bsonic_index_modules``: a client of the worker's own database.
+
+    The database's collections and indexes are made once (and for models declared later, when a
+    test first sees them), and after each test the database is put back as it was: emptied, with
+    what the test changed of it made again (:meth:`_SharedDatabase.reset`). Ensuring every
+    model's indexes in a new database for each test, and dropping it after, made a replica set's
+    members grow by gigabytes in a few hundred tests (#635).
+    """
+    request.node.stash[_ENSURED] = modules
+    everything = "*" in modules
+    if not everything:
+        _import_index_modules(modules)
+    connection = {name: client_options[name] for name in _CONNECTION_OPTIONS if name in client_options}
+    shared: dict[str, _SharedDatabase] = request.getfixturevalue("_bsonic_shared_databases")
+    key = repr((uri, sorted(connection.items())))
+    database = shared.get(key)
+    if database is None:
+        database = shared[key] = _SharedDatabase(uri, connection)
+    models = bsonic.declared_models() if everything else bsonic.declared_models(module=modules)
+    options: dict[str, Any] = {"default_database": database.name, **client_options}
+    client = bsonic.Client(uri, **options)
+    try:
+        _run(lambda: database.prepare(models))
+        yield client
+    finally:
+        try:
+            _run(client.close)
+        finally:
+            _run(database.reset)
+
+
+class _SharedDatabase:
+    """A database of a worker's (a process's) own on a server, whose tests find it as a new one would be.
+
+    ``prepare()`` ensures the indexes of the declared models in it (the first time, and when more
+    models were declared since) and notes what it then holds: each collection's kind, options,
+    identity (``uuid``) and indexes. ``reset()``, after the test, empties each of those collections
+    and drops the collections the test made; a collection that the test dropped, made again,
+    changed (its options, or an index dropped or added) or that refuses ``deleteMany`` is dropped,
+    and the next ``prepare()`` makes it again. Each test so sees the declared collections, empty,
+    with their indexes, and nothing an earlier test wrote or changed, at the cost of a few commands
+    of each collection, rather than of a database and every index made and dropped again.
+    """
+
+    def __init__(self, uri: str, connection: Mapping[str, Any]) -> None:
+        worker = re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get("PYTEST_XDIST_WORKER", "main"))
+        self.name = f"bsonic_test_{worker}_{uuid.uuid4().hex[:8]}"
+        options: dict[str, Any] = {"app_name": "bsonic-pytest", **connection, "default_database": self.name}
+        self._client = bsonic.Client(uri, **options)
+        self._models: frozenset[type] = frozenset()
+        self._state: dict[str, tuple[Any, ...]] = {}
+        self._changed = True  # nothing ensured yet
+        self._failed = False  # a reset that failed midway: the next test gets a new database
+
+    def _database(self) -> bsonic.Database:
+        return self._client.database(self.name)
+
+    async def prepare(self, models: tuple[type[Any], ...]) -> None:
+        """Ensures the indexes of ``models`` unless nothing changed since, and notes what the database holds."""
+        if not self._changed and self._models.issuperset(models):
+            return
+        if self._failed:
+            await self._database().drop()
+            self._failed = False
+        await self._client.ensure_indexes(*models)
+        self._models = self._models | frozenset(models)
+        self._state = await self._snapshot()
+        self._changed = False
+
+    async def reset(self) -> None:
+        """Puts the database back as ``prepare()`` left it (see the class)."""
+        database = self._database()
+        try:
+            found = {info["name"]: info for info in await _collections(database)}
+        except BaseException:
+            self._changed = self._failed = True
+            raise
+        if set(self._state) - set(found):
+            self._changed = True  # dropped by the test: made again by the next prepare()
+
+        async def settle(name: str, info: Mapping[str, Any]) -> None:
+            collection = database[name]
+            expected = self._state.get(name)
+            if expected is None:  # made by the test
+                await collection.drop()
+                return
+            if _described(info) != expected[0] or (
+                info.get("type") != "view" and _indexes(await collection.list_indexes()) != expected[1]
+            ):
+                self._changed = True
+                await collection.drop()
+                return
+            if info.get("type") == "view":
+                return
+            try:
+                await collection.delete_many({})
+            except bsonic.BsonicError:  # a capped collection, say: made again instead
+                self._changed = True
+                await collection.drop()
+
+        try:
+            await asyncio.gather(*(settle(name, info) for name, info in found.items()))
+        except BaseException:
+            self._changed = self._failed = True
+            raise
+
+    async def _snapshot(self) -> dict[str, tuple[Any, ...]]:
+        database = self._database()
+
+        async def one(info: Mapping[str, Any]) -> tuple[str, tuple[Any, ...]]:
+            name = info["name"]
+            indexes = None if info.get("type") == "view" else _indexes(await database[name].list_indexes())
+            return name, (_described(info), indexes)
+
+        return dict(await asyncio.gather(*(one(info) for info in await _collections(database))))
+
+    async def drop(self) -> None:
+        """Drops the database and closes its client (at the end of the worker's session)."""
+        try:
+            await self._client.database(self.name).drop()
+        finally:
+            await self._client.close()
+
+
+async def _collections(database: bsonic.Database) -> list[dict[str, Any]]:
+    """What ``listCollections`` says of each collection and view of ``database``, but the ``system.`` ones."""
+    reply = await database.command({"listCollections": 1, "cursor": {}})
+    cursor = reply["cursor"]
+    found = list(cursor["firstBatch"])
+    while cursor.get("id"):
+        reply = await database.command({"getMore": cursor["id"], "collection": "$cmd.listCollections"})
+        cursor = reply["cursor"]
+        found.extend(cursor["nextBatch"])
+    return [info for info in found if not str(info["name"]).startswith("system.")]
+
+
+def _described(info: Mapping[str, Any]) -> tuple[Any, ...]:
+    """A collection's kind, options and identity, as ``listCollections`` gives them."""
+    return info.get("type"), info.get("options", {}), info.get("info", {}).get("uuid")
+
+
+def _indexes(indexes: list[Any]) -> list[dict[str, Any]]:
+    return sorted((dict(index) for index in indexes), key=lambda index: str(index.get("name")))
+
+
+@pytest.fixture(scope="session")
+def _bsonic_shared_databases() -> Iterator[dict[str, _SharedDatabase]]:
+    """The databases of this worker's tests on a server (:class:`_SharedDatabase`), dropped as the session ends."""
+    shared: dict[str, _SharedDatabase] = {}
+    yield shared
+    for database in shared.values():
+        _run(database.drop)
 
 
 def _import_index_modules(modules: list[str]) -> None:

@@ -33,6 +33,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refused. The guides' FastAPI lifespans are annotated `AsyncGenerator[None]` (pyright's strict
   mode refuses `AsyncIterator` with `@asynccontextmanager`), and their codec recipes mark their
   methods `@override` ([#604](https://github.com/kalaspuff/bsonic/issues/604)).
+- **The pytest plugin no longer grows a replica set by gigabytes**: on a server, `bsonic_client`
+  made a new database for every test, ensured the indexes of every model of `bsonic_index_modules`
+  there and dropped it after the test, which took about half a second a test for 40 models and
+  made each member of a replica set grow past 2 GiB within a hundred tests. With
+  `bsonic_index_modules`, each worker now has a database of its own whose collections and indexes
+  are made once, and which is put back after each test: emptied, with the collections the test made
+  dropped and those it dropped or changed made again, so each test still finds it as new (about
+  4 ms a test; 1,000 tests kept each member under 300 MiB). The database is named
+  `bsonic_test_<worker>_...` rather than for the test, and dropped as the run ends. The testing
+  guide says what a run costs a replica set, and how `minSnapshotHistoryWindowInSeconds=0` helps
+  (#635).
 - **A cursor whose server is gone is no longer said to need a primary**: when the member that
   opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
   read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
