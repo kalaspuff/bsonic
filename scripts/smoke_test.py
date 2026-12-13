@@ -32,8 +32,10 @@ release's smoke environments leave out) ``save()`` writing what a validated read
 changed; an eighth what 0.7.1 fixes (``typing.get_type_hints()`` of a native model, a raw cursor's
 ``sort()`` of lists of names, a transaction handle entered twice); a ninth what 0.7.2 fixes (a raw
 document nested too deep, a resume token without MongoDB's shape, an error message that quoted the text it refused, a
-document nested too deep that an insert gave the in-memory MongoDB); and that ``bsonic guide``
-prints a shipped guide.
+document nested too deep that an insert gave the in-memory MongoDB); a tenth what 0.7.3 fixes
+(``or_()`` of no conditions, the problem of a ``DocumentTooLargeError`` in ``.errors``, the in-memory
+MongoDB's refusals of invalid UTF-8 and of an unknown stage after one it does not run); and that
+``bsonic guide`` prints a shipped guide.
 """
 
 from __future__ import annotations
@@ -769,6 +771,43 @@ async def fixed_in_0_7_2() -> None:
         assert [item["_id"] async for item in things.find({}).sort("_id")] == [1, 2], "the collection stopped answering"
 
 
+class Note(bsonic.Model, collection="notes"):
+    body: Attr[str] = field(default="")
+
+
+async def fixed_in_0_7_3() -> None:
+    """Touches what 0.7.3 fixes in 0.7.2: an empty or_(), a problem in .errors, the in-memory MongoDB's refusals."""
+    async with bsonic.testing.memory_client() as client:
+        await Note(body="kept").create(client)
+        # or_() of no conditions matches no document (it raised ValueError), and goes away in a |.
+        assert await Note.find(client, bsonic.or_()).count() == 0
+        assert await Note.find(client, (Note.body == "kept") | bsonic.or_()).count() == 1
+        # A DocumentTooLargeError lists its problem in .errors (it was empty).
+        problems: tuple[bsonic.FieldError, ...] = ()
+        try:
+            await Note(body="x" * (17 * 1024 * 1024)).create(client)
+        except bsonic.DocumentTooLargeError as error:
+            problems = tuple(error.errors)
+        assert [problem.path for problem in problems] == ["__model__"], problems
+        # The in-memory MongoDB refuses a string that is not valid UTF-8 (it stored it and then read it as missing).
+        element = b"\x02s\x00\x03\x00\x00\x00\xff\xfe\x00"
+        invalid = bsonic.RawDocument((len(element) + 5).to_bytes(4, "little") + element + b"\x00")
+        things = client.collection("things")
+        try:
+            await things.insert_one({"_id": 1, "d": invalid})
+        except bsonic.UnsupportedFeatureError:
+            pass
+        else:
+            raise AssertionError("the in-memory MongoDB stored a string that is not valid UTF-8")
+        # An unknown stage is refused with the server's code even after a stage the in-memory MongoDB does not run.
+        code = None
+        try:
+            await things.aggregate([{"$out": "o"}, {"$nope": {}}]).to_list()
+        except bsonic.CommandError as error:
+            code = error.code
+        assert code == 40324, code
+
+
 async def validated_read_is_saved() -> None:
     """A validator that changes a value on a read: save() writes it, and bsonic.changed() lists it."""
     from pydantic import field_validator
@@ -906,6 +945,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(added_in_0_7_0())
     asyncio.run(fixed_in_0_7_1())
     asyncio.run(fixed_in_0_7_2())
+    asyncio.run(fixed_in_0_7_3())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):
