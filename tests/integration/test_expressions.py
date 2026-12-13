@@ -104,6 +104,70 @@ async def test_conditions_combine(collection: bsonic.Collection) -> None:
     assert await names(collection, bsonic.raw_filter({"age": {"$mod": [15, 0]}}) & (Item.name != "d")) == ["a"]
 
 
+async def test_or_of_no_conditions_matches_nothing_wherever_a_condition_goes(collection: bsonic.Collection) -> None:
+    # A filter layer's or_() of a list that is empty (#620): no document, and ~ of it every one.
+    await store(collection, Item(name="a", age=30, lines=[Line(sku="x", qty=1)]), raw("b"), {"_id": 7, "name": "c"})
+    nothing = bsonic.or_()
+    assert await names(collection, nothing) == []
+    assert await names(collection, ~nothing) == ["a", "b", "c"]
+    assert await names(collection, (Item.age == 30) | nothing) == ["a"]
+    assert await names(collection, (Item.age == 30) | ~nothing) == ["a", "b", "c"]
+    assert await names(collection, Item.lines.elem_match(nothing)) == []
+    assert await names(collection, Item.lines.elem_match(~nothing)) == ["a"]
+    assert await collection.count_documents(compile_filter(nothing, Item)) == 0
+    pipeline = [{"$match": compile_filter(nothing, Item)}]
+    assert await collection.aggregate(pipeline).to_list() == []
+    # Updates and deletes of it touch nothing, and a $pull of it pulls no element.
+    update = compile_update([Item.age.set(1)], Item).update
+    assert (await collection.update_many(compile_filter(nothing, Item), update)).modified_count == 0
+    pull = compile_update([Item.lines.pull(nothing)], Item).update
+    assert (await collection.update_many({}, pull)).modified_count == 0
+    # In an array filter (where()), it matches no element; ~ of it, every one.
+    none = compile_update([Item.lines.where(nothing).qty.set(5)], Item)
+    assert (
+        await collection.update_many({"name": "a"}, none.update, array_filters=none.array_filters)
+    ).modified_count == 0
+    every = compile_update([Item.lines.where(~nothing).qty.set(5)], Item)
+    assert (
+        await collection.update_many({"name": "a"}, every.update, array_filters=every.array_filters)
+    ).modified_count == 1
+    assert [line["qty"] async for document in collection.find({"name": "a"}) for line in document["lines"]] == [5]
+    assert (await collection.delete_many(compile_filter(nothing, Item))).deleted_count == 0
+    assert await collection.count_documents({}) == 3
+
+
+async def test_or_of_no_conditions_matches_no_element_of_an_array_of_values(collection: bsonic.Collection) -> None:
+    # The element itself, not a field of it: ~ of it matches every element, of values as of documents.
+    await store(collection, Item(name="a", tags=["x", "y"]), Item(name="b", tags=[]), raw("c"))
+    nothing = bsonic.or_()
+    assert await names(collection, Item.tags.elem_match(nothing)) == []
+    assert await names(collection, Item.tags.elem_match(~nothing)) == ["a"]
+    assert await names(collection, Item.tags.elem_match(lambda tag: tag > "x", ~nothing)) == ["a"]
+    assert await names(collection, Item.tags.elem_match(lambda tag: tag > "x", nothing)) == []
+    keep = compile_update([Item.tags.pull(lambda tag: nothing)], Item).update
+    assert (await collection.update_many({"name": "a"}, keep)).modified_count == 0
+    every = compile_update([Item.tags.pull(lambda tag: ~nothing)], Item).update
+    assert (await collection.update_many({"name": "a"}, every)).modified_count == 1
+    assert [document["tags"] async for document in collection.find({"name": "a"})] == [[]]
+    none = compile_update([Item.tags.where(lambda tag: nothing).set("z")], Item)
+    assert (
+        await collection.update_many({"name": "b"}, none.update, array_filters=none.array_filters)
+    ).modified_count == 0
+
+
+async def test_a_query_of_or_of_no_conditions_finds_counts_and_deletes_nothing(models: bsonic.Client) -> None:
+    for name, age in (("a", 30), ("b", None)):
+        await Item.create(models, name=name, age=age)
+    visible: list[str] = []  # the names a user may see: none
+    nothing = bsonic.or_(*(Item.name == name for name in visible))
+    assert await Item.find(models, nothing).all() == []
+    assert await Item.find(models, nothing).count() == 0
+    assert await Item.find(models, Item.age == 30, nothing).count() == 0
+    assert await Item.find_one(models, nothing) is None
+    assert await Item.find(models, nothing).delete() == 0
+    assert await Item.find(models, ~nothing).count() == 2
+
+
 async def test_text_patterns_match_their_text_literally(collection: bsonic.Collection) -> None:
     stored = ["a.b", "axb", "A.B", "(1)x", "x(1)", "end", "end\n", "back\\slash", "x+y"]
     await store(collection, *(Item(name=name) for name in stored))

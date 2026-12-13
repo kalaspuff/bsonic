@@ -19,6 +19,10 @@ for a refusal that ty misses. A line marked ``# ty: ignore[<rule>]`` is refused 
 checks the mark itself (``unused-ignore-comment`` is an error): ty's own reading where it differs
 from the others, such as the literal types it keeps in an inferred type variable.
 
+mypy runs a second time with pydantic's plugin (``tests/typecheck/mypy-pydantic.ini``, as
+applications on pydantic run it) on ``check_pydantic_plugin.py``: the forms the guides give for a
+``PydanticModel``, such as its indexes as ``ClassVar[bsonic.Index]``, must stay clean under it.
+
 What ty alone does differently, as of ty 1.4 (each line says why):
 
 * it keeps literal types when it solves a type variable from arguments (``expr.cond(..., then="bulk",
@@ -184,6 +188,22 @@ def main() -> int:
                 "--strict-equality",
                 "--no-incremental",
                 *targets,
+            ],
+        ),
+        run(
+            "mypy with pydantic's plugin",
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--config-file",
+                str((SUITE / "mypy-pydantic.ini").relative_to(ROOT)),
+                "--python-version",
+                PYTHON_VERSION,
+                "--warn-unused-ignores",
+                "--strict-equality",
+                "--no-incremental",
+                str((SUITE / "check_pydantic_plugin.py").relative_to(ROOT)),
             ],
         ),
         pyrefly(),

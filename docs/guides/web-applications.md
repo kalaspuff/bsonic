@@ -522,10 +522,17 @@ Strawberry types of their targets, and each becomes the object, read through the
 `ref_loader()`. The loaders are made when a field first needs one and kept in the request's
 context (a dict, as Strawberry's FastAPI router gives, or an object that takes attributes; a
 `client` in it reads, else the client that read the instance), so a request reads each model's
-documents with one query whatever the number of fields and objects. A `Ref[Author]` is
-`AuthorType` (`null` when the author was deleted), an optional one the same, and a list of
-references a list without the deleted ones; references that `fetch()` loaded with the read
-need no query at all. The field keeps the GraphQL name and description it has without `refs=`
+documents with one query whatever the number of fields and objects. The field is as nullable as
+the model's: a required `Ref[Author]` is `AuthorType!`, an optional `Ref[Author] | None` is
+`AuthorType` (`null` when there is none, or when the author was deleted), and a list of references
+a list without the deleted ones; references that `fetch()` loaded with the read need no query at
+all. When the author of a required reference was deleted, the field fails with a
+`bsonic.DocumentNotFoundError` that names the model, and the id when it is an `ObjectId`
+(`Comment.author refers to an Author that does not exist (id ...)`; another id, which may be
+personal data, stays in its `.id`), and GraphQL nulls the nearest nullable field above it, as for any
+non-null field that fails: [delete rules](modeling.md#delete-rules)
+keep references from outliving their documents, or declare the reference optional where its target
+may go. The field keeps the GraphQL name and description it has without `refs=`
 (its pydantic alias, unless `use_pydantic_alias=False`), so a public schema keeps its field names.
 Without `refs=`, a reference stays its `ID`:
 
@@ -546,7 +553,7 @@ class CommentObjectsQuery:
 
 
 objects_schema = strawberry.Schema(CommentObjectsQuery)
-assert "author: AuthorType\n" in str(objects_schema)
+assert "author: AuthorType!\n" in str(objects_schema)  # required in the model, so non-null
 with bsonic.collect() as calls:
     result = await objects_schema.execute("{ comments { text author { name } } }", context_value={})
 assert result.errors is None
