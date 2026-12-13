@@ -874,7 +874,7 @@ async def test_a_cancelled_read_leaves_chunks_to_iterate(
     # In a session, no batch is read ahead: the read's second batch is the getMore the server holds.
     async with client.start_session() as session:
         download = bucket.download(file_id, session=session)
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
             reading = asyncio.ensure_future(download.read())
             await fail_points.entered()
             reading.cancel()
@@ -894,7 +894,7 @@ async def test_a_read_after_a_cancelled_read_returns_every_byte_left(
     file_id = await bucket.upload("big", content, chunk_size=MIB)
     async with client.start_session() as session:
         download = bucket.download(file_id, session=session)
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
             reading = asyncio.ensure_future(download.read())
             await fail_points.entered()
             reading.cancel()
@@ -910,7 +910,7 @@ async def test_a_read_ended_by_close_keeps_nothing(
     file_id = await bucket.upload("big", data(40 * MIB), chunk_size=MIB)
     async with client.start_session() as session:
         download = bucket.download(file_id, session=session)
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
             reading = asyncio.ensure_future(download.read())
             await fail_points.entered()
             await download.close()
@@ -929,7 +929,7 @@ async def test_a_download_closed_while_it_reads_reads_nothing_more(
     async with client.start_session() as session, bucket.download(file_id, session=session) as download:
         core = download._core
         assert core is not None
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
             reading = asyncio.ensure_future(core.next_chunks())
             await fail_points.entered()
             core.close()
