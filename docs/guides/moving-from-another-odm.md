@@ -13,7 +13,7 @@ The snippets share one program (the models of the page), and run on the in-memor
 import hashlib
 import json
 from datetime import datetime
-from typing import Annotated, Any, cast, override
+from typing import Annotated, Any, ClassVar, cast, override
 
 import bsonic
 from bsonic import Attr, field
@@ -51,7 +51,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
     created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
     version: Annotated[str | None, bsonic.Version()] = None
 
-    by_name = bsonic.Index("name")
+    by_name: ClassVar[bsonic.Index] = bsonic.Index("name")  # ClassVar: pydantic's mypy plugin needs it
 
     @field_validator("email")  # pydantic's validators are the model's: they run on construction and assignment
     @classmethod

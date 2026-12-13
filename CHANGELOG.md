@@ -78,6 +78,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Documentation
 
+- **A `PydanticModel` declares its indexes as `ClassVar[bsonic.Index]`**: pydantic's mypy plugin
+  (`plugins = ["pydantic.mypy"]`) refuses every class attribute of a pydantic model without an
+  annotation, so each `by_city = bsonic.Index("address.city")` written as the guides wrote it was an
+  error ("Untyped fields disallowed"). The pydantic, modeling and moving-from-another-ODM guides and
+  the pydantic example annotate them `ClassVar[bsonic.Index]` (and a shard key
+  `ClassVar[bsonic.ShardKey]`), which bsonic declares as it does the bare form, and the typing suite
+  runs mypy with pydantic's plugin on that form ([#624](https://github.com/kalaspuff/bsonic/issues/624)).
 - **Hooks of `client.transaction()` writes run after the commit, outside the transaction**: the
   usage guide's audit-log recipe and the outbox of the repositories guide wrote their entry with
   `(context.session or context.client)`, "in the write's transaction, if any", but the writes of a
