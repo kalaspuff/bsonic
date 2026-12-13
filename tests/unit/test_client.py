@@ -475,6 +475,11 @@ async def test_events_are_logged_to_bsonic_loggers(caplog: pytest.LogCaptureFixt
         async with bsonic.Client(UNREACHABLE):
             pass
     records = [record for record in caplog.records if record.name == "bsonic.client"]
+    # close() of a client whose server never answered stops the driver within milliseconds (its
+    # monitor's hello is cancelled as the topology drops its servers), but a runner that starves
+    # the runtime's threads for 5 s makes it report client.close_timed_out (#614: free-threaded
+    # 3.15t under uvloop, the whole suite in parallel). That warning has a test of its own (below).
+    records = [record for record in records if "did not stop within" not in record.getMessage()]
     assert [record.getMessage().split(" ")[0:2] for record in records] == [["client", "created"], ["client", "closed"]]
 
 
