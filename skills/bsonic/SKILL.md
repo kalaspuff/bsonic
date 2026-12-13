@@ -161,7 +161,7 @@ async def test_emails_are_unique() -> None:  # a fresh in-memory MongoDB for eac
 ```
 
 `bsonic_client` and `bsonic_use` are the fixtures (a test that needs the client takes one);
-`--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in its own database.
+`--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in a database it finds as new.
 `client.ensure_indexes()` with no models takes every model defined so far.
 
 The in-memory MongoDB answers change streams as a replica set does (with resume tokens of its

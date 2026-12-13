@@ -97,7 +97,7 @@ command (`bsonic guide usage#4-queries-and-paths`), rather than the whole guide:
     configuration): every test gets a fresh in-memory MongoDB, answering as MongoDB 7.0 or 8.0 does
     (errors included), with the models' indexes ensured and model calls needing no client. What it
     does not implement it refuses with `UnsupportedFeatureError`: run those tests against a server
-    (`--bsonic-uri` or `BSONIC_TEST_URI`, a database of its own per test). Write no fixtures for
+    (`--bsonic-uri` or `BSONIC_TEST_URI`, a database each test finds as new). Write no fixtures for
     clients or databases, and call nothing "to make sure the collection exists".
 11. **Porting code from another ODM: these differ without an error** (each has its fix and a
     checked example in the moving guide, "Traps that change data or results without an error"):
@@ -1218,7 +1218,8 @@ async def test_signup_stores_the_name(bsonic_client: bsonic.Client) -> None:  # 
   wrote through `bsonic_client.collection("users")`, which is in the test's own database (a server
   run names it `bsonic_test_...`: never `client["test"]`).
 - Against a server: `--bsonic-uri mongodb://...` or `BSONIC_TEST_URI`; the same tests, each in a
-  database of its own that is dropped after it. `@pytest.mark.bsonic_server("reason")` skips a test
+  database it finds as new (with `bsonic_index_modules`, the worker's own, emptied after each test;
+  without, one of its own, dropped after it). `@pytest.mark.bsonic_server("reason")` skips a test
   unless one is given (for what the in-memory MongoDB refuses).
 - `client.ensure_indexes()` with no models takes every model defined so far
   (`bsonic.declared_models()`; `module="myapp"` limits it; models defined inside functions are
