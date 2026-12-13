@@ -6,10 +6,14 @@ attribute of a pydantic model without an annotation (``Untyped fields disallowed
 mypy with the plugin on this module too, and the other checkers check it with the rest of the suite.
 
 The typed conversions of ``bsonic.strawberry`` (#637) are checked here under the plugin as well.
+
+The plugin types a ``PydanticModel``'s constructor and ``create()`` from every field, those it inherits
+from a plain pydantic base included (#638).
 """
 
 from __future__ import annotations
 
+import datetime
 from typing import Annotated, ClassVar, assert_type
 
 import strawberry
@@ -62,3 +66,19 @@ def converted(order: Order, given: OrderInput) -> None:
     assert_type(bsonic_strawberry.from_pydantic(OrderType, order), OrderType)
     assert_type(bsonic_strawberry.to_pydantic(given, Order), Order)
     assert_type(bsonic_strawberry.to_pydantic(bsonic_strawberry.from_pydantic(OrderType, order), Order), Order)
+
+
+class Event(BaseModel):  # a plain pydantic model, which a stored model extends
+    title: str
+    starts: datetime.datetime
+
+
+class StoredEvent(Event, bsonic.PydanticModel, collection="events"):
+    room: str = ""
+
+
+async def inherited_fields(client: bsonic.Client) -> None:
+    starts = datetime.datetime.now(datetime.UTC)
+    event = StoredEvent(title="launch", starts=starts, room="a")
+    assert_type(event.starts, datetime.datetime)
+    assert_type(await StoredEvent.create(client, title="launch", starts=starts), StoredEvent)

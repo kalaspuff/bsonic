@@ -381,6 +381,23 @@ async def test_pull_removes_equal_elements_only(collection: bsonic.Collection) -
     assert document["tags"] == []
 
 
+async def test_pull_of_a_negated_condition_on_values_removes_what_it_does_not_match(
+    collection: bsonic.Collection,
+) -> None:
+    # Servers refuse a $pull condition on the elements themselves that starts with $not (#639).
+    await store(collection, Item(name="a", tags=["x", "y", "b"]), Item(name="b", grid=[[1], [1, 2], None]))
+    document = await apply(collection, "a", Item.tags.pull(lambda tag: ~(tag == "x")))
+    assert document["tags"] == ["x"]
+    await apply(collection, "a", Item.tags.set(["x", "y", "b"]))
+    document = await apply(collection, "a", Item.tags.pull(lambda tag: ~tag.starts_with("x") & (tag > "a")))
+    assert document["tags"] == ["x"]
+    await apply(collection, "a", Item.tags.set(["x", "y", "b"]))
+    document = await apply(collection, "a", Item.tags.pull(lambda tag: (tag > "a") & ~tag.is_in(["y"])))
+    assert document["tags"] == ["y"]
+    document = await apply(collection, "b", Item.grid.pull(lambda row: ~(row.size() == 1)))
+    assert document["grid"] == [[1]]
+
+
 async def test_positional_updates(collection: bsonic.Collection) -> None:
     await store(
         collection,

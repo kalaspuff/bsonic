@@ -7,6 +7,7 @@
 //! asked real servers and what they answered.
 
 pub mod accumulator;
+pub mod budget;
 pub mod collation;
 pub mod compare;
 pub mod deadline;

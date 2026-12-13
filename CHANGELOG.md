@@ -78,6 +78,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the members that answered, the new primary among them, suited the operation because "a read of
   the primary needs a primary". It now says that a cursor reads its next batch only from the
   server that opened it, and to read again from the start ([#599](https://github.com/kalaspuff/bsonic/pull/599)).
+- **The in-memory MongoDB refuses pipelines that multiply a document, rather than aborting**:
+  stages that copy a document several times each (`$map`, array and object literals, a `$let`
+  variable read twice, many fields of a `$set` that read `$$ROOT`), repeated or nested, grew one
+  document until the process aborted on a failed allocation (eleven `$set` stages of a four-element
+  `$map` of `$$ROOT` did). What literals and `$map` hold and what a stage keeps of its
+  expressions may now take 256 MiB for each document a stage computes, counted as the engine holds
+  values (64 bytes a value, and what its data holds; what an expression only reads, such as an
+  array `$filter` walks, is not counted), and `$unwind` may make 256 MiB of copies of one
+  document; past that, `UnsupportedFeatureError`. Servers stream what stages make and take such
+  pipelines (#581).
 - **Every `ValidationError` lists its problem in `.errors`**: an `InvalidDocumentError` (a `dict`
   key that starts with `$` or holds `.`, documents nested too deep, an integer over 64 bits), a
   `DocumentTooLargeError` and the refusals of arguments had an empty `.errors`, so a handler that
@@ -123,6 +133,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
   match every document (or none) by mistake more often than on purpose; their messages now say to
   use `or_()` to match nothing and `find()` without a condition to match everything ([#620](https://github.com/kalaspuff/bsonic/issues/620)).
+- **pydantic's mypy plugin types a `PydanticModel` that extends a plain pydantic model**: with
+  `plugins = pydantic.mypy`, mypy refused the fields a stored model inherits from a plain
+  `pydantic.BaseModel` base (`class StoredEvent(Event, bsonic.PydanticModel)`) in its constructor
+  and `create()` ("Unexpected keyword argument"), since the plugin turns off the
+  `dataclass_transform` of pydantic's metaclass only, not of the one bsonic derives from it. Type
+  checkers now see pydantic's metaclass; nothing changes at runtime
+  ([#638](https://github.com/kalaspuff/bsonic/issues/638)).
 - **The refusal of a union whose documents look alike names a field that could choose its member**:
   a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
   PayloadV2`) was refused with the discriminator and the codec as the ways out, which add a field
@@ -132,6 +149,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   PayloadV2})]` on a pydantic model, `field(chosen_by=...)` on a native one, naming the model's
   own `int`, `str`, `Literal` and enum fields declared before it, which could
   ([#627](https://github.com/kalaspuff/bsonic/issues/627)).
+- **`pull()` of a negated condition on an array of values is taken by servers**: `Item.tags.pull(lambda
+  tag: ~(tag == "x"))` was sent as `{"$pull": {"tags": {"$not": {"$eq": "x"}}}}`, which servers (and
+  the in-memory MongoDB) refuse with "unknown top level operator: $not": they read a `$pull`
+  condition that starts with `$not` as a query on the fields of document elements. Another of the
+  condition's operators now goes first, or `$nin` of no values (which every element passes) when
+  `$not` is its only one, so the same elements are removed ([#639](https://github.com/kalaspuff/bsonic/issues/639)).
 
 ### Documentation
 
