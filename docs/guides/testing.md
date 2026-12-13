@@ -94,8 +94,9 @@ def bsonic_client_options():
     return {"timeout": 5, "collection_prefix": "t_"}
 ```
 
-The client's default database is unique to the test (`bsonic_test_<test name>_<8 hex digits>`),
-which keeps tests apart whatever runs them. Models that name another database with `database=`
+The client's default database keeps tests apart whatever runs them: on a server it is the test's
+own (`bsonic_test_<test name>_<8 hex digits>`), or with `bsonic_index_modules` the worker's own
+(`bsonic_test_<worker>_<8 hex digits>`), which each test finds as new ([below](#running-against-a-server)). Models that name another database with `database=`
 are not isolated; leave it to the client. So is a `default_database` that `bsonic_client_options`
 gives: every test uses that database as it is and the plugin never drops it, so tests that run
 against a server share (and leave behind) its data, and parallel ones meet each other's. Leave

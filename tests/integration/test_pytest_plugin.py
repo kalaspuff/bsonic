@@ -276,3 +276,68 @@ def test_with_index_modules_each_xdist_worker_has_a_database(
         ),
     )
     pytester.runpytest("--bsonic-uri", mongodb_uri, "-n", "2").assert_outcomes(passed=20)
+
+
+def test_with_index_modules_models_declared_later_get_their_indexes_and_a_failed_reset_a_new_database(
+    pytester: pytest.Pytester, mongodb_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BSONIC_TEST_URI", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    pytester.makeconftest('pytest_plugins = ["bsonic.testing.pytest"]\n')
+    pytester.makeini(
+        "[pytest]\nasyncio_mode = auto\nasyncio_default_fixture_loop_scope = function\nbsonic_index_modules =\n    *\n"
+    )
+    pytester.makepyfile(
+        plugin_first_models=SHARED_MODELS,
+        plugin_later_models=textwrap.dedent(
+            """
+            import bsonic
+            from bsonic import Attr
+
+            class Badge(bsonic.Model, collection="plugin_later_badges"):
+                code: Attr[str] = bsonic.field(unique=True)
+            """
+        ),
+        test_later=textwrap.dedent(
+            """
+            import importlib
+            import pytest
+            import bsonic
+            from bsonic.testing import pytest as plugin
+            from plugin_first_models import Account
+
+            async def test_first(bsonic_client):
+                await Account.create(bsonic_client, email="ada@example.com")
+
+            async def test_imports_more_models(bsonic_client):
+                # Declared after the first test: the next test's client has their indexes too.
+                importlib.import_module("plugin_later_models")
+
+            async def test_later_models_have_their_indexes(bsonic_client):
+                from plugin_later_models import Badge
+                await Badge.create(bsonic_client, code="a")
+                with pytest.raises(bsonic.UniqueConstraintError):
+                    await Badge.create(bsonic_client, code="a")
+
+            async def test_a_reset_that_fails(bsonic_client):
+                await Account.create(bsonic_client, email="ada@example.com")
+                original = plugin._collections
+
+                async def failing(database):  # the reset after this test lists the collections: once
+                    plugin._collections = original
+                    raise bsonic.BsonicError("the server went away")
+
+                plugin._collections = failing
+
+            async def test_after_a_failed_reset(bsonic_client):
+                assert await Account.find(bsonic_client).count() == 0
+                await Account.create(bsonic_client, email="ada@example.com")
+                with pytest.raises(bsonic.UniqueConstraintError):
+                    await Account.create(bsonic_client, email="ada@example.com")
+            """
+        ),
+    )
+    result = pytester.runpytest("--bsonic-uri", mongodb_uri)
+    # The failed reset is an error in the teardown of the test before it, and nothing more.
+    result.assert_outcomes(passed=5, errors=1)
+    result.stdout.fnmatch_lines(["*ERROR at teardown of test_a_reset_that_fails*", "*the server went away*"])

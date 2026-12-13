@@ -247,9 +247,10 @@ def bsonic_client_options() -> Mapping[str, Any]:
         def bsonic_client_options():
             return {"timeout": 5, "unsaved_refs": "raise"}
 
-    Leave ``default_database`` out: the client's default database is unique to each test, and one
-    named here is shared by every test on a server, which then meet each other's data, and is never
-    dropped.
+    Leave ``default_database`` out: the client's default database is one each test finds as new
+    (the test's own, or with ``bsonic_index_modules`` the worker's, put back after each test), and
+    one named here is shared by every test on a server, which then meet each other's data, and is
+    never dropped.
     """
     return {}
 
