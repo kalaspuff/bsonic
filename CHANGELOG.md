@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-13
+
 ### Bug fixes
 
 - **A raw collection call given a typed condition says what to write instead**: a `bsonic.Condition`
