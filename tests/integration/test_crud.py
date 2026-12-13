@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 from datetime import UTC, datetime
 from typing import Any
@@ -87,21 +88,22 @@ async def test_raw_calls_given_typed_conditions_say_what_to_write_instead(collec
         await collection.update_one({}, action)
     with pytest.raises(bsonic.InvalidDocumentError, match=r"update\[0\]: .* got a bsonic update action"):
         await collection.update_many({}, [action])
-    keys: tuple[Any, ...] = (
-        _Order.total.desc(),
-        _Order.total,
-        [_Order.total.desc(), _Order.customer.asc()],
-        [("customer", 1), _Order.total],
-        (_Order.total,),
+    advice = re.escape(
+        ': sort through the model, Model.find(client).sort(key); or give a raw collection a dict ({"field": -1})'
     )
-    for key in keys:
+    keys: list[tuple[Any, str]] = [
+        (_Order.total.desc(), "a bsonic sort key"),
+        (_Order.total, "a bsonic path"),
+        ([_Order.total.desc(), _Order.customer.asc()], "a bsonic sort key in a list"),
+        ([("customer", 1), _Order.total], "a bsonic path in a list"),
+        ((_Order.total,), "a bsonic path in a list"),
+    ]
+    for key, got in keys:
         with pytest.raises(
-            TypeError, match=r"sort must be .* got a bsonic (sort key|path)( in a list)?: sort through the model"
+            TypeError, match=rf"^sort must be a mapping or a sequence of \(field, value\) pairs, got {got}{advice}$"
         ):
             await collection.find({}, sort=key).to_list()
-        with pytest.raises(
-            TypeError, match=r"sort\(\) takes .* got a bsonic (sort key|path)( in a list)?: sort through"
-        ):
+        with pytest.raises(TypeError, match=rf"^sort\(\) takes .*, got {got}{advice}$"):
             collection.find({}).sort(key)
     assert await collection.count_documents({}) == 1
 

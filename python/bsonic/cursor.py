@@ -42,12 +42,11 @@ _LOST = (
 type _CursorSort = str | Mapping[str, int] | Sequence[str | tuple[str, int]]
 
 
-def _typed_key(value: object) -> str | None:
-    """A model's sort key or path given to ``sort()``, as a refusal names it, with what to write instead (#626)."""
+def _typed_key(value: object) -> tuple[str, str] | None:
+    """A model's sort key or path given to ``sort()``, as a refusal names it, and what to write instead (#626)."""
     from bsonic.expressions import _typed  # here: asked only on the way to a refusal
 
-    typed = _typed(value, sort=True)
-    return None if typed is None else f"{typed[0]}: {typed[1]}"
+    return _typed(value, sort=True)
 
 
 def _sort_keys(key_or_list: _CursorSort, direction: int | None) -> dict[str, int]:
@@ -60,7 +59,7 @@ def _sort_keys(key_or_list: _CursorSort, direction: int | None) -> dict[str, int
     if isinstance(key_or_list, str):
         pairs: list[tuple[Any, Any]] = [(key_or_list, 1 if direction is None else direction)]
     elif (typed := _typed_key(key_or_list)) is not None:
-        raise TypeError(f"sort() takes a field name and a direction (sort('total', -1)), got {typed}")
+        raise TypeError(f"sort() takes a field name and a direction (sort('total', -1)), got {typed[0]}: {typed[1]}")
     elif direction is not None:
         raise TypeError("sort(key, direction) takes a direction with a field name; a list or mapping has its own")
     elif isinstance(key_or_list, Mapping):
@@ -79,7 +78,9 @@ def _sort_keys(key_or_list: _CursorSort, direction: int | None) -> dict[str, int
             elif isinstance(pair, list) and len(pair) == 2:  # (as PyMongo takes it too)
                 pair = tuple(pair)
             if (typed := _typed_key(pair)) is not None:
-                raise TypeError(f"sort() takes field names, or (field, direction) pairs, got {typed} in a list")
+                raise TypeError(
+                    f"sort() takes field names, or (field, direction) pairs, got {typed[0]} in a list: {typed[1]}"
+                )
             if not isinstance(pair, tuple) or len(pair) != 2:
                 raise TypeError(f"sort() takes field names, or (field, direction) pairs, got {item!r}")
             pairs.append(pair)
