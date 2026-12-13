@@ -61,9 +61,10 @@ each command).
    compare with `$eq`; with collections of dicts, `{"$eq": value}` and `{"$literal": value}`.
    Sort or filter keys chosen by API clients go through `bsonic.path(Model, name, allow=(...))`.
    `bsonic.raw_filter/raw_update/raw_pipeline` only for what typed paths cannot say, reviewed.
-6. Declare indexes on models (`field(unique=True)`, `field(index=True)`, `bsonic.Index(...)`) and
-   run `await client.ensure_indexes(*models)` as a deployment step (and in test fixtures). A
-   unique field without its index is not unique.
+6. Declare indexes on models (`field(unique=True)`, `field(index=True)`, `bsonic.Index(...)`; on a
+   `PydanticModel`, `name: ClassVar[bsonic.Index] = bsonic.Index(...)`, which pydantic's mypy plugin
+   needs) and run `await client.ensure_indexes(*models)` as a deployment step (and in test
+   fixtures). A unique field without its index is not unique.
 7. Paginate API results with keyset pages (`query.page_size(n).page()`, `.after(cursor)`;
    `query.pages()` for every page), never `skip()`; never trust cursors for authorization. `all()` only for bounded results.
 8. Multi-document invariants go in `async with client.transaction() as tx:` (model writes,
@@ -160,7 +161,7 @@ async def test_emails_are_unique() -> None:  # a fresh in-memory MongoDB for eac
 ```
 
 `bsonic_client` and `bsonic_use` are the fixtures (a test that needs the client takes one);
-`--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in its own database.
+`--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in a database it finds as new.
 `client.ensure_indexes()` with no models takes every model defined so far.
 
 The in-memory MongoDB answers change streams as a replica set does (with resume tokens of its

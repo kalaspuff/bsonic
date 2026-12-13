@@ -10,6 +10,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A raw collection call given a typed condition says what to write instead**: a `bsonic.Condition`
+  passed where a raw `client.collection(...)` call takes a filter (`count_documents()`, `find()`,
+  `update_one()`, an aggregation stage or `$match`) was refused as "must be a dict (or another
+  mapping), got _And", naming a class of bsonic's own. The refusal now says that it is a bsonic
+  condition, that a raw call takes its MongoDB filter (`condition.to_filter()`), and how to read and
+  write through the model instead (`Model.find(client, condition)` and `.count()`, `.ids()`,
+  `.distinct(path)`, `.update(...)`, `.delete()`). An update action given as a raw update, and a
+  sort key or a path given as a raw sort, say the same of themselves
+  ([#626](https://github.com/kalaspuff/bsonic/issues/626)).
 - **A document too large is refused before a batch or a transaction sends it**: bsonic refused an
   insert or a replacement over 16 MiB before sending it only in single writes and `insert_many()`.
   In a batch on MongoDB 8.0 and later, a write over 16 MiB and 16 KiB made the server refuse the
@@ -22,6 +31,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`batch_create()` included, which used to raise `DocumentTooLargeError` and create none), and a
   transaction raises `TransactionCanceledError` with it in `.errors`. `update()` and
   `find_one_and_update()` refuse an update document over 16 MiB the same way ([#601](https://github.com/kalaspuff/bsonic/issues/601)).
+- **The in-memory MongoDB answers more commands with servers' codes**: `create` with an option
+  no server knows (`{"create": "c", "bogus": 1}`) is refused with 40415 (`IDLUnknownField`), as
+  servers refuse it before anything else, rather than as an unsupported option (options servers
+  have and the in-memory MongoDB does not, such as `capped`, stay `UnsupportedFeatureError`). An
+  aggregation checks the name of every stage before it refuses one it does not run, so
+  `[{"$out": "o"}, {"$nope": {}}]` fails with 40324 as on a server, and `$out` and `$merge` of a
+  value that is neither a name nor a document fail with the server's 16990 and 14.
+  `getParameter` on a database other than `admin` is refused with 13 (in a transaction on MongoDB
+  8.0, 263, as before), and a collectionless `$listCatalog` there with 73, which aborts a
+  transaction, rather than 263; each refusal that a server makes as it parses a command leaves the transaction as a server does
+  (a first command never starts it, a later one leaves it running)
+  ([#583](https://github.com/kalaspuff/bsonic/issues/583), [#588](https://github.com/kalaspuff/bsonic/issues/588)).
 - **Papercuts of a web backend**: an invalid `bsonic.ObjectId` path or query parameter (which
   FastAPI validates in pydantic's Python mode) gave two 422 errors, one for each choice of its
   schema, at locations that named pydantic's internals; it is now one error at the parameter's
@@ -40,6 +61,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `$objectToArray` left the field out. The in-memory MongoDB now refuses a command that brings
   such a string or name (a document to insert, a replacement, an update, a filter, a pipeline)
   with `UnsupportedFeatureError` naming where it is, before it runs; servers are unchanged ([#582](https://github.com/kalaspuff/bsonic/issues/582)).
+- **The pytest plugin no longer grows a replica set by gigabytes**: on a server, `bsonic_client`
+  made a new database for every test, ensured the indexes of every model of `bsonic_index_modules`
+  there and dropped it after the test, which took about half a second a test for 40 models and
+  made each member of a replica set grow past 2 GiB within a hundred tests. With
+  `bsonic_index_modules`, each worker now has a database of its own whose collections and indexes
+  are made once, and which is put back after each test: emptied, with the collections the test made
+  dropped and those it dropped or changed made again, so each test still finds it as new (about
+  4 ms a test; 1,000 tests kept each member under 300 MiB). The database is named
+  `bsonic_test_<worker>_...` rather than for the test, and dropped as the run ends. The testing
+  guide says what a run costs a replica set, and how `minSnapshotHistoryWindowInSeconds=0` helps
+  (#635).
 - **A cursor whose server is gone is no longer said to need a primary**: when the member that
   opened a cursor went down and monitoring marked it unreachable before the next `getMore`, the
   read waited out `server_selection_timeout` and raised `ServerSelectionError` saying that none of
@@ -54,6 +86,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`metadata`, `metadata[…]`, without the model's name), or at `"__model__"` when it is the whole
   document's or request's; values stay out, as in the messages. The web applications guide answers
   a `DocumentTooLargeError` with a 413 ([#600](https://github.com/kalaspuff/bsonic/issues/600)).
+- **A required reference of `bsonic.strawberry`'s `refs=` is non-null in the GraphQL schema**:
+  `refs=` made every reference field nullable, so a required `Ref[Author]` became `author:
+  AuthorType` and a port's public schema changed for every required reference. The field now
+  follows the model's annotation: a required reference is `AuthorType!`, and `Ref[Author] | None`
+  stays `AuthorType`. When the document of a required reference is gone, the field fails with a
+  `DocumentNotFoundError` that names the model (and the id when it is an `ObjectId`; another id stays
+  in `.id`, out of what the client sees), and GraphQL nulls the nearest nullable
+  field above it; an optional reference resolves to `null` then, as before
+  ([#615](https://github.com/kalaspuff/bsonic/issues/615)).
 - **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
   decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
   1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
@@ -64,9 +105,34 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
   decorator adds when the class is created: pyright users mark the calls as the guides do
   (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
+- **`bsonic.or_()` of no conditions matches no document**: it raised `ValueError`, so a filter
+  layer that builds alternatives from a list that may be empty
+  (`or_(*(Order.customer == c for c in visible))`) had to check for the empty list first, and had
+  no way to say "match nothing" (the guides now give this one, sent as `{"_id": {"$in": []}}`). It
+  goes away when combined (`a | or_()` is `a`, `a & or_()` matches nothing), and works wherever a
+  condition goes: queries, `elem_match()`, `pull()`, `where()`'s array filters and `expr.cond()`.
+  `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
+  match every document (or none) by mistake more often than on purpose; their messages now say to
+  use `or_()` to match nothing and `find()` without a condition to match everything ([#620](https://github.com/kalaspuff/bsonic/issues/620)).
+- **The refusal of a union whose documents look alike names a field that could choose its member**:
+  a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
+  PayloadV2`) was refused with the discriminator and the codec as the ways out, which add a field
+  to each stored document or duplicate what a sibling field already says. The refusal now also
+  gives the way of a field declared before the union that says which member it is (a schema
+  version): `Annotated[PayloadV1 | PayloadV2, bsonic.ChosenBy("schema_version", {1: PayloadV1, 2:
+  PayloadV2})]` on a pydantic model, `field(chosen_by=...)` on a native one, naming the model's
+  own `int`, `str`, `Literal` and enum fields declared before it, which could
+  ([#627](https://github.com/kalaspuff/bsonic/issues/627)).
 
 ### Documentation
 
+- **A `PydanticModel` declares its indexes as `ClassVar[bsonic.Index]`**: pydantic's mypy plugin
+  (`plugins = ["pydantic.mypy"]`) refuses every class attribute of a pydantic model without an
+  annotation, so each `by_city = bsonic.Index("address.city")` written as the guides wrote it was an
+  error ("Untyped fields disallowed"). The pydantic, modeling and moving-from-another-ODM guides and
+  the pydantic example annotate them `ClassVar[bsonic.Index]` (and a shard key
+  `ClassVar[bsonic.ShardKey]`), which bsonic declares as it does the bare form, and the typing suite
+  runs mypy with pydantic's plugin on that form ([#624](https://github.com/kalaspuff/bsonic/issues/624)).
 - **Hooks of `client.transaction()` writes run after the commit, outside the transaction**: the
   usage guide's audit-log recipe and the outbox of the repositories guide wrote their entry with
   `(context.session or context.client)`, "in the write's transaction, if any", but the writes of a
@@ -77,6 +143,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   transaction: register it in the block with the hook skipped for that write
   (`tx.without_hooks("audit")`), or write through `session.run_transaction()` and
   `session.model()` ([#602](https://github.com/kalaspuff/bsonic/issues/602)).
+
+- **Validators of defaulted fields in embedded models, when moving from another ODM**: the guide
+  for moving from another ODM showed a `validate_default=True` base for document models only, and
+  the natural port of an old library's embedded model, a plain `pydantic.BaseModel`, silently
+  stopped running its validators of fields left to their defaults, changing what writes store. The
+  guide now gives embedded classes a base of their own, says what it costs, and shows a check that
+  lists every class whose validators cover a defaulted field that pydantic does not validate
+  ([#625](https://github.com/kalaspuff/bsonic/issues/625)).
+
+- **Hashes that covered loaded references**: `bsonic guide moving-from-another-odm` has a checked
+  recipe that dumps a model with each fetched reference replaced by its document's JSON, at any
+  depth, for content hashes that an ODM computed over loaded references, and refuses a reference
+  that is not fetched or whose document is gone rather than fall back to its id; the traps section
+  says to compare recomputed hashes with stored ones on documents that hold references
+  ([#634](https://github.com/kalaspuff/bsonic/issues/634)).
 
 ### Tests
 

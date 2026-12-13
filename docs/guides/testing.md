@@ -53,7 +53,7 @@ a dependency of the package (the plugin imports it, so enable it where pytest is
 Annotate the fixtures a test takes (`bsonic_client: bsonic.Client`, `bsonic_use: bsonic.Client`,
 `bsonic_store: bsonic.testing.MemoryStore`): pytest passes them by name, so a type checker knows
 their types only from the annotation, and pyright's strict mode refuses an unknown parameter. What a
-test wrote is in the test's own database (on a server, one named for the test: never
+test wrote is in the test's own database (on a server, one named `bsonic_test_...`: never
 `client["test"]`), which the client's collections are in:
 
 <!-- check-setup
@@ -94,8 +94,9 @@ def bsonic_client_options():
     return {"timeout": 5, "collection_prefix": "t_"}
 ```
 
-The client's default database is unique to the test (`bsonic_test_<test name>_<8 hex digits>`),
-which keeps tests apart whatever runs them. Models that name another database with `database=`
+The client's default database keeps tests apart whatever runs them: on a server it is the test's
+own (`bsonic_test_<test name>_<8 hex digits>`), or with `bsonic_index_modules` the worker's own
+(`bsonic_test_<worker>_<8 hex digits>`), which each test finds as new ([below](#running-against-a-server)). Models that name another database with `database=`
 are not isolated; leave it to the client. So is a `default_database` that `bsonic_client_options`
 gives: every test uses that database as it is and the plugin never drops it, so tests that run
 against a server share (and leave behind) its data, and parallel ones meet each other's. Leave
@@ -133,9 +134,33 @@ BSONIC_TEST_URI=mongodb://localhost:27017 pytest
 pytest --bsonic-uri mongodb://localhost:27017 tests/integration
 ```
 
-Each test's database is dropped after it, so a server needs no cleaning between tests, and tests
-that run in parallel (below) do not meet. `bsonic_server_version` and `bsonic_topology` mean
-nothing then. Mark tests that need what the in-memory MongoDB refuses:
+Each test finds its database as a new one would be, so a server needs no cleaning between tests,
+and tests that run in parallel (below) do not meet. Without `bsonic_index_modules`, each test has a
+database of its own, dropped after it. With it, each pytest-xdist worker (or the one process) has a
+database of its own, `bsonic_test_<worker>_...`, where the models' collections and indexes are made
+once, and which is dropped as the run ends: after each test the plugin empties those collections,
+drops the ones the test made, and makes again a collection the test dropped or changed (an index
+dropped or added, other options), so the next test sees the declared collections, empty, with their
+indexes, and nothing an earlier test wrote. That costs a few commands of each collection after each
+test (about 4 ms for 40 collections with 4 indexes each, on a local replica set), where making
+every index in a new database for each test took about 0.5 s and made each member of a replica set
+grow past 2 GiB within a hundred tests.
+A test that drops or changes a declared collection makes the next one wait while it is made again.
+Models that name another database (`database=`) are not isolated either way.
+
+A replica set keeps what a dropped collection held for its history window (5 minutes by default),
+so a suite that drops many collections grows its members for a while. On a deployment that only
+runs tests, set the window to zero on each member:
+
+```sh
+mongod --replSet rs0 --setParameter minSnapshotHistoryWindowInSeconds=0 ...
+```
+
+or, on a running member, `db.adminCommand({setParameter: 1, minSnapshotHistoryWindowInSeconds: 0})`.
+A read of an earlier point in time (`atClusterTime`) may then be refused with `SnapshotTooOld`.
+
+`bsonic_server_version` and `bsonic_topology` mean nothing on a server. Mark tests that need what
+the in-memory MongoDB refuses:
 
 <!-- check-setup
 import pytest
@@ -154,7 +179,7 @@ a server (`DID NOT RAISE`).
 ### Async tests, and parallel runs
 
 The fixtures are plain, synchronous ones. They create the client when the test starts, run the
-asynchronous setup (ensuring indexes) and teardown (closing the client, dropping the database) on
+asynchronous setup (ensuring indexes) and teardown (closing the client, putting the database back) on
 an event loop of their own, and leave the event loop of your tests alone: a `Client` works from
 any loop. So they work the same with any way of running async tests, and a fixture of yours that
 needs the client requests `bsonic_client` or `bsonic_use`:
@@ -165,7 +190,7 @@ needs the client requests `bsonic_client` or `bsonic_use`:
 - **anyio**, with `@pytest.mark.anyio` tests and an `anyio_backend` of `"asyncio"`; the scope of
   `bsonic.use()` reaches the tests there too.
 - **pytest-xdist** (`pytest -n auto`): each worker is a process of its own, so every test has its
-  own in-memory MongoDB, or its own database on a shared server.
+  own in-memory MongoDB, or a database on a shared server that no other worker uses.
 - No async plugin at all, for tests that call `asyncio.run()` themselves (`bsonic_client` is a
   client; `bsonic_use` sets the scope in the thread of the fixture, which a new event loop
   started by the test copies as asyncio does).

@@ -53,6 +53,7 @@ def conditions(text: str) -> None:
     assert_type((User.age > 1) | ~(User.age < 9), Condition)
     assert_type(bsonic.and_(User.age > 1, User.email == "a"), Condition)
     assert_type(bsonic.or_(User.age > 1), Condition)
+    assert_type(bsonic.or_(), Condition)  # matches no document
     assert_type(bsonic.not_(User.age > 1), Condition)
     assert_type(bsonic.raw_filter({"a": 1}) & (User.age > 1), Condition)
     assert_type(User.email.starts_with(text), Condition)

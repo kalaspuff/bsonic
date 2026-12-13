@@ -45,6 +45,9 @@ resolver that reads it in one query for all the references a request asks for
 AuthorType})`` writes that resolver: ``author: strawberry.auto`` is then the ``AuthorType``, read
 through a loader kept in the request's context. A native model's target takes a Strawberry type
 written by hand and the function that builds it: ``refs={"venue": (VenueType, venue_type)}``.
+The field is as nullable as the model's: a required reference is non-null, and fails with
+:class:`~bsonic.DocumentNotFoundError` (naming the model, and an ``ObjectId`` id) when its document is gone; an
+optional one is ``null`` then, and a list leaves it out.
 
 A reference to one of several models (``bsonic.Ref[Post] | bsonic.Ref[Photo]``) takes a type for
 each member, in the union's order: ``refs={"target": (PostType, PhotoType)}`` (a native member's as
@@ -348,7 +351,7 @@ def _decorate(
                 continue
             if name in objects:
                 entries, many, optional = objects[name]
-                resolver = _ref_resolver(name, entries, many=many, optional=optional)
+                resolver = _ref_resolver(name, entries, many=many, optional=optional, owner=model.__name__)
                 annotations[name] = resolver.__annotations__["return"]  # declared: all_fields=True leaves it be
                 # The name and description Strawberry gives a field of the model: a field with a
                 # resolver is taken as it is, so it gets them here.
@@ -676,12 +679,32 @@ def _loader(context: Any, target_type: builtins.type[Any], convert: Callable[[An
     return loader
 
 
-def _ref_resolver(name: str, entries: tuple[_Entry, ...], *, many: bool, optional: bool) -> Callable[..., Any]:
+def _ref_resolver(
+    name: str, entries: tuple[_Entry, ...], *, many: bool, optional: bool, owner: str
+) -> Callable[..., Any]:
     """The resolver of a field of ``refs=``: the documents its references point to, as the entries' types.
 
     Of a union of references, each reference is read through the loader of the model it names,
-    and the field's type is the GraphQL union of the entries' types.
+    and the field's type is the GraphQL union of the entries' types. The field is as nullable as the
+    model's: a required reference is a non-null field, whose resolver raises
+    :class:`~bsonic.DocumentNotFoundError` when the document is gone (naming an ``ObjectId`` id, never
+    another; GraphQL then nulls the
+    parent), and an optional one resolves to ``null`` then. A list leaves the documents that are gone out.
     """
+    from bsonic.errors import DocumentNotFoundError
+
+    def present(ref: Ref[Any], value: Any) -> Any:
+        if value is None and not optional:
+            # An ObjectId is never personal data; any other id is a value the application chose (an
+            # email address), which stays in .id and out of the message that GraphQL sends the client.
+            which = f" (id {ref.id})" if isinstance(ref.id, ObjectId) else ""
+            raise DocumentNotFoundError(
+                f"{owner}.{name} refers to {with_article(ref.model.__name__)} that does not exist{which}, "
+                f"and the field is required: was it deleted?",
+                model=ref.model,
+                id=ref.id,
+            )
+        return value
 
     def chosen(ref: Ref[Any]) -> tuple[builtins.type[Any], Callable[[Any], Any]]:
         for target_type, convert, model in entries:
@@ -725,12 +748,12 @@ def _ref_resolver(name: str, entries: tuple[_Entry, ...], *, many: bool, optiona
                 found = await asyncio.gather(*(loaded(info.context, ref) for ref in refs))
             return [item for item in found if item is not None]
         if held.fetched:
-            return converted(held)
-        return await loaded(info.context, held)
+            return present(held, converted(held))
+        return present(held, await loaded(info.context, held))
 
     types_ = [target_type for target_type, _, _ in entries]
     one: Any = functools.reduce(operator.or_, types_)  # a GraphQL union of several
-    shown = list[one] if many else one | None
+    shown = list[one] if many else one
     resolve.__annotations__ = {"self": Any, "info": strawberry.Info, "return": shown | None if optional else shown}
     resolve.__name__ = name
     return resolve

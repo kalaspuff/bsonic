@@ -18,7 +18,7 @@ from bsonic.change_stream import (
 )
 from bsonic.concerns import call_concerns, scoped_core
 from bsonic.cursor import Cursor, RawBatchCursor
-from bsonic.expressions import Condition
+from bsonic.expressions import Condition, _typed
 from bsonic.results import DeleteResult, InsertManyResult, InsertOneResult, UpdateResult
 from bsonic.session import Session
 
@@ -81,7 +81,18 @@ def _pairs(value: Mapping[str, Any] | Sequence[tuple[str, Any]], what: str) -> M
     if isinstance(value, Mapping):
         return value
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise TypeError(f"{what} must be a mapping or a sequence of (field, value) pairs, got {type(value).__name__}")
+        typed = _typed(value, sort=True) if what == "sort" else None
+        got = f"{typed[0]}: {typed[1]}" if typed else type(value).__name__
+        raise TypeError(f"{what} must be a mapping or a sequence of (field, value) pairs, got {got}")
+    if what == "sort":
+        # A list of a model's sort keys ([Order.total.desc(), Order.customer]): a path would be taken
+        # for a pair of its own elements (it has __getitem__).
+        for item in value:
+            if (typed := _typed(item, sort=True)) is not None:
+                raise TypeError(
+                    "sort must be a mapping or a sequence of (field, value) pairs, got "
+                    f"{typed[0]} in a list: {typed[1]}"
+                )
     return dict(value)
 
 
@@ -182,7 +193,9 @@ def _update(update: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> Mapping[
     if isinstance(update, Mapping):
         return update
     if isinstance(update, (str, bytes)) or not isinstance(update, Iterable):
-        raise TypeError(f"update must be a mapping of update operators or a pipeline, got {type(update).__name__}")
+        typed = _typed(update)
+        got = f"{typed[0]}: {typed[1]}" if typed else type(update).__name__
+        raise TypeError(f"update must be a mapping of update operators or a pipeline, got {got}")
     return list(update)
 
 

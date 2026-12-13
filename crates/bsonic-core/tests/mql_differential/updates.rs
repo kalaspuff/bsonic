@@ -731,6 +731,10 @@ fn pipeline_updates() -> Vec<Case> {
             ("group-is-not-allowed", stages(vec![doc! {"$group": {"_id": null}}])),
             ("a-stage-is-parsed-before-what-updates-take", stages(vec![doc! {"$match": 1}])),
             ("unknown-stage", stages(vec![doc! {"$nope": {}}])),
+            (
+                "unknown-stage-after-an-unimplemented-one",
+                stages(vec![doc! {"$sample": {"size": 1}}, doc! {"$nope": {}}]),
+            ),
             ("stage-of-two-fields", stages(vec![doc! {"$set": {"t": 1}, "$unset": "a"}])),
             ("set-of-a-dollar-field-is-refused", stages(vec![doc! {"$set": {"$t": 1}}])),
             ("set-takes-a-document", stages(vec![doc! {"$set": 1}])),
