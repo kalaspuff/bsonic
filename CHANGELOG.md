@@ -75,10 +75,6 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
   match every document (or none) by mistake more often than on purpose; their messages now say to
   use `or_()` to match nothing and `find()` without a condition to match everything ([#620](https://github.com/kalaspuff/bsonic/issues/620)).
-- **`bsonic.and_()` and `bsonic.or_()` cost what they did in 0.7.2 again**: looking for `or_()` of
-  no conditions among their parts made each call 120-170 ns slower (+40-50%), and every `find()`
-  of several conditions goes through `and_()` (building one took ~5% longer). A plain loop looks
-  for it now, at ~25 ns.
 
 ### Documentation
 
