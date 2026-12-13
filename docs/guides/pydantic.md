@@ -14,7 +14,7 @@ uv add 'bsonic[pydantic]'
 <!-- check -->
 ```python
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 from pydantic import BaseModel, Field, HttpUrl
 
@@ -35,7 +35,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
     created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
     version: Annotated[str | None, bsonic.Version()] = None
 
-    by_city = bsonic.Index("address.city")
+    by_city: ClassVar[bsonic.Index] = bsonic.Index("address.city")  # ClassVar: see below
 
 
 ada = await Customer.create(client, email="ada@example.com", name="Ada")
@@ -123,7 +123,10 @@ class Product(bsonic.PydanticModel, collection="products"):
 The class keywords are the native models' (`collection=`, `database=`, `abstract=`, `entity=` and
 `type_attribute=` for [polymorphic models](modeling.md#polymorphic-models), `undeclared=`,
 `on_decode_error=`, `validate_reads=`, `change_stream_images=`, `view_on=`, `pipeline=`, `timeseries=` and `repository=`), and so are index declarations (`bsonic.Index(...)` and
-`bsonic.ShardKey(...)` class attributes). `model_config` is pydantic's; `PydanticModel` sets
+`bsonic.ShardKey(...)` class attributes). Annotate those `ClassVar[bsonic.Index]` and
+`ClassVar[bsonic.ShardKey]` on a `PydanticModel`: pydantic's mypy plugin (`plugins =
+["pydantic.mypy"]`) refuses every class attribute of a pydantic model without an annotation
+("Untyped fields disallowed"), and bsonic declares the index with or without one. `model_config` is pydantic's; `PydanticModel` sets
 `validate_assignment=True`. Fields cannot be named as a method of the model API (`save`, `find`,
 `update`, ...): keep such a key with `bsonic.StoredName("save")` on a field of another name.
 

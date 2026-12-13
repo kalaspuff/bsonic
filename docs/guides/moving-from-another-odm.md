@@ -13,7 +13,7 @@ The snippets share one program (the models of the page), and run on the in-memor
 import hashlib
 import json
 from datetime import datetime
-from typing import Annotated, Any, cast, override
+from typing import Annotated, Any, ClassVar, cast, override
 
 import bsonic
 from bsonic import Attr, field
@@ -51,7 +51,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
     created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
     version: Annotated[str | None, bsonic.Version()] = None
 
-    by_name = bsonic.Index("name")
+    by_name: ClassVar[bsonic.Index] = bsonic.Index("name")  # ClassVar: pydantic's mypy plugin needs it
 
     @field_validator("email")  # pydantic's validators are the model's: they run on construction and assignment
     @classmethod
@@ -359,6 +359,13 @@ An application whose filter layer builds a dict filter from a request and edits 
    `repr()` of the list of conditions, which is stable and shows the values, not the conditions
    themselves, which compare by identity.
 
+"Match nothing", where a dict filter had `{"_id": {"$in": []}}` (the caller may see no group, an
+empty page was asked for), is `bsonic.or_()` of no conditions: `or_()` of a list that turns out
+empty matches no document, and goes away beside other alternatives. "Match everything" is no
+condition at all. `False`, `True` and `bsonic.and_()` of no conditions are refused rather than read
+as constants: each is more often a mistake (`age == 3` for `Customer.age == 3`, a list of access
+conditions left empty) than meant.
+
 <!-- check -->
 ```python
 def customer_filter(name: str | None, emails: list[str], exclude_ada: bool) -> list[bsonic.Condition]:
@@ -384,6 +391,8 @@ try:
     bsonic.path(Customer, "credit", allow=(bsonic.attr(Customer.name),))  # a name the request chose
 except ValueError:
     pass  # refused: not in the allowlist
+groups: list[str] = []  # the groups the caller may see: none
+assert await Customer.find(client, bsonic.or_(*(bsonic.attr(Customer.name) == g for g in groups))).count() == 0
 ```
 
 ## Validators, hooks and types
@@ -929,6 +938,125 @@ computed here before relying on it: the old hash covered the old JSON (field ord
 how datetimes and ids were written), so hashes that must stay the same as stored ones need the same
 serialization, or a one-time recompute of the stored hashes (a [rewrite](patterns.md#evolving-data)).
 
+### Hashes that covered loaded references
+
+An ODM that dumped a loaded reference as its document gave hashes (content ids, signatures, payloads
+of an append-only store) that cover the referenced documents too. A `Ref` dumps as its id
+([below](#model_dump_json-gives-a-ref-as-its-id)), so those hashes change for every model that holds
+a reference, and only for those. To compute what the old code did, dump the model with each
+reference replaced by its document's JSON, at any depth (in lists, dicts and embedded models, and in
+the referenced documents' own references), and refuse a reference that is not fetched rather than
+fall back to its id: a hash that depends on what the read happened to fetch is a second silent
+change.
+
+<!-- check: alone, strict -->
+```python
+import hashlib
+import json
+from collections.abc import Iterable, Mapping
+from typing import Any, cast
+
+import pydantic
+
+
+def nested_json(model: pydantic.BaseModel) -> dict[str, Any]:
+    """``model``'s JSON, with each reference replaced by its document's JSON, at any depth.
+
+    Raises:
+        bsonic.RefNotFetchedError: A reference that nothing fetched, or whose document is gone.
+    """
+    return _model_json(model, type(model).__name__)
+
+
+def _model_json(model: pydantic.BaseModel, path: str) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(model.model_dump_json())
+    by_alias = bool(type(model).model_config.get("serialize_by_alias"))  # the keys model_dump_json() wrote
+    for name, info in type(model).model_fields.items():
+        key = (info.serialization_alias or info.alias or name) if by_alias else name
+        if key in data:  # not an excluded field
+            data[key] = _json(getattr(model, name), data[key], f"{path}.{name}")
+    return data
+
+
+def _json(value: object, dumped: Any, path: str) -> Any:
+    if isinstance(value, bsonic.Ref):
+        ref = cast(bsonic.Ref[pydantic.BaseModel], value)
+        if not ref.fetched:
+            raise bsonic.RefNotFetchedError(f"{path} is not fetched: fetch it before dumping its document")
+        if ref.value is None:
+            raise bsonic.RefNotFetchedError(f"{path} refers to a document of {ref.model.__name__} that is gone")
+        return _model_json(ref.value, path)
+    if isinstance(value, pydantic.BaseModel):  # an embedded model
+        return _model_json(value, path)
+    if isinstance(value, (list, tuple, set, frozenset)):  # dumped as a list, in the same order
+        items = zip(cast(Iterable[object], value), cast(list[Any], dumped), strict=True)
+        return [_json(item, element, f"{path}[{index}]") for index, (item, element) in enumerate(items)]
+    if isinstance(value, Mapping):  # dumped as an object, in the same order
+        pairs = zip(cast(Mapping[object, object], value).values(), cast(dict[str, Any], dumped).items(), strict=True)
+        return {key: _json(item, element, f"{path}[{key!r}]") for item, (key, element) in pairs}
+    return dumped  # anything else dumps as it did
+
+
+class Customer(bsonic.PydanticModel, collection="hashed_customers"):
+    name: str
+
+
+class Line(pydantic.BaseModel):
+    sku: str
+    supplier: bsonic.Ref[Customer] | None = None
+
+
+class Order(bsonic.PydanticModel, collection="hashed_orders"):
+    customer: bsonic.Ref[Customer]
+    total: int
+    lines: list[Line] = pydantic.Field(default_factory=list[Line])
+
+
+def digest(data: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+ada = await Customer.create(client, name="Ada")
+order = await Order.create(client, customer=bsonic.Ref(ada), total=20, lines=[Line(sku="A")])
+read = await Order.find(client).fetch(bsonic.attr(Order.customer)).one()
+# What the other ODM hashed: the loaded reference as its document.
+ada_json = json.loads(ada.model_dump_json())
+old = {"id": str(order.id), "customer": ada_json, "total": 20, "lines": [{"sku": "A", "supplier": None}]}
+assert digest(nested_json(read)) == digest(old)
+assert digest(json.loads(read.model_dump_json())) != digest(old)  # a Ref dumps as its id
+
+# References in lists and embedded models too (a Ref made from an instance holds it).
+read.lines.append(Line(sku="B", supplier=bsonic.Ref(ada)))
+assert nested_json(read)["lines"][1] == {"sku": "B", "supplier": ada_json}
+
+unfetched = await Order.find(client).one()  # nothing fetched its customer
+try:
+    nested_json(unfetched)
+except bsonic.RefNotFetchedError as error:
+    assert str(error).startswith("Order.customer is not fetched")
+else:
+    raise AssertionError("a reference that is not fetched is refused")
+
+await ada.delete()
+assert await read.customer.fetch() is None  # fetched: its document is gone
+try:
+    nested_json(read)
+except bsonic.RefNotFetchedError as error:
+    assert str(error) == "Order.customer refers to a document of Customer that is gone"
+else:
+    raise AssertionError("a reference whose document is gone is refused")
+```
+
+It works on pydantic models (`bsonic.PydanticModel` and the plain `pydantic.BaseModel`s they embed)
+and keeps everything else as `model_dump_json()` wrote it, but a reference is replaced by its
+document whatever a serializer of its field (`@field_serializer`, `PlainSerializer`) wrote, and a
+serializer that changes the length of a list of references makes it raise `ValueError`: leave such
+fields out of what it walks, or adapt it to them. A reference whose document is gone is refused too: the old ODM would
+have failed to load it or dumped `null`, so decide which the stored hashes saw before you recompute
+any. Fetch what the hash covers in the read that loads the model (`.fetch(bsonic.attr(Order.customer))`, or
+`bsonic.fetch_refs()` for many instances; [above](#references-that-loaded-themselves)), then compare a few
+recomputed hashes with stored ones before relying on it.
+
 ## Traps that change data or results without an error
 
 Most of what a port gets wrong is refused by a type checker or raises when the class is created.
@@ -1004,6 +1132,11 @@ assert invoice is not None
 await invoice.customer.fetch()  # fetched: its value is on the reference
 assert json.loads(invoice.model_dump_json())["customer"] == str(ada.id)  # the id, not {"name": "Ada", ...}
 ```
+
+A hash over that JSON changes the same way, for the models that hold a reference and only for them:
+compare hashes that the port recomputes with stored ones **on documents that hold references**,
+since tests that build instances in memory often hold none
+([Hashes that covered loaded references](#hashes-that-covered-loaded-references)).
 
 ### Hashes of "every field but these" change when a field is added
 

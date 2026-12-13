@@ -10,6 +10,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A raw collection call given a typed condition says what to write instead**: a `bsonic.Condition`
+  passed where a raw `client.collection(...)` call takes a filter (`count_documents()`, `find()`,
+  `update_one()`, an aggregation stage or `$match`) was refused as "must be a dict (or another
+  mapping), got _And", naming a class of bsonic's own. The refusal now says that it is a bsonic
+  condition, that a raw call takes its MongoDB filter (`condition.to_filter()`), and how to read and
+  write through the model instead (`Model.find(client, condition)` and `.count()`, `.ids()`,
+  `.distinct(path)`, `.update(...)`, `.delete()`). An update action given as a raw update, and a
+  sort key or a path given as a raw sort, say the same of themselves
+  ([#626](https://github.com/kalaspuff/bsonic/issues/626)).
 - **A document too large is refused before a batch or a transaction sends it**: bsonic refused an
   insert or a replacement over 16 MiB before sending it only in single writes and `insert_many()`.
   In a batch on MongoDB 8.0 and later, a write over 16 MiB and 16 KiB made the server refuse the
@@ -77,9 +86,34 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
   decorator adds when the class is created: pyright users mark the calls as the guides do
   (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
+- **`bsonic.or_()` of no conditions matches no document**: it raised `ValueError`, so a filter
+  layer that builds alternatives from a list that may be empty
+  (`or_(*(Order.customer == c for c in visible))`) had to check for the empty list first, and had
+  no way to say "match nothing" (the guides now give this one, sent as `{"_id": {"$in": []}}`). It
+  goes away when combined (`a | or_()` is `a`, `a & or_()` matches nothing), and works wherever a
+  condition goes: queries, `elem_match()`, `pull()`, `where()`'s array filters and `expr.cond()`.
+  `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
+  match every document (or none) by mistake more often than on purpose; their messages now say to
+  use `or_()` to match nothing and `find()` without a condition to match everything ([#620](https://github.com/kalaspuff/bsonic/issues/620)).
+- **The refusal of a union whose documents look alike names a field that could choose its member**:
+  a field whose value is a union of embedded documents stored alike (`payload: PayloadV1 |
+  PayloadV2`) was refused with the discriminator and the codec as the ways out, which add a field
+  to each stored document or duplicate what a sibling field already says. The refusal now also
+  gives the way of a field declared before the union that says which member it is (a schema
+  version): `Annotated[PayloadV1 | PayloadV2, bsonic.ChosenBy("schema_version", {1: PayloadV1, 2:
+  PayloadV2})]` on a pydantic model, `field(chosen_by=...)` on a native one, naming the model's
+  own `int`, `str`, `Literal` and enum fields declared before it, which could
+  ([#627](https://github.com/kalaspuff/bsonic/issues/627)).
 
 ### Documentation
 
+- **A `PydanticModel` declares its indexes as `ClassVar[bsonic.Index]`**: pydantic's mypy plugin
+  (`plugins = ["pydantic.mypy"]`) refuses every class attribute of a pydantic model without an
+  annotation, so each `by_city = bsonic.Index("address.city")` written as the guides wrote it was an
+  error ("Untyped fields disallowed"). The pydantic, modeling and moving-from-another-ODM guides and
+  the pydantic example annotate them `ClassVar[bsonic.Index]` (and a shard key
+  `ClassVar[bsonic.ShardKey]`), which bsonic declares as it does the bare form, and the typing suite
+  runs mypy with pydantic's plugin on that form ([#624](https://github.com/kalaspuff/bsonic/issues/624)).
 - **Hooks of `client.transaction()` writes run after the commit, outside the transaction**: the
   usage guide's audit-log recipe and the outbox of the repositories guide wrote their entry with
   `(context.session or context.client)`, "in the write's transaction, if any", but the writes of a
@@ -98,6 +132,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   guide now gives embedded classes a base of their own, says what it costs, and shows a check that
   lists every class whose validators cover a defaulted field that pydantic does not validate
   ([#625](https://github.com/kalaspuff/bsonic/issues/625)).
+
+- **Hashes that covered loaded references**: `bsonic guide moving-from-another-odm` has a checked
+  recipe that dumps a model with each fetched reference replaced by its document's JSON, at any
+  depth, for content hashes that an ODM computed over loaded references, and refuses a reference
+  that is not fetched or whose document is gone rather than fall back to its id; the traps section
+  says to compare recomputed hashes with stored ones on documents that hold references
+  ([#634](https://github.com/kalaspuff/bsonic/issues/634)).
 
 ### Tests
 

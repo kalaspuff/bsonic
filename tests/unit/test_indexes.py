@@ -13,7 +13,7 @@ import pytest
 import bsonic
 from bsonic import Attr, F, ObjectId, field, geo
 from bsonic._schema import schema_of
-from bsonic.indexes import DeclaredIndex, model_indexes
+from bsonic.indexes import DeclaredIndex, model_indexes, shard_key_of
 
 URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
 
@@ -131,6 +131,33 @@ def test_index_keys_are_names_pairs_a_mapping_or_a_list_of_pairs() -> None:
 def test_index_and_shard_key_refuse_what_mongodb_would(make: Any, error: type[Exception], message: str) -> None:
     with pytest.raises(error, match=re.escape(message)):
         make()
+
+
+def test_indexes_annotated_as_class_variables_are_declared() -> None:
+    # pydantic's mypy plugin refuses a pydantic model's class attribute without an annotation, so
+    # the guides give a PydanticModel's indexes as ClassVar[bsonic.Index] (#624): they are declared
+    # as the bare form is, and pydantic makes no field of them.
+    class Shipment(bsonic.PydanticModel, collection="shipments_class_vars"):
+        customer: str
+        total: int = 0
+
+        by_customer: ClassVar[bsonic.Index] = bsonic.Index("customer", bsonic.desc("total"))
+        by_total = bsonic.Index("total")
+        shard_key: ClassVar[bsonic.ShardKey] = bsonic.ShardKey("customer")
+
+    class Parcel(bsonic.Model, collection="parcels_class_vars"):
+        customer: Attr[str]
+
+        by_customer: ClassVar[bsonic.Index] = bsonic.Index("customer", unique=True)
+
+    assert [(index.name, index.keys) for index in model_indexes(Shipment)] == [
+        ("customer_1_total_-1", (("customer", 1), ("total", -1))),
+        ("total_1", (("total", 1),)),
+    ]
+    assert list(Shipment.model_fields) == ["id", "customer", "total"]
+    assert shard_key_of(Shipment) is Shipment.shard_key
+    assert [(index.name, index.unique) for index in model_indexes(Parcel)] == [("customer_1", True)]
+    assert isinstance(Shipment.by_customer, bsonic.Index)  # the class attribute names it: query.hint(...)
 
 
 def test_key_helpers_given_a_path_name_the_field_and_desc_the_paths_own_sort() -> None:

@@ -3,7 +3,7 @@
 ::
 
     from datetime import datetime
-    from typing import Annotated
+    from typing import Annotated, ClassVar
 
     from pydantic import BaseModel, Field, HttpUrl
 
@@ -22,7 +22,7 @@
         address: Address | None = None
         created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
 
-        by_city = bsonic.Index("address.city")
+        by_city: ClassVar[bsonic.Index] = bsonic.Index("address.city")  # pydantic's mypy plugin needs ClassVar
 
 A :class:`PydanticModel` is a pydantic model and a bsonic model: pydantic validates its values,
 and bsonic stores them with the Rust plans of native models. Reads build the instances of *exact*
@@ -103,6 +103,7 @@ from bsonic._schema import (
     _check_datetime,
     _check_timedelta,
     _chosen_by_in,
+    _IndistinguishableError,
     _is_immutable,
     check_key,
     check_same_id,
@@ -121,6 +122,7 @@ from bsonic._schema import (
     stored_hint,
     stored_values,
     takes_none,
+    with_chosen_by,
 )
 from bsonic.attributes import (
     MISSING,
@@ -1666,7 +1668,10 @@ def build_schema(cls: type) -> Schema:
                 annotation, where, info, specs, pydantic=True, validate=_chooser_validation(cls, info.chosen_by[0])
             )
         else:
-            spec = resolve_type(annotation, where, info, fallback=fallback)
+            try:
+                spec = resolve_type(annotation, where, info, fallback=fallback)
+            except _IndistinguishableError as error:
+                raise with_chosen_by(error, annotation, where, specs, pydantic=True) from None
         if fallback.secret:
             info.secret = True
         stored = "_id" if role == "id" else (info.stored_name or attr)
@@ -1907,7 +1912,9 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
     ``increment()``, ``decrement()`` and ``add()`` on instances that a repository read or wrote.
     Its class keywords are those of :class:`bsonic.Model`. Fields take bsonic's options as
     ``Annotated`` markers (:class:`bsonic.Unique`, :class:`bsonic.StoredName`, ...), and indexes
-    are class attributes (``by_city = bsonic.Index("address.city")``).
+    are class attributes, annotated ``ClassVar`` for pydantic's mypy plugin, which refuses a pydantic
+    model's class attribute without an annotation
+    (``by_city: ClassVar[bsonic.Index] = bsonic.Index("address.city")``).
 
     Every model has an id, stored as ``_id``: the field ``id``, a new :class:`bsonic.ObjectId` for
     each new instance, unless the model redeclares it (``id: Annotated[str, bsonic.Id()]``) or

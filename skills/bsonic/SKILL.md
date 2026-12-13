@@ -61,9 +61,10 @@ each command).
    compare with `$eq`; with collections of dicts, `{"$eq": value}` and `{"$literal": value}`.
    Sort or filter keys chosen by API clients go through `bsonic.path(Model, name, allow=(...))`.
    `bsonic.raw_filter/raw_update/raw_pipeline` only for what typed paths cannot say, reviewed.
-6. Declare indexes on models (`field(unique=True)`, `field(index=True)`, `bsonic.Index(...)`) and
-   run `await client.ensure_indexes(*models)` as a deployment step (and in test fixtures). A
-   unique field without its index is not unique.
+6. Declare indexes on models (`field(unique=True)`, `field(index=True)`, `bsonic.Index(...)`; on a
+   `PydanticModel`, `name: ClassVar[bsonic.Index] = bsonic.Index(...)`, which pydantic's mypy plugin
+   needs) and run `await client.ensure_indexes(*models)` as a deployment step (and in test
+   fixtures). A unique field without its index is not unique.
 7. Paginate API results with keyset pages (`query.page_size(n).page()`, `.after(cursor)`;
    `query.pages()` for every page), never `skip()`; never trust cursors for authorization. `all()` only for bounded results.
 8. Multi-document invariants go in `async with client.transaction() as tx:` (model writes,
