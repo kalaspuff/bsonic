@@ -101,6 +101,12 @@ crash on. No feature is new.
   `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
   match every document (or none) by mistake more often than on purpose; their messages now say to
   use `or_()` to match nothing and `find()` without a condition to match everything ([#628](https://github.com/kalaspuff/bsonic/pull/628), [#641](https://github.com/kalaspuff/bsonic/pull/641), [#620](https://github.com/kalaspuff/bsonic/issues/620)).
+- **`pull()` of a negated condition on an array of values is taken by servers**: `Item.tags.pull(lambda
+  tag: ~(tag == "x"))` was sent as `{"$pull": {"tags": {"$not": {"$eq": "x"}}}}`, which servers (and
+  the in-memory MongoDB) refuse with "unknown top level operator: $not": they read a `$pull`
+  condition that starts with `$not` as a query on the fields of document elements. Another of the
+  condition's operators now goes first, or `$nin` of no values (which every element passes) when
+  `$not` is its only one, so the same elements are removed ([#645](https://github.com/kalaspuff/bsonic/pull/645), [#639](https://github.com/kalaspuff/bsonic/issues/639)).
 - **A required reference of `bsonic.strawberry`'s `refs=` is non-null in the GraphQL schema**:
   `refs=` made every reference field nullable, so a required `Ref[Author]` became `author:
   AuthorType` and a port's public schema changed for every required reference. The field now
