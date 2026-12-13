@@ -20,8 +20,9 @@ checks the mark itself (``unused-ignore-comment`` is an error): ty's own reading
 from the others, such as the literal types it keeps in an inferred type variable.
 
 mypy runs a second time with pydantic's plugin (``tests/typecheck/mypy-pydantic.ini``, as
-applications on pydantic run it) on ``check_pydantic_plugin.py``: the forms the guides give for a
-``PydanticModel``, such as its indexes as ``ClassVar[bsonic.Index]``, must stay clean under it.
+applications on pydantic run it) on ``check_pydantic_plugin.py`` and ``examples/pydantic_models.py``:
+the forms the guides give for a ``PydanticModel``, such as its indexes as ``ClassVar[bsonic.Index]``
+and a stored model that extends a plain pydantic one, must stay clean under it.
 
 What ty alone does differently, as of ty 1.4 (each line says why):
 
@@ -204,6 +205,7 @@ def main() -> int:
                 "--strict-equality",
                 "--no-incremental",
                 str((SUITE / "check_pydantic_plugin.py").relative_to(ROOT)),
+                "examples/pydantic_models.py",
             ],
         ),
         pyrefly(),

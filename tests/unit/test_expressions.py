@@ -1492,6 +1492,15 @@ def test_update_actions() -> None:
         "$pull": {"lines": {"qty": {"$eq": 0}, "sku": {"$eq": "x"}}}
     }
     assert updated(User.tags.pull(lambda tag: tag.starts_with("x"))) == {"$pull": {"tags": {"$regex": "^x"}}}
+    # A condition on the element itself never starts with $not, which servers refuse there (#639).
+    assert updated(User.tags.pull(lambda tag: ~(tag == "x"))) == {"$pull": {"tags": {"$nin": [], "$not": {"$eq": "x"}}}}
+    assert updated(User.tags.pull(lambda tag: ~(tag == "x") & (tag > "a"))) == {
+        "$pull": {"tags": {"$gt": "a", "$not": {"$eq": "x"}}}
+    }
+    assert updated(User.tags.pull(lambda tag: (tag > "a") & ~(tag == "x"))) == {
+        "$pull": {"tags": {"$gt": "a", "$not": {"$eq": "x"}}}
+    }
+    assert list(updated(User.tags.pull(lambda tag: ~(tag == "x") & (tag > "a")))["$pull"]["tags"]) == ["$gt", "$not"]
     assert updated(User.tags.pop_first(), User.lines.pop_last()) == {"$pop": {"tags": -1, "lines": 1}}
     assert updated(User.name.set_on_insert("Ada")) == {"$setOnInsert": {"n": "Ada"}}
     assert updated(User.session.increment(timedelta(seconds=2))) == {"$inc": {"session": 2000}}

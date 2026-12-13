@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any, assert_type
 
 import strawberry
+from strawberry.dataloader import DataLoader
 
 import bsonic
 import bsonic.strawberry as bsonic_strawberry
@@ -67,8 +69,9 @@ class CustomerInput:
     name: strawberry.auto
 
 
-# A decorated class stays the class it was (from_pydantic() and to_pydantic(), which the decorator
-# adds, are seen by no type checker), so its name is a type: in a resolver's signature too.
+# A decorated class stays the class it was (the from_pydantic() and to_pydantic() methods, which the
+# decorator adds, are seen by no type checker; the module's functions of those names are typed,
+# below), so its name is a type: in a resolver's signature too.
 @strawberry.type
 class Query:
     @strawberry.field
@@ -94,3 +97,22 @@ def made() -> None:
     assert_type(CustomerInput(name="Ada"), CustomerInput)
     CustomerType(nam="Ada")  # type: ignore[call-arg]
     CustomerType("Ada")  # type: ignore[call-arg]
+
+
+def converted(customer: Customer, order: Order, given: CustomerInput, shown: CustomerType) -> None:
+    # bsonic_strawberry.from_pydantic()/to_pydantic() call the methods and are typed by the class
+    # and the model they are given, for every checker (#637).
+    assert_type(bsonic_strawberry.from_pydantic(CustomerType, customer), CustomerType)
+    assert_type(bsonic_strawberry.from_pydantic(OrderType, order, extra={"number": 1}), OrderType)
+    assert_type(bsonic_strawberry.from_pydantic(CustomerInput, customer), CustomerInput)
+    assert_type(bsonic_strawberry.to_pydantic(given, Customer), Customer)
+    assert_type(bsonic_strawberry.to_pydantic(shown, Customer, name="Ada"), Customer)
+    loader = bsonic_strawberry.ref_loader(functools.partial(bsonic_strawberry.from_pydantic, CustomerType))
+    assert_type(loader, DataLoader[bsonic.Ref[Any], CustomerType | None])
+
+    def customer_type(found: Customer) -> CustomerType:
+        return bsonic_strawberry.from_pydantic(CustomerType, found)
+
+    assert_type(bsonic_strawberry.ref_loader(customer_type), DataLoader[bsonic.Ref[Any], CustomerType | None])
+    bsonic_strawberry.from_pydantic(CustomerType, venue_type)  # type: ignore[arg-type]
+    bsonic_strawberry.to_pydantic(given, Venue)  # type: ignore[type-var]

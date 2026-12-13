@@ -392,13 +392,17 @@ adas = await (
   the customer: take its `_id` first, `bsonic guide web-applications#with-references`).
 - GraphQL (Strawberry): `strawberry.auto` fails on a `Ref` or an `ObjectId` field with Strawberry's
   own decorator; `bsonic.strawberry.type(model=Order)` / `input(model=...)` (`uv add
-  'bsonic[strawberry]'`) make them an `ID`, and `bsonic.strawberry.ref_loader(CustomerType.from_pydantic)`
+  'bsonic[strawberry]'`) make them an `ID`, and
+  `bsonic.strawberry.ref_loader(functools.partial(bsonic.strawberry.from_pydantic, CustomerType))`
   is the DataLoader of the objects (one query per model for a request: never `fetch()` in a resolver).
   `type(model=Order, refs={"customer": CustomerType})` makes `customer: strawberry.auto` the
   `CustomerType` (`CustomerType!` for a required reference, an error naming the model (and an ObjectId id) when its
   document is gone; nullable for an optional one; a list leaves deleted targets out), resolved through a `ref_loader()`
   kept in the request's context (`context_value={}`; FastAPI's router gives one). Without `refs=`
-  it is the `ID`. `to_pydantic()` of an object made by `from_pydantic(stored)` returns `stored` with
+  it is the `ID`. Convert with `bsonic.strawberry.from_pydantic(CustomerType, customer)` and
+  `bsonic.strawberry.to_pydantic(given, Customer)`, which every type checker types (none sees the
+  methods the decorators add: calls of `CustomerType.from_pydantic()` need ignore marks).
+  `to_pydantic()` of an object made by `from_pydantic(stored)` returns `stored` with
   the changed fields assigned (then `save()` updates it; frozen fields refused as assignment
   refuses them); of a never-stored instance, a new one.
 
@@ -1707,15 +1711,16 @@ on type TaskType cannot be both private and a strawberry.field`); `strawberry.au
 `Ref` on Strawberry's own decorator, and `bsonic.strawberry.type()` makes it an `ID`.
 `bsonic.strawberry.ref_loader(convert, client=client)` is a DataLoader over `fetch_refs()`: build
 **one per request** (in the context), and its `convert` is any function from the document to what
-the resolver returns (`ProjectType.from_pydantic` for a pydantic model, your own for a native one).
+the resolver returns (`functools.partial(bsonic.strawberry.from_pydantic, TaskType)` for a pydantic
+model, your own for a native one).
 `bsonic.collect()` counts what a block sent: assert the number of reads in a test, so that an N+1
 cannot come back. `from __future__ import annotations` is fine in the module that declares such
 a type: `bsonic.strawberry.type()` evaluates the annotations (so `strawberry.auto` and
 `strawberry.Private[...]` must be importable at the top of the module, not under `TYPE_CHECKING`;
 Strawberry's own pydantic decorator would fail with that same `PrivateStrawberryFieldError`). Name the private field like the
 model's field (`project`, as below) so that `from_pydantic()` fills it; under another name
-(`project_ref`) it is a required argument, and `from_pydantic(task, extra={"project_ref": task.project})`
-gives it.
+(`project_ref`) it is a required argument, and
+`bsonic.strawberry.from_pydantic(TaskType, task, extra={"project_ref": task.project})` gives it.
 
 <!-- check: alone -->
 ```python
@@ -1761,7 +1766,7 @@ class Query:
     @strawberry.field
     async def tasks(self, info: strawberry.Info) -> list[TaskType]:
         found = await Task.find(info.context["client"]).limit(100).all()
-        return [TaskType.from_pydantic(task) for task in found]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return [bsonic_strawberry.from_pydantic(TaskType, task) for task in found]
 
 
 schema = strawberry.Schema(Query)
