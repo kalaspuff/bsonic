@@ -95,6 +95,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   in `.id`, out of what the client sees), and GraphQL nulls the nearest nullable
   field above it; an optional reference resolves to `null` then, as before
   ([#615](https://github.com/kalaspuff/bsonic/issues/615)).
+- **`bsonic.strawberry.from_pydantic()` and `to_pydantic()` convert with types every checker sees**:
+  since classes made by `bsonic.strawberry.type()` and `input()` are the classes written (below),
+  pyright no longer saw their `from_pydantic()` and `to_pydantic()` methods, which it accepted in
+  0.7.2, and refused every call. `bsonic.strawberry.from_pydantic(AuthorType, author)` (an
+  `AuthorType`) and `bsonic.strawberry.to_pydantic(given, Author)` (an `Author`; the model the class
+  was made for, or a base class of it) call those methods and are typed for pyright, mypy (with
+  pydantic's plugin too), pyrefly and ty; a class no decorator of `bsonic.strawberry` made is refused
+  with a `TypeError`. The methods are unchanged, and the guides call the functions without ignore
+  marks ([#637](https://github.com/kalaspuff/bsonic/issues/637)).
 - **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
   decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
   1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:

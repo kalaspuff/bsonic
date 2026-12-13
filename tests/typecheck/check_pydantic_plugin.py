@@ -4,15 +4,19 @@ Applications on pydantic often run mypy with ``plugins = pydantic.mypy``, which 
 attribute of a pydantic model without an annotation (``Untyped fields disallowed``): a
 ``bsonic.PydanticModel`` declares its indexes as ``ClassVar[bsonic.Index]`` (#624). The script runs
 mypy with the plugin on this module too, and the other checkers check it with the rest of the suite.
+
+The typed conversions of ``bsonic.strawberry`` (#637) are checked here under the plugin as well.
 """
 
 from __future__ import annotations
 
 from typing import Annotated, ClassVar, assert_type
 
+import strawberry
 from pydantic import BaseModel, Field
 
 import bsonic
+import bsonic.strawberry as bsonic_strawberry
 
 
 class Line(BaseModel):
@@ -41,3 +45,20 @@ def indexes() -> None:
     assert_type(Order.by_customer, bsonic.Index)
     assert_type(Refund.by_reason, bsonic.Index)
     Refund(customer="ada", reason="late")
+
+
+@bsonic_strawberry.type(model=Order)
+class OrderType:
+    customer: strawberry.auto
+    total: strawberry.auto
+
+
+@bsonic_strawberry.input(model=Order)
+class OrderInput:
+    customer: strawberry.auto
+
+
+def converted(order: Order, given: OrderInput) -> None:
+    assert_type(bsonic_strawberry.from_pydantic(OrderType, order), OrderType)
+    assert_type(bsonic_strawberry.to_pydantic(given, Order), Order)
+    assert_type(bsonic_strawberry.to_pydantic(bsonic_strawberry.from_pydantic(OrderType, order), Order), Order)

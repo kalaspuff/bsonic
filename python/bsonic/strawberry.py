@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     from bsonic.client import Client
     from bsonic.session import Session
 
-__all__ = ["input", "ref_loader", "type"]
+__all__ = ["from_pydantic", "input", "ref_loader", "to_pydantic", "type"]
 
 _SEQUENCES = (list, set, frozenset, collections.abc.Sequence, collections.abc.Set, collections.abc.Collection)
 
@@ -399,6 +399,7 @@ def _decorate(
         _keep_source(built, model, changed)
         if options.get("is_input", False) or wrap is _strawberry_input:
             _fresh_defaults(built, fields)
+        built._bsonic_model = model  # what from_pydantic() and to_pydantic() of this module check
         return built
 
     return decorate
@@ -977,8 +978,10 @@ def type[T](
     annotations, with a keyword-only ``__init__`` of the fields it declares, as Strawberry makes it
     (to them, a declared field stays required where the model gives it a default, and a class of
     ``all_fields=True`` takes no arguments). None sees the ``from_pydantic()`` and
-    ``to_pydantic()`` that the decorator adds (mark their calls ``# type: ignore[attr-defined]``,
-    and ``# ty: ignore[missing-attribute]`` for ty).
+    ``to_pydantic()`` methods that the decorator adds: call :func:`from_pydantic` and
+    :func:`to_pydantic` of this module, which every checker types (``from_pydantic(AuthorType,
+    author)`` is an ``AuthorType``), or mark the methods' calls ``# type: ignore[attr-defined]``,
+    and ``# ty: ignore[missing-attribute]`` for ty.
 
     ``refs`` makes reference fields the object types of their targets instead
     (``refs={"customer": CustomerType}``): the field is then a resolver that reads the documents
@@ -1063,6 +1066,71 @@ def input[T](
             "use_pydantic_alias": use_pydantic_alias,
         },
     )
+
+
+def _model_of(cls: object, helper: str, given: str) -> builtins.type[Any]:
+    """The model of a class made by :func:`type` or :func:`input`; refuses any other class.
+
+    ``given`` says what the caller was given (the class, or an instance of it), for the message.
+    """
+    model = getattr(cls, "_bsonic_model", None) if isinstance(cls, builtins.type) else None
+    if model is None:
+        raise TypeError(
+            f"bsonic.strawberry.{helper}() takes {'an object of ' if helper == 'to_pydantic' else ''}a class made "
+            f"by bsonic.strawberry.type() or input(), got {given}: decorate the class with "
+            "@bsonic.strawberry.type(model=...) or @bsonic.strawberry.input(model=...)"
+        )
+    return model
+
+
+def from_pydantic[T](cls: builtins.type[T], instance: PydanticModel, /, extra: dict[str, Any] | None = None) -> T:
+    """``cls.from_pydantic(instance, extra)``, typed: the instance of ``cls`` that shows ``instance``.
+
+    The ``from_pydantic()`` method that :func:`type` and :func:`input` add is one no type checker
+    sees (they see the class as written); this calls it, and every checker reads the result as
+    ``cls``. It does exactly what the method does.
+
+    Example::
+
+        author = await Author.create(client, name="Ada")
+        shown = bsonic_strawberry.from_pydantic(AuthorType, author)  # an AuthorType
+
+    Raises:
+        TypeError: ``cls`` was not made by :func:`type` or :func:`input`.
+    """
+    given = cls.__name__ if isinstance(cls, builtins.type) else f"{builtins.type(cls).__name__} {cls!r}"
+    _model_of(cls, "from_pydantic", given)
+    converted: T = cls.from_pydantic(instance, extra)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    return converted
+
+
+def to_pydantic[M: PydanticModel](value: object, model: builtins.type[M], /, **kwargs: Any) -> M:
+    """``value.to_pydantic(**kwargs)``, typed: the ``model`` instance an object of :func:`type` or :func:`input` gives.
+
+    The ``to_pydantic()`` method that the decorators add is one no type checker sees; this calls it,
+    and every checker reads the result as ``model``, which must be the model the class of ``value``
+    was made for (or a base class of it). It does exactly what the method does: an input's values
+    validated by the model, or, for an object made by ``from_pydantic()`` of a stored instance, that
+    instance with the edited fields.
+
+    Example::
+
+        edited = bsonic_strawberry.to_pydantic(shown, Author, name="Grace")  # an Author
+        await edited.save()  # the instance shown came from: its document is updated
+
+    Raises:
+        TypeError: the class of ``value`` was not made by :func:`type` or :func:`input`, or for a
+            model that is not ``model`` or a subclass of it.
+    """
+    kind = builtins.type(value)
+    made_for = _model_of(kind, "to_pydantic", f"an instance of {kind.__name__}")
+    if not (isinstance(model, builtins.type) and issubclass(made_for, model)):
+        raise TypeError(
+            f"bsonic.strawberry.to_pydantic(): {kind.__name__} was made for {made_for.__name__}, not "
+            f"{getattr(model, '__name__', repr(model))}: give its model, to_pydantic(value, {made_for.__name__})"
+        )
+    converted: M = value.to_pydantic(**kwargs)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    return converted
 
 
 def ref_loader[M, T](

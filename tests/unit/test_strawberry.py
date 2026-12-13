@@ -901,6 +901,56 @@ async def test_to_pydantic_of_a_stored_instance_returns_it_with_the_changes(clie
     assert made.text == "new"
 
 
+@in_memory_client
+async def test_the_typed_helpers_do_what_the_methods_do(client: bsonic.Client) -> None:
+    # bsonic_strawberry.from_pydantic()/to_pydantic() call the methods the decorators add, which no
+    # type checker sees (#637), and give what they give.
+    ada = await Writer.create(name="Ada")
+    note = await Note.create(text="t", writer=bsonic.Ref(ada), editors=[bsonic.Ref(ada)])
+    shown = bsonic_strawberry.from_pydantic(NoteType, note)
+    assert isinstance(shown, NoteType)
+    assert shown == NoteType.from_pydantic(note)
+    assert shown.editors == [ada.id]  # the ids, as the method gives them
+    objects = bsonic_strawberry.from_pydantic(NoteObjectsType, note)
+    assert objects._bsonic_refs == NoteObjectsType.from_pydantic(note)._bsonic_refs
+    extra = bsonic_strawberry.from_pydantic(NoteIdsType, note, extra={"writer": "x"})
+    assert extra.writer == NoteIdsType.from_pydantic(note, {"writer": "x"}).writer
+    # to_pydantic() of an object of a stored instance: that instance, with the changes.
+    shown.text = "changed"
+    back = bsonic_strawberry.to_pydantic(shown, Note)
+    assert back is note
+    assert note.text == "changed"
+    assert bsonic_strawberry.to_pydantic(objects, Note, text="kw") is note
+    assert note.text == "kw"
+    # an input: a new instance, validated by the model; a base class of the model is taken too.
+    given = NoteIn(text="new", writer=str(ada.id), editors=[])
+    made = bsonic_strawberry.to_pydantic(given, bsonic.PydanticModel)
+    assert isinstance(made, Note)
+    assert (made.text, made.writer) == ("new", bsonic.Ref(ada))
+    with pytest.raises(pydantic.ValidationError):
+        bsonic_strawberry.to_pydantic(NoteIn(text="new", writer="not an id", editors=[]), Note)
+
+
+def test_the_typed_helpers_refuse_what_no_decorator_of_bsonic_made() -> None:
+    @strawberry.type
+    class Plain:
+        name: str
+
+    with pytest.raises(
+        TypeError, match=r"from_pydantic\(\) takes a class made by bsonic\.strawberry\.type\(\) or input\(\)"
+    ):
+        bsonic_strawberry.from_pydantic(Plain, Writer(name="Ada"))
+    with pytest.raises(TypeError, match=r"got str 'NoteType'"):
+        bsonic_strawberry.from_pydantic("NoteType", Writer(name="Ada"))  # type: ignore[arg-type]
+    with pytest.raises(
+        TypeError, match=r"to_pydantic\(\) takes an object of a class made by .*got an instance of Plain"
+    ):
+        bsonic_strawberry.to_pydantic(Plain(name="Ada"), Writer)
+    note = Note(text="t", writer=bsonic.Ref(Writer(name="Ada")))
+    with pytest.raises(TypeError, match=r"NoteType was made for Note, not Writer: .*to_pydantic\(value, Note\)"):
+        bsonic_strawberry.to_pydantic(NoteType.from_pydantic(note), Writer)
+
+
 class Span(bsonic.PydanticModel, collection="gql_spans"):
     low: int
     high: int

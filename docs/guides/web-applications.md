@@ -309,7 +309,7 @@ class Query:
     @strawberry.field
     async def posts(self, limit: int = 20) -> list[PostType]:
         found = await Post.find().sort(bsonic.attr(Post.created_at).desc()).limit(min(limit, 100)).all()
-        return [PostType.from_pydantic(post) for post in found]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return [bsonic_strawberry.from_pydantic(PostType, post) for post in found]
 
     @strawberry.field
     async def post(self, id: strawberry.ID) -> PostType | None:
@@ -317,7 +317,7 @@ class Query:
             post = await Post.get(bsonic.ObjectId(id))
         except ValueError:  # not 24 hexadecimal digits
             return None
-        return None if post is None else PostType.from_pydantic(post)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return None if post is None else bsonic_strawberry.from_pydantic(PostType, post)
 
 
 schema = strawberry.Schema(Query)
@@ -376,11 +376,14 @@ for (checked with Strawberry 0.345 on a model that has all of them):
   mypy, pyrefly and ty alike, and `AuthorType(name=...)` takes the fields the class declares, by
   keyword (to them, a declared field stays required where the model gives it a default, and a class
   of `all_fields=True` takes no arguments). None of them sees the `from_pydantic()` and
-  `to_pydantic()` that the decorator adds when the class is created (Strawberry's mypy plugin,
-  `plugins = ["strawberry.ext.mypy_plugin"]`, knows only Strawberry's own decorators): the blocks
-  here mark `from_pydantic` `# type: ignore[attr-defined]` (mypy's code, which pyright and pyrefly
-  honour too) and `# ty: ignore[missing-attribute]` (ty honours only its own codes). What it returns
-  is then untyped, so `to_pydantic()` on it needs no mark.
+  `to_pydantic()` methods that the decorator adds when the class is created (Strawberry's mypy
+  plugin, `plugins = ["strawberry.ext.mypy_plugin"]`, knows only Strawberry's own decorators), so
+  the blocks here call `bsonic_strawberry.from_pydantic(AuthorType, author)` and
+  `bsonic_strawberry.to_pydantic(given, Author)`, which call those methods and which every checker
+  types: an `AuthorType`, an `Author`. (`to_pydantic()` takes the model, which must be the one the
+  class was made for or a base class of it, since no checker can read it from the class.) The
+  methods still work; calls of them need `# type: ignore[attr-defined]` (mypy's code, which pyright
+  and pyrefly honour too) and `# ty: ignore[missing-attribute]` (ty honours only its own codes).
 
 The resolvers call models without a client (the default client of the lifespan, or a request's
 `use()` block): Strawberry runs resolvers in the task of the request, so both reach them. To pass
@@ -410,7 +413,7 @@ from strawberry.dataloader import DataLoader
 def authors_loader(client: bsonic.Client) -> DataLoader[bsonic.ObjectId, AuthorType | None]:
     async def load_authors(ids: list[bsonic.ObjectId]) -> list[AuthorType | None]:
         found = {author.id: author for author in await client.model(Author).batch_get(ids)}  # one query
-        return [AuthorType.from_pydantic(found[i]) if i in found else None for i in ids]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return [bsonic_strawberry.from_pydantic(AuthorType, found[i]) if i in found else None for i in ids]
 
     return DataLoader(load_fn=load_authors)
 
@@ -479,6 +482,9 @@ the same author reads that author once, and a reference whose document is gone l
 
 <!-- check -->
 ```python
+import functools
+
+
 @bsonic_strawberry.type(model=Comment)
 class CommentType:
     id: strawberry.auto
@@ -499,11 +505,11 @@ class CommentQuery:
     @strawberry.field
     async def comments(self, limit: int = 20) -> list[CommentType]:
         found = await Comment.find().limit(min(limit, 100)).all()
-        return [CommentType.from_pydantic(comment) for comment in found]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return [bsonic_strawberry.from_pydantic(CommentType, comment) for comment in found]
 
 
 comment_schema = strawberry.Schema(CommentQuery)
-loader = bsonic_strawberry.ref_loader(AuthorType.from_pydantic, client=client)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # one per request
+loader = bsonic_strawberry.ref_loader(functools.partial(bsonic_strawberry.from_pydantic, AuthorType), client=client)  # one per request
 result = await comment_schema.execute(
     "{ comments { text authorId author { name } } }", context_value={"authors": loader}
 )
@@ -549,7 +555,7 @@ class CommentObjectsQuery:
     @strawberry.field
     async def comments(self, limit: int = 20) -> list[CommentWithAuthorType]:
         found = await Comment.find().limit(min(limit, 100)).all()
-        return [CommentWithAuthorType.from_pydantic(comment) for comment in found]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return [bsonic_strawberry.from_pydantic(CommentWithAuthorType, comment) for comment in found]
 
 
 objects_schema = strawberry.Schema(CommentObjectsQuery)
@@ -599,7 +605,7 @@ class ReviewQuery:
     @strawberry.field
     async def reviews(self) -> list[ReviewType]:
         found = await Review.find().all()
-        return [ReviewType.from_pydantic(review) for review in found]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return [bsonic_strawberry.from_pydantic(ReviewType, review) for review in found]
 
 
 ed = await Editor.create(client, name="Ed")
@@ -648,7 +654,7 @@ class BookmarkQuery:
     @strawberry.field
     async def bookmarks(self) -> list[BookmarkType]:
         found = await Bookmark.find().sort(bsonic.attr(Bookmark.label)).all()
-        return [BookmarkType.from_pydantic(bookmark) for bookmark in found]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return [bsonic_strawberry.from_pydantic(BookmarkType, bookmark) for bookmark in found]
 
 
 note = await Note.create(client, text="Read later")
@@ -683,8 +689,8 @@ for an instance that was never stored, as Strawberry makes it:
 <!-- check -->
 ```python
 before = await Author.create(client, name="Before")
-shown = AuthorType.from_pydantic(before)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-edited = shown.to_pydantic(name="After")  # or a field of shown, changed
+shown = bsonic_strawberry.from_pydantic(AuthorType, before)
+edited = bsonic_strawberry.to_pydantic(shown, Author, name="After")  # or a field of shown, changed
 assert edited is before  # the instance read: save() updates its document
 assert bsonic.changed(edited) == {"name"}
 await edited.save()
