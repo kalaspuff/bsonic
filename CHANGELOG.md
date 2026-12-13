@@ -47,6 +47,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`metadata`, `metadata[…]`, without the model's name), or at `"__model__"` when it is the whole
   document's or request's; values stay out, as in the messages. The web applications guide answers
   a `DocumentTooLargeError` with a 413 ([#600](https://github.com/kalaspuff/bsonic/issues/600)).
+- **A required reference of `bsonic.strawberry`'s `refs=` is non-null in the GraphQL schema**:
+  `refs=` made every reference field nullable, so a required `Ref[Author]` became `author:
+  AuthorType` and a port's public schema changed for every required reference. The field now
+  follows the model's annotation: a required reference is `AuthorType!`, and `Ref[Author] | None`
+  stays `AuthorType`. When the document of a required reference is gone, the field fails with a
+  `DocumentNotFoundError` that names the model (and the id when it is an `ObjectId`; another id stays
+  in `.id`, out of what the client sees), and GraphQL nulls the nearest nullable
+  field above it; an optional reference resolves to `null` then, as before
+  ([#615](https://github.com/kalaspuff/bsonic/issues/615)).
 - **Classes made by `bsonic.strawberry.type()` and `input()` work as types under ty**: the
   decorators were annotated as returning Strawberry's `type[StrawberryTypeFromPydantic[M]]`, so ty
   1.x refused every annotation that named a decorated class (`-> AuthorType | None` in a resolver:
@@ -57,6 +66,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a declared field whose model gives it a default stays required to them). No checker sees the `from_pydantic()` and `to_pydantic()` that the
   decorator adds when the class is created: pyright users mark the calls as the guides do
   (`# type: ignore[attr-defined]`, and `# ty: ignore[missing-attribute]` for ty) ([#603](https://github.com/kalaspuff/bsonic/issues/603)).
+- **`bsonic.or_()` of no conditions matches no document**: it raised `ValueError`, so a filter
+  layer that builds alternatives from a list that may be empty
+  (`or_(*(Order.customer == c for c in visible))`) had to check for the empty list first, and had
+  no way to say "match nothing" (the guides now give this one, sent as `{"_id": {"$in": []}}`). It
+  goes away when combined (`a | or_()` is `a`, `a & or_()` matches nothing), and works wherever a
+  condition goes: queries, `elem_match()`, `pull()`, `where()`'s array filters and `expr.cond()`.
+  `bsonic.and_()` of no conditions and the bools `True` and `False` stay refused, since they would
+  match every document (or none) by mistake more often than on purpose; their messages now say to
+  use `or_()` to match nothing and `find()` without a condition to match everything ([#620](https://github.com/kalaspuff/bsonic/issues/620)).
 
 ### Documentation
 
@@ -77,6 +95,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   transaction: register it in the block with the hook skipped for that write
   (`tx.without_hooks("audit")`), or write through `session.run_transaction()` and
   `session.model()` ([#602](https://github.com/kalaspuff/bsonic/issues/602)).
+
+- **Validators of defaulted fields in embedded models, when moving from another ODM**: the guide
+  for moving from another ODM showed a `validate_default=True` base for document models only, and
+  the natural port of an old library's embedded model, a plain `pydantic.BaseModel`, silently
+  stopped running its validators of fields left to their defaults, changing what writes store. The
+  guide now gives embedded classes a base of their own, says what it costs, and shows a check that
+  lists every class whose validators cover a defaulted field that pydantic does not validate
+  ([#625](https://github.com/kalaspuff/bsonic/issues/625)).
 
 ### Tests
 
