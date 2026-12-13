@@ -606,13 +606,17 @@ class Item(BaseModel):
     sku: str
     code: str = ""
     tags: list[str] = Field(default_factory=list)
-    note: Annotated[str, AfterValidator(str.strip)] = ""
-    label: Stripped = ""
 
     @field_validator("*")
     @classmethod
     def checked(cls, value: object) -> object:
         return value
+
+
+class Labeled(BaseModel):  # validators in the types only
+    note: Annotated[str, AfterValidator(str.strip)] = ""
+    label: Stripped = ""
+    title: str = ""
 
 
 class CheckedItem(Item):
@@ -624,7 +628,8 @@ class Basket(bsonic.PydanticModel, collection="baskets"):
 
 
 found = validators_of_defaults(subclasses(BaseModel))
-assert found[f"{__name__}.Item"] == ["code", "tags", "note", "label"]  # sku is required: validated whenever given
+assert found[f"{__name__}.Item"] == ["code", "tags"]  # sku is required: validated whenever given
+assert found[f"{__name__}.Labeled"] == ["note", "label"]
 assert f"{__name__}.CheckedItem" not in found and f"{__name__}.Basket" not in found
 ```
 
