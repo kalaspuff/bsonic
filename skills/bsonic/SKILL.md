@@ -56,7 +56,8 @@ each command).
    pyright refuses it), and `bsonic.attr()` wherever a path goes (`fetch()`, `through=`,
    `lookup()`, `group()`, `bsonic.sum(...)`, `sort()`). `bsonic.strawberry` takes `PydanticModel`s;
    `refs=` makes references objects, a native target with a type written by hand and its builder
-   (`refs={"venue": (VenueType, VenueType.of)}`). Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
+   (`refs={"venue": (VenueType, VenueType.of)}`); convert with `bsonic.strawberry.from_pydantic(Type,
+   doc)` and `to_pydantic(obj, Model)`, which type checkers type (the methods are seen by none). Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
    Values from requests go into typed conditions and actions, which check them by the field and
    compare with `$eq`; with collections of dicts, `{"$eq": value}` and `{"$literal": value}`.
    Sort or filter keys chosen by API clients go through `bsonic.path(Model, name, allow=(...))`.
