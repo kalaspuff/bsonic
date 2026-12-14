@@ -10,6 +10,7 @@ mod change_stream;
 mod errors;
 
 use std::any::Any;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -21,13 +22,13 @@ use mongodb::event::cmap::{CmapEvent, ConnectionCheckoutFailedReason};
 use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
 use mongodb::options::ServerAddress;
 use mongodb::options::{
-    Acknowledgment as DriverAcknowledgment, AggregateOptions, BulkWriteOptions, ClientOptions, Collation,
-    CollectionOptions, Compressor, CountOptions, Credential, DatabaseOptions, DeleteManyModel, DeleteOneModel,
-    DeleteOptions, DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions,
-    FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference,
-    ReadPreferenceOptions, ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria,
-    SessionOptions as DriverSessionOptions, Tls, TransactionOptions as DriverTransactionOptions, UpdateManyModel,
-    UpdateModifications, UpdateOneModel, UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
+    Acknowledgment as DriverAcknowledgment, AggregateOptions, AuthMechanism, BulkWriteOptions, ClientOptions,
+    Collation, CollectionOptions, Compressor, CountOptions, Credential, DatabaseOptions, DeleteManyModel,
+    DeleteOneModel, DeleteOptions, DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
+    FindOneAndUpdateOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel,
+    ReadConcern, ReadPreference, ReadPreferenceOptions, ReplaceOneModel, ReplaceOptions, ReturnDocument,
+    SelectionCriteria, SessionOptions as DriverSessionOptions, Tls, TransactionOptions as DriverTransactionOptions,
+    UpdateManyModel, UpdateModifications, UpdateOneModel, UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
 };
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
 use mongodb::results::VerboseBulkWriteResult;
@@ -338,22 +339,16 @@ fn check_tls_files(tls: Option<&Tls>) -> Result<()> {
     Ok(())
 }
 
-async fn client_options(
-    config: &ClientConfig,
-    events: Arc<EventBus>,
-    pools: Arc<PoolMetrics>,
-    deployment: Arc<DeploymentState>,
-) -> Result<ClientOptions> {
-    let mut options =
-        ClientOptions::parse(&config.uri).await.map_err(|error| errors::configuration(error, &config.uri))?;
-    errors::check_credential(options.credential.as_ref())?;
-    check_tls_files(options.tls.as_ref())?;
-    deployment.1.lock().set_name.clone_from(&options.repl_set_name);
-    if let Some(name) = &config.app_name {
-        options.app_name = Some(name.clone());
-    } else if let Some(name) = &options.app_name {
-        crate::config::check_app_name(name, "the connection string's appName")?;
-    }
+/// The options of the connection string, with the credential that `username`, `password` and
+/// `auth_source` give.
+async fn with_credentials(config: &ClientConfig) -> Result<ClientOptions> {
+    let (mut options, keywords_take_mechanism) = match ClientOptions::parse(&config.uri).await {
+        Ok(options) => (options, false),
+        Err(error) => match keyword_mechanism(config).await {
+            Some(options) => (options?, true),
+            None => return Err(errors::configuration(error, &config.uri)),
+        },
+    };
     if let Some(username) = &config.username {
         // The driver keeps the string's authSource only for a user of the string: keywords take it too.
         let mut credential = options
@@ -369,6 +364,106 @@ async fn client_options(
             Some(credential) => credential.source = Some(source.clone()),
             None => return Err(Error::config("auth_source requires a username (or a user in the connection string)")),
         }
+    }
+    // The driver checks a string's credential as it parses it: the one keywords made, here.
+    if keywords_take_mechanism
+        && let Some(credential) = &options.credential
+        && let Some(mechanism) = &credential.mechanism
+    {
+        mechanism.validate_credential(credential).map_err(|error| errors::configuration(error, &config.uri))?;
+    }
+    Ok(options)
+}
+
+/// For a user given as keywords, the options of a connection string without a user of its own
+/// whose `authMechanism` needs one (SCRAM, PLAIN), which the driver refuses as it parses the
+/// string, before the keywords' user is there: the string is parsed without its `authMechanism`
+/// and `authMechanismProperties`, and the credential takes them. `None` where that does not
+/// apply (no keyword user, no `authMechanism`, a user in the string, or a string that fails
+/// without them too), and the driver's refusal of the string stands.
+async fn keyword_mechanism(config: &ClientConfig) -> Option<Result<ClientOptions>> {
+    config.username.as_ref()?;
+    let name = uri_option(&config.uri, "authMechanism")?;
+    let stripped = without_options(&config.uri, &["authMechanism", "authMechanismProperties"])?;
+    let mut options = ClientOptions::parse(&stripped).await.ok()?;
+    if options.credential.is_some() {
+        return None;
+    }
+    Some(keyword_credential(&config.uri, &name).map(|credential| {
+        options.credential = Some(credential);
+        options
+    }))
+}
+
+/// The credential of a keyword user of the connection string's `authMechanism` (`name`) and
+/// `authMechanismProperties`, read as the driver reads them for a user of the string. Its source
+/// is the string's `authSource`, else the mechanism's own: `admin` for SCRAM, as for a keyword
+/// user without a mechanism, and `$external` for the others.
+fn keyword_credential(uri: &str, name: &str) -> Result<Credential> {
+    let mechanism = AuthMechanism::from_str(name).map_err(|error| errors::configuration(error, uri))?;
+    let properties =
+        uri_option(uri, "authMechanismProperties").map(|value| mechanism_properties(&value)).transpose()?;
+    let source = uri_option(uri, "authSource").unwrap_or_else(|| {
+        match mechanism {
+            AuthMechanism::ScramSha1 | AuthMechanism::ScramSha256 | AuthMechanism::MongoDbCr => "admin",
+            _ => "$external",
+        }
+        .to_owned()
+    });
+    Ok(Credential::builder().mechanism(mechanism).mechanism_properties(properties).source(source).build())
+}
+
+/// The properties of `authMechanismProperties` (`KEY:value,KEY:value`), as the driver reads them.
+fn mechanism_properties(value: &str) -> Result<Document> {
+    let mut properties = Document::new();
+    for property in value.split(',') {
+        let Some((key, value)) = property.split_once(':') else {
+            return Err(Error::config(
+                "invalid connection string: each entry in authMechanismProperties must be a colon-separated \
+                 key-value pair",
+            ));
+        };
+        if matches!(key, "ALLOWED_HOSTS" | "OIDC_CALLBACK" | "OIDC_HUMAN_CALLBACK") {
+            return Err(Error::config(format!(
+                "invalid connection string: {key} must only be specified through client options"
+            )));
+        }
+        properties.insert(key, value);
+    }
+    Ok(properties)
+}
+
+/// `uri` without its options named `names` (option names are case-insensitive); `None` when it
+/// has none of them.
+fn without_options(uri: &str, names: &[&str]) -> Option<String> {
+    let (base, query) = uri.split_once('?')?;
+    let mut removed = false;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|option| {
+            let key = option.split_once('=').map_or(*option, |(key, _)| key);
+            let named = names.iter().any(|name| key.eq_ignore_ascii_case(name));
+            removed |= named;
+            !named
+        })
+        .collect();
+    removed.then(|| if kept.is_empty() { base.to_owned() } else { format!("{base}?{}", kept.join("&")) })
+}
+
+async fn client_options(
+    config: &ClientConfig,
+    events: Arc<EventBus>,
+    pools: Arc<PoolMetrics>,
+    deployment: Arc<DeploymentState>,
+) -> Result<ClientOptions> {
+    let mut options = with_credentials(config).await?;
+    errors::check_credential(options.credential.as_ref())?;
+    check_tls_files(options.tls.as_ref())?;
+    deployment.1.lock().set_name.clone_from(&options.repl_set_name);
+    if let Some(name) = &config.app_name {
+        options.app_name = Some(name.clone());
+    } else if let Some(name) = &options.app_name {
+        crate::config::check_app_name(name, "the connection string's appName")?;
     }
     let seconds = |value: Option<f64>| value.map(duration);
     if config.connect_timeout.is_some() {
@@ -1491,6 +1586,80 @@ mod tests {
         }
         let arrays = crate::mql::depth::nest(&[("a", 0x04); 100_000]);
         assert_eq!(document(&arrays).unwrap_err().kind, ErrorKind::InvalidArgument);
+    }
+
+    async fn credential_of(uri: &str, username: Option<&str>, auth_source: Option<&str>) -> Result<Credential> {
+        let config = ClientConfig {
+            uri: uri.to_owned(),
+            username: username.map(str::to_owned),
+            password: Some("s3cr3t-pw".to_owned()),
+            auth_source: auth_source.map(str::to_owned),
+            ..ClientConfig::default()
+        };
+        Ok(with_credentials(&config).await?.credential.expect("a credential"))
+    }
+
+    #[tokio::test]
+    async fn keyword_users_take_the_connection_strings_auth_mechanism() {
+        // The driver refuses a mechanism that needs a user in a string without one: keywords take it.
+        for (uri, mechanism, source) in [
+            ("mongodb://h/?authMechanism=SCRAM-SHA-1&authSource=app", AuthMechanism::ScramSha1, "app"),
+            ("mongodb://h/db?AUTHMECHANISM=SCRAM-SHA-256&replicaSet=rs0", AuthMechanism::ScramSha256, "admin"),
+            (
+                "mongodb://h/?authsource=app&authmechanism=SCRAM-SHA-1&authmechanismproperties=K:v",
+                AuthMechanism::ScramSha1,
+                "app",
+            ),
+            ("mongodb://h/db?authMechanism=PLAIN", AuthMechanism::Plain, "$external"),
+            ("mongodb://h/?authMechanism=MONGODB-X509", AuthMechanism::MongoDbX509, "$external"),
+        ] {
+            let credential = credential_of(uri, Some("ada"), None).await.unwrap();
+            assert_eq!(credential.mechanism, Some(mechanism), "{uri}");
+            assert_eq!(credential.source.as_deref(), Some(source), "{uri}");
+            assert_eq!(credential.username.as_deref(), Some("ada"));
+            assert_eq!(credential.password.as_deref(), Some("s3cr3t-pw"));
+        }
+        let uri = "mongodb://h/?authMechanism=SCRAM-SHA-1&authMechanismProperties=A:1,B:x%3Ay";
+        let credential = credential_of(uri, Some("ada"), Some("other")).await.unwrap();
+        assert_eq!(credential.source.as_deref(), Some("other")); // auth_source= overrides
+        assert_eq!(credential.mechanism_properties, Some(bson::doc! {"A": "1", "B": "x:y"}));
+        // A user of the string keeps what the driver makes of it (its database is the source).
+        let credential =
+            credential_of("mongodb://u:p@h/db?authMechanism=SCRAM-SHA-1", Some("ada"), None).await.unwrap();
+        assert_eq!((credential.mechanism, credential.source.as_deref()), (Some(AuthMechanism::ScramSha1), Some("db")));
+        // Without a keyword user, or with a mechanism the keywords cannot satisfy, the refusals are
+        // the driver's, without the password.
+        for (uri, username, refused) in [
+            ("mongodb://h/?authMechanism=SCRAM-SHA-1", None, "No username provided for SCRAM authentication"),
+            ("mongodb://h/?authMechanism=scram-sha-1", Some("ada"), "invalid authentication mechanism"),
+            ("mongodb://h/?authMechanism=SCRAM-SHA-1&authMechanismProperties=A", Some("ada"), "colon-separated"),
+            ("mongodb://h/?authMechanism=SCRAM-SHA-1&nosuchoption=1", Some("ada"), "Unsupported option"),
+            ("mongodb://h/?authMechanism=MONGODB-X509&authSource=admin", Some("ada"), "MONGODB-X509"),
+        ] {
+            let message = credential_of(uri, username, None).await.unwrap_err().to_string();
+            assert!(message.contains(refused), "{uri}: {message}");
+            assert!(!message.contains("s3cr3t"), "{message}");
+        }
+        let config = ClientConfig {
+            uri: "mongodb://h/?authMechanism=PLAIN".to_owned(),
+            username: Some("ada".to_owned()),
+            ..ClientConfig::default()
+        };
+        let message = with_credentials(&config).await.unwrap_err().to_string();
+        assert!(message.contains("No password provided for PLAIN authentication"), "{message}");
+    }
+
+    #[test]
+    fn options_are_taken_out_of_a_connection_string_by_name() {
+        let names = ["authMechanism", "authMechanismProperties"];
+        assert_eq!(
+            without_options("mongodb://h/db?a=1&AUTHMECHANISM=X&b=2&authMechanismProperties=K:v", &names).as_deref(),
+            Some("mongodb://h/db?a=1&b=2")
+        );
+        assert_eq!(without_options("mongodb://h/?authMechanism=X", &names).as_deref(), Some("mongodb://h/"));
+        assert_eq!(without_options("mongodb://h/?authMechanismX=1", &names), None);
+        assert_eq!(without_options("mongodb://h/", &names), None);
+        assert!(mechanism_properties("ALLOWED_HOSTS:x").unwrap_err().to_string().contains("client options"));
     }
 
     #[test]

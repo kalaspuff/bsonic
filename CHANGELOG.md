@@ -69,6 +69,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   credentials), and the guide says where negotiation holds. Wrong credentials say to check the user
   name, its password and the database that holds the user, and a refused client certificate that
   a user of `$external` must be named as its subject.
+- **Credentials given as keywords take the connection string's `authMechanism`**:
+  `Client("mongodb://db.internal/?authMechanism=SCRAM-SHA-1&authSource=app", username=...,
+  password=...)` failed with `ConfigurationError: ... No username provided for SCRAM
+  authentication`, since the driver checks a string's mechanism while it parses the string,
+  before the keyword user is there, which left keyword users no way to name a mechanism (the hint
+  above for a user of SCRAM-SHA-1 alone on MongoDB 9.0 failed for them). A keyword user now
+  takes the string's `authMechanism` and `authMechanismProperties`, with the string's
+  `authSource` or else `admin` for SCRAM (`$external` for PLAIN); a string with a user of its
+  own is read as before.
 
 ### Performance
 
