@@ -185,65 +185,79 @@ impl Lookup {
         let mut found = Vec::new();
         let mut bytes = 0usize;
         catalog.read(&self.from, &mut |documents| {
-            // The documents it matches first, in a loop of their own: it reads every document of
-            // the other collection for each document, and what it does with a match slowed it.
-            let mut positions = Vec::new();
-            for (position, stored) in documents.iter().enumerate() {
+            // It reads every document of the other collection for each document, and the speed of
+            // this loop varies with what it does with a match: copying each as it is found, then
+            // counting it, reads as fast as 0.7.3 did, where finding the positions first and copying
+            // them in a loop of their own, counting before the copy is kept, or counting in a
+            // function that is not inlined made a $lookup of 2,000 documents 10-30% slower
+            // (measured on --profile dist builds). Measure again before changing it.
+            for stored in documents {
                 if filter.matches(*stored)? {
-                    positions.push(position);
+                    found.push(Bson::Document(stored.to_document()));
+                    self.count(*stored, copy, context, &found, &mut bytes)?;
                 }
-            }
-            for position in positions {
-                let stored = &documents[position];
-                let matched = Bson::Document(stored.to_document());
-                match copy {
-                    Some(copy) => {
-                        bytes = bytes.saturating_add(copy).saturating_add(expression::footprint(&matched));
-                        if bytes > budget::MAX_BUILT_BYTES {
-                            return Err(Error::not_implemented(format!(
-                                "$lookup with $unwind that makes more than {} bytes of documents for one document \
-                                 (here {} matches or more; servers stream the documents $unwind makes): match fewer \
-                                 documents, or $project the fields you need before the $lookup",
-                                budget::MAX_BUILT_BYTES,
-                                found.len() + 1
-                            )));
-                        }
-                    }
-                    None if context.engine == Engine::Slots => {
-                        let element = size::slots(Value::Document(*stored));
-                        if bytes.saturating_add(element) > budget::SERVER_MEMORY_LIMIT {
-                            return Err(Error::server(
-                                codes::EXCEEDED_MEMORY_LIMIT,
-                                format!(
-                                    "Used too much memory for a single array. Memory limit: {} bytes. The array \
-                                     contains {} elements and is of size {bytes} bytes. The element being added has \
-                                     size {element} bytes.",
-                                    budget::SERVER_MEMORY_LIMIT,
-                                    found.len()
-                                ),
-                            ));
-                        }
-                        bytes += element;
-                    }
-                    None => {
-                        bytes = bytes.saturating_add(size::bson_document(*stored));
-                        if bytes > budget::SERVER_MEMORY_LIMIT {
-                            return Err(Error::server(
-                                4568,
-                                format!(
-                                    "Total size of documents in {} matching pipeline's $lookup stage exceeds {} bytes",
-                                    self.from,
-                                    budget::SERVER_MEMORY_LIMIT
-                                ),
-                            ));
-                        }
-                    }
-                }
-                found.push(matched);
             }
             Ok(())
         })?;
         Ok((found, bytes))
+    }
+
+    /// Counts `stored`, the match just copied to the end of `found`, in `bytes`, refusing what
+    /// [`Lookup::matches`] says.
+    #[inline]
+    fn count(
+        &self,
+        stored: Doc<'_>,
+        copy: Option<usize>,
+        context: &Context,
+        found: &[Bson],
+        bytes: &mut usize,
+    ) -> Result<()> {
+        let matched = found.last().expect("the match");
+        match copy {
+            Some(copy) => {
+                *bytes = bytes.saturating_add(copy).saturating_add(expression::footprint(matched));
+                if *bytes > budget::MAX_BUILT_BYTES {
+                    return Err(Error::not_implemented(format!(
+                        "$lookup with $unwind that makes more than {} bytes of documents for one document \
+                         (here {} matches or more; servers stream the documents $unwind makes): match fewer \
+                         documents, or $project the fields you need before the $lookup",
+                        budget::MAX_BUILT_BYTES,
+                        found.len()
+                    )));
+                }
+            }
+            None if context.engine == Engine::Slots => {
+                let element = size::slots(Value::Document(stored));
+                if bytes.saturating_add(element) > budget::SERVER_MEMORY_LIMIT {
+                    return Err(Error::server(
+                        codes::EXCEEDED_MEMORY_LIMIT,
+                        format!(
+                            "Used too much memory for a single array. Memory limit: {} bytes. The array contains {} \
+                             elements and is of size {} bytes. The element being added has size {element} bytes.",
+                            budget::SERVER_MEMORY_LIMIT,
+                            found.len() - 1,
+                            *bytes
+                        ),
+                    ));
+                }
+                *bytes += element;
+            }
+            None => {
+                *bytes = bytes.saturating_add(size::bson_document(stored));
+                if *bytes > budget::SERVER_MEMORY_LIMIT {
+                    return Err(Error::server(
+                        4568,
+                        format!(
+                            "Total size of documents in {} matching pipeline's $lookup stage exceeds {} bytes",
+                            self.from,
+                            budget::SERVER_MEMORY_LIMIT
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The filter the server builds for a document (`createMatchStageJoinObj`): `$eq` of the one
