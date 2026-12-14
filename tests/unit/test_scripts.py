@@ -779,7 +779,7 @@ def test_the_harness_authenticates_with_scram_sha_256(
     # of an --auth deployment.
     monkeypatch.setattr(mongodb_script, "_nonce", lambda: "rOprNGfwEbeRWgbNEkqO")
     server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
-    replies = [
+    replies: list[dict[str, object]] = [
         {"conversationId": 1, "done": False, "payload": server_first.encode()},
         {"conversationId": 1, "done": True, "payload": b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="},
     ]
