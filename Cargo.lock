@@ -172,6 +172,7 @@ name = "bsonic-core"
 version = "0.7.3"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bson",
  "criterion",
  "fancy-regex",
