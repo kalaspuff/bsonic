@@ -171,8 +171,9 @@ a keyword given to `Client(...)` overrides what the string says.
 - **Credentials** in the string must be percent-encoded (`@` and `/` in a password break it): give
   them as keywords instead (`Client(uri, username=..., password=...)`), which need no encoding (name
   the database that holds the user with `auth_source=`, or `authSource=` in the string, when it is
-  not `admin`: a user in the string's `app` database is looked up in `admin` otherwise; the
-  string's `authMechanism` and `authMechanismProperties` apply to them too), and
+  not `admin`: a user in the string's `app` database is looked up in `admin` otherwise,
+  or in `$external` for `authMechanism=PLAIN`; the string's `authMechanism` and
+  `authMechanismProperties` apply to keyword credentials too), and
   the password stays out of `repr()`, messages and events. Read them from the environment or a
   secret store, never from the repository; connection strings with passwords go in no log line.
 - **`appName`** (or `app_name=`): at most 128 bytes; one per service.
