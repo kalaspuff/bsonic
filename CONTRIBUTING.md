@@ -15,7 +15,8 @@ into `~/.cache/bsonic/mongodb` and the tests start a standalone server on a free
 test-topologies` runs the integration tests on a replica set and a sharded cluster too, `make
 test-versions` on MongoDB 7.0 and 8.0 (the tests run on the newest, 9.0, by default), `make
 test-memory` on bsonic's in-memory MongoDB, and `python scripts/mongodb.py serve --topology
-replset` starts a deployment to try things on.
+replset` starts a deployment to try things on (`--auth --tls` one with users and TLS, as production
+deployments have).
 
 Bug reports are most useful with a failing test or a small script that reproduces the problem.
 

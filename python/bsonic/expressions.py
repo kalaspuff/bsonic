@@ -822,7 +822,12 @@ class Path[T](_Operand[T]):
         return f"{self._model.__name__}." if self._model is not None and self._root != _FREE else ""
 
     def _positional(self) -> bool:
-        return any(not isinstance(segment, str) for segment in self._stored)
+        """Whether the path names the elements an update changes (``each()``, ``where()``): a segment that is no key."""
+        # (Each update and each condition a filter compiles asks: any() of a generator cost them ~130 ns.)
+        for segment in self._stored:  # noqa: SIM110 - a loop: any() of a generator costs more here
+            if not isinstance(segment, str):
+                return True
+        return False
 
     def _child(
         self, python: str, stored: _Segment, field: FieldSpec | None, spec: TypeSpec | None, *, through: bool = False

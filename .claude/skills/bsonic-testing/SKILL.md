@@ -10,7 +10,12 @@ description: Run and debug bsonic's tests against real MongoDB deployments (stan
    `python scripts/mongodb.py run --topology replset --server-version 8.0 -- uv run pytest
    tests/integration -n 4` exports `BSONIC_TEST_URI`, `BSONIC_TEST_TOPOLOGY` and
    `BSONIC_TEST_SERVER_VERSION`; `serve` prints a URI to try things on. Without `BSONIC_TEST_URI`,
-   `tests/conftest.py` starts a standalone itself.
+   `tests/conftest.py` starts a standalone itself. `--auth` starts servers that need users (a
+   root user whose credentials the URI carries; `BSONIC_TEST_AUTH=1`) and `--tls` servers that
+   take only TLS, with certificates made per run by the `openssl` command
+   (`BSONIC_TEST_TLS_DIR`: `ca.pem`, `client.pem`, `other-ca.pem`; the URI names `tlsCAFile`), on
+   every topology. A test that builds its own connection string from the hosts of
+   `BSONIC_TEST_URI` drops the credentials and the TLS options.
 2. **The in-memory MongoDB**: `BSONIC_TEST_BACKEND=memory uv run pytest tests/integration -n 4`
    (`BSONIC_TEST_MEMORY_VERSION`, `BSONIC_TEST_MEMORY_TOPOLOGY`; `make test-memory` runs both
    releases and topologies). A test that needs what it refuses is marked
