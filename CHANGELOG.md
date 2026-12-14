@@ -25,6 +25,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   bind mount of a missing file makes) did the same. A `tlsCAFile` that is a directory, which the
   driver read as an authority of no certificates, so that every server was refused as
   `ServerSelectionError`, is refused by name too.
+- **Credentials given as keywords take the connection string's `authSource`**:
+  `Client("mongodb://db.internal/?authSource=app", username=..., password=...)` looked the user
+  up in `admin`, since the driver keeps a string's `authSource` only when the string holds a user,
+  and failed with `AuthenticationError` for a user of `app`. `auth_source=` still overrides it; a
+  string without `authSource` still looks a keyword user up in `admin`, as the deployment guide
+  says (the docstring of `auth_source` and the configuration reference said the string's
+  database, which holds only for a user of the string).
+- **A refused authentication says what to check**: on MongoDB 9.0, a user of a database other
+  than `admin` whose credentials are SCRAM-SHA-1 alone failed with "Unable to use SCRAM-SHA-256
+  based authentication for user without any SCRAM-SHA-256 credentials registered", although the
+  deployment guide said the mechanism is negotiated: the driver asks the server for the mechanisms
+  of the user of that name in `admin`, whatever database holds the user, which 9.0 answers with
+  both SCRAM mechanisms for a name it does not know (7.0 and 8.0 with none, and the driver then
+  takes SCRAM-SHA-1), and the driver picks SCRAM-SHA-256. The
+  `AuthenticationError` now says to set `authMechanism=SCRAM-SHA-1` (or give the user SCRAM-SHA-256
+  credentials), and the guide says where negotiation holds. Wrong credentials say to check the user
+  name, its password and the database that holds the user, and a refused client certificate that
+  a user of `$external` must be named as its subject.
 
 ### Performance
 

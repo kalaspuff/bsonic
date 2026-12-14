@@ -134,10 +134,26 @@ async def test_scram_sha_256_and_sha_1(secured: Secured, users: bsonic.Database)
         mechanisms = {"authMechanism": mechanism} if mechanism else {}
         uri = secured.uri(user, password, name, **mechanisms)
         assert await authenticated_as(uri) == [{"user": user, "db": name}], (user, mechanism)
+    # A user of SCRAM-SHA-1 alone outside admin: the driver asks the server which mechanisms the
+    # user of that name in admin has. MongoDB 7.0 and 8.0 answer none for a name admin does not
+    # know, and the driver takes SCRAM-SHA-1; 9.0 answers both, and it takes SCRAM-SHA-256, which
+    # fails with an error that says to name the mechanism.
+    async with bsonic.Client(secured.uri(secured.root_user, secured.root_password)) as root:
+        version = await root.server_version()
+    if version >= (9, 0):
+        error = await refused(secured.uri("sha1", "pw-1", name), bsonic.AuthenticationError)
+        assert "set authMechanism=SCRAM-SHA-1 in the connection string" in str(error)
+    else:
+        assert await authenticated_as(secured.uri("sha1", "pw-1", name)) == [{"user": "sha1", "db": name}]
+    # Credentials that are wrong say what to check.
+    error = await refused(secured.uri("sha256", "wrong", name), bsonic.AuthenticationError)
+    assert "check the user name, its password and the database that holds the user" in str(error)
     # A mechanism the user has no credentials of.
     for user, password, mechanism in [("sha256", "pw-256", "SCRAM-SHA-1"), ("sha1", "pw-1", "SCRAM-SHA-256")]:
         error = await refused(secured.uri(user, password, name, authMechanism=mechanism), bsonic.AuthenticationError)
         assert f"Unable to use {mechanism} based authentication" in str(error)
+        if mechanism == "SCRAM-SHA-256":  # a user that has SCRAM-SHA-1 credentials only
+            assert "set authMechanism=SCRAM-SHA-1 in the connection string" in str(error)
 
 
 async def test_credentials_in_the_uri_percent_encoded_and_as_keywords(secured: Secured, users: bsonic.Database) -> None:
@@ -163,7 +179,14 @@ async def test_credentials_in_the_uri_percent_encoded_and_as_keywords(secured: S
     # Keywords override the string's user.
     other = secured.uri("nobody", "wrong", name)
     assert await authenticated_as(other, username=user, password=SECRET, auth_source=name) == expected
-    # Without auth_source, keywords look the user up in admin, whatever database the string names.
+    # The string's authSource names the user's database for keywords too.
+    assert await authenticated_as(secured.uri(authSource=name), username=user, password=SECRET) == expected
+    assert await authenticated_as(secured.uri(authsource=name), username=user, password=SECRET) == expected
+    assert (
+        await authenticated_as(secured.uri(authSource="admin"), username=user, password=SECRET, auth_source=name)
+        == expected
+    )
+    # Without either, keywords look the user up in admin, whatever database the string names.
     await refused(secured.uri(database=name), bsonic.AuthenticationError, username=user, password=SECRET)
     # The root user of the deployment, in admin.
     root = [{"user": secured.root_user, "db": "admin"}]
