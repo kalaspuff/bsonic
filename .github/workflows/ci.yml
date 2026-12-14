@@ -148,6 +148,28 @@ jobs:
       - run: uv sync
       - name: Tests
         run: uv run pytest -n auto --dist worksteal --durations=15
+      # What an application's tests run on there (bsonic.testing, the pytest plugin): the integration
+      # tests on the in-memory MongoDB, as `make test-memory` runs them (bash, since Windows has no make).
+      # Each combination runs even when one before it fails, so that one run shows every failure.
+      - name: Integration tests on the in-memory MongoDB, as MongoDB 8.0 and 7.0, a replica set and a standalone server
+        if: runner.os == 'Windows' || matrix.python != '3.12'
+        shell: bash
+        env:
+          BSONIC_TEST_BACKEND: memory
+        run: |
+          failed=()
+          for version in 8.0 7.0; do
+            for topology in replica_set standalone; do
+              echo "::group::in-memory MongoDB $version $topology"
+              BSONIC_TEST_MEMORY_VERSION=$version BSONIC_TEST_MEMORY_TOPOLOGY=$topology \
+                uv run pytest tests/integration -n auto --dist worksteal --durations=10 -q || failed+=("$version $topology")
+              echo "::endgroup::"
+            done
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            printf '::error::the integration tests failed on the in-memory MongoDB %s\n' "${failed[@]}"
+            exit 1
+          fi
 
   integration:
     name: Integration on MongoDB ${{ matrix.mongodb }} ${{ matrix.topology }}
