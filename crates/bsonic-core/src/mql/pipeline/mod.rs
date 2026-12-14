@@ -540,6 +540,16 @@ fn into_raw_result(item: Item<'_>, limit: Option<usize>) -> Result<RawDocumentBu
     }
 }
 
+/// Refuses a document a read of a view returns that takes more than a result may
+/// ([`MAX_RESULT_BYTES`]), as a server refuses it: a find of a view runs as an aggregation of the
+/// view's source, whose results are limited as [`Pipeline::run_raw_until_error`]'s are.
+pub fn check_result(result: &RawDocumentBuf) -> Result<()> {
+    if result.as_bytes().len() > MAX_RESULT_BYTES {
+        return Err(result_too_large(result));
+    }
+    Ok(())
+}
+
 /// A server's refusal of a result of more than [`MAX_RESULT_BYTES`]. MongoDB 8.0 reports a result
 /// of a pipeline that runs whole in its slot-based engine as it writes the reply ("BSON size
 /// limit hit while building Message"), with the size of the reply.

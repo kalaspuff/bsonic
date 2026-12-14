@@ -911,6 +911,25 @@ impl MemoryBackend {
     }
 }
 
+/// What a find of a view returns: its documents up to the first that takes more than a result
+/// may (a server runs the find as an aggregation of the view's source, and refuses it as it
+/// refuses a pipeline's result, 10334), which fails the find when the first batch would hold it,
+/// and the `getMore` that would read it otherwise (the error returned beside the documents).
+fn view_results(mut found: Vec<Stored>, batch_size: Option<u32>) -> Result<(Vec<Stored>, Option<Error>)> {
+    let Some((position, error)) = found
+        .iter()
+        .enumerate()
+        .find_map(|(position, document)| mql::pipeline::check_result(document).err().map(|error| (position, error)))
+    else {
+        return Ok((found, None));
+    };
+    found.truncate(position);
+    if cursor::fails_first_batch(&found, batch_size) {
+        return Err(engine_error(mql::projection::context(error, "PlanExecutor error during aggregation")));
+    }
+    Ok((found, Some(engine_error(mql::projection::context(error, "Executor error during getMore")))))
+}
+
 /// An error of a `findAndModify` as it ran (its query, or its update of the document found or
 /// upserted): "Plan executor error during findAndModify :: caused by :: ...".
 fn find_and_modify_error(error: mql::Error) -> mql::Error {
@@ -2165,11 +2184,19 @@ impl Backend for MemoryBackend {
                     Err(error) => return Step::Done(Err(error)),
                 };
                 let found = self.select(state, namespace, find, request.options.hint.as_ref(), reader, Query::Find);
-                Step::Done(found.and_then(|found| {
+                let found = found.and_then(|found| {
                     self.project(find, namespace, found.into_iter().map(|(_, document)| document).collect())
-                }))
+                });
+                Step::Done(match found {
+                    Ok(found) if state.view(namespace).is_some() => view_results(found, request.batch_size),
+                    found => found.map(|found| (found, None)),
+                })
             })
             .await?;
+        let (found, error) = found;
+        if let Some(error) = error {
+            return Ok(cursor::page(self, namespace, found, request.batch_size, Some(error)));
+        }
         let batch_size = if single_batch { None } else { request.batch_size };
         if single_batch {
             let mut array = RawArrayBuf::new();

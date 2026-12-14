@@ -9399,6 +9399,72 @@ collection f: [ { _id: 0, k: 1, t: "0", s: "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 aggregate: [ { $lookup: { from: "f", localField: "k", foreignField: "k", as: "m" } }, { $unwind: "$m" }, { $project: { _id: 0, m: "$m._id" } } ]
 answer: [ { m: 0 }, { m: 1 }, { m: 2 }, { m: 3 }, { m: 4 }, { m: 5 }, { m: 6 }, { m: 7 }, { m: 8 }, { m: 9 }, { m: 10 }, { m: 11 }, { m: 12 }, { m: 13 }, { m: 14 }, { m: 15 }, { m: 16 }, { m: 17 }, { m: 18 }, { m: 19 }, { m: 20 }, { m: 21 }, { m: 22 }, { m: 23 }, { m: 24 }, { m: 25 }, { m: 26 }, { m: 27 }, { m: 28 }, { m: 29 }, { m: 30 }, { m: 31 }, { m: 32 }, { m: 33 }, { m: 34 }, { m: 35 }, { m: 36 }, { m: 37 }, { m: 38 }, { m: 39 }, { m: 40 }, { m: 41 }, { m: 42 }, { m: 43 }, { m: 44 }, { m: 45 }, { m: 46 }, { m: 47 }, { m: 48 }, { m: 49 }, { m: 50 }, { m: 51 }, { m: 52 }, { m: 53 }, { m: 54 }, { m: 55 }, { m: 56 }, { m: 57 }, { m: 58 }, { m: 59 }, { m: 60 }, { m: 61 }, { m: 62 }, { m: 63 }, { m: 64 }, { m: 65 }, { m: 66 }, { m: 67 }, { m: 68 }, { m: 69 }, { m: 70 }, { m: 71 }, { m: 72 }, { m: 73 }, { m: 74 }, { m: 75 }, { m: 76 }, { m: 77 }, { m: 78 }, { m: 79 }, { m: 80 }, { m: 81 }, { m: 82 }, { m: 83 }, { m: 84 }, { m: 85 }, { m: 86 }, { m: 87 }, { m: 88 }, { m: 89 }, { m: 90 }, { m: 91 }, { m: 92 }, { m: 93 }, { m: 94 }, { m: 95 }, { m: 96 }, { m: 97 }, { m: 98 }, { m: 99 }, { m: 100 }, { m: 101 }, { m: 102 }, { m: 103 }, { m: 104 } ]
 
+### memory/view/find-refused-past-16-mib
+documents: [ { _id: 1, s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (1048576 bytes), u: [ "000" ] } ]
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+find: { filter: {} }
+answer: error 10334: PlanExecutor error during aggregation :: caused by :: BSONObj size: 17825975 (0x11000B7) is invalid. Size must be between 0 and 16793600(16MB) First element: _id: 1
+
+### memory/view/find-refused-with-the-documents-before
+documents: [ { _id: 0, s: "x", u: [] }, { _id: 1, s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (1048576 bytes), u: [ "000" ] } ]
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+find: { filter: {} }
+answer: error 10334: PlanExecutor error during aggregation :: caused by :: BSONObj size: 17825975 (0x11000B7) is invalid. Size must be between 0 and 16793600(16MB) First element: _id: 1
+
+### memory/view/find-projecting-it-small
+documents: as above
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+find: { filter: {}, projection: { b: 0 } }
+answer: [ { _id: 0, s: "x", u: [] }, { _id: 1, s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (1048576 bytes), u: [ "000" ] } ]
+
+### memory/view/find-projecting-it-small-by-inclusion
+documents: as above
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+find: { filter: {}, projection: { u: 1 } }
+answer: [ { _id: 0, u: [] }, { _id: 1, u: [ "000" ] } ]
+
+### memory/view/find-filtering-it-out
+documents: as above
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+find: { filter: { _id: 0 } }
+answer: [ { _id: 0, s: "x", u: [], b: [ "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x" ] } ]
+
+### memory/view/find-limited-before-it
+documents: as above
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+find: { filter: {}, limit: 1 }
+answer: [ { _id: 0, s: "x", u: [], b: [ "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x" ] } ]
+
+### memory/view/find-sorted-and-limited-before-it
+documents: as above
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+find: { filter: {}, sort: { _id: 1 }, limit: 1 }
+answer: [ { _id: 0, s: "x", u: [], b: [ "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x" ] } ]
+
+### memory/view/find-skipping-it
+documents: as above
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+find: { filter: {}, sort: { _id: -1 }, skip: 1 }
+answer: [ { _id: 0, s: "x", u: [], b: [ "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x" ] } ]
+
+### memory/view/aggregate-refused-past-16-mib
+documents: [ { _id: 1, s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (1048576 bytes), u: [ "000" ] } ]
+view v of c: [ { $set: { b: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] } } ]
+aggregate: [ { $match: {} } ]
+answer: error 10334: PlanExecutor error during aggregation :: caused by :: BSONObj size: 17825975 (0x11000B7) is invalid. Size must be between 0 and 16793600(16MB) First element: _id: 1
+
+### memory/view/find-takes-16-mib-and-16-kib
+documents: as above
+view v of c: [ { $replaceWith: { b: { $concat: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] }, c: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz..." (1064939 bytes) } } ]
+find: { filter: {} }
+answer: [ { b: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..." (15728640 bytes), c: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz..." (1064939 bytes) } ]
+
+### memory/view/find-refused-one-byte-past
+documents: as above
+view v of c: [ { $replaceWith: { b: { $concat: [ "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s", "$s" ] }, c: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz..." (1064940 bytes) } } ]
+find: { filter: {} }
+answer: error 10334: PlanExecutor error during aggregation :: caused by :: BSONObj size: 16793601 (0x1004001) is invalid. Size must be between 0 and 16793600(16MB) First element: b: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..."
+
 ## let
 
 ### let/project-reads-a-variable

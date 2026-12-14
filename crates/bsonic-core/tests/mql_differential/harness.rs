@@ -73,6 +73,10 @@ pub struct Case {
     /// (or the index of `_id`) finds for the query's equalities, and must answer as the server
     /// does.
     pub indexes: Vec<Document>,
+    /// The request reads a view `v` of `c` with this pipeline rather than `c` (the engine runs a
+    /// find of it as the aggregation a server makes of it): a case with one also runs on the
+    /// in-memory MongoDB.
+    pub view: Option<Vec<Document>>,
     /// The case also runs on the in-memory MongoDB (as every case with indexes does).
     pub memory: bool,
 }
@@ -88,6 +92,7 @@ pub fn find(name: impl Into<String>, documents: &[Document], filter: Document) -
         unordered: false,
         any_order: false,
         indexes: Vec::new(),
+        view: None,
         memory: false,
     }
 }
@@ -110,6 +115,7 @@ pub fn update(name: impl Into<String>, documents: &[Document], filter: Document,
         unordered: false,
         any_order: false,
         indexes: Vec::new(),
+        view: None,
         memory: false,
     }
 }
@@ -130,6 +136,7 @@ pub fn aggregate_values(name: impl Into<String>, documents: &[Document], pipelin
         unordered: false,
         any_order: false,
         indexes: Vec::new(),
+        view: None,
         memory: false,
     }
 }
@@ -145,6 +152,7 @@ pub fn distinct(name: impl Into<String>, documents: &[Document], key: impl Into<
         unordered: false,
         any_order: false,
         indexes: Vec::new(),
+        view: None,
         memory: false,
     }
 }
@@ -262,6 +270,13 @@ impl Case {
         let mut spec = doc! {"key": keys, "name": name.join("_")};
         spec.extend(options);
         self.indexes.push(spec);
+        self.memory = true;
+        self
+    }
+
+    /// Reads a view `v` of `c` with this pipeline, on the in-memory MongoDB too.
+    pub fn on_view(mut self, pipeline: Vec<Document>) -> Self {
+        self.view = Some(pipeline);
         self.memory = true;
         self
     }
@@ -713,6 +728,14 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
     for (name, documents) in &case.collections {
         reset(database, name, documents);
     }
+    if let Some(pipeline) = &case.view {
+        let _ = command(database, doc! {"drop": "v"});
+        command(database, doc! {"create": "v", "viewOn": "c", "pipeline": pipeline.clone()})
+            .unwrap_or_else(|error| panic!("cannot create the view of {}: {}", case.name, describe(&error)));
+        let answer = server_answer(database, case);
+        let _ = command(database, doc! {"drop": "v"});
+        return answer;
+    }
     if case.indexes.is_empty() {
         return server_answer(database, case);
     }
@@ -725,9 +748,10 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
 }
 
 fn server_answer(database: &Database, case: &Case) -> Answer {
+    let read = if case.view.is_some() { "v" } else { "c" };
     match &case.request {
         Request::Find(find) => {
-            let mut request = doc! {"find": "c", "filter": find.filter.clone()};
+            let mut request = doc! {"find": read, "filter": find.filter.clone()};
             if let Some(sort) = &find.sort {
                 request.insert("sort", sort.clone());
             }
@@ -744,7 +768,11 @@ fn server_answer(database: &Database, case: &Case) -> Answer {
                 request.insert("collation", collation.clone());
             }
             request.insert("batchSize", 100_000);
-            request.insert("singleBatch", true);
+            // A server refuses `singleBatch` in a find of a view (168), which it runs as an
+            // aggregation; a batch of 16 MiB may not hold its documents either.
+            if case.view.is_none() {
+                request.insert("singleBatch", true);
+            }
             match command(database, request) {
                 Ok(reply) => Answer::Documents(first_batch(&reply)),
                 Err(error) => error,
@@ -793,7 +821,7 @@ fn server_answer(database: &Database, case: &Case) -> Answer {
             }
         }
         Request::Aggregate { pipeline, collation, variables, allow_disk_use } => {
-            let mut request = doc! {"aggregate": "c", "pipeline": pipeline.clone(), "cursor": {"batchSize": 100_000}};
+            let mut request = doc! {"aggregate": read, "pipeline": pipeline.clone(), "cursor": {"batchSize": 100_000}};
             if let Some(collation) = collation {
                 request.insert("collation", collation.clone());
             }
@@ -827,6 +855,36 @@ fn server_answer(database: &Database, case: &Case) -> Answer {
 /// Runs a case on the engine, as on a collection `c` of `database`.
 pub fn run_on_engine(case: &Case, version: mql::Version, database: &str) -> Answer {
     let options = mql::Options::new(version);
+    if let Some(view) = &case.view {
+        // A server reads a view through its pipeline, followed by the request's own stages.
+        let mut pipeline: Vec<Bson> = view.iter().cloned().map(Bson::Document).collect();
+        let (variables, allow_disk_use) = match &case.request {
+            Request::Find(find) => {
+                assert!(find.collation.is_none(), "a find of a view with a collation");
+                pipeline.push(Bson::Document(doc! {"$match": find.filter.clone()}));
+                if let Some(sort) = &find.sort {
+                    pipeline.push(Bson::Document(doc! {"$sort": sort.clone()}));
+                }
+                if let Some(skip) = find.skip {
+                    pipeline.push(Bson::Document(doc! {"$skip": skip}));
+                }
+                if let Some(limit) = find.limit {
+                    pipeline.push(Bson::Document(doc! {"$limit": limit.abs()}));
+                }
+                if let Some(projection) = &find.projection {
+                    pipeline.push(Bson::Document(doc! {"$project": projection.clone()}));
+                }
+                (None, None)
+            }
+            Request::Aggregate { pipeline: stages, collation: None, variables, allow_disk_use } => {
+                pipeline.extend(stages.iter().cloned());
+                (variables.as_ref(), *allow_disk_use)
+            }
+            _ => panic!("{}: only finds and aggregations read views", case.name),
+        };
+        return engine_aggregate(case, &pipeline, variables, allow_disk_use, &options, database)
+            .unwrap_or_else(Answer::from);
+    }
     match &case.request {
         Request::Find(find) => engine_find(&case.documents, find, &options).unwrap_or_else(Answer::from),
         Request::Update(update) => engine_update(&case.documents, update, &options),
@@ -892,17 +950,22 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
         })
         .collect();
     backend.create_indexes(&namespace, specs).await.expect("the indexes");
+    // The request reads the view, when it has one.
+    let namespace = match &case.view {
+        Some(pipeline) => {
+            let create = doc! {"create": "v", "viewOn": "c", "pipeline": pipeline.clone()};
+            backend.command(database, raw(&create), None).await.expect("the view");
+            Namespace::new(database, "v")
+        }
+        None => namespace,
+    };
     let answer = |error: bsonic_core::Error| match error.code {
         Some(code) => Answer::Error { code, message: error.message.clone() },
         None => Answer::NotImplemented(error.message.clone()),
     };
     let documents_of = |page: bsonic_core::CursorPage| -> Vec<Document> {
         assert!(page.cursor.is_none(), "the first batch holds every document");
-        let batch = page.batch.documents().expect("a batch");
-        batch
-            .into_iter()
-            .map(|value| value.expect("a value").as_document().expect("a document").try_into().expect("BSON"))
-            .collect()
+        batch_documents(&page.batch)
     };
     match &case.request {
         Request::Find(find) => {
@@ -916,8 +979,12 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
                 options: QueryOptions { collation: find.collation.as_ref().map(raw), ..QueryOptions::default() },
                 ..FindRequest::default()
             };
+            // Documents of a view may fill a batch of 16 MiB: read the batches after it too.
             match backend.find(&namespace, request, None).await {
-                Ok(page) => Answer::Documents(documents_of(page)),
+                Ok(page) => match every_batch(page).await {
+                    Ok(documents) => Answer::Documents(documents),
+                    Err(error) => answer(error),
+                },
                 Err(error) => answer(error),
             }
         }
@@ -997,6 +1064,27 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
             }
         }
     }
+}
+
+/// The documents of a batch.
+fn batch_documents(batch: &bsonic_core::backend::Batch) -> Vec<Document> {
+    batch
+        .documents()
+        .expect("a batch")
+        .into_iter()
+        .map(|value| value.expect("a value").as_document().expect("a document").try_into().expect("BSON"))
+        .collect()
+}
+
+/// The documents of every batch of a cursor.
+async fn every_batch(page: bsonic_core::CursorPage) -> Result<Vec<Document>, bsonic_core::Error> {
+    let mut documents = batch_documents(&page.batch);
+    if let Some(mut cursor) = page.cursor {
+        while let Some(batch) = cursor.next_batch(None).await? {
+            documents.extend(batch_documents(&batch));
+        }
+    }
+    Ok(documents)
 }
 
 fn engine_distinct(
@@ -1218,6 +1306,13 @@ pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document
     }
     for index in &case.indexes {
         let _ = writeln!(log, "index: {}", shell_document(index));
+    }
+    if let Some(pipeline) = &case.view {
+        let _ = writeln!(
+            log,
+            "view v of c: {}",
+            shell(&Bson::Array(pipeline.iter().cloned().map(Bson::Document).collect()))
+        );
     }
     let _ = writeln!(log, "{}", describe_request(&case.request));
     let _ = writeln!(log, "answer: {}", describe(&server));

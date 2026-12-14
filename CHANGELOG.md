@@ -79,6 +79,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `authSource` or else `admin` for SCRAM (`$external` for PLAIN); a string with a user of its
   own is read as before.
 
+### The in-memory MongoDB
+
+- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
+  view as an aggregation of the view's source, and refuses a document it would return that takes
+  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
+  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
+  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
+  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
+  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
+  "Serializing Document failed").
+
 ### Performance
 
 - **A `bsonic.PydanticModel`'s constructor and `model_validate()` check their input for less**:
