@@ -426,6 +426,31 @@ async def test_closing_a_stream_while_a_read_waits_ends_the_read(items: bsonic.C
             await read
 
 
+@pytest.mark.usefixtures("replicated")
+@pytest.mark.server("connection pools: the in-memory MongoDB has none")
+async def test_closing_a_stream_while_a_read_waits_gives_its_connection_back(
+    client: bsonic.Client, items: bsonic.Collection
+) -> None:
+    def in_use() -> int:
+        return sum(pool.in_use for pool in client.metrics().pools)
+
+    for stream in (items.watch(max_await_time=1), items.watch_raw_batches(max_await_time=1)):
+        await stream.start()
+        # Held, as a reference to the stream may be: close() must not need it freed.
+        core = stream._core
+        read = asyncio.create_task(anext(stream))
+        async with asyncio.timeout(10):
+            while not in_use():  # noqa: ASYNC110 - the read's getMore checks out a connection
+                await asyncio.sleep(0.005)
+        await stream.close()  # cancels the read's getMore, which the server holds while no change comes
+        with pytest.raises(StopAsyncIteration):
+            await read
+        async with asyncio.timeout(10):
+            while in_use():  # noqa: ASYNC110 - the pool has nothing to wait on
+                await asyncio.sleep(0.01)
+        assert core is not None
+
+
 def test_a_batch_lost_as_its_event_loop_stopped_is_reported(connect: Connect, topology: str) -> None:
     if topology == "standalone":
         pytest.skip("change streams need a replica set or a sharded cluster")

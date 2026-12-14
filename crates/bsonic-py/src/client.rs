@@ -34,7 +34,7 @@ use crate::codec::{BatchDecoder, decode_document, decode_value, encode};
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, error_in};
 use crate::memory::PyMemoryStore;
 use crate::raw::PyRawBatch;
-use crate::runtime::{Deferred, drop_elsewhere, future_into_py, future_into_py_in};
+use crate::runtime::{Deferred, drop_elsewhere, future_into_py, future_into_py_in, spawn_detached};
 
 /// What the batches of a cursor become in Python.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1501,10 +1501,7 @@ impl PyCoreCursor {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.exhausted.store(true, Ordering::Release);
-        // A batch in flight closes it when it arrives.
-        if let Ok(mut guard) = self.port.try_lock() {
-            guard.take();
-        }
+        close_port(&self.port, self.pid);
     }
 }
 
@@ -1584,11 +1581,29 @@ impl PyCoreChangeStream {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.exhausted.store(true, Ordering::Release);
-        // A batch in flight closes it when it arrives.
-        if let Ok(mut guard) = self.port.try_lock() {
-            guard.take();
-        }
+        close_port(&self.port, self.pid);
     }
+}
+
+/// Drops the port of a cursor or a change stream that `close()` closed, which closes it on the
+/// server (in the background): at once, or when a batch in flight holds it, as soon as that batch
+/// has ended, answered or cancelled. A cancelled batch is dropped where it waits, before it could
+/// take the port: the port left behind would hold the driver's unfinished `getMore`, and with it a
+/// connection checked out, for as long as the Python object lives, and the client's `close()`
+/// would wait for that connection.
+fn close_port<P: ?Sized + Send + 'static>(port: &Arc<tokio::sync::Mutex<Option<Box<P>>>>, pid: u32) {
+    if let Ok(mut guard) = port.try_lock() {
+        guard.take();
+        return;
+    }
+    // In a child forked while a batch was in flight, the lock is the parent's batch's for good.
+    if std::process::id() != pid {
+        return;
+    }
+    let port = Arc::clone(port);
+    spawn_detached(async move {
+        drop(port.lock().await.take());
+    });
 }
 
 /// A session: the native half of `bsonic.Session`.
