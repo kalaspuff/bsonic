@@ -26,6 +26,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   reads the class's own attributes once rather than twice, 385 to 315 ns per call (timed in one
   process, Python 3.13), about half of what the constructor gained between 0.6.0 and 0.7.3 (2.6
   to 2.75 µs).
+- **Updates and filters ask whether a path names elements in a loop**: a path's check for
+  `each()` and `where()` segments, which each update and each condition a filter compiles runs,
+  used `any()` of a generator: building and compiling a `find()` of four conditions takes 478 ns
+  less (9.0 to 8.5 µs), and an update by id about 0.1 to 0.2 µs less (timed in one process,
+  Python 3.13).
 
 ## [0.7.3] - 2026-12-13
 
