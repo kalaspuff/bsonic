@@ -199,15 +199,15 @@ impl UpdatePipeline {
     pub fn apply(&self, document: Doc<'_>, context: &Context) -> Result<Document> {
         let mut item = Item::Stored(document);
         for stage in &self.stages {
-            item = match stage {
+            let (built, kept) = budget::kept(|| match stage {
                 Stage::Project(projection) | Stage::AddFields(projection) => {
                     let projected = projection.apply(item.doc(), item.is_stored(), context)?;
-                    Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new()))
+                    Ok(Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new())))
                 }
-                Stage::ReplaceRoot(replace) => replace.apply(item, context)?,
+                Stage::ReplaceRoot(replace) => replace.apply(item, context),
                 _ => unreachable!("an update's pipeline holds the stages an update takes only"),
-            };
-            item = within_stage_levels(item)?;
+            });
+            item = within_stage_levels(built?, kept)?;
         }
         // Converted to BSON as an aggregation's result is (`PipelineExecutor`), and refused the
         // same way when it nests too deep, before anything reads it whole.
@@ -552,13 +552,19 @@ const MAX_STAGE_LEVELS: usize = 500;
 /// stack overflow). Past the levels of a result but within these, a later stage may still
 /// remove what nests too deep, as on a server. What a stage keeps for one document is bounded
 /// ([`budget::MAX_BUILT_BYTES`]), but a document goes through up to 1,000 stages: its size is
-/// bounded too, so that it cannot grow by that much at each of them.
-pub(crate) fn within_stage_levels(item: Item<'_>) -> Result<Item<'_>> {
+/// bounded too ([`budget::MAX_DOCUMENT_BYTES`]), so that it cannot grow by that much at each of
+/// them.
+///
+/// `kept` is what the stage kept for the document ([`budget::kept`]): the document is measured
+/// only when that is more than [`budget::CHECKED_GROWTH`].
+pub(crate) fn within_stage_levels(item: Item<'_>, kept: usize) -> Result<Item<'_>> {
     if let Item::Fields(fields) = &item {
         if fields_too_deep(fields, 1, MAX_STAGE_LEVELS) {
             return Err(too_deep_result());
         }
-        within_document_bytes(fields)?;
+        if kept > budget::CHECKED_GROWTH {
+            within_document_bytes(fields)?;
+        }
     }
     Ok(item)
 }
@@ -795,14 +801,18 @@ fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalo
         Stage::Limit(count) => Box::new(upstream.take(usize::try_from(*count).unwrap_or(usize::MAX))),
         Stage::Project(projection) | Stage::AddFields(projection) => Box::new(upstream.map(move |item| {
             let item = item?;
-            let projected = projection.apply(item.doc(), item.is_stored(), &context)?;
-            within_stage_levels(Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new())))
+            let (projected, kept) = budget::kept(|| projection.apply(item.doc(), item.is_stored(), &context));
+            within_stage_levels(Item::from_val(projected?).unwrap_or_else(|| Item::Bson(Document::new())), kept)
         })),
-        Stage::ReplaceRoot(replace) => {
-            Box::new(upstream.map(move |item| within_stage_levels(replace.apply(item?, &context)?)))
-        }
+        Stage::ReplaceRoot(replace) => Box::new(upstream.map(move |item| {
+            let (replaced, kept) = budget::kept(|| replace.apply(item?, &context));
+            within_stage_levels(replaced?, kept)
+        })),
         Stage::Unwind(unwind) => Box::new(Expand::new(upstream, move |item, out| unwind.apply(item, out))),
-        Stage::Group(group) => Box::new(blocking(group.run(upstream, &context)).map(|item| within_stage_levels(item?))),
+        // A group's size is checked as it is made.
+        Stage::Group(group) => {
+            Box::new(blocking(group.run(upstream, &context)).map(|item| within_stage_levels(item?, 0)))
+        }
         Stage::Lookup(lookup) => {
             Box::new(Expand::new(upstream, move |item, out| lookup.apply(item, catalog, &context, out)))
         }

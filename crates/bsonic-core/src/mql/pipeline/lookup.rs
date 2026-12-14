@@ -177,16 +177,24 @@ impl Lookup {
     /// server streams the documents it makes and refuses none; the engine makes them at once, and
     /// refuses more than [`budget::MAX_BUILT_BYTES`] of copies of `document` and of what it
     /// matched, as `$unwind` does.
-    fn matches(&self, document: Doc<'_>, catalog: &dyn Catalog, context: &Context) -> Result<Vec<Bson>> {
+    ///
+    /// Also returns about what they take, as BSON or more.
+    fn matches(&self, document: Doc<'_>, catalog: &dyn Catalog, context: &Context) -> Result<(Vec<Bson>, usize)> {
         let filter = Filter::parse(&self.join_filter(document), &self.options)?;
         let copy = self.unwind.as_ref().map(|_| size::of_fields(document).footprint());
         let mut found = Vec::new();
         let mut bytes = 0usize;
         catalog.read(&self.from, &mut |documents| {
-            for stored in documents {
-                if !filter.matches(*stored)? {
-                    continue;
+            // The documents it matches first, in a loop of their own: it reads every document of
+            // the other collection for each document, and what it does with a match slowed it.
+            let mut positions = Vec::new();
+            for (position, stored) in documents.iter().enumerate() {
+                if filter.matches(*stored)? {
+                    positions.push(position);
                 }
+            }
+            for position in positions {
+                let stored = &documents[position];
                 let matched = Bson::Document(stored.to_document());
                 match copy {
                     Some(copy) => {
@@ -235,7 +243,7 @@ impl Lookup {
             }
             Ok(())
         })?;
-        Ok(found)
+        Ok((found, bytes))
     }
 
     /// The filter the server builds for a document (`createMatchStageJoinObj`): `$eq` of the one
@@ -278,11 +286,14 @@ impl Lookup {
         context: &Context,
         out: &mut Vec<Item<'a>>,
     ) -> Result<()> {
-        let matches = self.matches(item.doc(), catalog, context)?;
+        let (matches, bytes) = self.matches(item.doc(), catalog, context)?;
         let Some(unwind) = &self.unwind else {
             let mut fields = item.into_fields();
             fields.set_nested(&self.as_parts, Some(Val::Bson(Bson::Array(matches))));
-            super::within_document_bytes(&fields)?;
+            // Stage after stage, what `$lookup` adds to a document adds up.
+            if bytes > budget::CHECKED_GROWTH {
+                super::within_document_bytes(&fields)?;
+            }
             out.push(Item::Fields(fields));
             return Ok(());
         };

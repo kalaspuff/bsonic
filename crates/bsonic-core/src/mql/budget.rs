@@ -52,7 +52,13 @@ pub const MAX_HELD_BYTES: usize = 1024 * 1024 * 1024;
 /// a stored document of 16 MiB of small values (about 130 MiB so counted) and what a stage may keep
 /// for it, with room. Servers take intermediate documents of any size and refuse results over
 /// 16 MiB; past this, stages that each keep a large value would grow a document stage after stage.
+/// A document is measured after each stage that kept more than [`CHECKED_GROWTH`] for it: those
+/// that keep less add up to at most 64 MiB over the 1,000 stages a pipeline may have.
 pub const MAX_DOCUMENT_BYTES: usize = 512 * 1024 * 1024;
+
+/// What a stage may keep for a document without the document being measured again
+/// ([`MAX_DOCUMENT_BYTES`]).
+pub const CHECKED_GROWTH: usize = 64 * 1024;
 
 /// What servers let a `$sort` or a `$group` hold without writing to disk
 /// (`internalQueryMaxBlockingSortMemoryUsageBytes`, `internalDocumentSourceGroupMaxMemoryBytes`),
@@ -65,6 +71,8 @@ thread_local! {
     static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
     /// What the command being run holds; `None` outside any.
     static HELD: Cell<Option<usize>> = const { Cell::new(None) };
+    /// What the allowances that ended were charged, for [`kept`].
+    static KEPT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Runs `run` with an allowance of its own (a document a stage computes), then restores the one
@@ -73,11 +81,22 @@ pub fn document<T>(run: impl FnOnce() -> T) -> T {
     struct Restore(Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            REMAINING.set(self.0);
+            let remaining = REMAINING.replace(self.0).unwrap_or(MAX_BUILT_BYTES);
+            KEPT.set(KEPT.get().saturating_add(MAX_BUILT_BYTES.saturating_sub(remaining)));
         }
     }
     let _restore = Restore(REMAINING.replace(Some(MAX_BUILT_BYTES)));
     run()
+}
+
+/// Runs `run` (a stage building one document), and returns with what it returns what the
+/// allowances that ended within it were charged: about what the stage added to the document.
+pub fn kept<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = KEPT.replace(0);
+    let result = run();
+    let kept = KEPT.replace(before);
+    KEPT.set(before.saturating_add(kept));
+    (result, kept)
 }
 
 /// Runs `run` within the allowance of the document being built, or with one of its own when
@@ -205,6 +224,18 @@ mod tests {
         });
         evaluation(|| assert!(charge(MAX_BUILT_BYTES).is_ok() && charge(1).is_err()));
         assert!(charge(usize::MAX).is_ok());
+    }
+
+    #[test]
+    fn what_a_stage_kept_is_what_the_allowances_ending_within_it_were_charged() {
+        let ((), kept) = kept(|| {
+            document(|| assert!(charge(10).is_ok()));
+            evaluation(|| assert!(charge(5).is_ok()));
+            let ((), inner) = kept(|| document(|| assert!(charge(7).is_ok())));
+            assert_eq!(inner, 7);
+        });
+        assert_eq!(kept, 22);
+        assert_eq!(super::kept(|| ()).1, 0);
     }
 
     #[test]

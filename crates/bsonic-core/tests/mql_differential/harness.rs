@@ -17,8 +17,13 @@ pub enum Request {
     /// An `update` command of one statement.
     Update(Update),
     /// An `aggregate` command (its stages are documents, but for cases of what else they may be),
-    /// with its `let` variables.
-    Aggregate { pipeline: Vec<Bson>, collation: Option<Document>, variables: Option<Document> },
+    /// with its `let` variables and its `allowDiskUse` (the server's default when `None`).
+    Aggregate {
+        pipeline: Vec<Bson>,
+        collation: Option<Document>,
+        variables: Option<Document>,
+        allow_disk_use: Option<bool>,
+    },
     /// A `distinct` command: the key (a string, but for cases of what else it may be) and the
     /// query. Its values are compared as the one document `{values: [...]}`.
     Distinct { key: Bson, query: Option<Bson> },
@@ -120,7 +125,7 @@ pub fn aggregate_values(name: impl Into<String>, documents: &[Document], pipelin
         name: name.into(),
         documents: documents.to_vec(),
         collections: Vec::new(),
-        request: Request::Aggregate { pipeline, collation: None, variables: None },
+        request: Request::Aggregate { pipeline, collation: None, variables: None, allow_disk_use: None },
         refused: false,
         unordered: false,
         any_order: false,
@@ -195,6 +200,15 @@ impl Case {
     pub fn variables(mut self, variables: Document) -> Self {
         match &mut self.request {
             Request::Aggregate { variables: slot, .. } => *slot = Some(variables),
+            _ => panic!("{} is not an aggregate case", self.name),
+        }
+        self
+    }
+
+    /// An `aggregate` case with `allowDiskUse: false`.
+    pub fn without_disk_use(mut self) -> Self {
+        match &mut self.request {
+            Request::Aggregate { allow_disk_use, .. } => *allow_disk_use = Some(false),
             _ => panic!("{} is not an aggregate case", self.name),
         }
         self
@@ -295,6 +309,10 @@ impl From<mql::Error> for Answer {
 
 fn bytes(document: &Document) -> Vec<u8> {
     document.to_vec().expect("a document encodes")
+}
+
+fn bytes_of(document: &Document) -> usize {
+    bytes(document).len()
 }
 
 fn same_documents(a: &[Document], b: &[Document]) -> bool {
@@ -490,13 +508,16 @@ pub fn describe_request(request: &Request) -> String {
             out.push_str(" }");
             out
         }
-        Request::Aggregate { pipeline, collation, variables } => {
+        Request::Aggregate { pipeline, collation, variables, allow_disk_use } => {
             let mut out = format!("aggregate: {}", shell(&Bson::Array(pipeline.clone())));
             if let Some(collation) = collation {
                 let _ = write!(out, ", collation: {}", shell_document(collation));
             }
             if let Some(variables) = variables {
                 let _ = write!(out, ", let: {}", shell_document(variables));
+            }
+            if let Some(allow) = allow_disk_use {
+                let _ = write!(out, ", allowDiskUse: {allow}");
             }
             out
         }
@@ -649,10 +670,23 @@ fn reset(database: &Database, collection: &str, documents: &[Document]) {
     if documents.is_empty() {
         return;
     }
-    let reply = command(database, doc! {"insert": collection, "documents": documents, "writeConcern": {"w": 1}})
-        .unwrap_or_else(|error| panic!("cannot insert into {collection}: {}", describe(&error)));
-    if let Ok(errors) = reply.get_array("writeErrors") {
-        panic!("cannot insert the documents of a case: {}", shell(&Bson::Array(errors.clone())));
+    // In commands of up to about 8 MiB: the cases of memory limits insert more than a command
+    // takes.
+    let mut start = 0;
+    while start < documents.len() {
+        let mut end = start + 1;
+        let mut size = bytes_of(&documents[start]);
+        while end < documents.len() && size + bytes_of(&documents[end]) <= 8 * 1024 * 1024 {
+            size += bytes_of(&documents[end]);
+            end += 1;
+        }
+        let batch = &documents[start..end];
+        let reply = command(database, doc! {"insert": collection, "documents": batch, "writeConcern": {"w": 1}})
+            .unwrap_or_else(|error| panic!("cannot insert into {collection}: {}", describe(&error)));
+        if let Ok(errors) = reply.get_array("writeErrors") {
+            panic!("cannot insert the documents of a case: {}", shell(&Bson::Array(errors.clone())));
+        }
+        start = end;
     }
 }
 
@@ -758,13 +792,16 @@ fn server_answer(database: &Database, case: &Case) -> Answer {
                 documents: all_documents(database),
             }
         }
-        Request::Aggregate { pipeline, collation, variables } => {
+        Request::Aggregate { pipeline, collation, variables, allow_disk_use } => {
             let mut request = doc! {"aggregate": "c", "pipeline": pipeline.clone(), "cursor": {"batchSize": 100_000}};
             if let Some(collation) = collation {
                 request.insert("collation", collation.clone());
             }
             if let Some(variables) = variables {
                 request.insert("let", variables.clone());
+            }
+            if let Some(allow) = allow_disk_use {
+                request.insert("allowDiskUse", *allow);
             }
             match command(database, request) {
                 Ok(reply) => Answer::Documents(first_batch(&reply)),
@@ -793,11 +830,12 @@ pub fn run_on_engine(case: &Case, version: mql::Version, database: &str) -> Answ
     match &case.request {
         Request::Find(find) => engine_find(&case.documents, find, &options).unwrap_or_else(Answer::from),
         Request::Update(update) => engine_update(&case.documents, update, &options),
-        Request::Aggregate { pipeline, collation, variables } => {
+        Request::Aggregate { pipeline, collation, variables, allow_disk_use } => {
             if collation.is_some() {
                 return Answer::NotImplemented("collations".to_owned());
             }
-            engine_aggregate(case, pipeline, variables.as_ref(), &options, database).unwrap_or_else(Answer::from)
+            engine_aggregate(case, pipeline, variables.as_ref(), *allow_disk_use, &options, database)
+                .unwrap_or_else(Answer::from)
         }
         Request::Distinct { key, query } => {
             engine_distinct(&case.documents, key, query.as_ref(), &options).unwrap_or_else(Answer::from)
@@ -921,7 +959,7 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
                 },
             }
         }
-        Request::Aggregate { pipeline, collation, variables } => {
+        Request::Aggregate { pipeline, collation, variables, allow_disk_use } => {
             let Some(stages) = pipeline.iter().map(|stage| stage.as_document().map(raw)).collect::<Option<Vec<_>>>()
             else {
                 return Answer::NotImplemented("a stage that is not a document".to_owned());
@@ -929,6 +967,7 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
             let request = AggregateRequest {
                 pipeline: stages,
                 batch_size: Some(100_000),
+                allow_disk_use: *allow_disk_use,
                 let_vars: variables.as_ref().map(raw),
                 options: QueryOptions { collation: collation.as_ref().map(raw), ..QueryOptions::default() },
                 ..AggregateRequest::default()
@@ -985,11 +1024,12 @@ fn engine_aggregate(
     case: &Case,
     pipeline: &[Bson],
     variables: Option<&Document>,
+    allow_disk_use: Option<bool>,
     options: &mql::Options,
     database: &str,
 ) -> Result<Answer, mql::Error> {
     let stages = pipeline.to_vec();
-    let context = mql::expression::Context::default();
+    let context = mql::expression::Context::default().allowing_disk_use(allow_disk_use != Some(false));
     let parsed = mql::pipeline::Pipeline::parse_with_variables(
         mql::value::Arr::Owned(&stages),
         variables.map(Into::into),

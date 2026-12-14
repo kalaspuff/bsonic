@@ -14,7 +14,7 @@ use bson::{Bson, Document};
 
 use super::Item;
 use crate::mql::accumulator::{Accumulator, Kind};
-use crate::mql::budget::{Held, SERVER_MEMORY_LIMIT, VALUE_BYTES};
+use crate::mql::budget::{self, Held, SERVER_MEMORY_LIMIT, VALUE_BYTES};
 use crate::mql::collation::Collator;
 use crate::mql::compare::compare;
 use crate::mql::decimal::Dec;
@@ -251,6 +251,18 @@ impl Group {
             }
             if limited && self.version >= Version::V8_0 && used > SERVER_MEMORY_LIMIT {
                 return Err(self.exceeded(context));
+            }
+        }
+        // What a group keeps adds up across the stages a document goes through, as what stages
+        // keep for it does ([`budget::MAX_DOCUMENT_BYTES`]).
+        for (key, accumulators) in &groups {
+            let mut size = key.size();
+            for accumulator in accumulators {
+                size.values += accumulator.kept().values;
+                size.data += accumulator.kept().data;
+            }
+            if size.footprint() > budget::MAX_DOCUMENT_BYTES {
+                return Err(budget::document_too_large(size.footprint()));
             }
         }
         Ok(groups.into_iter().map(|(key, accumulators)| Item::Fields(self.output(key, accumulators))).collect())

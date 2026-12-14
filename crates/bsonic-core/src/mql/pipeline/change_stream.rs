@@ -148,25 +148,28 @@ impl ChangeStreamPipeline {
         let mut item = Item::Stored(event);
         let mut changed = false;
         for stage in &self.stages {
-            item = match stage {
-                Stage::Match(stage) => {
-                    if !stage.filter.matches_in(Value::Document(item.doc()), context)? {
-                        return Ok(Applied::Dropped);
+            let (built, kept) = crate::mql::budget::kept(|| {
+                Ok(Some(match stage {
+                    Stage::Match(stage) => {
+                        if !stage.filter.matches_in(Value::Document(item.doc()), context)? {
+                            return Ok(None);
+                        }
+                        item
                     }
-                    item
-                }
-                Stage::Project(projection) | Stage::AddFields(projection) => {
-                    changed = true;
-                    let projected = projection.apply(item.doc(), item.is_stored(), context)?;
-                    Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new()))
-                }
-                Stage::ReplaceRoot(replace) => {
-                    changed = true;
-                    replace.apply(item, context)?
-                }
-                _ => unreachable!("a change stream's pipeline holds the stages a change stream takes only"),
-            };
-            item = super::within_stage_levels(item)?;
+                    Stage::Project(projection) | Stage::AddFields(projection) => {
+                        changed = true;
+                        let projected = projection.apply(item.doc(), item.is_stored(), context)?;
+                        Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new()))
+                    }
+                    Stage::ReplaceRoot(replace) => {
+                        changed = true;
+                        replace.apply(item, context)?
+                    }
+                    _ => unreachable!("a change stream's pipeline holds the stages a change stream takes only"),
+                }))
+            });
+            let Some(built) = built? else { return Ok(Applied::Dropped) };
+            item = super::within_stage_levels(built, kept)?;
         }
         Ok(if changed { Applied::Changed(item.into_document()) } else { Applied::Unchanged })
     }
