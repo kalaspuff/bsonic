@@ -842,7 +842,7 @@ def test_an_auth_deployment_hides_its_password_and_tells_its_command_what_it_has
     running.certificates = mongodb_script.Certificates(Path("/certificates"))
     assert running.redacted_uri == "mongodb://bsonic-root:***@127.0.0.1:1/?replicaSet=rs0&authSource=admin"
     assert running.env["BSONIC_TEST_AUTH"] == "1"
-    assert running.env["BSONIC_TEST_TLS_DIR"] == "/certificates"
+    assert running.env["BSONIC_TEST_TLS_DIR"] == str(Path("/certificates"))
     plain = mongodb_script.Deployment("standalone", Path("/nowhere"), Path("/nowhere"))
     assert "BSONIC_TEST_AUTH" not in plain.env
     assert "BSONIC_TEST_TLS_DIR" not in plain.env
