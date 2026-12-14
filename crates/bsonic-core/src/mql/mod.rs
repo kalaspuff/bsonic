@@ -28,6 +28,7 @@ pub mod path;
 pub mod pipeline;
 pub mod projection;
 pub mod regex;
+pub mod size;
 mod sort;
 pub mod update;
 pub mod value;

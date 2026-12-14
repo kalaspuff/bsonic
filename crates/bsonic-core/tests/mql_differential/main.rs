@@ -49,6 +49,7 @@ fn main() {
             ("group", pipelines::groups),
             ("lookup", pipelines::lookups),
             ("slots", pipelines::slots),
+            ("memory", pipelines::memory),
             ("let", variables::cases),
             ("distinct", distincts::cases),
             ("index", indexes::cases),

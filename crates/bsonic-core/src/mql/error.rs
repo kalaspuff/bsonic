@@ -37,10 +37,14 @@ pub mod codes {
     pub const IMMUTABLE_FIELD: i32 = 66;
     /// `InvalidOptions`.
     pub const INVALID_OPTIONS: i32 = 72;
+    /// `ExceededMemoryLimit`.
+    pub const EXCEEDED_MEMORY_LIMIT: i32 = 146;
     /// `InvalidPipelineOperator`.
     pub const INVALID_PIPELINE_OPERATOR: i32 = 168;
     /// `QueryFeatureNotAllowed`.
     pub const QUERY_FEATURE_NOT_ALLOWED: i32 = 224;
+    /// `QueryExceededMemoryLimitNoDiskUseAllowed`.
+    pub const NO_DISK_USE_ALLOWED: i32 = 292;
     /// `BSONObjectTooLarge`.
     pub const BSON_OBJECT_TOO_LARGE: i32 = 10334;
     /// `DuplicateKey`.
@@ -65,8 +69,10 @@ pub fn code_name(code: i32) -> Cow<'static, str> {
         codes::DOTTED_FIELD_NAME => "DottedFieldName",
         codes::IMMUTABLE_FIELD => "ImmutableField",
         codes::INVALID_OPTIONS => "InvalidOptions",
+        codes::EXCEEDED_MEMORY_LIMIT => "ExceededMemoryLimit",
         codes::INVALID_PIPELINE_OPERATOR => "InvalidPipelineOperator",
         codes::QUERY_FEATURE_NOT_ALLOWED => "QueryFeatureNotAllowed",
+        codes::NO_DISK_USE_ALLOWED => "QueryExceededMemoryLimitNoDiskUseAllowed",
         codes::BSON_OBJECT_TOO_LARGE => "BSONObjectTooLarge",
         codes::DUPLICATE_KEY => "DuplicateKey",
         _ => return Cow::Owned(format!("Location{code}")),

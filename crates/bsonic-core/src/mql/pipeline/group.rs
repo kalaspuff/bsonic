@@ -13,16 +13,19 @@ use std::hash::{Hash, Hasher};
 use bson::{Bson, Document};
 
 use super::Item;
+use super::stage::Holding;
 use crate::mql::accumulator::{Accumulator, Kind};
+use crate::mql::budget::{self, Held, SERVER_MEMORY_LIMIT, VALUE_BYTES};
 use crate::mql::collation::Collator;
 use crate::mql::compare::compare;
 use crate::mql::decimal::Dec;
 use crate::mql::dependencies::{Changes, Dependencies, Modified};
 use crate::mql::display::{self, Length};
 use crate::mql::document::{Fields, Val};
-use crate::mql::error::{Error, Result};
-use crate::mql::expression::{Context, Expression};
+use crate::mql::error::{Error, Result, codes};
+use crate::mql::expression::{Context, Engine, Expression};
 use crate::mql::field_path;
+use crate::mql::size::{self, Size};
 use crate::mql::value::{Doc, Value, canonical_rank};
 use crate::mql::{Options, Version};
 
@@ -35,7 +38,12 @@ pub(crate) struct Group {
     /// Whether MongoDB 8.0's slot-based engine compiles every expression the pipeline parsed up
     /// to the stage, its own included (`DocumentSourceGroupBase::sbeCompatibility`).
     pub slots: bool,
+    version: Version,
 }
+
+/// What the engine holds of a group besides its key and what its accumulators keep: the group,
+/// its place in the index of groups and its accumulators.
+const GROUP_BYTES: usize = 4 * VALUE_BYTES;
 
 /// The `_id` of the groups.
 #[derive(Clone, Debug)]
@@ -111,7 +119,7 @@ impl Group {
         let Some(id) = id else {
             return Err(Error::server(15955, "a group specification must include an _id"));
         };
-        Ok(Group { id, statements, collator: options.collator.clone(), slots: false })
+        Ok(Group { id, statements, collator: options.collator.clone(), slots: false, version: options.version })
     }
 
     /// Optimizes the expressions: the `_id`'s, then the accumulators' arguments.
@@ -186,11 +194,22 @@ impl Group {
 
     /// Groups the documents (all of them: `$group` blocks), returning the groups in the order
     /// their first documents arrived.
-    pub fn run<'a>(&self, input: impl Iterator<Item = Result<Item<'a>>>, context: &Context) -> Result<Vec<Item<'a>>> {
+    ///
+    /// What the groups hold (their keys and what their accumulators keep) is held in the
+    /// command's budget until the stage passes each on ([`crate::mql::budget`]). Without `allowDiskUse`, a
+    /// server refuses to hold more than 100 MiB of groups (as it counts them: about what
+    /// [`Size::approximate`] counts); MongoDB 7.0 checks before it reads each document, 8.0 after.
+    pub fn run<'a>(&self, input: impl Iterator<Item = Result<Item<'a>>>, context: &Context) -> Result<Holding<'a>> {
         let mut groups: Vec<(Key, Vec<Accumulator>)> = Vec::new();
         let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut held = Held::default();
+        let mut used = 0usize;
+        let limited = !context.allow_disk_use;
         for item in input {
             let item = item?;
+            if limited && self.version == Version::V7_0 && used > SERVER_MEMORY_LIMIT {
+                return Err(self.exceeded(context));
+            }
             let document = item.doc();
             let key = self.key(document, context)?;
             let hash = key.hash(&self.collator);
@@ -199,12 +218,16 @@ impl Group {
             let slot = match found {
                 Some(slot) => slot,
                 None => {
+                    let size = key.size();
+                    held.add(size.footprint().saturating_add(GROUP_BYTES), "the groups of $group")?;
+                    used = used.saturating_add(size.approximate());
                     let accumulators = self
                         .statements
                         .iter()
                         .map(|statement| {
                             let constant = statement.constant.as_ref();
                             Accumulator::in_engine(statement.kind, constant, statement.version, context.engine)
+                                .counted()
                         })
                         .collect();
                     groups.push((key, accumulators));
@@ -216,11 +239,50 @@ impl Group {
             for (statement, accumulator) in self.statements.iter().zip(accumulators.iter_mut()) {
                 if accumulator.needs_input() {
                     let value = statement.argument.evaluate_val(document, context)?;
+                    let before = accumulator.kept();
                     accumulator.process(value, &self.collator)?;
+                    let after = accumulator.kept();
+                    if after.footprint() >= before.footprint() {
+                        held.add(after.footprint() - before.footprint(), "the groups of $group")?;
+                    } else {
+                        held.release(before.footprint() - after.footprint());
+                    }
+                    used = (used + after.approximate()).saturating_sub(before.approximate());
                 }
             }
+            if limited && self.version >= Version::V8_0 && used > SERVER_MEMORY_LIMIT {
+                return Err(self.exceeded(context));
+            }
         }
-        Ok(groups.into_iter().map(|(key, accumulators)| Item::Fields(self.output(key, &accumulators))).collect())
+        // What a group keeps adds up across the stages a document goes through, as what stages
+        // keep for it does ([`budget::MAX_DOCUMENT_BYTES`]). Each group stays held until it goes
+        // on to the next stage: what it holds is what was charged for it above.
+        let mut output = Vec::with_capacity(groups.len());
+        for (key, accumulators) in groups {
+            let mut size = key.size();
+            for accumulator in &accumulators {
+                size.values += accumulator.kept().values;
+                size.data += accumulator.kept().data;
+            }
+            if size.footprint() > budget::MAX_DOCUMENT_BYTES {
+                return Err(budget::document_too_large(size.footprint()));
+            }
+            let bytes = size.footprint().saturating_add(GROUP_BYTES);
+            output.push((Item::Fields(self.output(key, accumulators)), bytes));
+        }
+        Ok(Holding { items: output.into_iter(), held })
+    }
+
+    /// A server's refusal of groups that hold more than it holds in memory, without
+    /// `allowDiskUse`.
+    fn exceeded(&self, context: &Context) -> Error {
+        let message = match (self.version, context.engine) {
+            (Version::V8_0, Engine::Slots) => {
+                "Exceeded memory limit for $group, but didn't allow external spilling; pass allowDiskUse:true to opt in"
+            }
+            _ => "Exceeded memory limit for $group, but didn't allow external sort. Pass allowDiskUse:true to opt in.",
+        };
+        Error::server(codes::NO_DISK_USE_ALLOWED, message)
     }
 
     /// The group's `_id` value (`computeId`): a missing value of a single expression is null; an
@@ -243,7 +305,7 @@ impl Group {
 
     /// The output document of a group (`makeDocument`): the `_id`, then the accumulators' results
     /// in the order of the specification, null for a missing one.
-    fn output(&self, key: Key, accumulators: &[Accumulator]) -> Fields {
+    fn output(&self, key: Key, accumulators: Vec<Accumulator>) -> Fields {
         let mut out = Fields::new();
         let id = match (key, &self.id) {
             (Key::One(value), Id::Single(_)) => value,
@@ -265,7 +327,7 @@ impl Group {
         };
         out.add("_id", Some(id));
         for (statement, accumulator) in self.statements.iter().zip(accumulators) {
-            out.add(&statement.name, Some(accumulator.value().unwrap_or(Val::Bson(Bson::Null))));
+            out.add(&statement.name, Some(accumulator.into_value().unwrap_or(Val::Bson(Bson::Null))));
         }
         out
     }
@@ -367,6 +429,21 @@ enum Key {
 }
 
 impl Key {
+    /// What the key holds.
+    fn size(&self) -> Size {
+        let mut size = Size::default();
+        let values: &[Option<Val>] = match self {
+            Key::One(value) => return size::of_val(value),
+            Key::Many(values) => values,
+        };
+        for value in values.iter().flatten() {
+            let value = size::of_val(value);
+            size.values += value.values;
+            size.data += value.data;
+        }
+        size
+    }
+
     fn equals(&self, other: &Key, collator: &Collator) -> bool {
         match (self, other) {
             (Key::One(a), Key::One(b)) => compare(a.as_value(), b.as_value(), collator).is_eq(),
@@ -507,6 +584,23 @@ mod tests {
         assert!(tests_id_existence(&doc! {"_id": {"$exists": true}}));
         assert!(tests_id_existence(&doc! {"$or": [{"a": 1}, {"_id": {"$not": {"$exists": false}}}]}));
         assert!(!tests_id_existence(&doc! {"_id": 1, "a": {"$exists": true}}));
+    }
+
+    #[test]
+    fn groups_stay_held_until_they_are_passed_on() {
+        let spec = doc! {"_id": "$k", "v": {"$push": "$s"}};
+        let group = Group::parse(Value::Document(Doc::Owned(&spec)), &Options::default()).expect("a group");
+        budget::command(|| {
+            let input = (0..4).map(|n| Ok(Item::Bson(doc! {"k": n % 2, "s": "x".repeat(1000)})));
+            let mut groups = group.run(input, &Context::default()).expect("groups");
+            let held = budget::held_now().expect("a command");
+            assert!(held > 4000, "the groups hold their values: {held}");
+            assert!(groups.next().is_some());
+            let after_one = budget::held_now().expect("a command");
+            assert!(after_one < held && after_one > 2000, "the first group is given back: {after_one}");
+            assert_eq!(groups.count(), 1);
+            assert_eq!(budget::held_now(), Some(0));
+        });
     }
 
     #[test]

@@ -18,6 +18,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   cursor, and the client's `close()` then waited its whole 5 s for the driver to stop and gave up
   (`client.close_timed_out`), leaving the driver's tasks and connections behind. The cursor is now
   closed as soon as the cancelled batch ends; change streams take the same path.
+- **The in-memory MongoDB refuses a command that would hold too much, rather than end the
+  process**: a pipeline whose results, `$sort`, `$group` or `$lookup` matches took more memory than
+  the test process had made it abort ("memory allocation failed"), taking the whole test run down.
+  One command now holds at most 1 GiB of documents at once (its results, what a `$sort` sorts, the
+  groups of a `$group`) and a document between two stages at most 512 MiB, and refuses past that
+  with `UnsupportedFeatureError`, whose message says what was too large and how to read less,
+  never what the documents hold. Where a server refuses earlier, it refuses as the server does:
+  results over 16 MiB and 16 KiB (10334), a `$sort` or `$group` over 100 MiB with
+  `allow_disk_use=False` (292), a `$push` or `$addToSet` over 100 MiB (146), and `$lookup` matches
+  over 100 MiB (4568, or 146 in 8.0's slot-based engine), checked against MongoDB 7.0 and 8.0.
+  Results of an aggregation of stored documents are copied as their BSON, which made an
+  aggregation of 10,000 documents about twice as fast.
 - **`tlsAllowInvalidHostnames` is refused by name**, as the deployment guide says: the connection
   string failed at the startup `ping()` with the driver's "Unsupported option at offset N ... An
   option with a similar name exists: tlsallowinvalidcertificates", which pointed at the option that
