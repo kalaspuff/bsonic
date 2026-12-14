@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -769,3 +770,79 @@ def test_the_soak_test_tells_late_pool_threads_from_leaked_ones() -> None:
     # A run whose threads did not climb at every checkpoint waits for the bound of the fewest only.
     steady = [*samples[:-1], soak.Sample(20_000, 8.0, 65.0, 50_000, 40, 5, 2, 0, 0, 20)]
     assert soak._settle_limit(steady, 3, bounds) == 4
+
+
+def test_the_harness_authenticates_with_scram_sha_256(
+    mongodb_script: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The exchange of RFC 7677's example: what the harness sends to authenticate as the root user
+    # of an --auth deployment.
+    monkeypatch.setattr(mongodb_script, "_nonce", lambda: "rOprNGfwEbeRWgbNEkqO")
+    server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    replies = [
+        {"conversationId": 1, "done": False, "payload": server_first.encode()},
+        {"conversationId": 1, "done": True, "payload": b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="},
+    ]
+    sent: list[dict[str, object]] = []
+
+    def command(database: str, body: dict[str, object]) -> dict[str, object]:
+        assert database == "admin"
+        sent.append(body)
+        return replies.pop(0)
+
+    connection = object.__new__(mongodb_script.Connection)
+    connection.command = command
+    connection.authenticate("user", "pencil")
+    assert sent[0]["mechanism"] == "SCRAM-SHA-256"
+    assert sent[0]["payload"] == b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    assert sent[1]["payload"] == (
+        b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    )
+
+    # A server that cannot prove it knows the password is refused.
+    replies[:] = [
+        {"conversationId": 1, "done": False, "payload": server_first.encode()},
+        {"conversationId": 1, "done": True, "payload": b"v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+    ]
+    with pytest.raises(mongodb_script.MongoDBError, match="the server's signature is wrong"):
+        connection.authenticate("user", "pencil")
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs the openssl command")
+@pytest.mark.skipif(sys.platform == "win32", reason="the harness starts no servers on Windows")
+def test_the_harness_makes_the_certificates_of_tls_deployments(mongodb_script: ModuleType, tmp_path: Path) -> None:
+    certificates = mongodb_script.make_certificates(tmp_path / "tls")
+    for path in (certificates.ca, certificates.server, certificates.client, certificates.other_ca):
+        assert path.read_text().startswith("-----BEGIN CERTIFICATE-----")
+    for presented in (certificates.server, certificates.client):  # its certificate, then its key
+        assert "PRIVATE KEY-----" in presented.read_text()
+
+    def openssl(*arguments: str) -> str:
+        return subprocess.run(["openssl", *arguments], capture_output=True, text=True, check=True).stdout
+
+    # The authority signed the servers' and the client's certificates; the other authority did not.
+    for name in ("server", "client"):
+        assert (
+            openssl("verify", "-CAfile", str(certificates.ca), str(tmp_path / "tls" / f"{name}.crt"))
+            .strip()
+            .endswith(": OK")
+        )
+        with pytest.raises(subprocess.CalledProcessError):
+            openssl("verify", "-CAfile", str(certificates.other_ca), str(tmp_path / "tls" / f"{name}.crt"))
+    # The name of the X.509 user is the client certificate's subject, as MongoDB writes it.
+    subject = openssl("x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", str(certificates.client))
+    assert subject.strip().removeprefix("subject=").strip() == mongodb_script.CLIENT_SUBJECT
+    assert "IP Address:127.0.0.1" in openssl("x509", "-noout", "-text", "-in", str(certificates.server))
+
+
+def test_an_auth_deployment_hides_its_password_and_tells_its_command_what_it_has(mongodb_script: ModuleType) -> None:
+    running = mongodb_script.Deployment("replset", Path("/nowhere"), Path("/nowhere"), auth=True, tls=True)
+    running.password = "p@ss/w0rd"
+    running.uri = "mongodb://bsonic-root:p%40ss%2Fw0rd@127.0.0.1:1/?replicaSet=rs0&authSource=admin"
+    running.certificates = mongodb_script.Certificates(Path("/certificates"))
+    assert running.redacted_uri == "mongodb://bsonic-root:***@127.0.0.1:1/?replicaSet=rs0&authSource=admin"
+    assert running.env["BSONIC_TEST_AUTH"] == "1"
+    assert running.env["BSONIC_TEST_TLS_DIR"] == "/certificates"
+    plain = mongodb_script.Deployment("standalone", Path("/nowhere"), Path("/nowhere"))
+    assert "BSONIC_TEST_AUTH" not in plain.env
+    assert "BSONIC_TEST_TLS_DIR" not in plain.env
