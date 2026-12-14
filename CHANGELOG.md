@@ -10,6 +10,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Performance
 
+- **A `bsonic.PydanticModel`'s constructor and `model_validate()` check their input for less**:
+  the check that refuses `_id`, the fields bsonic sets and `None` where a codec's type takes none
+  reads the class's own attributes once rather than twice, 385 to 315 ns per call (timed in one
+  process, Python 3.13), about half of what the constructor gained between 0.6.0 and 0.7.3 (2.6
+  to 2.75 µs).
 - **Updates and filters ask whether a path names elements in a loop**: a path's check for
   `each()` and `where()` segments, which each update and each condition a filter compiles runs,
   used `any()` of a generator: building and compiling a `find()` of four conditions takes 478 ns
