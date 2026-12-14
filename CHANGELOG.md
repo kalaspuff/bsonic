@@ -97,6 +97,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   it does. An `insert_many()` of 1,000 documents of 10 fields took 3.36 ms of CPU in 0.7.3 against
   2.65 ms in 0.7.0, and takes 2.84 ms; a `batch_create()` of 1,000 models 7.60 ms, now 7.09 ms
   (6.82 ms in 0.7.0).
+- **`$lookup` on the in-memory MongoDB reads the documents an index finds**: it read every
+  document of the other collection for each document it joined, even by `_id`, so `join()`, the
+  fetches of `first()` and a test suite's lookups grew with the product of the two collections.
+  An equality join now reads through the index of `_id`, or one whose first key is `foreignField`,
+  as finds do, when one finds the values exactly (no null, array or regular expression), and
+  returns the same documents in the same order (the collection's). Of 2,000 houses with 2,000
+  owners, a `join()` of 100 houses takes 0.71 ms of CPU rather than 13.5 ms, and one whose
+  condition on the owner makes the `$lookup` run for every house 5.0 ms rather than 262 ms; a
+  `$lookup` that no index serves is as fast as before (measured with `--profile dist` wheels on
+  Python 3.15).
 
 ## [0.7.3] - 2026-12-13
 

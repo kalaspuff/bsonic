@@ -184,13 +184,13 @@ impl Lookup {
         let copy = self.unwind.as_ref().map(|_| size::of_fields(document).footprint());
         let mut found = Vec::new();
         let mut bytes = 0usize;
-        catalog.read(&self.from, &mut |documents| {
-            // It reads every document of the other collection for each document, and the speed of
-            // this loop varies with what it does with a match: copying each as it is found, then
-            // counting it, reads as fast as 0.7.3 did, where finding the positions first and copying
-            // them in a loop of their own, counting before the copy is kept, or counting in a
-            // function that is not inlined made a $lookup of 2,000 documents 10-30% slower
-            // (measured on --profile dist builds). Measure again before changing it.
+        let mut collect = |documents: &[Doc<'_>]| {
+            // Without an index, it reads every document of the other collection for each
+            // document, and the speed of this loop varies with what it does with a match: copying
+            // each as it is found, then counting it, reads as fast as 0.7.3 did, where finding the
+            // positions first and copying them in a loop of their own, counting before the copy is
+            // kept, or counting in a function that is not inlined made a $lookup of 2,000 documents
+            // 10-30% slower (measured on --profile dist builds). Measure again before changing it.
             for stored in documents {
                 if filter.matches(*stored)? {
                     found.push(Bson::Document(stored.to_document()));
@@ -198,7 +198,12 @@ impl Lookup {
                 }
             }
             Ok(())
-        })?;
+        };
+        // The documents an index finds for the values (the index of `_id`, or one whose first key
+        // is `foreignField`), as a server reads them; every document when none does.
+        if !catalog.read_indexed(&self.from, &filter, &mut collect)? {
+            catalog.read(&self.from, &mut collect)?;
+        }
         Ok((found, bytes))
     }
 

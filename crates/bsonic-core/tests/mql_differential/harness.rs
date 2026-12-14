@@ -73,6 +73,10 @@ pub struct Case {
     /// (or the index of `_id`) finds for the query's equalities, and must answer as the server
     /// does.
     pub indexes: Vec<Document>,
+    /// Indexes of the other collections (their names, and the indexes as `createIndexes` takes
+    /// them), which a `$lookup` reads through: a case with them also runs on the in-memory
+    /// MongoDB.
+    pub other_indexes: Vec<(String, Document)>,
     /// The case also runs on the in-memory MongoDB (as every case with indexes does).
     pub memory: bool,
 }
@@ -88,6 +92,7 @@ pub fn find(name: impl Into<String>, documents: &[Document], filter: Document) -
         unordered: false,
         any_order: false,
         indexes: Vec::new(),
+        other_indexes: Vec::new(),
         memory: false,
     }
 }
@@ -110,6 +115,7 @@ pub fn update(name: impl Into<String>, documents: &[Document], filter: Document,
         unordered: false,
         any_order: false,
         indexes: Vec::new(),
+        other_indexes: Vec::new(),
         memory: false,
     }
 }
@@ -130,6 +136,7 @@ pub fn aggregate_values(name: impl Into<String>, documents: &[Document], pipelin
         unordered: false,
         any_order: false,
         indexes: Vec::new(),
+        other_indexes: Vec::new(),
         memory: false,
     }
 }
@@ -145,6 +152,7 @@ pub fn distinct(name: impl Into<String>, documents: &[Document], key: impl Into<
         unordered: false,
         any_order: false,
         indexes: Vec::new(),
+        other_indexes: Vec::new(),
         memory: false,
     }
 }
@@ -262,6 +270,17 @@ impl Case {
         let mut spec = doc! {"key": keys, "name": name.join("_")};
         spec.extend(options);
         self.indexes.push(spec);
+        self.memory = true;
+        self
+    }
+
+    /// An index of `collection`, one of the case's other collections, as [`Case::with_index`]
+    /// makes one of the case's own.
+    pub fn with_index_of(mut self, collection: &str, keys: Document, options: Document) -> Self {
+        let name: Vec<String> = keys.iter().map(|(field, kind)| format!("{field}_{}", shell(kind))).collect();
+        let mut spec = doc! {"key": keys, "name": name.join("_")};
+        spec.extend(options);
+        self.other_indexes.push((collection.to_owned(), spec));
         self.memory = true;
         self
     }
@@ -713,14 +732,22 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
     for (name, documents) in &case.collections {
         reset(database, name, documents);
     }
-    if case.indexes.is_empty() {
+    let indexed: Vec<(&str, Vec<Document>)> = std::iter::once(("c", case.indexes.clone()))
+        .chain(case.other_indexes.iter().map(|(collection, spec)| (collection.as_str(), vec![spec.clone()])))
+        .filter(|(_, specs)| !specs.is_empty())
+        .collect();
+    if indexed.is_empty() {
         return server_answer(database, case);
     }
-    command(database, doc! {"createIndexes": "c", "indexes": case.indexes.clone()})
-        .unwrap_or_else(|error| panic!("cannot create the indexes of {}: {}", case.name, describe(&error)));
+    for (collection, specs) in &indexed {
+        command(database, doc! {"createIndexes": *collection, "indexes": specs.clone()})
+            .unwrap_or_else(|error| panic!("cannot create the indexes of {}: {}", case.name, describe(&error)));
+    }
     let answer = server_answer(database, case);
-    command(database, doc! {"dropIndexes": "c", "index": "*"})
-        .unwrap_or_else(|error| panic!("cannot drop the indexes of {}: {}", case.name, describe(&error)));
+    for (collection, _) in &indexed {
+        command(database, doc! {"dropIndexes": *collection, "index": "*"})
+            .unwrap_or_else(|error| panic!("cannot drop the indexes of {}: {}", case.name, describe(&error)));
+    }
     answer
 }
 
@@ -874,24 +901,26 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
             backend.insert_many(&Namespace::new(database, name), documents, true, None).await.expect("inserted");
         }
     }
-    let specs = case
-        .indexes
-        .iter()
-        .map(|spec| IndexSpec {
-            keys: raw(spec.get_document("key").expect("a key pattern")),
-            name: spec.get_str("name").ok().map(str::to_owned),
-            unique: spec.get_bool("unique").ok(),
-            sparse: spec.get_bool("sparse").ok(),
-            partial_filter: spec.get_document("partialFilterExpression").ok().map(raw),
-            hidden: spec.get_bool("hidden").ok(),
-            collation: spec.get_document("collation").ok().map(raw),
-            weights: spec.get_document("weights").ok().map(raw),
-            default_language: spec.get_str("default_language").ok().map(str::to_owned),
-            language_override: spec.get_str("language_override").ok().map(str::to_owned),
-            ..IndexSpec::default()
-        })
-        .collect();
-    backend.create_indexes(&namespace, specs).await.expect("the indexes");
+    let spec_of = |spec: &Document| IndexSpec {
+        keys: raw(spec.get_document("key").expect("a key pattern")),
+        name: spec.get_str("name").ok().map(str::to_owned),
+        unique: spec.get_bool("unique").ok(),
+        sparse: spec.get_bool("sparse").ok(),
+        partial_filter: spec.get_document("partialFilterExpression").ok().map(raw),
+        hidden: spec.get_bool("hidden").ok(),
+        collation: spec.get_document("collation").ok().map(raw),
+        weights: spec.get_document("weights").ok().map(raw),
+        default_language: spec.get_str("default_language").ok().map(str::to_owned),
+        language_override: spec.get_str("language_override").ok().map(str::to_owned),
+        ..IndexSpec::default()
+    };
+    backend.create_indexes(&namespace, case.indexes.iter().map(spec_of).collect()).await.expect("the indexes");
+    for (collection, spec) in &case.other_indexes {
+        backend
+            .create_indexes(&Namespace::new(database, collection), vec![spec_of(spec)])
+            .await
+            .expect("the indexes of another collection");
+    }
     let answer = |error: bsonic_core::Error| match error.code {
         Some(code) => Answer::Error { code, message: error.message.clone() },
         None => Answer::NotImplemented(error.message.clone()),
@@ -1218,6 +1247,9 @@ pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document
     }
     for index in &case.indexes {
         let _ = writeln!(log, "index: {}", shell_document(index));
+    }
+    for (collection, index) in &case.other_indexes {
+        let _ = writeln!(log, "index of {collection}: {}", shell_document(index));
     }
     let _ = writeln!(log, "{}", describe_request(&case.request));
     let _ = writeln!(log, "answer: {}", describe(&server));
