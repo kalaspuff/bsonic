@@ -91,8 +91,8 @@ Measured on 14 December 2026 with bsonic's main after the 0.7.3 release (after [
 standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs (the process pinned
 to two of them with `taskset -c 2,3`, the server to the other two), with bsonic built as it is published (`--profile dist`).
 Each cell is the median of three full runs, which agreed within 4.6% (CPU) and 6.6% (time per
-call). The cells moved by 3% at most since they were measured before 0.6.0, PyMongo's as much as
-bsonic's; the published wheels of 0.6.0, 0.7.0 and 0.7.3, measured side by side, cost the same
+call). Since they were measured before 0.6.0 the cells moved by 3% at most in CPU and 3.4% in
+time per call, PyMongo's as much as bsonic's; the published wheels of 0.6.0, 0.7.0 and 0.7.3, measured side by side, cost the same
 for every read, and an update by id about 2% more, for the checks of update values that 0.7.2 added. Numbers
 on other machines differ; the ratios are what to compare.
 
