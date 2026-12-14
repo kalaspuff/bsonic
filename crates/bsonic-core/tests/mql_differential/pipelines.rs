@@ -1571,7 +1571,10 @@ pub fn memory() -> Vec<Case> {
 /// the documents a limit keeps (with the skip). The documents are of 1 MiB; a projection that
 /// computes a field keeps what the finds return small, and the server projects after the sort.
 fn find_sorts() -> Vec<Case> {
-    let docs = stored(120, |id| (id * 7) % 120);
+    let mut docs = stored(120, |id| (id * 7) % 120);
+    for (id, document) in (0..).zip(&mut docs) {
+        document.insert("n", doc! {"k": id % 13, "x": id});
+    }
     let small = doc! {"k": 1, "l": {"$strLenBytes": "$s"}};
     let sorted = |name: &str, filter: Document| {
         find(format!("memory/find-sort/{name}"), &docs, filter).sort(doc! {"k": 1}).projection(small.clone())
@@ -1594,6 +1597,23 @@ fn find_sorts() -> Vec<Case> {
         sorted("through-an-index-of-its-path-sorts-nothing", doc! {})
             .with_index(doc! {"k": 1}, doc! {})
             .without_disk_use(),
+        sorted("by-id-sorts-through-a-hint-of-the-index-of-id", doc! {})
+            .sort(doc! {"_id": -1})
+            .hint("_id_")
+            .without_disk_use(),
+        sorted("by-id-sorts-in-memory-through-a-hint-of-a-scan", doc! {})
+            .sort(doc! {"_id": 1})
+            .hint(doc! {"$natural": 1})
+            .without_disk_use(),
+        sorted("by-id-sorts-in-memory-through-a-hint-of-another-index", doc! {})
+            .sort(doc! {"_id": 1})
+            .with_index(doc! {"t": 1}, doc! {})
+            .hint("t_1")
+            .without_disk_use(),
+        sorted("through-a-hint-of-an-index-of-its-path-sorts-nothing", doc! {})
+            .with_index(doc! {"k": 1}, doc! {})
+            .hint("k_1")
+            .without_disk_use(),
         find("memory/find-sort/projected-first-when-it-keeps-the-sort-path", &docs, doc! {})
             .sort(doc! {"k": 1})
             .projection(doc! {"k": 1})
@@ -1605,6 +1625,14 @@ fn find_sorts() -> Vec<Case> {
         find("memory/find-sort/projected-after-when-it-leaves-out-the-sort-path", &docs, doc! {})
             .sort(doc! {"k": 1})
             .projection(doc! {"t": 1})
+            .without_disk_use(),
+        find("memory/find-sort/projected-after-when-it-includes-only-a-path-inside-the-sort-path", &docs, doc! {})
+            .sort(doc! {"n": 1})
+            .projection(doc! {"n.k": 1})
+            .without_disk_use(),
+        find("memory/find-sort/projected-first-when-it-includes-the-path-the-sort-path-is-in", &docs, doc! {})
+            .sort(doc! {"n.k": 1})
+            .projection(doc! {"n": 1})
             .without_disk_use(),
         find("memory/find-sort/projected-after-when-it-excludes-the-sort-path", &docs, doc! {})
             .sort(doc! {"k": 1})

@@ -855,12 +855,12 @@ impl MemoryBackend {
         // The server sorts in memory unless an index it may read through gives the sort's order
         // (the hinted one, if any).
         let pattern = find.sort_pattern();
+        let gives = |index: &Index| index.may_give_order(&pattern);
         let in_memory = match (&order, hint) {
-            (ReadOrder::Index(name), Some(_)) => {
-                !collection.index(name).is_some_and(|index| index.may_give_order(&pattern))
-            }
-            (_, Some(_)) => true,
-            (_, None) => !collection.indexes.iter().any(|index| !index.hidden() && index.may_give_order(&pattern)),
+            (_, None) => !collection.indexes.iter().any(|index| !index.hidden() && gives(index)),
+            (ReadOrder::Index(name), Some(_)) => !collection.index(name).is_some_and(gives),
+            (ReadOrder::Id, Some(_)) => !collection.index("_id_").is_some_and(gives),
+            (ReadOrder::Natural { .. }, Some(_)) => true,
         };
         let positions = find
             .select_sorting(&docs, &|error| self.query_error(error, query, namespace), in_memory)

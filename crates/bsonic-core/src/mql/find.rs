@@ -208,12 +208,17 @@ impl Find {
     /// `findAndModify`'s, a `count`'s): as [`Find::select`], with the errors of running it
     /// (of `$expr`, of a sort) as `report` gives them.
     pub fn select_with(&self, documents: &[Doc<'_>], report: &dyn Fn(Error) -> Error) -> Result<Vec<usize>> {
-        self.select_sorting(documents, report, true)
+        self.select_sorting(documents, report, !self.sorts_by_id())
+    }
+
+    /// Whether the find sorts by `_id` alone, an order the index of `_id` gives (`{_id: 1}` or
+    /// `{_id: -1}`): without a hint of another index, the server sorts nothing.
+    pub fn sorts_by_id(&self) -> bool {
+        matches!(self.sort_pattern().as_slice(), [("_id", _)])
     }
 
     /// Runs the find as [`Find::select_with`] does, where `in_memory` says whether the server
-    /// would sort the documents in memory: no index but `_id`'s gives the sort's order (the
-    /// index of `_id` gives `{_id: 1}` and `{_id: -1}`, which this checks itself).
+    /// sorts the documents in memory: no index it reads through gives the sort's order.
     ///
     /// Without `allowDiskUse` ([`Find::without_disk_use`]), a server refuses a sort in memory
     /// that holds more than 100 MiB (292): of the documents the filter matches, as they come, or
@@ -240,7 +245,7 @@ impl Find {
             Order::Natural { forward: true } => self.matching(documents, 0..documents.len(), keep, report)?,
             Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len(), keep, report)?,
             Order::Sort(sort) => {
-                let held = (!self.disk_use && in_memory && !sorts_by_id(sort)).then(|| self.held_bytes(sort));
+                let held = (!self.disk_use && in_memory).then(|| self.held_bytes(sort));
                 let matched = match &held {
                     Some(held) if keep.is_none() => self.matching_held(documents, sort, held, report)?,
                     _ => self.matching(documents, 0..documents.len(), None, report)?,
@@ -333,30 +338,27 @@ impl Find {
     }
 }
 
-/// Whether the sort is by `_id` alone, which the index of `_id` gives: the server sorts nothing.
-fn sorts_by_id(sort: &SortSpec) -> bool {
-    let mut pattern = sort.pattern();
-    matches!((pattern.next(), pattern.next()), (Some(("_id", _)), None))
-}
-
 /// Whether the server projects the documents before it sorts them
 /// (`QueryPlannerAnalysis::analyzeProjection`): when the projection only includes or excludes
-/// fields and keeps every path of the sort, an inclusion including the path or a part of it on
-/// the way (`n` for `n.k`), an exclusion excluding neither (nor a path inside it).
+/// fields and keeps every path of the sort whole: an inclusion including the path or a part of
+/// it on the way (`n` for `n.k`, but not `n.k` for `n`), an exclusion excluding neither, nor a
+/// path inside it.
 fn projects_before_sort(projection: &Projection, sort: &SortSpec) -> bool {
     if !projection.is_plain() {
         return false;
     }
     let paths = projection.projected_paths();
-    let related = |a: &str, b: &str| {
-        a == b
-            || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))
-            || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
+    // Whether `inner` is `outer` or a path inside it.
+    let within = |inner: &str, outer: &str| {
+        inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     };
     sort.pattern().all(|(sorted, _)| {
         // An inclusion keeps `_id` unless it excludes it: its paths name `_id` then.
-        let touched = paths.iter().any(|path| related(path, sorted));
-        if projection.is_inclusion() { touched } else { !touched }
+        if projection.is_inclusion() {
+            paths.iter().any(|path| within(sorted, path))
+        } else {
+            !paths.iter().any(|path| within(sorted, path) || within(path, sorted))
+        }
     })
 }
 
