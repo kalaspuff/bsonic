@@ -157,8 +157,8 @@ the driver answer: the server's codes, messages and labels, and the driver's ret
 writes and commits. Documents are raw BSON in records that keep their versions: transactions
 read a snapshot, their writes hold their records until they end (another transaction's write
 conflicts, a write outside one waits), and queries read the documents that the index of `_id`, or
-another index of the path, holds for the values of their equalities and `$in`s, and scan their
-collections otherwise ([ADR 0047](adr/0047-in-memory-queries-read-through-indexes.md)); indexes are
+another index of the path, holds for the values of their equalities and `$in`s (and so do the
+equality joins of `$lookup`), and scan their collections otherwise ([ADR 0047](adr/0047-in-memory-queries-read-through-indexes.md)); indexes are
 also kept for what they refuse and for the order of a hinted one. From the first change stream
 opened on it, a store records what its writes change in an oplog of 64 MiB (`oplog.rs`), which its
 change streams read (`change_stream.rs`) and build events from as the server builds them
