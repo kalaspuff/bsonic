@@ -20,7 +20,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   used `any()` of a generator: building and compiling a `find()` of four conditions takes 478 ns
   less (9.0 to 8.5 µs), and an update by id about 0.1 to 0.2 µs less (timed in one process,
   Python 3.13).
-- **The in-memory MongoDB inserts as fast as in 0.7.0 again**: the check of 0.7.2 that refuses
+- **The in-memory MongoDB inserts nearly as fast as in 0.7.0 again**: the check of 0.7.2 that refuses
   an inserted document with an element more than 180 levels deep walked every document; it now
   skips those too short to nest that deep (under 1,267 bytes), as the check of 200 levels beside
   it does. An `insert_many()` of 1,000 documents of 10 fields took 3.36 ms of CPU in 0.7.3 against
