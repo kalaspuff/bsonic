@@ -289,6 +289,21 @@ async def test_a_view_may_build_documents_larger_than_a_read_returns(database: b
     with pytest.raises(bsonic.CommandError) as refused:
         await view.aggregate([{"$project": {"s": 0}}]).to_list()
     assert refused.value.code == 10334
+    # A find of the view is an aggregation of its source: what it returns is limited the same way,
+    # in the batch that would hold it.
+    assert await view.find({}, projection={"b": 0}).to_list() == [{"_id": 1, "s": "x" * 1024 * 1024}]
+    with pytest.raises(bsonic.CommandError) as refused:
+        await view.find({}).to_list()
+    assert refused.value.code == 10334
+    with pytest.raises(bsonic.CommandError) as refused:
+        await view.find_one({})
+    assert refused.value.code == 10334
+    await source.insert_one({"_id": 0, "s": "y"})
+    cursor = view.find({}, sort=[("_id", 1)], batch_size=1)
+    assert (await anext(cursor))["_id"] == 0
+    with pytest.raises(bsonic.CommandError) as refused:
+        await anext(cursor)
+    assert refused.value.code == 10334
 
 
 async def test_a_find_of_a_view_projects_as_a_project_stage_and_takes_its_sources_hints(
