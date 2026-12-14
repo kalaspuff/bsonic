@@ -8,12 +8,15 @@ use bson::{Bson, Document, doc};
 
 use super::stage::Unwind;
 use super::{Catalog, Item};
+use crate::mql::budget;
 use crate::mql::dependencies::Changes;
 use crate::mql::display::{self, Length};
 use crate::mql::document::Val;
-use crate::mql::error::{Error, Result};
+use crate::mql::error::{Error, Result, codes};
+use crate::mql::expression::{self, Context, Engine};
 use crate::mql::field_path;
 use crate::mql::filter::Filter;
+use crate::mql::size;
 use crate::mql::value::{Doc, Value, type_name};
 use crate::mql::{Options, Version};
 
@@ -167,14 +170,68 @@ impl Lookup {
     }
 
     /// The documents of the other collection a document joins with, in the collection's order.
-    fn matches(&self, document: Doc<'_>, catalog: &dyn Catalog) -> Result<Vec<Bson>> {
+    ///
+    /// A server refuses to match more than 100 MiB of documents for one document: the classic
+    /// engine as it counts them (`Document::getApproximateSize`, about their BSON: 4568), the
+    /// slot-based engine as it adds each to the array (146). With the `$unwind` it took in, a
+    /// server streams the documents it makes and refuses none; the engine makes them at once, and
+    /// refuses more than [`budget::MAX_BUILT_BYTES`] of copies of `document` and of what it
+    /// matched, as `$unwind` does.
+    fn matches(&self, document: Doc<'_>, catalog: &dyn Catalog, context: &Context) -> Result<Vec<Bson>> {
         let filter = Filter::parse(&self.join_filter(document), &self.options)?;
+        let copy = self.unwind.as_ref().map(|_| size::of_fields(document).footprint());
         let mut found = Vec::new();
+        let mut bytes = 0usize;
         catalog.read(&self.from, &mut |documents| {
-            for document in documents {
-                if filter.matches(*document)? {
-                    found.push(Bson::Document(document.to_document()));
+            for stored in documents {
+                if !filter.matches(*stored)? {
+                    continue;
                 }
+                let matched = Bson::Document(stored.to_document());
+                match copy {
+                    Some(copy) => {
+                        bytes = bytes.saturating_add(copy).saturating_add(expression::footprint(&matched));
+                        if bytes > budget::MAX_BUILT_BYTES {
+                            return Err(Error::not_implemented(format!(
+                                "$lookup with $unwind that makes more than {} bytes of documents for one document \
+                                 (here {} matches or more; servers stream the documents $unwind makes): match fewer \
+                                 documents, or $project the fields you need before the $lookup",
+                                budget::MAX_BUILT_BYTES,
+                                found.len() + 1
+                            )));
+                        }
+                    }
+                    None if context.engine == Engine::Slots => {
+                        let element = size::slots(Value::Document(*stored));
+                        if bytes.saturating_add(element) > budget::SERVER_MEMORY_LIMIT {
+                            return Err(Error::server(
+                                codes::EXCEEDED_MEMORY_LIMIT,
+                                format!(
+                                    "Used too much memory for a single array. Memory limit: {} bytes. The array \
+                                     contains {} elements and is of size {bytes} bytes. The element being added has \
+                                     size {element} bytes.",
+                                    budget::SERVER_MEMORY_LIMIT,
+                                    found.len()
+                                ),
+                            ));
+                        }
+                        bytes += element;
+                    }
+                    None => {
+                        bytes = bytes.saturating_add(size::bson_document(*stored));
+                        if bytes > budget::SERVER_MEMORY_LIMIT {
+                            return Err(Error::server(
+                                4568,
+                                format!(
+                                    "Total size of documents in {} matching pipeline's $lookup stage exceeds {} bytes",
+                                    self.from,
+                                    budget::SERVER_MEMORY_LIMIT
+                                ),
+                            ));
+                        }
+                    }
+                }
+                found.push(matched);
             }
             Ok(())
         })?;
@@ -214,11 +271,18 @@ impl Lookup {
 
     /// Runs the stage over one document: the document with its matches at `as`, or with the
     /// `$unwind` it took in, one document for each match (`unwindResult`).
-    pub fn apply<'a>(&self, item: Item<'a>, catalog: &dyn Catalog, out: &mut Vec<Item<'a>>) -> Result<()> {
-        let matches = self.matches(item.doc(), catalog)?;
+    pub fn apply<'a>(
+        &self,
+        item: Item<'a>,
+        catalog: &dyn Catalog,
+        context: &Context,
+        out: &mut Vec<Item<'a>>,
+    ) -> Result<()> {
+        let matches = self.matches(item.doc(), catalog, context)?;
         let Some(unwind) = &self.unwind else {
             let mut fields = item.into_fields();
             fields.set_nested(&self.as_parts, Some(Val::Bson(Bson::Array(matches))));
+            super::within_document_bytes(&fields)?;
             out.push(Item::Fields(fields));
             return Ok(());
         };

@@ -28,13 +28,15 @@ mod stage;
 
 use std::sync::Arc;
 
-use bson::{Bson, Document};
+use bson::{Bson, Document, RawDocumentBuf};
 
 pub use self::change_stream::{Applied, ChangeStreamPipeline, SPLIT_STAGE};
 use self::stage::Stage;
 pub use self::stage::is_known as is_known_stage;
+use super::budget::{self, Held};
 use super::dependencies::{Dependencies, Modified, is_path_prefix_of};
 use super::depth;
+use super::display::{self, Length};
 use super::document::{Fields, Val};
 use super::error::{Error, Result, codes};
 use super::expression::{Context, Engine, Expression, evaluate_variables};
@@ -42,6 +44,7 @@ use super::field_path;
 use super::find::{is_simple_id_query, reads_id_index};
 use super::path::is_strict_position;
 use super::projection::{self, Policy, Projection};
+use super::size;
 use super::value::{Arr, Doc, Value};
 use super::{Options, Version};
 
@@ -348,14 +351,42 @@ impl Pipeline {
         catalog: &dyn Catalog,
         context: &Context,
     ) -> (Vec<Document>, Option<Error>) {
-        let mut results = Vec::new();
-        for item in self.stream(documents, catalog, context) {
-            match item.and_then(into_result) {
-                Ok(document) => results.push(document),
-                Err(error) => return (results, Some(error)),
+        let (results, _held, error) = self.run_raw_until_error(documents, catalog, context);
+        let mut documents = Vec::with_capacity(results.len());
+        for result in &results {
+            match Document::try_from(result.as_ref()) {
+                Ok(document) => documents.push(document),
+                Err(error) => return (documents, Some(not_bson(&error))),
             }
         }
-        (results, None)
+        (documents, error)
+    }
+
+    /// Runs the pipeline as [`Pipeline::run_until_error`] does, returning the documents as BSON
+    /// with what they hold of the command's budget ([`budget`]), which the caller keeps for as
+    /// long as it keeps the documents: a command that runs the pipeline shares its budget with
+    /// the pipeline, which runs within one of its own otherwise.
+    pub fn run_raw_until_error(
+        &self,
+        documents: &[Doc<'_>],
+        catalog: &dyn Catalog,
+        context: &Context,
+    ) -> (Vec<RawDocumentBuf>, Held, Option<Error>) {
+        budget::command(|| {
+            let mut results = Vec::new();
+            let mut held = Held::default();
+            for item in self.stream(documents, catalog, context) {
+                let result = item.and_then(into_raw_result).and_then(|result| {
+                    held.add(result.as_bytes().len(), "the results of the pipeline")?;
+                    Ok(result)
+                });
+                match result {
+                    Ok(result) => results.push(result),
+                    Err(error) => return (results, held, Some(error)),
+                }
+            }
+            (results, held, None)
+        })
     }
 
     /// The documents the pipeline returns, pulled through its stages one at a time.
@@ -466,6 +497,45 @@ fn into_result(item: Item<'_>) -> Result<Document> {
     Ok(item.into_document())
 }
 
+/// The most bytes of a document a server returns (`BSONObjMaxInternalSize`): 16 MiB, and 16 KiB
+/// for what a reply adds around it.
+const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024 + 16 * 1024;
+
+/// A document the pipeline returns, as BSON ([`into_result`]): a stored document as it is, and
+/// one a stage built refused, as a server refuses it, when it takes more than
+/// [`MAX_RESULT_BYTES`].
+fn into_raw_result(item: Item<'_>) -> Result<RawDocumentBuf> {
+    if let Item::Stored(Doc::Raw(document)) = &item {
+        return Ok((*document).to_owned());
+    }
+    let document = into_result(item)?;
+    let result = RawDocumentBuf::try_from(&document).map_err(|error| not_bson(&error))?;
+    let size = result.as_bytes().len();
+    if size > MAX_RESULT_BYTES {
+        // MongoDB 8.0 reports a result of a pipeline that runs whole in its slot-based engine as
+        // it writes the reply ("BSON size limit hit while building Message"), with the size of
+        // the reply.
+        let first = Doc::Raw(&result)
+            .iter()
+            .next()
+            .map(|(name, value)| display::element(name, value, Length::Short))
+            .unwrap_or_default();
+        return Err(Error::server(
+            codes::BSON_OBJECT_TOO_LARGE,
+            format!(
+                "BSONObj size: {size} (0x{size:X}) is invalid. Size must be between 0 and {MAX_RESULT_BYTES}(16MB) \
+                 First element: {first}"
+            ),
+        ));
+    }
+    Ok(result)
+}
+
+/// The refusal of a document the `bson` crate cannot write (such as a field name with a NUL).
+fn not_bson(error: &impl std::fmt::Display) -> Error {
+    Error::not_implemented(format!("results that cannot be written as BSON ({error})"))
+}
+
 /// The levels past which a pipeline refuses what a stage built, before the next stage reads
 /// it: more than a result may have ([`MAX_RESULT_LEVELS`]), and few enough for the engine's
 /// recursive reads and copies. A release build reads and copies documents of 500 levels below
@@ -473,20 +543,30 @@ fn into_result(item: Item<'_>) -> Result<Document> {
 /// a Tokio thread.
 const MAX_STAGE_LEVELS: usize = 500;
 
-/// `item`, built by a stage, unless it nests more than [`MAX_STAGE_LEVELS`] levels.
+/// `item`, built by a stage, unless it nests more than [`MAX_STAGE_LEVELS`] levels or takes more
+/// than [`budget::MAX_DOCUMENT_BYTES`].
 ///
 /// What a stage built is read by the next one, and copied as deep as it nests, so a document
 /// far deeper than any result may be is refused before it is, with the error of a result that
 /// nests too deep (no server takes such a pipeline either: MongoDB 8.0 stops on one, from a
 /// stack overflow). Past the levels of a result but within these, a later stage may still
-/// remove what nests too deep, as on a server.
+/// remove what nests too deep, as on a server. What a stage keeps for one document is bounded
+/// ([`budget::MAX_BUILT_BYTES`]), but a document goes through up to 1,000 stages: its size is
+/// bounded too, so that it cannot grow by that much at each of them.
 pub(crate) fn within_stage_levels(item: Item<'_>) -> Result<Item<'_>> {
-    if let Item::Fields(fields) = &item
-        && fields_too_deep(fields, 1, MAX_STAGE_LEVELS)
-    {
-        return Err(too_deep_result());
+    if let Item::Fields(fields) = &item {
+        if fields_too_deep(fields, 1, MAX_STAGE_LEVELS) {
+            return Err(too_deep_result());
+        }
+        within_document_bytes(fields)?;
     }
     Ok(item)
+}
+
+/// Refuses a document a stage built that takes more than [`budget::MAX_DOCUMENT_BYTES`].
+pub(crate) fn within_document_bytes(fields: &Fields) -> Result<()> {
+    let bytes = size::of_document(fields).footprint();
+    if bytes > budget::MAX_DOCUMENT_BYTES { Err(budget::document_too_large(bytes)) } else { Ok(()) }
 }
 
 /// The server's refusal of a result that nests more than [`MAX_RESULT_LEVELS`] levels.
@@ -707,7 +787,10 @@ fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalo
             },
             Err(error) => Some(Err(error)),
         })),
-        Stage::Sort(sort) => blocking(sort.run(upstream)),
+        Stage::Sort(sort) => match sort.run(upstream, &context) {
+            Ok(sorted) => Box::new(sorted),
+            Err(error) => Box::new(std::iter::once(Err(error))),
+        },
         Stage::Skip(count) => Box::new(Skip { upstream, remaining: *count }),
         Stage::Limit(count) => Box::new(upstream.take(usize::try_from(*count).unwrap_or(usize::MAX))),
         Stage::Project(projection) | Stage::AddFields(projection) => Box::new(upstream.map(move |item| {
@@ -720,7 +803,9 @@ fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalo
         }
         Stage::Unwind(unwind) => Box::new(Expand::new(upstream, move |item, out| unwind.apply(item, out))),
         Stage::Group(group) => Box::new(blocking(group.run(upstream, &context)).map(|item| within_stage_levels(item?))),
-        Stage::Lookup(lookup) => Box::new(Expand::new(upstream, move |item, out| lookup.apply(item, catalog, out))),
+        Stage::Lookup(lookup) => {
+            Box::new(Expand::new(upstream, move |item, out| lookup.apply(item, catalog, &context, out)))
+        }
     }
 }
 
@@ -875,7 +960,11 @@ mod tests {
         let map = Bson::Document(doc! {"$set": {"a": {"$map": {"input": [1, 2, 3, 4], "in": "$$ROOT"}}}});
         let literal = Bson::Document(doc! {"$set": {"a": ["$$ROOT", "$$ROOT", "$$ROOT", "$$ROOT"]}});
         for stage in [map, literal] {
-            assert_eq!(copy(vec![stage.clone(); 9]).unwrap().len(), 1);
+            // Of 44 MB: a result that large is refused as a server refuses it, a stage later.
+            let mut stages = vec![stage.clone(); 9];
+            stages.push(Bson::Document(doc! {"$project": {"_id": 1}}));
+            assert_eq!(copy(stages).unwrap().len(), 1);
+            assert_eq!(copy(vec![stage.clone(); 9]).unwrap_err().code(), Some(codes::BSON_OBJECT_TOO_LARGE));
             for count in [10, 11, 20] {
                 assert!(copies_too_much(&copy(vec![stage.clone(); count]), "bytes of values to build one document"));
             }
@@ -900,7 +989,9 @@ mod tests {
         // And across the elements of an array that a field computes in.
         let elements = |count: usize| {
             let stored = doc! {"_id": 1, "s": "x".repeat(100_000), "arr": vec![Bson::Document(doc! {}); count]};
-            run_on(stored, vec![Bson::Document(doc! {"$set": {"arr.f": "$s"}})])
+            let stages =
+                vec![Bson::Document(doc! {"$set": {"arr.f": "$s"}}), Bson::Document(doc! {"$project": {"_id": 1}})];
+            run_on(stored, stages)
         };
         assert_eq!(elements(1000).unwrap().len(), 1);
         assert!(copies_too_much(&elements(3000), "bytes of values to build one document"));
@@ -935,7 +1026,8 @@ mod tests {
         let stored =
             |elements: i32, size: usize| doc! {"_id": 1, "s": "x".repeat(size), "u": (0..elements).collect::<Vec<_>>()};
         assert_eq!(run_on(stored(1000, 10_000), vec![unwind.clone()]).unwrap().len(), 1000);
-        assert_eq!(run_on(stored(1, 100 << 20), vec![unwind.clone()]).unwrap().len(), 1); // no copy
+        let project = Bson::Document(doc! {"$project": {"_id": 1}});
+        assert_eq!(run_on(stored(1, 100 << 20), vec![unwind.clone(), project]).unwrap().len(), 1); // no copy
         let refused = run_on(stored(1000, 300_000), vec![unwind.clone()]);
         assert!(copies_too_much(&refused, "$unwind of an array of 1000 elements"), "{refused:?}");
         // A small document unwinds a large array.

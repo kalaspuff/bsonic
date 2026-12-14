@@ -20,10 +20,11 @@ use bson::{RawArrayBuf, RawBsonRef, RawDocument, RawDocumentBuf};
 
 use super::oplog::Change;
 use super::state::{Collection, Reader, State, Stored, View, as_write_error};
-use super::{Arc, StateCatalog, engine_error, raw};
+use super::{Arc, StateCatalog, engine_error};
 use crate::backend::Namespace;
 use crate::error::{Error, ErrorKind, Result};
 use crate::mql;
+use crate::mql::budget::Held;
 use crate::mql::display::{self, Length};
 use crate::mql::expression::Context;
 use crate::mql::pipeline::Pipeline;
@@ -292,13 +293,15 @@ fn read_collections(pipeline: &RawArrayBuf, into: &mut Vec<String>) {
 }
 
 /// The documents of `namespace` as `reader` sees them: a view's are what its pipeline returns
-/// from its source's (read the same way); a collection's are its own.
+/// from its source's (read the same way); a collection's are its own. What a view's documents
+/// hold of the command's budget ([`mql::budget`]) is held until the [`Held`] is dropped: keep it
+/// as long as the documents.
 pub(super) fn documents(
     state: &State,
     namespace: &Namespace,
     reader: Reader,
     options: &mql::Options,
-) -> mql::Result<Vec<Stored>> {
+) -> mql::Result<(Vec<Stored>, Held)> {
     read(state, namespace, reader, options, 0)
 }
 
@@ -309,30 +312,26 @@ pub(super) fn read(
     reader: Reader,
     options: &mql::Options,
     depth: usize,
-) -> mql::Result<Vec<Stored>> {
+) -> mql::Result<(Vec<Stored>, Held)> {
     let Some(view) = state.view(namespace) else {
-        return Ok(state.scan(namespace, reader).into_iter().map(|(_, document)| document).collect());
+        let documents = state.scan(namespace, reader).into_iter().map(|(_, document)| document).collect();
+        return Ok((documents, Held::default()));
     };
     if depth >= MAX_DEPTH {
         return Err(mql::Error::server(165, "View depth limit exceeded; maximum depth is 20"));
     }
     let source = Namespace::new(&namespace.database, &view.on);
-    let documents = read(state, &source, reader, options, depth + 1)?;
+    let (documents, _source) = read(state, &source, reader, options, depth + 1)?;
     let context = Context::default();
     let pipeline =
         Pipeline::parse_with_variables(Arr::Raw(&view.pipeline), None, &namespace.database, options, &context)?;
     let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
     // What the pipeline reads (`$lookup`, `$unionWith`) is a level deeper, as its source is.
     let catalog = StateCatalog { state, database: &namespace.database, reader, options, depth: depth + 1 };
-    let results = pipeline.run(&docs, &catalog, &context)?;
-    results
-        .iter()
-        .map(|document| {
-            raw(document)
-                .map(Arc::new)
-                .map_err(|error| mql::Error::server(10334, format!("a document of the view {namespace}: {error}")))
-        })
-        .collect()
+    match pipeline.run_raw_until_error(&docs, &catalog, &context) {
+        (results, held, None) => Ok((results.into_iter().map(Arc::new).collect(), held)),
+        (_, _, Some(error)) => Err(mql::projection::context(error, "PlanExecutor error during aggregation")),
+    }
 }
 
 /// The refusal of a command that writes to a view, or that reads or changes its indexes: as

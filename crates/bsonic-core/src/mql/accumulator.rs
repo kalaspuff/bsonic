@@ -16,13 +16,15 @@ use std::cmp::Ordering;
 use bson::{Bson, Decimal128};
 
 use super::Version;
+use super::budget::SERVER_MEMORY_LIMIT;
 use super::collation::Collator;
 use super::compare::compare;
 use super::decimal::{Dec, Precision};
 use super::display::{self, Length};
 use super::document::{Fields, Val};
-use super::error::{Error, Result};
+use super::error::{Error, Result, codes};
 use super::expression::Engine;
+use super::size::{self, Size};
 use super::value::{Value, type_name};
 
 /// An accumulator operator.
@@ -86,6 +88,14 @@ impl Kind {
 pub struct Accumulator {
     state: State,
     engine: Engine,
+    version: Version,
+    /// What the accumulator keeps, counted as a `$group` counts it ([`Accumulator::counted`]).
+    kept: Option<Size>,
+    /// What a server counts of what a `$push` or an `$addToSet` keeps, which it refuses past
+    /// [`SERVER_MEMORY_LIMIT`]: the classic engine counts the accumulator and each value
+    /// (`Value::getApproximateSize` and the place the value takes), the slot-based engine each
+    /// value ([`size::slots`]).
+    memory: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -128,7 +138,25 @@ impl Accumulator {
             Kind::AddToSet => State::AddToSet(Vec::new()),
             Kind::MergeObjects => State::MergeObjects(Fields::new()),
         };
-        Accumulator { state, engine }
+        Accumulator { state, engine, version, kept: None, memory: 0 }
+    }
+
+    /// The accumulator of a `$group`, which counts what it keeps ([`Accumulator::kept`]) and
+    /// refuses to keep more than a server keeps in a `$push` or an `$addToSet`.
+    pub(crate) fn counted(mut self) -> Accumulator {
+        self.kept = Some(Size::default());
+        if matches!(self.state, State::Push(_) | State::AddToSet(_)) && self.engine == Engine::Classic {
+            self.memory = match self.version {
+                Version::V7_0 => CLASSIC_7_0.0,
+                Version::V8_0 => CLASSIC_8_0.0,
+            };
+        }
+        self
+    }
+
+    /// What the accumulator keeps, if it counts it ([`Accumulator::counted`]).
+    pub(crate) fn kept(&self) -> Size {
+        self.kept.unwrap_or_default()
     }
 
     /// Takes one input; `None` is a missing value.
@@ -166,17 +194,31 @@ impl Accumulator {
                     }
                 };
                 if replace {
+                    if let Some(kept) = &mut self.kept {
+                        *kept = size::of_val(&input);
+                    }
                     *value = Some(input);
                 }
             }
             State::First(first) => {
                 if first.is_none() {
+                    if let Some(kept) = &mut self.kept {
+                        *kept = input.as_ref().map(size::of_val).unwrap_or_default();
+                    }
                     *first = Some(input);
                 }
             }
-            State::Last(last) => *last = input,
+            State::Last(last) => {
+                if let Some(kept) = &mut self.kept {
+                    *kept = input.as_ref().map(size::of_val).unwrap_or_default();
+                }
+                *last = input;
+            }
             State::Push(items) => {
                 if let Some(input) = input {
+                    if let Some(kept) = &mut self.kept {
+                        keep(kept, &mut self.memory, items.len(), &input, "$push", self.engine, self.version)?;
+                    }
                     items.push(input);
                 }
             }
@@ -184,11 +226,21 @@ impl Accumulator {
                 if let Some(input) = input
                     && !items.iter().any(|item| compare(item.as_value(), input.as_value(), collator).is_eq())
                 {
+                    if let Some(kept) = &mut self.kept {
+                        keep(kept, &mut self.memory, items.len(), &input, "$addToSet", self.engine, self.version)?;
+                    }
                     items.push(input);
                 }
             }
             State::MergeObjects(out) => {
                 let Some(input) = input else { return Ok(()) };
+                // What it merges, counted whole: a field it sets again is counted twice.
+                if let Some(kept) = &mut self.kept {
+                    let mut added = size::of_val(&input);
+                    added.values = added.values.saturating_sub(1);
+                    kept.values = kept.values.saturating_add(added.values);
+                    kept.data = kept.data.saturating_add(added.data);
+                }
                 match input.as_value() {
                     Value::Null | Value::Undefined => {}
                     Value::Document(document) => {
@@ -222,6 +274,18 @@ impl Accumulator {
         self.engine == Engine::Slots || !matches!(self.state, State::First(Some(_)))
     }
 
+    /// The result, without copying what the accumulator kept ([`Accumulator::value`]).
+    pub fn into_value(self) -> Option<Val> {
+        match self.state {
+            State::MinMax { value, .. } => Some(value.unwrap_or(Val::Bson(Bson::Null))),
+            State::First(first) => first.flatten(),
+            State::Last(last) => last,
+            State::Push(items) | State::AddToSet(items) => Some(Val::Array(items)),
+            State::MergeObjects(out) => Some(Val::Doc(out)),
+            _ => self.value(),
+        }
+    }
+
     /// The result; `None` is missing (a `$first` or `$last` of a missing value).
     pub fn value(&self) -> Option<Val> {
         match &self.state {
@@ -234,6 +298,64 @@ impl Accumulator {
             State::MergeObjects(out) => Some(Val::Doc(out.clone())),
         }
     }
+}
+
+/// What MongoDB's classic engine counts of a `$push` or an `$addToSet` before it keeps anything,
+/// and of each value it keeps besides the value's approximate size (measured with the `Used:` of
+/// the refusals of `$addToSet` of long strings).
+const CLASSIC_7_0: (usize, usize) = (104, 16);
+const CLASSIC_8_0: (usize, usize) = (96, 24);
+
+/// Counts `input`, which a `$push` or an `$addToSet` that holds `count` values keeps: refused, as a
+/// server refuses it whether or not it may write to disk, when the server would hold more than
+/// [`SERVER_MEMORY_LIMIT`] for it.
+fn keep(
+    kept: &mut Size,
+    memory: &mut usize,
+    count: usize,
+    input: &Val,
+    name: &str,
+    engine: Engine,
+    version: Version,
+) -> Result<()> {
+    let size = size::of_val(input);
+    match engine {
+        Engine::Classic => {
+            let extra = match version {
+                Version::V7_0 => CLASSIC_7_0.1,
+                Version::V8_0 => CLASSIC_8_0.1,
+            };
+            *memory = memory.saturating_add(size.approximate() + extra);
+            if *memory > SERVER_MEMORY_LIMIT {
+                let used = if name == "$addToSet" { format!(" Used: {memory} bytes.") } else { String::new() };
+                return Err(Error::server(
+                    codes::EXCEEDED_MEMORY_LIMIT,
+                    format!(
+                        "{name} used too much memory and cannot spill to disk.{used} Memory limit: \
+                         {SERVER_MEMORY_LIMIT} bytes"
+                    ),
+                ));
+            }
+        }
+        Engine::Slots => {
+            let element = size::slots(input.as_value());
+            if memory.saturating_add(element) > SERVER_MEMORY_LIMIT {
+                let what = if name == "$addToSet" { "set" } else { "array" };
+                return Err(Error::server(
+                    codes::EXCEEDED_MEMORY_LIMIT,
+                    format!(
+                        "Used too much memory for a single {what}. Memory limit: {SERVER_MEMORY_LIMIT} bytes. The \
+                         {what} contains {count} elements and is of size {memory} bytes. The element being added has \
+                         size {element} bytes."
+                    ),
+                ));
+            }
+            *memory += element;
+        }
+    }
+    kept.values = kept.values.saturating_add(size.values);
+    kept.data = kept.data.saturating_add(size.data);
+    Ok(())
 }
 
 /// The numeric types, narrowest first (`Value::getWidestNumeric`).
