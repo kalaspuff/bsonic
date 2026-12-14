@@ -17,7 +17,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   of the user of that name in `admin`, whatever database holds the user, which 9.0 answers with
   both SCRAM mechanisms for a name it does not know (7.0 and 8.0 with none, and the driver then
   takes SCRAM-SHA-1), and the driver picks SCRAM-SHA-256. The
-  `AuthenticationError` now says to add `authMechanism=SCRAM-SHA-1` (or give the user SCRAM-SHA-256
+  `AuthenticationError` now says to set `authMechanism=SCRAM-SHA-1` (or give the user SCRAM-SHA-256
   credentials), and the guide says where negotiation holds. Wrong credentials say to check the user
   name, its password and the database that holds the user, and a refused client certificate that
   a user of `$external` must be named as its subject.

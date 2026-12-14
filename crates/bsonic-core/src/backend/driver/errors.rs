@@ -95,8 +95,9 @@ fn authentication_failed(message: &str) -> String {
         // whatever database holds the user: MongoDB 9.0 answers both SCRAM mechanisms for a name
         // it does not know (7.0 and 8.0 none, and the driver then takes SCRAM-SHA-1), and the
         // driver picks SCRAM-SHA-256.
-        ": the user has SCRAM-SHA-1 credentials only; add authMechanism=SCRAM-SHA-1 to the connection string \
-         (bsonic finds the mechanism of users of admin alone), or give the user SCRAM-SHA-256 credentials"
+        ": the user has SCRAM-SHA-1 credentials only; set authMechanism=SCRAM-SHA-1 in the connection string, or \
+         give the user SCRAM-SHA-256 credentials (without authMechanism, the driver asks admin for the \
+         mechanisms of a user of another database, which MongoDB 9.0 answers with SCRAM-SHA-256 too)"
     } else if message.starts_with("SCRAM failure") && message.contains("Authentication failed") {
         ": check the user name, its password and the database that holds the user (authSource in the connection \
          string or auth_source=; admin for a username= without either)"
@@ -425,7 +426,7 @@ mod tests {
     fn refused_authentications_say_what_to_check() {
         let sha1 = "SCRAM failure: Unable to use SCRAM-SHA-256 based authentication for user without any SCRAM-SHA-256 \
              credentials registered";
-        assert!(authentication_failed(sha1).contains("add authMechanism=SCRAM-SHA-1"));
+        assert!(authentication_failed(sha1).contains("set authMechanism=SCRAM-SHA-1 in the connection string"));
         let scram = authentication_failed("SCRAM failure: Authentication failed.");
         assert!(scram.starts_with("authentication failed: SCRAM failure: Authentication failed: check the user name"));
         assert!(authentication_failed("MONGODB-X509 failure: Authentication failed").contains("subject of the client"));

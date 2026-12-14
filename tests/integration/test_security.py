@@ -142,7 +142,7 @@ async def test_scram_sha_256_and_sha_1(secured: Secured, users: bsonic.Database)
         version = await root.server_version()
     if version >= (9, 0):
         error = await refused(secured.uri("sha1", "pw-1", name), bsonic.AuthenticationError)
-        assert "add authMechanism=SCRAM-SHA-1 to the connection string" in str(error)
+        assert "set authMechanism=SCRAM-SHA-1 in the connection string" in str(error)
     else:
         assert await authenticated_as(secured.uri("sha1", "pw-1", name)) == [{"user": "sha1", "db": name}]
     # Credentials that are wrong say what to check.
@@ -152,6 +152,8 @@ async def test_scram_sha_256_and_sha_1(secured: Secured, users: bsonic.Database)
     for user, password, mechanism in [("sha256", "pw-256", "SCRAM-SHA-1"), ("sha1", "pw-1", "SCRAM-SHA-256")]:
         error = await refused(secured.uri(user, password, name, authMechanism=mechanism), bsonic.AuthenticationError)
         assert f"Unable to use {mechanism} based authentication" in str(error)
+        if mechanism == "SCRAM-SHA-256":  # a user that has SCRAM-SHA-1 credentials only
+            assert "set authMechanism=SCRAM-SHA-1 in the connection string" in str(error)
 
 
 async def test_credentials_in_the_uri_percent_encoded_and_as_keywords(secured: Secured, users: bsonic.Database) -> None:
