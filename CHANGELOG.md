@@ -19,6 +19,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   which failed as an "Unsupported option at offset N" without its name, is refused by name too
   (bsonic's TLS contacts no OCSP endpoint: leave it out).
 
+### Performance
+
+- **A `bsonic.PydanticModel`'s constructor and `model_validate()` check their input for less**:
+  the check that refuses `_id`, the fields bsonic sets and `None` where a codec's type takes none
+  reads the class's own attributes once rather than twice, 385 to 315 ns per call (timed in one
+  process, Python 3.13), about half of what the constructor gained between 0.6.0 and 0.7.3 (2.6
+  to 2.75 µs).
+
 ## [0.7.3] - 2026-12-13
 
 bsonic 0.7.3 is a release of fixes, from two trials of 0.7.2 (a web backend on a replica set, with
