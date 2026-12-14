@@ -21,10 +21,11 @@ fancy-regex = { version = "0.21", default-features = false, features = ["std", "
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 # The official MongoDB driver: connection strings, SRV, TLS, authentication, server selection,
-# pooling, sessions, retryable reads and writes. Since 3.11 its rustls uses aws-lc-rs, whose
-# aws-lc-sys compiles AWS-LC's C code (and assembly: NASM or its prebuilt objects on Windows x64):
-# building bsonic needs a C compiler. Its default features select bson 2; `bson-3` and
-# `compat-3-3-0` select bson 3 instead.
+# pooling, sessions, retryable reads and writes. Since 3.11 its rustls's cryptography is
+# aws-lc-rs (it was ring), whose aws-lc-sys compiles AWS-LC's C code with the C compiler, and its
+# assembly on Windows x64 with NASM or, without it, from prebuilt objects
+# (AWS_LC_SYS_PREBUILT_NASM=1). Its default features select bson 2; `bson-3` and `compat-3-3-0`
+# select bson 3 instead.
 mongodb = { version = "3.11", default-features = false, features = [
     "compat-3-3-0",
     "bson-3",

@@ -89,6 +89,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   2.65 ms in 0.7.0, and takes 2.84 ms; a `batch_create()` of 1,000 models 7.60 ms, now 7.09 ms
   (6.82 ms in 0.7.0).
 
+### Dependencies
+
+- **The MongoDB driver is mongodb 3.11** (it was 3.10.2): the driver's last planned 3.x release,
+  whose fixes of critical bugs and security issues come as 3.11.x. Its TLS (rustls) now does its
+  cryptography with aws-lc-rs, AWS's libcrypto, where it used ring: bsonic's TLS works as before
+  (the smoke test of every wheel now completes a TLS handshake with it), each wheel is about 0.6
+  MB larger, and building from the sdist compiles AWS-LC's C code too, as it compiled ring's. The
+  driver's handshake with each server now also names the AI coding agent the process runs
+  under, when its environment says so, as `client.env.agent` in the metadata that servers log for
+  each connection: `claude_code` for `CLAUDECODE`, `cursor` for `CURSOR_AGENT` and the like, or
+  the value of `AI_AGENT` (lowercased, at most 64 characters). The driver has no option to leave
+  it out: an application that must not send it unsets those variables before it connects.
+
 ## [0.7.3] - 2026-12-13
 
 bsonic 0.7.3 is a release of fixes, from two trials of 0.7.2 (a web backend on a replica set, with
