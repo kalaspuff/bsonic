@@ -146,6 +146,23 @@ def collection(database: bsonic.Database) -> bsonic.Collection:
     return database["items"]
 
 
+#: Whether the test deployment needs users (``scripts/mongodb.py run --auth``): its URI holds the
+#: credentials of a root user.
+AUTH = os.environ.get("BSONIC_TEST_AUTH") == "1"
+
+
+def direct_uri(uri: str, host: str) -> str:
+    """A connection string of ``host`` alone (``directConnection``), a member of the deployment of
+    ``uri``, with the credentials and options of ``uri`` (TLS included) but its replica set."""
+    base, _, query = uri.partition("?")
+    scheme, _, rest = base.partition("://")
+    authority = rest.split("/", 1)[0]
+    credentials = authority.rpartition("@")[0]
+    options = [option for option in query.split("&") if option and not option.startswith("replicaSet=")]
+    userinfo = f"{credentials}@" if credentials else ""
+    return f"{scheme}://{userinfo}{host}/?{'&'.join([*options, 'directConnection=true'])}"
+
+
 def with_database(uri: str, name: str) -> str:
     """``uri`` with the database ``name`` in its path (its options kept)."""
     base, question, options = uri.partition("?")

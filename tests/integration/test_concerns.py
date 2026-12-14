@@ -9,6 +9,7 @@ import pytest
 
 import bsonic
 from bsonic import ReadPreference, WriteConcern
+from tests.integration.conftest import direct_uri
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -45,7 +46,7 @@ async def profiled(
 
 def hosts(uri: str) -> list[str]:
     """The hosts of a ``mongodb://`` connection string."""
-    return uri.removeprefix("mongodb://").split("/", 1)[0].split(",")
+    return uri.removeprefix("mongodb://").split("/", 1)[0].rpartition("@")[2].split(",")
 
 
 @pytest.mark.server("the profiler, which records the commands")
@@ -130,7 +131,7 @@ async def test_read_preferences_choose_the_members(mongodb_uri: str, database: b
         assert await items.with_options(read_preference="secondaryPreferred").find_one({}) == {"_id": 1}
         return
     # A replica set: each member's profiler says which one served the read.
-    members = {host: bsonic.Client(f"mongodb://{host}/?directConnection=true") for host in hosts(mongodb_uri)}
+    members = {host: bsonic.Client(direct_uri(mongodb_uri, host)) for host in hosts(mongodb_uri)}
     try:
         primaries = set()
         for host, member in members.items():

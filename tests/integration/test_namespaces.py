@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import bsonic
+from tests.integration.conftest import AUTH
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -49,6 +50,8 @@ async def test_collection_names_may_not_start_with_a_dot(database: bsonic.Databa
 
 
 async def test_system_collections_may_be_read_but_not_written(database: bsonic.Database, topology: str) -> None:
+    if AUTH:
+        pytest.skip("a deployment with users refuses even its root user system collections (Unauthorized) first")
     system = database["system.items"]
     assert await system.find_one({}) is None
     assert await system.aggregate([]).to_list() == []
@@ -62,6 +65,8 @@ async def test_system_collections_may_be_read_but_not_written(database: bsonic.D
 
 
 async def test_the_servers_own_system_collections_are_not_written(database: bsonic.Database, topology: str) -> None:
+    if AUTH:
+        pytest.skip("a deployment with users refuses even its root user system collections (Unauthorized) first")
     for collection in ("system.profile", "system.views"):
         protected = database[collection]
         assert await protected.find_one({}) is None

@@ -200,6 +200,31 @@ jobs:
         if: matrix.topology == 'replset'
         run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- uv run python scripts/soak.py --operations 20000 --checkpoints 8
 
+  secured:
+    # What production deployments have: users (SCRAM, X.509) and TLS only, on a replica set of the
+    # newest MongoDB. tests/integration/test_security.py checks what docs/guides/deployment.md
+    # promises of them; the rest of the suite checks that nothing else changes over them.
+    name: Integration on MongoDB 9.0 replset with auth and TLS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Cache MongoDB
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/bsonic/mongodb
+          key: mongodb-${{ runner.os }}-${{ runner.arch }}-9.0-${{ hashFiles('scripts/mongodb.py') }}
+      - run: uv sync
+      - name: Python integration tests (the failover tests start deployments of their own, and run in the replset job)
+        run: uv run python scripts/mongodb.py run --server-version 9.0 --topology replset --auth --tls -- uv run pytest tests/integration -n 4 --dist worksteal --durations=10 --ignore tests/integration/test_failover.py -rs
+      - name: Rust driver tests
+        run: uv run python scripts/mongodb.py run --server-version 9.0 --topology replset --auth --tls -- cargo test -p bsonic-core --test driver
+
   memory:
     name: Integration on the in-memory MongoDB (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
