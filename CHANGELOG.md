@@ -17,7 +17,8 @@ connection string's `authSource` and `authMechanism`, a refused authentication s
 and TLS options and files that bsonic cannot use are refused by name with a `ConfigurationError`
 rather than a retried `NetworkError`. Closing a cursor while its next batch comes gives its
 connection back, the in-memory MongoDB refuses a command that would hold too much with an error
-rather than abort the test process, and a few hot paths are faster. There is no new API.
+rather than abort the test process, and reads its indexes in a `$lookup`, which makes a
+`join()` of 100 documents there 19 times faster. A few hot paths are faster too. There is no new API.
 
 **Upgrading from 0.7.3.** Nothing needs changing for code that works as it should; check these
 (details below):
@@ -121,10 +122,20 @@ rather than abort the test process, and a few hot paths are faster. There is no 
   over 100 MiB (4568, or 146 in 8.0's slot-based engine), checked against MongoDB 7.0 and 8.0.
   Results of an aggregation of stored documents are copied as their BSON, which made an
   aggregation of 10,000 documents about twice as fast, while `$lookup`, and with it `join()` and
-  the fetches of `first()`, keeps the speed it had in 0.7.3 ([#659](https://github.com/kalaspuff/bsonic/pull/659), [#664](https://github.com/kalaspuff/bsonic/pull/664), [#581](https://github.com/kalaspuff/bsonic/issues/581)).
+  the fetches of `first()`, loses none of the speed it had in 0.7.3 ([#659](https://github.com/kalaspuff/bsonic/pull/659), [#664](https://github.com/kalaspuff/bsonic/pull/664), [#581](https://github.com/kalaspuff/bsonic/issues/581)).
 
 ### Performance
 
+- **`$lookup` on the in-memory MongoDB reads the documents an index finds**: it read every
+  document of the other collection for each document it joined, even by `_id`, so `join()`, the
+  fetches of `first()` and a test suite's lookups grew with the product of the two collections.
+  An equality join now reads through the index of `_id`, or one whose first key is `foreignField`,
+  as finds do, when one finds the values exactly (no null, array or regular expression), and
+  returns the same documents in the same order (the collection's). Of 2,000 houses with 2,000
+  owners, a `join()` of 100 houses takes 0.71 ms of CPU rather than 13.5 ms, and one whose
+  condition on the owner makes the `$lookup` run for every house 5.0 ms rather than 262 ms; a
+  `$lookup` that no index serves is as fast as before (measured with `--profile dist` wheels on
+  Python 3.15) ([#675](https://github.com/kalaspuff/bsonic/pull/675), [#667](https://github.com/kalaspuff/bsonic/issues/667)).
 - **A `bsonic.PydanticModel`'s constructor and `model_validate()` check their input for less**:
   the check that refuses `_id`, the fields bsonic sets and `None` where a codec's type takes none
   reads the class's own attributes once rather than twice, 385 to 315 ns per call (timed in one

@@ -554,6 +554,10 @@ answers with a guess.
   allows there). bsonic checks the filters of indexes declared on models before it sends them.
 - **Connections**: no authentication, TLS or pool; the connection string and its settings are
   not used.
+- **Order of what an index finds**: a find without a sort, and the matches of a `$lookup`, come
+  in the order the documents were inserted, where a server that reads them through an index (of
+  `_id`, of the filter's field, of `foreignField`) may return them in the order of its keys, or of
+  the values of `localField`: sort them where the order matters.
 - **Sorts of a find**: a find with `allow_disk_use=False` sorts any number of documents (it holds
   the stored documents, not copies), where a server refuses a sort of more than 100 MiB (292); the
   `$sort` of an aggregation is refused as a server refuses it.
