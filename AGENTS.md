@@ -52,7 +52,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Tests against a replica set or a sharded cluster | `python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration -n 4` (`standalone`, `replset`, `sharded`; also `-- cargo test -p bsonic-core --test driver`; `make test-topologies` runs both on all three) |
 | Tests against an older MongoDB (7.0 and later are supported) | `python scripts/mongodb.py run --server-version 7.0 --topology replset -- uv run pytest tests/integration -n 4` (`make test-versions` runs standalone and replica set on every older series, as CI does; `make test-topologies SERVER_VERSION=7.0` every topology on one) |
 | Query engine against MongoDB 7.0 and 8.0 | `make test-parity` (or `python scripts/mongodb.py run --server-version 8.0 --topology replset -- cargo test -p bsonic-core --test mql_differential`: the cases of change streams need a replica set; [docs/parity](docs/parity/README.md)) |
-| A deployment to try things on | `python scripts/mongodb.py serve --topology replset` (prints its URI; Ctrl-C stops it) |
+| A deployment to try things on | `python scripts/mongodb.py serve --topology replset` (prints its URI; Ctrl-C stops it; `--auth --tls` for one with users and TLS, its certificates made per run with `openssl`) |
 | Regenerate the reference docs derived from code | `uv run python scripts/generate_reference.py` |
 | Lint/format Python | `uv run ruff check --fix python tests examples scripts && uv run ruff format python tests examples scripts` |
 | Type check Python | `uv run pyrefly check` |
