@@ -124,6 +124,17 @@ rather than abort the test process, and reads its indexes in a `$lookup`, which 
   aggregation of 10,000 documents about twice as fast, while `$lookup`, and with it `join()` and
   the fetches of `first()`, loses none of the speed it had in 0.7.3 ([#659](https://github.com/kalaspuff/bsonic/pull/659), [#664](https://github.com/kalaspuff/bsonic/pull/664), [#581](https://github.com/kalaspuff/bsonic/issues/581)).
 
+### The in-memory MongoDB
+
+- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
+  view as an aggregation of the view's source, and refuses a document it would return that takes
+  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
+  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
+  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
+  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
+  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
+  "Serializing Document failed").
+
 ### Performance
 
 - **`$lookup` on the in-memory MongoDB reads the documents an index finds**: it read every

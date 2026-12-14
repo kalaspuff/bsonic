@@ -4,7 +4,7 @@
 use bson::{Bson, DateTime, Document, Timestamp, doc};
 
 use crate::filters::{date, decimal, regex};
-use crate::harness::{Case, aggregate, aggregate_values};
+use crate::harness::{Case, aggregate, aggregate_values, find};
 
 /// Documents with fields of several types.
 fn people() -> Vec<Document> {
@@ -1730,5 +1730,47 @@ pub fn memory() -> Vec<Case> {
         )
         .with_collection("f", &foreign),
     ]);
+    cases.extend(view_results());
+    cases
+}
+
+/// What a find of a view returns takes up to 16 MiB and 16 KiB, as the results of an
+/// aggregation do: a server runs it as an aggregation of the view's source, the view's pipeline
+/// first, so only what the find returns counts (its filter, limit and projection may leave out
+/// or make small a document of the view that is larger).
+fn view_results() -> Vec<Case> {
+    let large = vec![doc! {"$set": {"b": vec![Bson::String("$s".to_owned()); 16]}}];
+    let small_first: Vec<Document> = std::iter::once(doc! {"_id": 0, "s": "x", "u": []}).chain(unwinding(1)).collect();
+    let mut cases = vec![
+        find("memory/view/find-refused-past-16-mib", &unwinding(1), doc! {}).on_view(large.clone()),
+        find("memory/view/find-refused-with-the-documents-before", &small_first, doc! {}).on_view(large.clone()),
+        find("memory/view/find-projecting-it-small", &small_first, doc! {})
+            .projection(doc! {"b": 0})
+            .on_view(large.clone()),
+        find("memory/view/find-projecting-it-small-by-inclusion", &small_first, doc! {})
+            .projection(doc! {"u": 1})
+            .on_view(large.clone()),
+        find("memory/view/find-filtering-it-out", &small_first, doc! {"_id": 0}).on_view(large.clone()),
+        find("memory/view/find-limited-before-it", &small_first, doc! {}).limit(1).on_view(large.clone()),
+        find("memory/view/find-sorted-and-limited-before-it", &small_first, doc! {})
+            .sort(doc! {"_id": 1})
+            .limit(1)
+            .on_view(large.clone()),
+        find("memory/view/find-skipping-it", &small_first, doc! {})
+            .sort(doc! {"_id": -1})
+            .skip(1)
+            .on_view(large.clone()),
+        aggregate("memory/view/aggregate-refused-past-16-mib", &unwinding(1), vec![doc! {"$match": {}}]).on_view(large),
+    ];
+    // A result of exactly 16 MiB and 16 KiB, and one byte more (as `memory/result/...`).
+    for (name, extra) in
+        [("memory/view/find-takes-16-mib-and-16-kib", 0), ("memory/view/find-refused-one-byte-past", 1)]
+    {
+        let fill = MIB + 16 * 1024 - 21 + extra;
+        let view = vec![
+            doc! {"$replaceWith": {"b": {"$concat": vec![Bson::String("$s".to_owned()); 15]}, "c": "z".repeat(fill)}},
+        ];
+        cases.push(find(name, &unwinding(1), doc! {}).on_view(view));
+    }
     cases
 }
