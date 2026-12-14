@@ -22,12 +22,12 @@ use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
 use mongodb::options::ServerAddress;
 use mongodb::options::{
     Acknowledgment as DriverAcknowledgment, AggregateOptions, BulkWriteOptions, ClientOptions, Collation,
-    CollectionOptions, Compressor, CountOptions, DatabaseOptions, DeleteManyModel, DeleteOneModel, DeleteOptions,
-    DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, FindOneOptions,
-    FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference, ReadPreferenceOptions,
-    ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions,
-    TransactionOptions as DriverTransactionOptions, UpdateManyModel, UpdateModifications, UpdateOneModel,
-    UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
+    CollectionOptions, Compressor, CountOptions, Credential, DatabaseOptions, DeleteManyModel, DeleteOneModel,
+    DeleteOptions, DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions,
+    FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference,
+    ReadPreferenceOptions, ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria,
+    SessionOptions as DriverSessionOptions, TransactionOptions as DriverTransactionOptions, UpdateManyModel,
+    UpdateModifications, UpdateOneModel, UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
 };
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
 use mongodb::results::VerboseBulkWriteResult;
@@ -280,6 +280,33 @@ fn read_preference(config: &ReadPreferenceConfig) -> Result<ReadPreference> {
     })
 }
 
+/// The value of the option `name` of a connection string (option names are case-insensitive),
+/// percent-decoded; `None` when it is not there, or its value is empty or not UTF-8.
+fn uri_option(uri: &str, name: &str) -> Option<String> {
+    let query = uri.split_once('?')?.1;
+    let value = query.split('&').find_map(|option| {
+        let (key, value) = option.split_once('=')?;
+        key.eq_ignore_ascii_case(name).then_some(value)
+    })?;
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|digit| char::from(*digit).to_digit(16));
+        match (bytes[index], hex(index + 1), hex(index + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push(u8::try_from(high * 16 + low).ok()?);
+                index += 3;
+            }
+            (byte, _, _) => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok().filter(|value| !value.is_empty())
+}
+
 async fn client_options(
     config: &ClientConfig,
     events: Arc<EventBus>,
@@ -296,7 +323,11 @@ async fn client_options(
         crate::config::check_app_name(name, "the connection string's appName")?;
     }
     if let Some(username) = &config.username {
-        let mut credential = options.credential.take().unwrap_or_default();
+        // The driver keeps the string's authSource only for a user of the string: keywords take it too.
+        let mut credential = options
+            .credential
+            .take()
+            .unwrap_or_else(|| Credential::builder().source(uri_option(&config.uri, "authSource")).build());
         credential.username = Some(username.clone());
         credential.password.clone_from(&config.password);
         options.credential = Some(credential);
@@ -1428,6 +1459,18 @@ mod tests {
         }
         let arrays = crate::mql::depth::nest(&[("a", 0x04); 100_000]);
         assert_eq!(document(&arrays).unwrap_err().kind, ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn options_of_a_connection_string_are_read_by_name() {
+        let uri = "mongodb://h/app?replicaSet=rs0&authsource=my%20db%2Fx&tls=true";
+        assert_eq!(uri_option(uri, "authSource").as_deref(), Some("my db/x"));
+        assert_eq!(uri_option(uri, "replicaSet").as_deref(), Some("rs0"));
+        assert_eq!(uri_option("mongodb://h/?authSource=a%", "authSource").as_deref(), Some("a%"));
+        assert_eq!(uri_option("mongodb://h/?authSource=%ff", "authSource"), None); // not UTF-8
+        assert_eq!(uri_option("mongodb://h/?authSource=", "authSource"), None);
+        assert_eq!(uri_option("mongodb://h/?authSourceX=a", "authSource"), None);
+        assert_eq!(uri_option("mongodb://h/authSource=a", "authSource"), None);
     }
 
     fn state(set_name: Option<&str>, servers: Vec<(&str, ServerType, Option<&str>)>) -> DeploymentState {

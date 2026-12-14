@@ -8,6 +8,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **Credentials given as keywords take the connection string's `authSource`**:
+  `Client("mongodb://db.internal/?authSource=app", username=..., password=...)` looked the user
+  up in `admin`, since the driver keeps a string's `authSource` only when the string holds a user,
+  and failed with `AuthenticationError` for a user of `app`. `auth_source=` still overrides it; a
+  string without `authSource` still looks a keyword user up in `admin`, as the deployment guide
+  says (the docstring of `auth_source` and the configuration reference said the string's
+  database, which holds only for a user of the string).
+
 ## [0.7.3] - 2026-12-13
 
 bsonic 0.7.3 is a release of fixes, from two trials of 0.7.2 (a web backend on a replica set, with

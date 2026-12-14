@@ -169,7 +169,8 @@ a keyword given to `Client(...)` overrides what the string says.
   database user of the application with only the roles it needs. `retryWrites=true&w=majority`,
   which Atlas's strings carry, are the defaults here too.
 - **Credentials** in the string must be percent-encoded (`@` and `/` in a password break it): give
-  them as keywords instead (`Client(uri, username=..., password=...)`), which need no encoding (name the database that holds the user with `auth_source=` when it is
+  them as keywords instead (`Client(uri, username=..., password=...)`), which need no encoding (name
+  the database that holds the user with `auth_source=`, or `authSource=` in the string, when it is
   not `admin`: a user in the string's `app` database is looked up in `admin` otherwise), and
   the password stays out of `repr()`, messages and events. Read them from the environment or a
   secret store, never from the repository; connection strings with passwords go in no log line.
