@@ -21,7 +21,7 @@ keyword argument given overrides it, `None` keeps what it says (else the default
 | --- | --- | --- |
 | `uri` | `"mongodb://localhost:27017"` | The connection string (`mongodb://` or `mongodb+srv://`): hosts, TLS, credentials, `replicaSet`, read and write concerns, ...; its database (`mongodb://host/app`) holds the collections of models whose class names none |
 | `app_name` | `None` | The application name the server shows in its logs, `currentOp` and the profiler: at most 128 bytes of UTF-8, as MongoDB takes (a longer one, here or as the connection string's `appName`, is refused) |
-| `username` | `None` | The user to authenticate as (instead of the connection string's) |
+| `username` | `None` | The user to authenticate as (instead of the connection string's), with the string's `authMechanism` and `authMechanismProperties` |
 | `password` | `None` | The user's password; needs `username`; never shown by `repr()` or in messages |
 | `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's `authSource`, else, for a user of the string, its database, and for `username=`, `admin`; the `authSource` of a `mongodb+srv://` cluster's DNS TXT record applies to a user of the string alone, so a keyword user of another database names it here); needs a username, which is checked at first use |
 | `connect_timeout` | `None` (10 s) | Time limit to establish a connection |

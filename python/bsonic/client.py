@@ -121,7 +121,8 @@ class Client:
         uri: The connection string.
         app_name: The application name the server shows in its logs and ``currentOp`` (at most
             128 bytes of UTF-8).
-        username: The user to authenticate as (instead of the connection string's).
+        username: The user to authenticate as (instead of the connection string's), with the
+            connection string's ``authMechanism`` and ``authMechanismProperties``.
         password: The user's password (never shown by ``repr()`` or in messages).
         auth_source: The database that holds the user's credentials (default: the connection
             string's ``authSource``; else, for a user of the connection string, its database, and

@@ -140,11 +140,19 @@ async def test_scram_sha_256_and_sha_1(secured: Secured, users: bsonic.Database)
     # fails with an error that says to name the mechanism.
     async with bsonic.Client(secured.uri(secured.root_user, secured.root_password)) as root:
         version = await root.server_version()
-    if version >= (9, 0):
-        error = await refused(secured.uri("sha1", "pw-1", name), bsonic.AuthenticationError)
-        assert "set authMechanism=SCRAM-SHA-1 in the connection string" in str(error)
-    else:
-        assert await authenticated_as(secured.uri("sha1", "pw-1", name)) == [{"user": "sha1", "db": name}]
+    # The hint holds for a user of the string and for one given as keywords: the mechanism named in
+    # the string authenticates either.
+    sha1 = [{"user": "sha1", "db": name}]
+    keywords = {"username": "sha1", "password": "pw-1"}
+    for uri, given in [(secured.uri("sha1", "pw-1", name), {}), (secured.uri(authSource=name), keywords)]:
+        if version >= (9, 0):
+            error = await refused(uri, bsonic.AuthenticationError, **given)
+            assert "set authMechanism=SCRAM-SHA-1 in the connection string" in str(error)
+            assert "pw-1" not in str(error)
+        else:
+            assert await authenticated_as(uri, **given) == sha1
+    assert await authenticated_as(secured.uri("sha1", "pw-1", name, authMechanism="SCRAM-SHA-1")) == sha1
+    assert await authenticated_as(secured.uri(authSource=name, authMechanism="SCRAM-SHA-1"), **keywords) == sha1
     # Credentials that are wrong say what to check.
     error = await refused(secured.uri("sha256", "wrong", name), bsonic.AuthenticationError)
     assert "check the user name, its password and the database that holds the user" in str(error)
@@ -186,10 +194,31 @@ async def test_credentials_in_the_uri_percent_encoded_and_as_keywords(secured: S
         await authenticated_as(secured.uri(authSource="admin"), username=user, password=SECRET, auth_source=name)
         == expected
     )
+    # Keywords take the string's authMechanism (in any case) too.
+    for mechanism in ("SCRAM-SHA-256", "SCRAM-SHA-1"):
+        uri = secured.uri(authSource=name, authMechanism=mechanism)
+        assert await authenticated_as(uri, username=user, password=SECRET) == expected
+        uri = secured.uri(database="elsewhere", authmechanism=mechanism)
+        assert await authenticated_as(uri, username=user, password=SECRET, auth_source=name) == expected
+    error = await refused(
+        secured.uri(authSource=name, authMechanism="SCRAM-SHA-256"),
+        bsonic.AuthenticationError,
+        username=user,
+        password="wrong",
+    )
+    assert "check the user name" in str(error)
     # Without either, keywords look the user up in admin, whatever database the string names.
     await refused(secured.uri(database=name), bsonic.AuthenticationError, username=user, password=SECRET)
-    # The root user of the deployment, in admin.
+    # The root user of the deployment, in admin (with a mechanism in the string too).
     root = [{"user": secured.root_user, "db": "admin"}]
+    assert (
+        await authenticated_as(
+            secured.uri(database=name, authMechanism="SCRAM-SHA-256"),
+            username=secured.root_user,
+            password=secured.root_password,
+        )
+        == root
+    )
     assert (
         await authenticated_as(secured.uri(database=name), username=secured.root_user, password=secured.root_password)
         == root
