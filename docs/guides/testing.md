@@ -554,9 +554,12 @@ answers with a guess.
   allows there). bsonic checks the filters of indexes declared on models before it sends them.
 - **Connections**: no authentication, TLS or pool; the connection string and its settings are
   not used.
-- **Sorts of a find**: a find with `allow_disk_use=False` sorts any number of documents (it holds
-  the stored documents, not copies), where a server refuses a sort of more than 100 MiB (292); the
-  `$sort` of an aggregation is refused as a server refuses it.
+- **Sorts of a find**: a find with `allow_disk_use=False` whose sort no index gives is refused past
+  100 MiB of the documents it sorts (292), as on a server, but counted as their BSON, where a server
+  counts a little more of each (about 1% of a document of 1 MiB): a sort just under 100 MiB may be
+  refused by a server only. Where an index could give the order, a server's planner may still
+  choose to sort in memory; the in-memory MongoDB then sorts any number. A find of a view is not
+  counted.
 - **Documents over 16 MiB**: bsonic refuses a document, or an update document, over 16 MiB before
   it is sent, the same way on both (`DocumentTooLargeError` without a `.code`). An update that fits
   but would grow its document past the limit is refused by the deployment, with a server's code

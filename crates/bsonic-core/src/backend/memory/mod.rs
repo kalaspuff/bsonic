@@ -833,8 +833,10 @@ impl MemoryBackend {
             }
             let (documents, _held) = views::documents(state, namespace, reader, self.engine()).map_err(engine_error)?;
             let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
-            let positions =
-                find.select_with(&docs, &|error| self.query_error(error, query, namespace)).map_err(engine_error)?;
+            // A server sorts them in the aggregation (a `$sort` stage), which this does not count.
+            let positions = find
+                .select_sorting(&docs, &|error| self.query_error(error, query, namespace), false)
+                .map_err(engine_error)?;
             return Ok(positions
                 .into_iter()
                 .map(|position| (position as u64, Arc::clone(&documents[position])))
@@ -850,8 +852,19 @@ impl MemoryBackend {
         };
         let documents = Self::documents(collection, reader, &order, candidates.as_deref());
         let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
-        let positions =
-            find.select_with(&docs, &|error| self.query_error(error, query, namespace)).map_err(engine_error)?;
+        // The server sorts in memory unless an index it may read through gives the sort's order
+        // (the hinted one, if any).
+        let pattern = find.sort_pattern();
+        let in_memory = match (&order, hint) {
+            (ReadOrder::Index(name), Some(_)) => {
+                !collection.index(name).is_some_and(|index| index.may_give_order(&pattern))
+            }
+            (_, Some(_)) => true,
+            (_, None) => !collection.indexes.iter().any(|index| !index.hidden() && index.may_give_order(&pattern)),
+        };
+        let positions = find
+            .select_sorting(&docs, &|error| self.query_error(error, query, namespace), in_memory)
+            .map_err(engine_error)?;
         Ok(positions.into_iter().map(|position| documents[position].clone()).collect())
     }
 
@@ -2128,6 +2141,7 @@ impl Backend for MemoryBackend {
                 },
                 self.engine(),
             )
+            .map(|find| if request.allow_disk_use == Some(false) { find.without_disk_use() } else { find })
             .map_err(engine_error)
         });
         let mut command = Command::read("find", Some(namespace), Retry::Read);
@@ -3050,6 +3064,28 @@ mod tests {
         assert_eq!(read(bson::doc! {"$or": [{"key": 7}, {"key": 8}]}).0, None);
         let (all, ids) = read(bson::doc! {"plain": {"$in": [7, 8]}});
         assert_eq!((all, ids.len()), (None, 40));
+    }
+
+    /// An index gives a sort's order when its keys hold the sort's paths one after the other, all
+    /// in the sort's directions or all reversed (keys before them may be bound by equalities); a
+    /// key that is not a direction may give any order.
+    #[test]
+    fn an_index_gives_the_orders_of_its_keys() {
+        let options = mql::Options::new(mql::Version::V8_0);
+        let index = |keys: RawDocumentBuf| {
+            Index::new(&crate::backend::IndexSpec { keys, ..Default::default() }, &options).expect("an index")
+        };
+        let compound = index(bson::rawdoc! {"t": 1, "k": -1, "n.k": 1});
+        assert!(compound.may_give_order(&[("t", true)]));
+        assert!(compound.may_give_order(&[("t", false), ("k", true)]));
+        assert!(compound.may_give_order(&[("k", false), ("n.k", true)]));
+        assert!(compound.may_give_order(&[("k", true)]));
+        assert!(!compound.may_give_order(&[("t", true), ("k", true)]));
+        assert!(!compound.may_give_order(&[("t", true), ("n.k", true)]));
+        assert!(!compound.may_give_order(&[("n", true)]));
+        assert!(!compound.may_give_order(&[("n.k", true), ("x", true)]));
+        assert!(index(bson::rawdoc! {"k": "hashed"}).may_give_order(&[("x", true)]));
+        assert!(!index(bson::rawdoc! {"_id": 1}).may_give_order(&[("_id", true), ("k", true)]));
     }
 
     /// Dropping every index (`"*"`) of a collection without indexes (a time series collection

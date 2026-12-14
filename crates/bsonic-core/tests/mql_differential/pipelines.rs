@@ -4,7 +4,7 @@
 use bson::{Bson, DateTime, Document, Timestamp, doc};
 
 use crate::filters::{decimal, regex};
-use crate::harness::{Case, aggregate, aggregate_values};
+use crate::harness::{Case, aggregate, aggregate_values, find};
 
 /// Documents with fields of several types.
 fn people() -> Vec<Document> {
@@ -1561,5 +1561,62 @@ pub fn memory() -> Vec<Case> {
         )
         .with_collection("f", &foreign),
     ]);
+    cases.extend(find_sorts());
     cases
+}
+
+/// A find's sort without `allowDiskUse` holds up to 100 MiB, as `$sort` does, when no index gives
+/// its order: of the documents it sorts as stored, or as projected when the server projects them
+/// first (a projection that only includes or excludes fields and keeps the sort's paths), and of
+/// the documents a limit keeps (with the skip). The documents are of 1 MiB; a projection that
+/// computes a field keeps what the finds return small, and the server projects after the sort.
+fn find_sorts() -> Vec<Case> {
+    let docs = stored(120, |id| (id * 7) % 120);
+    let small = doc! {"k": 1, "l": {"$strLenBytes": "$s"}};
+    let sorted = |name: &str, filter: Document| {
+        find(format!("memory/find-sort/{name}"), &docs, filter).sort(doc! {"k": 1}).projection(small.clone())
+    };
+    // `$expr` that fails on the document of `_id` `at` (a division by zero).
+    let fails_at = |at: i32| doc! {"$expr": {"$gt": [{"$divide": [1, {"$subtract": ["$_id", at]}]}, -100]}};
+    vec![
+        sorted("refused-past-100-mib-without-disk-use", doc! {}).without_disk_use(),
+        sorted("takes-more-with-disk-use", doc! {}),
+        sorted("takes-up-to-100-mib", doc! {"_id": {"$lt": 95}}).without_disk_use(),
+        sorted("refused-past-100-mib-of-the-documents-it-matches", doc! {"_id": {"$lt": 105}}).without_disk_use(),
+        sorted("with-a-limit-holds-what-it-keeps", doc! {}).limit(3).without_disk_use(),
+        sorted("with-a-limit-refused-past-100-mib", doc! {}).limit(105).without_disk_use(),
+        sorted("with-a-skip-and-a-limit-holds-both", doc! {}).skip(50).limit(55).without_disk_use(),
+        sorted("with-a-skip-and-a-limit-up-to-100-mib", doc! {}).skip(50).limit(40).without_disk_use(),
+        sorted("refused-when-it-fills-before-an-error-of-the-filter", fails_at(110)).without_disk_use(),
+        sorted("an-error-of-the-filter-before-it-fills-comes-first", fails_at(5)).without_disk_use(),
+        sorted("by-id-sorts-nothing", doc! {}).sort(doc! {"_id": -1}).without_disk_use(),
+        sorted("by-id-and-another-path-sorts", doc! {}).sort(doc! {"_id": 1, "k": 1}).without_disk_use(),
+        sorted("through-an-index-of-its-path-sorts-nothing", doc! {})
+            .with_index(doc! {"k": 1}, doc! {})
+            .without_disk_use(),
+        find("memory/find-sort/projected-first-when-it-keeps-the-sort-path", &docs, doc! {})
+            .sort(doc! {"k": 1})
+            .projection(doc! {"k": 1})
+            .without_disk_use(),
+        find("memory/find-sort/projected-first-when-it-excludes-other-paths", &docs, doc! {})
+            .sort(doc! {"k": 1})
+            .projection(doc! {"s": 0})
+            .without_disk_use(),
+        find("memory/find-sort/projected-after-when-it-leaves-out-the-sort-path", &docs, doc! {})
+            .sort(doc! {"k": 1})
+            .projection(doc! {"t": 1})
+            .without_disk_use(),
+        find("memory/find-sort/projected-after-when-it-excludes-the-sort-path", &docs, doc! {})
+            .sort(doc! {"k": 1})
+            .projection(doc! {"k": 0, "s": 0})
+            .without_disk_use(),
+        find("memory/find-sort/projected-first-holds-what-it-keeps", &docs, doc! {})
+            .sort(doc! {"k": 1})
+            .projection(doc! {"k": 1, "s": 1})
+            .limit(105)
+            .without_disk_use(),
+    ]
+    .into_iter()
+    .map(Case::in_memory)
+    .collect()
 }
