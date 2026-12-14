@@ -192,7 +192,8 @@ What the build lacks fails at first use with a `ConfigurationError` that says wh
 for example `authMechanism=MONGODB-AWS is not supported (bsonic is built without AWS
 authentication): use SCRAM-SHA-256 or MONGODB-X509`: not at the first request of a customer, but at
 the startup `ping()`. The same goes for SOCKS5 proxies (`proxyHost`...), `zstd` compression
-(`compressors=snappy` or `zlib` work), and `tlsAllowInvalidHostnames`. Wrong credentials raise
+(`compressors=snappy` or `zlib` work), and `tlsAllowInvalidHostnames` (bsonic always checks that the
+certificate names the host). Wrong credentials raise
 `AuthenticationError`. A deployment that only offers an unsupported mechanism (Atlas IAM users, a
 Kerberos realm) needs a database user of another kind for the application: see the
 [configuration reference](../reference/configuration.md).

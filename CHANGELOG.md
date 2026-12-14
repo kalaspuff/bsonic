@@ -8,6 +8,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **`tlsAllowInvalidHostnames` is refused by name**, as the deployment guide says: the connection
+  string failed at the startup `ping()` with the driver's "Unsupported option at offset N ... An
+  option with a similar name exists: tlsallowinvalidcertificates", which pointed at the option that
+  turns off every check of the server's certificate. bsonic's TLS (rustls) always checks that the
+  certificate names the host; the `ConfigurationError` now says to give the server such a
+  certificate, or `tlsInsecure=true` for a test deployment only. `tlsDisableOCSPEndpointCheck`,
+  which failed as an "Unsupported option at offset N" without its name, is refused by name too
+  (bsonic's TLS contacts no OCSP endpoint: leave it out).
+
 ## [0.7.3] - 2026-12-13
 
 bsonic 0.7.3 is a release of fixes, from two trials of 0.7.2 (a web backend on a replica set, with

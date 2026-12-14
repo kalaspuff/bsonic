@@ -405,6 +405,7 @@ async def test_compressors_are_negotiated(
             "proxyHost, proxyPort, proxyUsername and proxyPassword are not supported",
         ),
         ("compressors=zstd", "bsonic supports the compressors snappy and zlib"),
+        ("tlsAllowInvalidHostnames=true", "tlsAllowInvalidHostnames is not supported"),
         (
             "tlsCertificateKeyFile=/client.pem&tlsCertificateKeyFilePassword=" + urllib.parse.quote(SECRET, safe=""),
             "tlsCertificateKeyFilePassword is not supported (bsonic is built without encrypted client keys)",
