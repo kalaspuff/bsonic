@@ -10,11 +10,38 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`tlsAllowInvalidHostnames` is refused by name**, as the deployment guide says: the connection
+  string failed at the startup `ping()` with the driver's "Unsupported option at offset N ... An
+  option with a similar name exists: tlsallowinvalidcertificates", which pointed at the option that
+  turns off every check of the server's certificate. bsonic's TLS (rustls) always checks that the
+  certificate names the host; the `ConfigurationError` now says to give the server such a
+  certificate, or `tlsInsecure=true` for a test deployment only. `tlsDisableOCSPEndpointCheck`,
+  which failed as an "Unsupported option at offset N" without its name, is refused by name too
+  (bsonic's TLS contacts no OCSP endpoint: leave it out).
 - **A `tlsCertificateKeyFile` that cannot be read is a `ConfigurationError` that names it**: a
   missing or unreadable client certificate raised `NetworkError: network error: No such file or
   directory (os error 2)`, which names no file and says to retry (`retryable` is true for network
   errors), as an application's retry loop then did for nothing. A `tlsCAFile` that cannot be read
   was already a `ConfigurationError` that names it.
+
+### Performance
+
+- **A `bsonic.PydanticModel`'s constructor and `model_validate()` check their input for less**:
+  the check that refuses `_id`, the fields bsonic sets and `None` where a codec's type takes none
+  reads the class's own attributes once rather than twice, 385 to 315 ns per call (timed in one
+  process, Python 3.13), about half of what the constructor gained between 0.6.0 and 0.7.3 (2.6
+  to 2.75 µs).
+- **Updates and filters ask whether a path names elements in a loop**: a path's check for
+  `each()` and `where()` segments, which each update and each condition a filter compiles runs,
+  used `any()` of a generator: building and compiling a `find()` of four conditions takes 478 ns
+  less (9.0 to 8.5 µs), and an update by id about 0.1 to 0.2 µs less (timed in one process,
+  Python 3.13).
+- **The in-memory MongoDB inserts nearly as fast as in 0.7.0 again**: the check of 0.7.2 that refuses
+  an inserted document with an element more than 180 levels deep walked every document; it now
+  skips those too short to nest that deep (under 1,267 bytes), as the check of 200 levels beside
+  it does. An `insert_many()` of 1,000 documents of 10 fields took 3.36 ms of CPU in 0.7.3 against
+  2.65 ms in 0.7.0, and takes 2.84 ms; a `batch_create()` of 1,000 models 7.60 ms, now 7.09 ms
+  (6.82 ms in 0.7.0).
 
 ## [0.7.3] - 2026-12-13
 

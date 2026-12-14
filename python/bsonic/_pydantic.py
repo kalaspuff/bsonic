@@ -2019,7 +2019,13 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
                 "name), or `{model}.from_document()` for a stored document",
                 {"field": name, "model": cls.__name__},
             )
-        for key, path, name in _automatic_inputs(cls):
+        # The class's own dict, read once for both lists of input keys below (each lookup through
+        # `_automatic_inputs()` and `type.__getattribute__` cost every constructor ~50 ns).
+        own = type.__getattribute__(cls, "__dict__")
+        automatic = own.get("__bsonic_automatic_inputs__")
+        if automatic is None:
+            automatic = _automatic_inputs(cls)
+        for key, path, name in automatic:
             # A key of a mapping, the usual case, is a lookup; a path or an attribute is a walk.
             given = (
                 key in data and data[key] is not None
@@ -2039,7 +2045,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
             return data
         # None given to a field stored by a codec whose type takes none (its own schema may).
         # The field's name counts where no alias is given: a call may validate by name (by_name=True).
-        for keys, by_name_keys, name, shown in type.__getattribute__(cls, "__dict__").get("__bsonic_none_inputs__", ()):
+        for keys, by_name_keys, name, shown in own.get("__bsonic_none_inputs__", ()):
             given = [key for key in keys if key in data]
             if not given:
                 given = [key for key in by_name_keys if key in data]

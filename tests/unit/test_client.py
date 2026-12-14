@@ -119,6 +119,9 @@ def test_invalid_settings_are_refused_at_once(arguments: dict[str, Any], error: 
             "tlsCertificateKeyFilePassword is not supported",
         ),
         ("compressors=zstd", "bsonic supports the compressors snappy and zlib"),
+        ("tls=true&tlsAllowInvalidHostnames=true", "tlsAllowInvalidHostnames is not supported"),
+        ("tls=true&TLSALLOWINVALIDHOSTNAMES=false", "tlsAllowInvalidHostnames is not supported"),
+        ("tls=true&tlsDisableOCSPEndpointCheck=true", "tlsDisableOCSPEndpointCheck is not supported"),
     ],
 )
 async def test_options_bsonic_is_built_without_are_refused_with_what_to_do(query: str, message: str) -> None:
