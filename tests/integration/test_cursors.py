@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
 
 import bsonic
-from tests.integration.conftest import Connect, cancel_once_answered
+from tests.integration.conftest import Connect, FailPoints, cancel_once_answered
 
 
 @pytest.fixture
@@ -168,6 +169,37 @@ async def test_closing_a_cursor_while_a_read_waits_ends_the_read(hundred: bsonic
     for read in reads:
         with pytest.raises(StopAsyncIteration):
             await read
+
+
+@pytest.mark.server("connection pools: the in-memory MongoDB has none")
+async def test_closing_a_cursor_while_its_batch_comes_gives_its_connection_back(
+    hundred: bsonic.Collection, client: bsonic.Client, fail_points: FailPoints, caplog: pytest.LogCaptureFixture
+) -> None:
+    def in_use() -> int:
+        return sum(pool.in_use for pool in client.metrics().pools)
+
+    cursor = hundred.find({}, sort={"n": 1}, batch_size=10)
+    raw = hundred.find_raw_batches({}, sort={"n": 1}, batch_size=10)
+    assert len(await cursor.to_list(10)) == 10  # the first batch: the next read fetches one
+    assert len((await anext(raw)).decode()) == 10
+    for reading in (cursor, raw):
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+            read = asyncio.create_task(anext(reading))
+            await fail_points.entered()  # the server holds the getMore, and the read its connection
+            assert in_use() == 1
+            await reading.close()  # cancels the fetch of the batch
+            with pytest.raises(StopAsyncIteration):
+                await read
+            # The cancelled getMore ends with the cursor, rather than holding its connection until
+            # the cursor is garbage collected (and the client's close() waiting for it).
+            async with asyncio.timeout(10):
+                while in_use():  # noqa: ASYNC110 - the pool has nothing to wait on
+                    await asyncio.sleep(0.01)
+    await hundred.database.drop()
+    with caplog.at_level(logging.WARNING, logger="bsonic.client"):
+        await client.close()
+    # The driver stopped: close() did not wait 5 s for that connection and give up on it.
+    assert not [record for record in caplog.records if "did not stop within" in record.getMessage()]
 
 
 def test_a_batch_lost_as_its_event_loop_stopped_is_reported(connect: Connect) -> None:
