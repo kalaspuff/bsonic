@@ -10,6 +10,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **Closing a cursor while its next batch comes gives its connection back**: `close()` (or
+  leaving `async with`, or a `pages()` loop with `prefetch()` that ends early) cancels the batch
+  on its way, and the core then left the driver's cursor, with its unfinished `getMore`, in place
+  for that batch to close when it arrived, which a cancelled batch never does. The cursor stayed
+  open on the server and its connection checked out for as long as anything referenced the
+  cursor, and the client's `close()` then waited its whole 5 s for the driver to stop and gave up
+  (`client.close_timed_out`), leaving the driver's tasks and connections behind. The cursor is now
+  closed as soon as the cancelled batch ends; change streams take the same path.
 - **The in-memory MongoDB refuses a command that would hold too much, rather than end the
   process**: a pipeline whose results, `$sort`, `$group` or `$lookup` matches took more memory than
   the test process had made it abort ("memory allocation failed"), taking the whole test run down.

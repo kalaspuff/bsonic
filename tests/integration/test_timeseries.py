@@ -17,7 +17,9 @@ import pytest
 import bsonic
 from bsonic import Attr, expr, field
 
-START = datetime(2026, 1, 1, tzinfo=UTC)
+# Within Reading's expire_after (a day) for as long as the tests run: MongoDB's TTL monitor, which
+# runs every 60 s, deletes the buckets of older readings, whenever it comes between a write and a read.
+START = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
 
 
 class Sensor(bsonic.Document):
