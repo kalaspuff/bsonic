@@ -501,7 +501,8 @@ async def test_no_document_value_or_credential_reaches_logs_events_spans_metrics
         assert failing == {}
         # Credentials in the connection string, refused by the server.
         scheme, _, rest = mongodb_uri.partition("://")
-        with_credentials = f"{scheme}://bsonic-user:{SENTINEL}@{rest}"
+        authority, slash, path = rest.partition("/")
+        with_credentials = f"{scheme}://bsonic-user:{SENTINEL}@{authority.rpartition('@')[2]}{slash}{path}"
         async with bsonic.Client(
             with_credentials, app_name=app_name, telemetry=telemetry.settings, server_selection_timeout=5
         ) as refused:
