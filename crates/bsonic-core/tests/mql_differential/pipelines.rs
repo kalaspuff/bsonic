@@ -1386,7 +1386,7 @@ const MIB: usize = 1024 * 1024;
 
 /// A document of 1 MiB that unwinds to `copies` documents: as many MiB for a stage to hold.
 fn unwinding(copies: i32) -> Vec<Document> {
-    vec![doc! {"_id": 1, "s": "x".repeat(MIB), "u": (0..copies).collect::<Vec<i32>>()}]
+    vec![doc! {"_id": 1, "s": "x".repeat(MIB), "u": (0..copies).map(|copy| format!("{copy:03}")).collect::<Vec<_>>()}]
 }
 
 /// `count` documents of 1 MiB, which a `$group` or a `$lookup` at the front of a pipeline reads
@@ -1489,7 +1489,7 @@ pub fn memory() -> Vec<Case> {
             &unwinding(120),
             vec![
                 unwind.clone(),
-                doc! {"$group": {"_id": Bson::Null, "v": {"$addToSet": {"$concat": ["$s", {"$toString": "$u"}]}}}},
+                doc! {"$group": {"_id": Bson::Null, "v": {"$addToSet": {"$concat": ["$s", "$u"]}}}},
                 ids.clone(),
             ],
         ),
@@ -1532,14 +1532,9 @@ pub fn memory() -> Vec<Case> {
     for (name, extra) in [("memory/result/takes-16-mib-and-16-kib", 0), ("memory/result/refused-one-byte-past", 1)] {
         // The document's length, "b" and "c" with their types, lengths and NULs, and its NUL.
         let fill = MIB + 16 * 1024 - 21 + extra;
-        cases.push(aggregate(
-            name,
-            &unwinding(1),
-            vec![doc! {"$replaceWith": {
-                "b": {"$concat": vec![Bson::String("$s".to_owned()); 15]},
-                "c": {"$substrBytes": [{"$concat": ["$s", "$s"]}, 0, i64::try_from(fill).unwrap_or(0)]},
-            }}],
-        ));
+        cases.push(aggregate(name, &unwinding(1), vec![
+            doc! {"$replaceWith": {"b": {"$concat": vec![Bson::String("$s".to_owned()); 15]}, "c": "z".repeat(fill)}},
+        ]));
     }
     // $lookup matches up to 100 MiB of documents for each document: the first 95 documents have
     // `k: 1`, the others `k: 2`, and a document with `k: [1, 2]` matches all 105.
