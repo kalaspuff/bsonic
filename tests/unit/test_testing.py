@@ -412,10 +412,14 @@ _SLOW = {"s": {"$regex": r"^((?=\w)\w+)+$"}}
 
 
 async def _slow_items(client: bsonic.Client) -> bsonic.Collection:
+    # Each match takes ~15 ms (~60 ms for 20 "a"s, ~250 ms for 22): the engine reads the clock
+    # after each match, so a call overruns its limit by up to one match, which a loaded runner
+    # makes several times longer (a single match took 2.6 s on a Windows runner). Many cheap
+    # matches keep the overrun small, and the whole call, unbounded, at seconds.
     items = client["shop"]["items"]
-    await items.insert_many([{"_id": i, "s": "a" * 22 + "!"} for i in range(20)])
+    await items.insert_many([{"_id": i, "s": "a" * 18 + "!"} for i in range(150)])
     # One document whose matches alone take seconds: the limit stops them too.
-    await items.insert_one({"_id": "many", "s": ["a" * 22 + "!"] * 20})
+    await items.insert_one({"_id": "many", "s": ["a" * 18 + "!"] * 150})
     return items
 
 
