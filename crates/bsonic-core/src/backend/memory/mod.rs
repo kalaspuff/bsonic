@@ -831,7 +831,7 @@ impl MemoryBackend {
             if let Some(hint) = hint {
                 view_hint(state, namespace, hint)?;
             }
-            let documents = views::documents(state, namespace, reader, self.engine()).map_err(engine_error)?;
+            let (documents, _held) = views::documents(state, namespace, reader, self.engine()).map_err(engine_error)?;
             let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
             let positions =
                 find.select_with(&docs, &|error| self.query_error(error, query, namespace)).map_err(engine_error)?;
@@ -894,13 +894,20 @@ impl MemoryBackend {
         }
         let context = Context::default();
         let name = namespace.to_string();
-        documents
-            .into_iter()
-            .map(|document| {
-                let projected = find.project(Doc::Raw(&document), &context, &name).map_err(engine_error)?;
-                Ok(Arc::new(raw(&projected)?))
-            })
-            .collect()
+        // Projected documents are new: what they hold is counted against a budget
+        // ([`mql::budget`]), as the results of a pipeline are.
+        mql::budget::command(|| {
+            let mut held = mql::budget::Held::default();
+            documents
+                .into_iter()
+                .map(|document| {
+                    let projected = find.project(Doc::Raw(&document), &context, &name).map_err(engine_error)?;
+                    let projected = raw(&projected)?;
+                    held.add(projected.as_bytes().len(), "the results of the find").map_err(engine_error)?;
+                    Ok(Arc::new(projected))
+                })
+                .collect()
+        })
     }
 }
 
@@ -1063,7 +1070,7 @@ struct StateCatalog<'s> {
 impl Catalog for StateCatalog<'_> {
     fn read(&self, collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> mql::Result<()>) -> mql::Result<()> {
         let namespace = Namespace::new(self.database, collection);
-        let documents = views::read(self.state, &namespace, self.reader, self.options, self.depth)?;
+        let (documents, _held) = views::read(self.state, &namespace, self.reader, self.options, self.depth)?;
         let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
         read(&docs)
     }
@@ -2801,7 +2808,7 @@ impl Backend for MemoryBackend {
             stages.push(stage.as_ref());
         }
         // One time for the command: its `let` variables and stages read it as `$$NOW`.
-        let context = Context::default();
+        let context = Context::default().allowing_disk_use(request.allow_disk_use != Some(false));
         let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
             let variables = request.let_vars.as_deref().map(Doc::Raw);
             Pipeline::parse_with_variables(Arr::Raw(&stages), variables, &namespace.database, self.engine(), &context)
@@ -2817,66 +2824,74 @@ impl Backend for MemoryBackend {
                     Ok(pipeline) => pipeline,
                     Err(error) => return Step::Done(Err(error.clone())),
                 };
-                let reader = match reader_of(state, session) {
-                    Ok(reader) => reader,
-                    Err(error) => return Step::Done(Err(error)),
-                };
-                let documents = match state.collection(namespace) {
-                    None => Vec::new(),
-                    // A view: what its pipeline returns from its source.
-                    Some(collection) if collection.view.is_some() => {
-                        if let Some(hint) = request.options.hint.as_ref()
-                            && let Err(error) = view_hint(state, namespace, hint)
-                        {
-                            return Step::Done(Err(error));
-                        }
-                        match views::documents(state, namespace, reader, self.engine()) {
-                            Ok(documents) => {
-                                documents.into_iter().enumerate().map(|(at, document)| (at as u64, document)).collect()
-                            }
-                            Err(error) => return Step::Done(Err(engine_error(error))),
-                        }
-                    }
-                    Some(collection) => {
-                        let order = match request.options.hint.as_ref() {
-                            Some(hint) => match hinted(collection, namespace, hint) {
-                                Ok(order) => order,
-                                Err(error) => return Step::Done(Err(error)),
-                            },
-                            None if pipeline.reads_id_index() => ReadOrder::Id,
-                            None => ReadOrder::Natural { forward: true },
-                        };
-                        // As a find's (`select`): the records an index finds for the leading
-                        // `$match`, without a hint.
-                        let candidates = match request.options.hint {
-                            None => collection.candidates(&pipeline.lookups()),
-                            Some(_) => None,
-                        };
-                        Self::documents(collection, reader, &order, candidates.as_deref())
-                    }
-                };
-                let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
-                let catalog =
-                    StateCatalog { state, database: &namespace.database, reader, options: self.engine(), depth: 0 };
-                // The server reports an error of running the pipeline in the batch that would
-                // hold the next document: this command's or a getMore's.
-                let (results, error) = pipeline.run_until_error(&docs, &catalog, &context);
-                let results =
-                    match results.iter().map(|document| raw(document).map(Arc::new)).collect::<Result<Vec<_>>>() {
-                        Ok(results) => results,
+                // What the command holds (the documents of a view it reads, and the results) is
+                // counted against one budget.
+                mql::budget::command(|| {
+                    // Kept as long as the documents of a view it reads.
+                    let mut _view = mql::budget::Held::default();
+                    let reader = match reader_of(state, session) {
+                        Ok(reader) => reader,
                         Err(error) => return Step::Done(Err(error)),
                     };
-                let error = match error {
-                    Some(error) if cursor::fails_first_batch(&results, request.batch_size) => {
-                        return Step::Done(Err(engine_error(mql::projection::context(
-                            error,
-                            "PlanExecutor error during aggregation",
-                        ))));
-                    }
-                    error => error
-                        .map(|error| engine_error(mql::projection::context(error, "Executor error during getMore"))),
-                };
-                Step::Done(Ok((results, error)))
+                    let documents = match state.collection(namespace) {
+                        None => Vec::new(),
+                        // A view: what its pipeline returns from its source.
+                        Some(collection) if collection.view.is_some() => {
+                            if let Some(hint) = request.options.hint.as_ref()
+                                && let Err(error) = view_hint(state, namespace, hint)
+                            {
+                                return Step::Done(Err(error));
+                            }
+                            match views::documents(state, namespace, reader, self.engine()) {
+                                Ok((documents, held)) => {
+                                    _view = held;
+                                    documents
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(at, document)| (at as u64, document))
+                                        .collect()
+                                }
+                                Err(error) => return Step::Done(Err(engine_error(error))),
+                            }
+                        }
+                        Some(collection) => {
+                            let order = match request.options.hint.as_ref() {
+                                Some(hint) => match hinted(collection, namespace, hint) {
+                                    Ok(order) => order,
+                                    Err(error) => return Step::Done(Err(error)),
+                                },
+                                None if pipeline.reads_id_index() => ReadOrder::Id,
+                                None => ReadOrder::Natural { forward: true },
+                            };
+                            // As a find's (`select`): the records an index finds for the leading
+                            // `$match`, without a hint.
+                            let candidates = match request.options.hint {
+                                None => collection.candidates(&pipeline.lookups()),
+                                Some(_) => None,
+                            };
+                            Self::documents(collection, reader, &order, candidates.as_deref())
+                        }
+                    };
+                    let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
+                    let catalog =
+                        StateCatalog { state, database: &namespace.database, reader, options: self.engine(), depth: 0 };
+                    // The server reports an error of running the pipeline in the batch that would
+                    // hold the next document: this command's or a getMore's.
+                    let (results, _held, error) = pipeline.run_raw_until_error(&docs, &catalog, &context);
+                    let results: Vec<Stored> = results.into_iter().map(Arc::new).collect();
+                    let error = match error {
+                        Some(error) if cursor::fails_first_batch(&results, request.batch_size) => {
+                            return Step::Done(Err(engine_error(mql::projection::context(
+                                error,
+                                "PlanExecutor error during aggregation",
+                            ))));
+                        }
+                        error => error.map(|error| {
+                            engine_error(mql::projection::context(error, "Executor error during getMore"))
+                        }),
+                    };
+                    Step::Done(Ok((results, error)))
+                })
             })
             .await?;
         let (found, error) = found;

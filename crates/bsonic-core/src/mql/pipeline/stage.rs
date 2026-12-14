@@ -7,16 +7,17 @@ use super::group::Group;
 use super::lookup::Lookup;
 use super::{Item, Stream};
 use crate::mql::Options;
-use crate::mql::budget;
+use crate::mql::budget::{self, Held};
 use crate::mql::dependencies::{Changes, Dependencies};
 use crate::mql::display;
 use crate::mql::document::Val;
-use crate::mql::error::{Error, Result};
+use crate::mql::error::{Error, Result, codes};
 use crate::mql::expression::{Context, Expression, fields_footprint};
 use crate::mql::field_path;
 use crate::mql::filter::{Filter, integer_to_long};
 use crate::mql::order::{SortSource, SortSpec};
 use crate::mql::projection::{Policy, Projection, context};
+use crate::mql::size;
 use crate::mql::value::{Doc, Value, type_name};
 
 /// A stage of a pipeline.
@@ -85,21 +86,93 @@ impl Sort {
     /// sort by) stops the sort before the documents after it are read. The engine makes the keys
     /// once all have arrived, in the same order: when reading one fails, the keys of those before
     /// it are made first, and the error of the first that fails wins.
-    pub fn run<'a>(&self, input: Stream<'a>) -> Result<Vec<Item<'a>>> {
-        let mut items = Vec::new();
-        for item in input {
-            match item {
-                Ok(item) => items.push(item),
-                Err(error) => {
-                    for item in &items {
-                        self.spec.key(item.doc())?;
-                    }
-                    return Err(error);
+    ///
+    /// The documents are held in the command's budget ([`budget`]) until they are passed on.
+    /// Without `allowDiskUse`, a server refuses to hold more than 100 MiB of them (as it counts
+    /// them: a stored document its BSON, one a stage built about what [`size::Size::approximate`]
+    /// counts); a sort that took in a limit holds only the documents it keeps, which are counted
+    /// once sorted.
+    pub fn run<'a>(&self, input: Stream<'a>, context: &Context) -> Result<Holding<'a>> {
+        let mut items: Vec<(Item<'a>, usize)> = Vec::new();
+        let mut held = Held::default();
+        let mut used = 0usize;
+        let limited = !context.allow_disk_use;
+        let fail = |items: &[(Item<'a>, usize)], error: Error| -> Error {
+            for (item, _) in items {
+                if let Err(error) = self.spec.key(item.doc()) {
+                    return error;
                 }
+            }
+            error
+        };
+        for item in input {
+            let item = match item {
+                Ok(item) => item,
+                Err(error) => return Err(fail(&items, error)),
+            };
+            let (bytes, counted) = held_size(&item, limited && self.limit.is_none());
+            if let Err(error) = held.add(bytes, "the documents $sort sorts") {
+                return Err(fail(&items, error));
+            }
+            items.push((item, bytes));
+            used = used.saturating_add(counted);
+            if used > budget::SERVER_MEMORY_LIMIT {
+                return Err(fail(&items, sort_exceeded()));
             }
         }
         let limit = self.limit.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
-        self.spec.sort(items, limit, Item::doc)
+        let sorted = self.spec.sort(items, limit, |(item, _)| item.doc())?;
+        if limit.is_some() {
+            held.release(held.bytes() - sorted.iter().map(|(_, bytes)| bytes).sum::<usize>());
+            if limited
+                && sorted.iter().map(|(item, _)| held_size(item, true).1).sum::<usize>() > budget::SERVER_MEMORY_LIMIT
+            {
+                return Err(sort_exceeded());
+            }
+        }
+        Ok(Holding { items: sorted.into_iter(), held })
+    }
+}
+
+/// What the engine holds of a document a `$sort` holds, and, when `counted`, what a server counts
+/// of it: a stored document is the engine's (it holds a reference) and its BSON on a server; one a
+/// stage built counts its values as both count them ([`size::Size`]).
+fn held_size(item: &Item<'_>, counted: bool) -> (usize, usize) {
+    let size = match item {
+        Item::Stored(document) => {
+            return (budget::VALUE_BYTES, if counted { size::bson_document(*document) } else { 0 });
+        }
+        Item::Bson(document) => size::of(Value::Document(Doc::Owned(document))),
+        Item::Fields(fields) => size::of_document(fields),
+    };
+    (size.footprint(), if counted { size.approximate() } else { 0 })
+}
+
+/// A server's refusal of a sort that holds more than it holds in memory, without `allowDiskUse`.
+fn sort_exceeded() -> Error {
+    Error::server(
+        codes::NO_DISK_USE_ALLOWED,
+        format!(
+            "Sort exceeded memory limit of {} bytes, but did not opt in to external sorting.",
+            budget::SERVER_MEMORY_LIMIT
+        ),
+    )
+}
+
+/// The documents a blocking stage (`$sort`, `$group`) passes on, each with the bytes it holds in
+/// the command's budget, given back as the document goes on to the next stage.
+pub(super) struct Holding<'a> {
+    pub(super) items: std::vec::IntoIter<(Item<'a>, usize)>,
+    pub(super) held: Held,
+}
+
+impl<'a> Iterator for Holding<'a> {
+    type Item = Result<Item<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (item, bytes) = self.items.next()?;
+        self.held.release(bytes);
+        Some(Ok(item))
     }
 }
 

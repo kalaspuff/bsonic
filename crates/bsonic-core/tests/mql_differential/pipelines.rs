@@ -1381,3 +1381,185 @@ fn slots_of_groups() -> Vec<Case> {
         )),
     ]
 }
+
+const MIB: usize = 1024 * 1024;
+
+/// A document of 1 MiB that unwinds to `copies` documents: as many MiB for a stage to hold.
+fn unwinding(copies: i32) -> Vec<Document> {
+    vec![doc! {"_id": 1, "s": "x".repeat(MIB), "u": (0..copies).map(|copy| format!("{copy:03}")).collect::<Vec<_>>()}]
+}
+
+/// `count` documents of 1 MiB, which a `$group` or a `$lookup` at the front of a pipeline reads
+/// as stored (MongoDB 8.0 runs such a stage in its slot-based engine).
+fn stored(count: i32, key: impl Fn(i32) -> i32) -> Vec<Document> {
+    (0..count).map(|id| doc! {"_id": id, "k": key(id), "t": id.to_string(), "s": "y".repeat(MIB)}).collect()
+}
+
+/// What servers hold in memory, and what they refuse past it: results over 16 MiB (and 16 KiB),
+/// `$push`, `$addToSet` and `$lookup` past 100 MiB, and, without `allowDiskUse`, `$sort` and
+/// `$group` past 100 MiB. The in-memory MongoDB refuses the same, as the server does.
+pub fn memory() -> Vec<Case> {
+    let unwind = doc! {"$unwind": "$u"};
+    let lengths = doc! {"$project": {"u": 1, "l": {"$strLenBytes": "$s"}}};
+    let ids = doc! {"$project": {"_id": 1}};
+    let sort = doc! {"$sort": {"u": -1}};
+    let lookup = doc! {"$lookup": {"from": "f", "localField": "k", "foreignField": "k", "as": "m"}};
+    let sizes = doc! {"$project": {"n": {"$size": "$m"}}};
+    // An expression the slot-based engine does not compile keeps the stages after it classic.
+    let classic = doc! {"$set": {"z": {"$type": "$_id"}}};
+    let quadruple = doc! {"$concat": ["$s", "$s", "$s", "$s"]};
+    let first_of_each = doc! {"$group": {"_id": "$u", "v": {"$first": "$s"}}};
+    let mut cases = vec![
+        // $sort holds what it sorts.
+        aggregate(
+            "memory/sort/refused-past-100-mib-without-disk-use",
+            &unwinding(120),
+            vec![unwind.clone(), sort.clone(), lengths.clone()],
+        )
+        .without_disk_use(),
+        aggregate(
+            "memory/sort/takes-more-with-disk-use",
+            &unwinding(120),
+            vec![unwind.clone(), sort.clone(), lengths.clone()],
+        ),
+        aggregate(
+            "memory/sort/takes-up-to-100-mib-without-disk-use",
+            &unwinding(80),
+            vec![unwind.clone(), sort.clone(), lengths.clone()],
+        )
+        .without_disk_use(),
+        aggregate(
+            "memory/sort/with-a-limit-holds-what-it-keeps",
+            &unwinding(120),
+            vec![unwind.clone(), sort.clone(), doc! {"$limit": 3}, lengths.clone()],
+        )
+        .without_disk_use(),
+        // $group holds its groups.
+        aggregate(
+            "memory/group/refused-past-100-mib-without-disk-use",
+            &unwinding(120),
+            vec![unwind.clone(), first_of_each.clone(), ids.clone()],
+        )
+        .without_disk_use()
+        .any_order(),
+        aggregate(
+            "memory/group/takes-more-with-disk-use",
+            &unwinding(120),
+            vec![unwind.clone(), first_of_each.clone(), ids.clone()],
+        )
+        .any_order(),
+        aggregate(
+            "memory/group/takes-up-to-100-mib-without-disk-use",
+            &unwinding(80),
+            vec![unwind.clone(), first_of_each, ids.clone()],
+        )
+        .without_disk_use()
+        .any_order(),
+        aggregate(
+            "memory/group/slots-refused-past-100-mib-without-disk-use",
+            &stored(30, |_| 1),
+            vec![doc! {"$group": {"_id": "$t", "v": {"$first": quadruple.clone()}}}, ids.clone()],
+        )
+        .without_disk_use()
+        .any_order(),
+        aggregate(
+            "memory/group/slots-takes-up-to-100-mib-without-disk-use",
+            &stored(30, |_| 1),
+            vec![
+                doc! {"$match": {"_id": {"$lt": 20}}},
+                doc! {"$group": {"_id": "$t", "v": {"$first": quadruple.clone()}}},
+                ids.clone(),
+            ],
+        )
+        .without_disk_use()
+        .any_order(),
+        // $push and $addToSet keep their values, which servers never write to disk.
+        aggregate(
+            "memory/push/refused-past-100-mib",
+            &unwinding(120),
+            vec![unwind.clone(), doc! {"$group": {"_id": Bson::Null, "v": {"$push": "$s"}}}, ids.clone()],
+        ),
+        aggregate(
+            "memory/push/takes-up-to-100-mib",
+            &unwinding(90),
+            vec![unwind.clone(), doc! {"$group": {"_id": Bson::Null, "v": {"$push": "$s"}}}, ids.clone()],
+        ),
+        aggregate(
+            "memory/add-to-set/refused-past-100-mib-with-what-it-used",
+            &unwinding(120),
+            vec![
+                unwind.clone(),
+                doc! {"$group": {"_id": Bson::Null, "v": {"$addToSet": {"$concat": ["$s", "$u"]}}}},
+                ids.clone(),
+            ],
+        ),
+        aggregate(
+            "memory/add-to-set/counts-what-it-adds",
+            &unwinding(120),
+            vec![unwind.clone(), doc! {"$group": {"_id": Bson::Null, "v": {"$addToSet": "$s"}}}, ids.clone()],
+        ),
+        aggregate(
+            "memory/push/slots-refused-past-100-mib",
+            &stored(30, |_| 1),
+            vec![doc! {"$group": {"_id": Bson::Null, "v": {"$push": quadruple.clone()}}}, ids.clone()],
+        ),
+        aggregate(
+            "memory/add-to-set/slots-refused-past-100-mib",
+            &stored(30, |_| 1),
+            vec![
+                doc! {"$group": {"_id": Bson::Null, "v": {"$addToSet": {"$concat": ["$s", "$s", "$s", "$s", "$t"]}}}},
+                ids.clone(),
+            ],
+        ),
+        // Results take up to 16 MiB and 16 KiB.
+        aggregate(
+            "memory/result/refused-past-16-mib",
+            &unwinding(1),
+            vec![doc! {"$set": {"b": vec![Bson::String("$s".to_owned()); 16]}}],
+        ),
+        aggregate(
+            "memory/result/refused-past-16-mib-naming-its-first-element",
+            &unwinding(1),
+            vec![doc! {"$replaceWith": {"b": {"$concat": ["$s", "$s"]}, "c": vec![Bson::String("$s".to_owned()); 15]}}],
+        ),
+        aggregate(
+            "memory/result/what-a-later-stage-makes-small-is-not-a-result",
+            &unwinding(1),
+            vec![doc! {"$set": {"b": vec![Bson::String("$s".to_owned()); 16]}}, ids.clone()],
+        ),
+    ];
+    // A result of exactly 16 MiB and 16 KiB, and one byte more (strings of 15 MiB and of the rest).
+    for (name, extra) in [("memory/result/takes-16-mib-and-16-kib", 0), ("memory/result/refused-one-byte-past", 1)] {
+        // The document's length, "b" and "c" with their types, lengths and NULs, and its NUL.
+        let fill = MIB + 16 * 1024 - 21 + extra;
+        cases.push(aggregate(name, &unwinding(1), vec![
+            doc! {"$replaceWith": {"b": {"$concat": vec![Bson::String("$s".to_owned()); 15]}, "c": "z".repeat(fill)}},
+        ]));
+    }
+    // $lookup matches up to 100 MiB of documents for each document: the first 95 documents have
+    // `k: 1`, the others `k: 2`, and a document with `k: [1, 2]` matches all 105.
+    let foreign = stored(105, |id| if id < 95 { 1 } else { 2 });
+    let all = vec![doc! {"_id": 1, "k": [1, 2]}];
+    let some = vec![doc! {"_id": 1, "k": 1}];
+    cases.extend([
+        aggregate(
+            "memory/lookup/refused-past-100-mib-of-matches",
+            &all,
+            vec![classic.clone(), lookup.clone(), sizes.clone()],
+        )
+        .with_collection("f", &foreign),
+        aggregate("memory/lookup/slots-refused-past-100-mib-of-matches", &all, vec![lookup.clone(), sizes.clone()])
+            .with_collection("f", &foreign),
+        aggregate("memory/lookup/matches-up-to-100-mib", &some, vec![classic, lookup.clone(), sizes.clone()])
+            .with_collection("f", &foreign),
+        aggregate("memory/lookup/slots-matches-up-to-100-mib", &some, vec![lookup.clone(), sizes])
+            .with_collection("f", &foreign),
+        aggregate(
+            "memory/lookup/with-unwind-matches-any-size",
+            &all,
+            vec![lookup, doc! {"$unwind": "$m"}, doc! {"$project": {"_id": 0, "m": "$m._id"}}],
+        )
+        .with_collection("f", &foreign),
+    ]);
+    cases
+}

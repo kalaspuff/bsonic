@@ -275,6 +275,22 @@ async def test_a_view_cycle_through_a_lookup_is_refused(database: bsonic.Databas
     assert await database.collection("first").count_documents({}) == 1
 
 
+async def test_a_view_may_build_documents_larger_than_a_read_returns(database: bsonic.Database) -> None:
+    # MongoDB puts a view's pipeline in front of the read's own, so only what the read returns is
+    # limited to 16 MiB: a stage of the read, or of a $lookup's, may make the view's documents small.
+    source = database.collection("source")
+    await source.insert_one({"_id": 1, "s": "x" * 1024 * 1024})
+    await database.command({"create": "large", "viewOn": "source", "pipeline": [{"$set": {"b": ["$s"] * 17}}]})
+    view = database.collection("large")
+    assert await view.aggregate([{"$project": {"n": {"$size": "$b"}}}]).to_list() == [{"_id": 1, "n": 17}]
+    lookup = {"$lookup": {"from": "large", "localField": "_id", "foreignField": "_id", "as": "m"}}
+    joined = await source.aggregate([lookup, {"$project": {"n": {"$size": "$m"}}}]).to_list()
+    assert joined == [{"_id": 1, "n": 1}]
+    with pytest.raises(bsonic.CommandError) as refused:
+        await view.aggregate([{"$project": {"s": 0}}]).to_list()
+    assert refused.value.code == 10334
+
+
 async def test_a_find_of_a_view_projects_as_a_project_stage_and_takes_its_sources_hints(
     client: bsonic.Client, database: bsonic.Database, backend: str
 ) -> None:

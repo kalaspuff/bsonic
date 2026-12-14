@@ -38,6 +38,7 @@ each against each release.
 | `group` | 38 | `$group`: its specification and errors, single and compound `_id`s (missing values, numbers of every type as one key), and the accumulators `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$mergeObjects` with their types and errors |
 | `lookup` | 29 | `$lookup` by `localField` and `foreignField`: arrays, `null`, missing values and regular expressions on either side, paths through arrays and positions in them, `as` paths, the `$unwind` it takes in, and the errors of its specification |
 | `slots` | 64 | Where MongoDB 8.0 runs `$group` and `$lookup` in its slot-based engine and what that engine answers differently (below): arithmetic, errors of its own, accumulators, and what keeps a pipeline in the classic engine |
+| `memory` | 25 | What servers hold in memory for one command and refuse past it: a `$sort` and a `$group` without disk use (`allowDiskUse: false`) past 100 MiB (`292`; with a limit a sort holds only what it keeps), `$push` and `$addToSet` past 100 MiB with disk use or not (`146`), `$lookup` matches past 100 MiB (`4568` in the classic engine, `146` in 8.0's slot-based engine) and with an `$unwind` it took in of any size, results up to 16 MiB and 16 KiB and one byte past (`10334`, naming the first element), in both engines of 8.0 |
 | `let` | 47 | The `let` variables of `aggregate`: each evaluated once, in order, before any document is read (their errors come after the names of the stages and before the stages are parsed), the variables before it visible, field paths refused (`4890500`); stages read them, and paths into them, as constants the optimizer folds, and so is `$$NOW`; their names as `$let` takes them, the system variables they may not set (`4738901`), `CURRENT`, which they may; and the slot-based engine they leave a `$group` in |
 | `distinct` | 32 | `distinct`: what a field gives (an array its elements, an array inside it one value, a missing field nothing, `null` a value), paths through embedded documents, arrays of documents and positions, equal values of several numeric types (the first read is kept), the order the values come in (MongoDB's order of comparison, not the order read), the query (and its errors while it runs), and what the command refuses: its fields' types (named `distinct.` on 7.0 and `distinctCommandRequest.` on 8.0), the key as a field path, checked after the query |
 | `index` | 76 | Reads through the index of `_id` and through other indexes, on the in-memory MongoDB too: equalities and `$in`s of numbers of every type (signed zeros, NaN of both types, a long beyond 2^53 and the nearest double, a decimal and the double it prints as), arrays (an element, and the array whole, which an index holds as its elements), `null` and missing fields, regular expressions beside values, strings and symbols, documents (their fields' order), MinKey and MaxKey, an empty `$in`, conditions beside them, under `$and` and `$or`, `$nin` and `$not`; paths through arrays and numeric parts, compound, sparse, partial, hidden and collated indexes; updates, an upsert and an aggregate's leading `$match` |
@@ -87,6 +88,14 @@ the server does there is on record:
   `$size`, comparisons) is not counted. Servers stream what stages make and take intermediate
   documents of any size. And `$unwind` whose copies of the rest of one document, for the elements
   after the first, take more than 256 MiB together: the engine makes them at once.
+- Commands that hold more than 1 GiB of documents at once: the results of a pipeline or a find
+  before they are returned, the documents a `$sort` sorts and the groups of a `$group` (with disk
+  use, which servers write to disk past 100 MiB), counted as the engine holds them (a stored
+  document its BSON, a document a stage built 64 bytes a value and what its data holds). A
+  document between stages of more than 512 MiB, and a `$lookup` with an `$unwind` it took in
+  whose copies of one document take more than 256 MiB, are refused too. Servers stream results
+  in batches and spill to disk; the engine holds what a command makes in memory, and these bounds
+  keep one command from taking all the memory a test process has.
 
 ## Where the releases differ
 
@@ -136,6 +145,12 @@ The engine takes the release to follow (`mql::Version`) and gives that release's
     error.
   - `$first` evaluates its argument for every document, `$min` and `$max` keep the last of equal
     values, and `$sum` adds constants in double-double arithmetic too.
+  - Memory limits have messages of their own: a `$group` past 100 MiB without disk use says
+    "didn't allow external spilling" (`292`), `$push` and `$addToSet` past 100 MiB "Used too much
+    memory for a single array" (or "set") with the sizes of the array and of the element (`146`,
+    checked before the element is added), and `$lookup` matches past 100 MiB the same (`146`,
+    each match counted as its BSON and 9 bytes), where the classic engine answers `4568`. 8.0
+    counts a `$group`'s memory after each document, 7.0 before it.
   - A pipeline stays in the classic engine when the query reads one `_id` by its index, sorts by a
     position in an array (`a.0`), or the stages before a `$group` compute what the slot-based
     engine does not compile (`$arrayElemAt`, `$first` and `$last` of arrays, the accumulator
@@ -170,6 +185,14 @@ What the engine does not reproduce, on purpose or not yet:
 - **The bytes of a read ahead.** The server counts the 4 MiB of a batch it reads ahead in its own
   representation of the documents; the engine counts the stored documents' BSON, about the same,
   and does not count documents the query layer projected.
+- **Results past 16 MiB in the slot-based engine.** 8.0 refuses a result past 16 MiB and 16 KiB
+  of a pipeline it runs whole in its slot-based engine as it writes the reply ("BSON size limit
+  hit while building Message", `10334`); the engine gives the classic engine's message, with the
+  same code.
+- **What servers leave out of a sort or a group.** A server counts the memory of `$sort` and
+  `$group` in its own representation of the documents; the engine counts a stored document's
+  BSON and a built document's approximate size, about the same, and refuses at 100 MiB of its
+  count. Near the limit the two may disagree by a few documents.
 - **Timestamps as strings.** The classic engine's `$toUpper` and `$toLower` print a timestamp as
   the date of its seconds in the server's time zone; the engine prints it in UTC, the time zone
   servers usually run in.

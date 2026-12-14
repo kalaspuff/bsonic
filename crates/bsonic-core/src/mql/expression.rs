@@ -21,7 +21,8 @@ use super::display::{self, Length, printf_g};
 use super::document::{Fields, Val};
 use super::error::{Error, Result, codes};
 use super::field_path;
-use super::value::{DbPointerRef, Doc, Value, type_name};
+use super::size;
+use super::value::{Doc, Value, type_name};
 use super::{Constants, Options, Version};
 
 mod slots;
@@ -49,15 +50,25 @@ pub struct Context {
     /// `$$NOW` has no value yet: MongoDB 8.0 evaluates the `let` variables of a command before
     /// it sets the time.
     pub(crate) now_unavailable: bool,
+    /// The command may write to disk what `$sort` and `$group` hold past a server's memory limit
+    /// (`allowDiskUse`, true unless the command says false, as `allowDiskUseByDefault` has it).
+    pub(crate) allow_disk_use: bool,
 }
 
 impl Default for Context {
     fn default() -> Self {
-        Context { now: DateTime::now(), engine: Engine::Classic, now_unavailable: false }
+        Context { now: DateTime::now(), engine: Engine::Classic, now_unavailable: false, allow_disk_use: true }
     }
 }
 
 impl Context {
+    /// The same context, for a command whose `allowDiskUse` is `allow`: without it, `$sort` and
+    /// `$group` refuse to hold more than a server holds in memory (100 MiB), with the server's
+    /// `QueryExceededMemoryLimitNoDiskUseAllowed` (292).
+    pub fn allowing_disk_use(self, allow: bool) -> Context {
+        Context { allow_disk_use: allow, ..self }
+    }
+
     /// The same context, answering as `engine` does.
     pub(crate) fn in_engine(self, engine: Engine) -> Context {
         Context { engine, ..self }
@@ -380,8 +391,12 @@ pub(crate) fn evaluate_variables(
     let mut constants = Constants { variables: Vec::new(), now: Some(context.now) };
     let mut compatible = true;
     let empty = Document::new();
-    let evaluation =
-        Context { now: context.now, engine: Engine::Classic, now_unavailable: options.version >= Version::V8_0 };
+    let evaluation = Context {
+        now: context.now,
+        engine: Engine::Classic,
+        now_unavailable: options.version >= Version::V8_0,
+        allow_disk_use: true,
+    };
     for (name, value) in variables.iter() {
         if INTERNAL_CONSTANTS.contains(&name) {
             return Err(Error::server(4_738_901, format!("Attempt to set internal constant: {name}")));
@@ -1069,46 +1084,16 @@ impl ArrayUsage {
 
 /// About what a value takes on a server (`Value::getApproximateSize`): 16 bytes, and what its
 /// string, binary data, regular expression, code and scope, pointer, document or array holds.
-/// Every kind of value is named, so that none that holds data of any size counts as 16 bytes.
 fn approximate_size(value: &Bson) -> usize {
-    size_of_value(value, 16)
+    size::of(Value::from(value)).approximate()
 }
 
-/// What the engine holds of a copy of a value, as [`super::budget`] counts it: what
-/// [`approximate_size`] counts, with [`budget::VALUE_BYTES`] for each value rather than 16 (a
-/// `Bson` and its place in a document or an array take several times 16 bytes).
+/// What the engine holds of a copy of a value, as [`super::budget`] counts it
+/// ([`size::Size::footprint`]): what [`approximate_size`] counts, with [`budget::VALUE_BYTES`] for
+/// each value rather than 16 (a `Bson` and its place in a document or an array take several times
+/// 16 bytes).
 pub(crate) fn footprint(value: &Bson) -> usize {
-    size_of_value(value, budget::VALUE_BYTES)
-}
-
-/// What `value` holds, with `each` bytes for it and for each value it holds.
-fn size_of_value(value: &Bson, each: usize) -> usize {
-    each + match value {
-        Bson::String(text) | Bson::Symbol(text) | Bson::JavaScriptCode(text) => text.len(),
-        Bson::Binary(binary) => binary.bytes.len(),
-        Bson::RegularExpression(regex) => regex.pattern.as_str().len() + regex.options.as_str().len(),
-        Bson::JavaScriptCodeWithScope(code) => code.code.len() + size_of_document(&code.scope, each),
-        Bson::DbPointer(pointer) => DbPointerRef::Owned(pointer).bytes().len(),
-        Bson::Document(document) => size_of_document(document, each),
-        Bson::Array(items) => items.iter().map(|item| size_of_value(item, each)).sum(),
-        Bson::Double(_)
-        | Bson::Boolean(_)
-        | Bson::Null
-        | Bson::Int32(_)
-        | Bson::Int64(_)
-        | Bson::Timestamp(_)
-        | Bson::ObjectId(_)
-        | Bson::DateTime(_)
-        | Bson::Decimal128(_)
-        | Bson::Undefined
-        | Bson::MaxKey
-        | Bson::MinKey => 0,
-    }
-}
-
-/// What the fields of a document hold, as [`size_of_value`] counts them.
-fn size_of_document(document: &Document, each: usize) -> usize {
-    document.iter().map(|(key, value)| key.len() + size_of_value(value, each)).sum()
+    size::of(Value::from(value)).footprint()
 }
 
 /// Whether what `node` evaluates to was charged as it was built ([`keep`]): an array or object
@@ -1136,16 +1121,12 @@ fn keep_val(node: &Node, value: &Val) -> Result<()> {
 /// What the engine holds of the fields of a document a stage built, as [`footprint`] counts
 /// them.
 pub(crate) fn fields_footprint(fields: &Fields) -> usize {
-    fields.iter().map(|(key, value)| key.len() + val_footprint(value)).sum()
+    size::of_fields(Doc::Fields(fields)).footprint()
 }
 
 /// What the engine holds of a value of a document a stage built, as [`footprint`] counts it.
 fn val_footprint(value: &Val) -> usize {
-    match value {
-        Val::Bson(value) => footprint(value),
-        Val::Doc(fields) => budget::VALUE_BYTES + fields_footprint(fields),
-        Val::Array(items) => budget::VALUE_BYTES + items.iter().map(val_footprint).sum::<usize>(),
-    }
+    size::of_val(value).footprint()
 }
 
 /// The state of one evaluation.
