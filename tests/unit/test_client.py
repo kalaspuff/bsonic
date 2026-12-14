@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -118,6 +119,9 @@ def test_invalid_settings_are_refused_at_once(arguments: dict[str, Any], error: 
             "tlsCertificateKeyFilePassword is not supported",
         ),
         ("compressors=zstd", "bsonic supports the compressors snappy and zlib"),
+        ("tls=true&tlsAllowInvalidHostnames=true", "tlsAllowInvalidHostnames is not supported"),
+        ("tls=true&TLSALLOWINVALIDHOSTNAMES=false", "tlsAllowInvalidHostnames is not supported"),
+        ("tls=true&tlsDisableOCSPEndpointCheck=true", "tlsDisableOCSPEndpointCheck is not supported"),
     ],
 )
 async def test_options_bsonic_is_built_without_are_refused_with_what_to_do(query: str, message: str) -> None:
@@ -127,6 +131,24 @@ async def test_options_bsonic_is_built_without_are_refused_with_what_to_do(query
             await client.ping()
     assert "feature" not in str(caught.value)
     assert "s3cret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("option", ["tlsCertificateKeyFile", "tlsCAFile"])
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+async def test_a_tls_file_that_cannot_be_read_is_a_configuration_error_that_names_it(
+    option: str, kind: str, tmp_path: Path
+) -> None:
+    # Not a NetworkError, which says to retry: no retry reads a file that is not there.
+    missing = tmp_path / "missing.pem"
+    if kind == "directory":  # what a bind mount of a missing file makes
+        missing.mkdir()
+    with pytest.raises(bsonic.ConfigurationError) as caught:
+        async with bsonic.Client(
+            f"mongodb://127.0.0.1:1/?tls=true&{option}={missing}", server_selection_timeout=0.2
+        ) as client:
+            await client.ping()
+    assert not caught.value.retryable
+    assert str(missing) in str(caught.value)
 
 
 @pytest.mark.parametrize("environment", ["azure", "gcp"])

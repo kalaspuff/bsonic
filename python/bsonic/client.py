@@ -112,7 +112,9 @@ class Client:
     string format defines: hosts, TLS, credentials, the replica set, read and write concerns, ...,
     but for the options of features bsonic is built without (``authMechanism=MONGODB-AWS`` and
     ``GSSAPI``, ``MONGODB-OIDC`` in Azure and GCP environments, SOCKS5 proxies,
-    ``tlsCertificateKeyFilePassword``, ``zstd`` compression), which raise ``ConfigurationError``.
+    ``tlsCertificateKeyFilePassword``, ``zstd`` compression, and ``tlsAllowInvalidHostnames`` and
+    ``tlsDisableOCSPEndpointCheck``, which bsonic's TLS has no use for), which raise
+    ``ConfigurationError``.
     The keyword arguments override it when given; ``None`` keeps what it says, else the default.
 
     Args:
