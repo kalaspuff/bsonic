@@ -8,6 +8,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A refused authentication says what to check**: on MongoDB 9.0, a user of a database other
+  than `admin` whose credentials are SCRAM-SHA-1 alone failed with "Unable to use SCRAM-SHA-256
+  based authentication for user without any SCRAM-SHA-256 credentials registered", although the
+  deployment guide said the mechanism is negotiated: the driver asks the server for the mechanisms
+  of the user of that name in `admin`, whatever database holds the user, which 9.0 answers with
+  both SCRAM mechanisms for a name it does not know (7.0 and 8.0 with none, and the driver then
+  takes SCRAM-SHA-1), and the driver picks SCRAM-SHA-256. The
+  `AuthenticationError` now says to add `authMechanism=SCRAM-SHA-1` (or give the user SCRAM-SHA-256
+  credentials), and the guide says where negotiation holds. Wrong credentials say to check the user
+  name, its password and the database that holds the user, and a refused client certificate that
+  a user of `$external` must be named as its subject.
+
 ## [0.7.3] - 2026-12-13
 
 bsonic 0.7.3 is a release of fixes, from two trials of 0.7.2 (a web backend on a replica set, with

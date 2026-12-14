@@ -22,7 +22,7 @@ pub fn classify(error: DriverError) -> Error {
     let mut classified = match *error.kind {
         DriverErrorKind::InvalidArgument { message, .. } => Error::invalid_argument(message),
         DriverErrorKind::Authentication { message, .. } => {
-            Error::new(ErrorKind::Authentication, format!("authentication failed: {message}"))
+            Error::new(ErrorKind::Authentication, authentication_failed(&message))
         }
         DriverErrorKind::BsonSerialization(error) => {
             Error::invalid_argument(format!("could not encode the request: {error}"))
@@ -86,6 +86,26 @@ pub fn classify(error: DriverError) -> Error {
         }
     }
     classified
+}
+
+/// The message of an authentication the server refused, with what to check.
+fn authentication_failed(message: &str) -> String {
+    let hint = if message.contains("without any SCRAM-SHA-256 credentials") {
+        // The driver asks the server for the mechanisms of the user of that name in admin,
+        // whatever database holds the user: MongoDB 9.0 answers both SCRAM mechanisms for a name
+        // it does not know (7.0 and 8.0 none, and the driver then takes SCRAM-SHA-1), and the
+        // driver picks SCRAM-SHA-256.
+        ": the user has SCRAM-SHA-1 credentials only; add authMechanism=SCRAM-SHA-1 to the connection string \
+         (bsonic finds the mechanism of users of admin alone), or give the user SCRAM-SHA-256 credentials"
+    } else if message.starts_with("SCRAM failure") && message.contains("Authentication failed") {
+        ": check the user name, its password and the database that holds the user (authSource in the connection \
+         string or auth_source=; admin for a username= without either)"
+    } else if message.starts_with("MONGODB-X509 failure") && message.contains("Authentication failed") {
+        ": check that a user of $external is named as the subject of the client certificate (tlsCertificateKeyFile)"
+    } else {
+        ""
+    };
+    format!("authentication failed: {}{hint}", message.trim_end_matches('.'))
 }
 
 /// A configuration error from parsing a connection string, without the password in it.
@@ -399,6 +419,17 @@ mod tests {
         assert_eq!(kind(2), ErrorKind::Command);
         let write = Some(ErrorKind::Write { index: Some(3) });
         assert_eq!(from_code(121, None, "invalid".into(), write, None).kind, ErrorKind::Write { index: Some(3) });
+    }
+
+    #[test]
+    fn refused_authentications_say_what_to_check() {
+        let sha1 = "SCRAM failure: Unable to use SCRAM-SHA-256 based authentication for user without any SCRAM-SHA-256 \
+             credentials registered";
+        assert!(authentication_failed(sha1).contains("add authMechanism=SCRAM-SHA-1"));
+        let scram = authentication_failed("SCRAM failure: Authentication failed.");
+        assert!(scram.starts_with("authentication failed: SCRAM failure: Authentication failed: check the user name"));
+        assert!(authentication_failed("MONGODB-X509 failure: Authentication failed").contains("subject of the client"));
+        assert_eq!(authentication_failed("no credential"), "authentication failed: no credential");
     }
 
     #[test]

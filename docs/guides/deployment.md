@@ -181,7 +181,7 @@ a keyword given to `Client(...)` overrides what the string says.
 
 | Mechanism | Supported | Notes |
 | --- | --- | --- |
-| SCRAM-SHA-256, SCRAM-SHA-1 | yes | The default of `username` and `password`; negotiated with the server |
+| SCRAM-SHA-256, SCRAM-SHA-1 | yes | The default of `username` and `password`; negotiated with the server; on MongoDB 9.0, a user of a database other than `admin` whose credentials are SCRAM-SHA-1 alone needs `authMechanism=SCRAM-SHA-1` (its error says so) |
 | MONGODB-X509 | yes | `authMechanism=MONGODB-X509` with `tlsCertificateKeyFile` |
 | PLAIN (LDAP) | yes | `authMechanism=PLAIN`, over TLS |
 | MONGODB-OIDC | on Kubernetes | `authMechanismProperties=ENVIRONMENT:k8s`; Azure and GCP environments are refused |

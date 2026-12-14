@@ -1807,7 +1807,8 @@ app.include_router(GraphQLRouter(schema, context_getter=get_context), prefix="/g
 - MongoDB 7.0 and later; CPython 3.12 to 3.15. Free-threaded 3.14t and 3.15t are supported and
   tested, as Python's free-threaded build is: treat them as beta. uvloop's event loop crashed
   once on 3.15t as it closed (issue #65, fixed in 0.2.0).
-- Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
+- Authentication is SCRAM-SHA-256 and SCRAM-SHA-1 (on MongoDB 9.0, a user outside `admin` with
+  SCRAM-SHA-1 credentials alone needs `authMechanism=SCRAM-SHA-1`), MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
   Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
   Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client certificate keys
   and zstd compression: a connection string that asks for one fails at the first operation with
