@@ -410,8 +410,12 @@ What bsonic sends, the way a server answers it:
   nested deeper than the 200 levels a server parses (the whole command, 15) or with elements
   deeper than the 180 levels it stores (a write error, 15), and results of an aggregation or a
   pipeline update nested deeper than the 200 levels a server returns (15; what a stage builds
-  past 500 levels is refused before the next stage reads it), each with the error class of a
-  server's refusal.
+  past 500 levels is refused before the next stage reads it), results of an aggregation larger
+  than the 16 MiB and 16 KiB a server returns (10334, naming the first element), what a server
+  holds in memory for one stage (100 MiB): a `$sort` or a `$group` with `allow_disk_use=False`
+  (292), the array of a `$push` or the set of an `$addToSet` (146), and the matches of a
+  `$lookup` (4568; 146 where MongoDB 8.0's slot-based engine runs it), each with the error class
+  of a server's refusal.
 - **Write concerns**: as a replica set of one member answers them (`w` above 1 is applied, then
   reported as `UnsatisfiableWriteConcern`; an unknown tag as `UnknownReplWriteConcern`), or as a
   standalone server refuses them.
@@ -488,6 +492,17 @@ answers with a guess.
   an array whose copies of the rest of the document take more than 256 MiB together (the elements
   after the first times what the other fields take). Servers stream what stages make and take
   intermediate documents of any size; the in-memory MongoDB makes them at once.
+- Commands that hold more than 1 GiB of documents at once: the results of a find or an
+  aggregation before they are returned, the documents a `$sort` sorts and the groups of a `$group`
+  (servers write those to disk past 100 MiB, unless `allow_disk_use=False`), counted as the engine
+  holds them (a stored document its BSON, a document a stage built 64 bytes a value and what its
+  data holds). A document of more than 512 MiB between two stages is refused too, and so is a
+  `$lookup` with the `$unwind` after it whose copies of one document take more than 256 MiB.
+  Servers return results in batches and spill large sorts and groups to disk; the in-memory
+  MongoDB holds what a command makes in the test's process, and these bounds keep one command
+  from taking all its memory and ending the process. The message says what was too large, never
+  what the documents hold: match fewer documents, `$project` only the fields you need before a
+  `$sort` or a `$group`, or page through the results with a `$limit`.
 - Strings and field names that are not valid UTF-8, which only a document built from bytes
   (`bsonic.RawDocument`) can hold: a command that brings one (a document to write, an update, a
   filter, a pipeline) is refused before it runs. A server stores their bytes as they are and
@@ -539,6 +554,9 @@ answers with a guess.
   allows there). bsonic checks the filters of indexes declared on models before it sends them.
 - **Connections**: no authentication, TLS or pool; the connection string and its settings are
   not used.
+- **Sorts of a find**: a find with `allow_disk_use=False` sorts any number of documents (it holds
+  the stored documents, not copies), where a server refuses a sort of more than 100 MiB (292); the
+  `$sort` of an aggregation is refused as a server refuses it.
 - **Documents over 16 MiB**: bsonic refuses a document, or an update document, over 16 MiB before
   it is sent, the same way on both (`DocumentTooLargeError` without a `.code`). An update that fits
   but would grow its document past the limit is refused by the deployment, with a server's code

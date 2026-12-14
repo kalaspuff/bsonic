@@ -84,7 +84,11 @@ CASES = {
     await others.insert_many([{"_id": i, "k": 1, "s": "y" * MiB} for i in range(15)])
     await items.insert_many([{"_id": i, "k": 1} for i in range(300)])
 """,
-        [{"$lookup": {"from": "others", "localField": "k", "foreignField": "k", "as": "m"}}, {"$sort": {"m.k": 1, "_id": -1}}, SMALL],
+        [
+            {"$lookup": {"from": "others", "localField": "k", "foreignField": "k", "as": "m"}},
+            {"$sort": {"m.k": 1, "_id": -1}},
+            SMALL,
+        ],
         "",
         "here the documents $sort sorts",
     ),
@@ -95,7 +99,11 @@ CASES = {
         await others.insert_one({"_id": i, "k": 1, "s": "y" * (10 * MiB)})
     await items.insert_one({"_id": 1, "k": 1})
 """,
-        [{"$set": {"t": {"$toUpper": "a"}}}, {"$lookup": {"from": "others", "localField": "k", "foreignField": "k", "as": "m"}}, SMALL],
+        [
+            {"$set": {"t": {"$toUpper": "a"}}},
+            {"$lookup": {"from": "others", "localField": "k", "foreignField": "k", "as": "m"}},
+            SMALL,
+        ],
         "",
         "matching pipeline's $lookup stage exceeds 104857600 bytes",
     ),
