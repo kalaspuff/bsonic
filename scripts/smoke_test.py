@@ -1,4 +1,4 @@
-"""Smoke test for an installed wheel: standard library and bsonic only, no network.
+"""Smoke test for an installed wheel: standard library and bsonic only, no network (the loopback only).
 
     python -I scripts/smoke_test.py [3.14t]
 
@@ -34,8 +34,10 @@ changed; an eighth what 0.7.1 fixes (``typing.get_type_hints()`` of a native mod
 document nested too deep, a resume token without MongoDB's shape, an error message that quoted the text it refused, a
 document nested too deep that an insert gave the in-memory MongoDB); a tenth what 0.7.3 fixes
 (``or_()`` of no conditions, the problem of a ``DocumentTooLargeError`` in ``.errors``, the in-memory
-MongoDB's refusals of invalid UTF-8 and of an unknown stage after one it does not run); and that
-``bsonic guide`` prints a shipped guide.
+MongoDB's refusals of invalid UTF-8 and of an unknown stage after one it does not run); that the
+client's TLS completes a handshake, on the crypto provider the wheel builds in, with a server of
+its own on the loopback interface that answers MongoDB's handshake (``ping`` goes through, and a
+certificate that another CA signed is refused); and that ``bsonic guide`` prints a shipped guide.
 """
 
 from __future__ import annotations
@@ -47,10 +49,14 @@ import importlib.util
 import io
 import os
 import platform
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 import typing
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
@@ -58,6 +64,7 @@ from importlib import resources
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Literal
+from urllib.parse import quote
 
 import bsonic
 from bsonic import Attr, _core, expr, field, geo
@@ -808,6 +815,179 @@ async def fixed_in_0_7_3() -> None:
         assert code == 40324, code
 
 
+# The TLS check's certificates (ECDSA P-256, valid 2025-2125; made with openssl for this test only,
+# never used anywhere else): a CA, the server's certificate for 127.0.0.1 and localhost that it
+# signed, the server's key, and another CA that signed nothing here.
+CA_PEM = """\
+-----BEGIN CERTIFICATE-----
+MIIBiTCCATCgAwIBAgIUWDyairin5V71WE2RYx3mAsop/i4wCgYIKoZIzj0EAwIw
+IjEgMB4GA1UEAwwXYnNvbmljIHNtb2tlIHRlc3QgY2EgQ0EwIBcNMjUwMTAxMDAw
+MDAwWhgPMjEyNTAxMDEwMDAwMDBaMCIxIDAeBgNVBAMMF2Jzb25pYyBzbW9rZSB0
+ZXN0IGNhIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERhRab7TwRzg8Vui2
+chUYVYdX9C42FM756R5v0me1zslBu4ozgYiq11PJhTt4/gT5NTyjPYeVk8tI7Yd1
+14bVj6NCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAgQwHQYDVR0O
+BBYEFOPSPdQXtxD+e04+XIuAZlDJgtwpMAoGCCqGSM49BAMCA0cAMEQCIE4u/sHj
+t0zs39pxCKhjS1H7dv/iwMwq38gxkvzrzz6yAiBeHJXqCDk3jY2qnDcLSDePY6Va
+OtOG6YXfYxNUBKxQcw==
+-----END CERTIFICATE-----
+"""
+OTHER_CA_PEM = """\
+-----BEGIN CERTIFICATE-----
+MIIBkTCCATagAwIBAgIUH/QSRDsIpf+jBvf5tp+fP+xOlFEwCgYIKoZIzj0EAwIw
+JTEjMCEGA1UEAwwaYnNvbmljIHNtb2tlIHRlc3Qgb3RoZXIgQ0EwIBcNMjUwMTAx
+MDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMCUxIzAhBgNVBAMMGmJzb25pYyBzbW9r
+ZSB0ZXN0IG90aGVyIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHj2qohce
+EqpRm5zyFGyrUCU2O06cEdQBWsIWWRax07T76dJsqEk5Xo7CHjMHy/Yf1Iusmka1
+9bqmXdJnAfH/9KNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAgQw
+HQYDVR0OBBYEFLbhBGmoZ0p24BDIksk+qeOA0c75MAoGCCqGSM49BAMCA0kAMEYC
+IQDtZiFOH+UlP/dWPLIV+4tZTz2AoqSPyv8h+p1+jznGkwIhAJ3UWISVB8g+kBQy
+eFDlvVF6Z6y/rofPmuVhVFBBv5+D
+-----END CERTIFICATE-----
+"""
+SERVER_PEM = """\
+-----BEGIN CERTIFICATE-----
+MIIBuTCCAWCgAwIBAgIBAjAKBggqhkjOPQQDAjAiMSAwHgYDVQQDDBdic29uaWMg
+c21va2UgdGVzdCBjYSBDQTAgFw0yNTAxMDEwMDAwMDBaGA8yMTI1MDEwMTAwMDAw
+MFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD
+QgAE3uFy3l/1Ges8O4ROjZQpGDWcInHx58oVTPkVDZPDj9BpLWLN4MWOm1PgxaXB
+6yGNSoNLCLQlJTC/khpUCnpS36OBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB
+/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhv
+c3SHBH8AAAEwHQYDVR0OBBYEFPOuYdrK2Y58nXgQ4sIgxrWSdq6zMB8GA1UdIwQY
+MBaAFOPSPdQXtxD+e04+XIuAZlDJgtwpMAoGCCqGSM49BAMCA0cAMEQCIFqs4Hy5
+xLEQcetXE0XMjc8GBnjYnO1tW7aabLzlbiU6AiB+NBhle6kmWbC123hOt3cqHDLm
+nibDkfIoMRVpFCT5TA==
+-----END CERTIFICATE-----
+"""
+SERVER_KEY_PEM = """\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgMybaadbX2PWw2P6V
+SuLjajnRWT3HuN562qk56uPCmOihRANCAATe4XLeX/UZ6zw7hE6NlCkYNZwicfHn
+yhVM+RUNk8OP0GktYs3gxY6bU+DFpcHrIY1Kg0sItCUlML+SGlQKelLf
+-----END PRIVATE KEY-----
+"""
+
+
+def bson(document: dict[str, bool | int | float | str]) -> bytes:
+    """The BSON of a flat document of booleans, int32s, doubles and strings, for the TLS check's server."""
+    body = b""
+    for name, value in document.items():
+        key = name.encode() + b"\x00"
+        if isinstance(value, bool):
+            body += b"\x08" + key + (b"\x01" if value else b"\x00")
+        elif isinstance(value, int):
+            body += b"\x10" + key + struct.pack("<i", value)
+        elif isinstance(value, float):
+            body += b"\x01" + key + struct.pack("<d", value)
+        else:
+            text = value.encode() + b"\x00"
+            body += b"\x02" + key + struct.pack("<i", len(text)) + text
+    return struct.pack("<i", len(body) + 5) + body + b"\x00"
+
+
+class TlsServer:
+    """A server on the loopback interface that speaks MongoDB's wire protocol over TLS, just enough.
+
+    It answers ``hello`` (and the legacy ``isMaster``) as a MongoDB 7.0 standalone server and every
+    other command with ``{ok: 1}``, and records the commands it got and the handshakes that failed.
+    """
+
+    HELLO = bson(
+        {
+            "isWritablePrimary": True,
+            "maxBsonObjectSize": 16 * 1024 * 1024,
+            "maxMessageSizeBytes": 48_000_000,
+            "maxWriteBatchSize": 100_000,
+            "logicalSessionTimeoutMinutes": 30,
+            "connectionId": 1,
+            "minWireVersion": 0,
+            "maxWireVersion": 21,
+            "ok": 1.0,
+        }
+    )
+    OK = bson({"ok": 1.0})
+
+    def __init__(self, directory: Path) -> None:
+        certificate, key = directory / "server.pem", directory / "server.key"
+        certificate.write_text(SERVER_PEM)
+        key.write_text(SERVER_KEY_PEM)
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(certificate, key)
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port: int = self.listener.getsockname()[1]
+        self.commands: list[str] = []
+        self.refused: list[str] = []
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self) -> None:
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:  # closed
+                return
+            threading.Thread(target=self.serve, args=(connection,), daemon=True).start()
+
+    def serve(self, connection: socket.socket) -> None:
+        def read(size: int) -> bytes:
+            data = b""
+            while len(data) < size and (chunk := tls.recv(size - len(data))):
+                data += chunk
+            return data
+
+        try:
+            with self.context.wrap_socket(connection, server_side=True) as tls:
+                while len(header := read(16)) == 16:
+                    length, request_id, _, opcode = struct.unpack("<iiii", header)
+                    body = read(length - 16)
+                    assert opcode == 2013, f"OP_MSG only, got opcode {opcode}"
+                    # Flags (4 bytes), the section's kind (1), the command's length (4) and its
+                    # first element's type (1), then the command's name.
+                    name = body[10 : body.index(b"\x00", 10)].decode()
+                    self.commands.append(name)
+                    reply = struct.pack("<I", 0) + b"\x00" + (self.HELLO if name in ("hello", "isMaster") else self.OK)
+                    tls.sendall(struct.pack("<iiii", 16 + len(reply), 0, request_id, 2013) + reply)
+        except ssl.SSLError as error:
+            self.refused.append(str(error))
+        except OSError:  # the client went away
+            pass
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+async def tls_on_the_bundled_crypto_provider() -> None:
+    """The client's TLS (rustls, on the crypto provider the wheel builds in) on a server of this test.
+
+    A handshake that completes needs the provider's key exchange and its signatures (the server's
+    ECDSA proof of its key, the CA's signature of the server's certificate): a ping goes through.
+    A server whose certificate another CA signed is refused.
+    """
+    with tempfile.TemporaryDirectory() as name:
+        directory = Path(name)
+        (directory / "ca.pem").write_text(CA_PEM)
+        (directory / "other-ca.pem").write_text(OTHER_CA_PEM)
+        server = TlsServer(directory)
+        try:
+
+            def uri(ca: str) -> str:
+                path = quote(str(directory / ca), safe="")
+                return f"mongodb://127.0.0.1:{server.port}/?tls=true&directConnection=true&tlsCAFile={path}"
+
+            async with bsonic.Client(uri("ca.pem"), server_selection_timeout=10) as client:
+                await client.ping()
+            assert "ping" in server.commands, server.commands
+            assert not server.refused, server.refused
+            error: BaseException | None = None
+            async with bsonic.Client(uri("other-ca.pem"), server_selection_timeout=1) as client:
+                try:
+                    await client.ping()
+                except bsonic.ServerSelectionError as raised:
+                    error = raised
+            assert error is not None, "a server whose certificate an unknown CA signed was trusted"
+            assert "invalid peer certificate" in str(error), error
+        finally:
+            server.close()
+
+
 async def validated_read_is_saved() -> None:
     """A validator that changes a value on a read: save() writes it, and bsonic.changed() lists it."""
     from pydantic import field_validator
@@ -946,6 +1126,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(fixed_in_0_7_1())
     asyncio.run(fixed_in_0_7_2())
     asyncio.run(fixed_in_0_7_3())
+    asyncio.run(tls_on_the_bundled_crypto_provider())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):
