@@ -97,6 +97,21 @@ pub fn configuration(error: DriverError, uri: &str) -> Error {
     if let Some(unsupported) = unsupported(&message) {
         return Error::config(format!("invalid connection string: {unsupported}"));
     }
+    if has_option(uri, "tlsAllowInvalidHostnames") {
+        // The driver's TLS (rustls) has no such option, and its message suggests
+        // tlsAllowInvalidCertificates, which turns off every check of the certificate.
+        return Error::config(
+            "invalid connection string: tlsAllowInvalidHostnames is not supported (bsonic checks that the server's \
+             certificate names the host it connects to): give the server a certificate that names the host of the \
+             connection string, or, for a test deployment only, tlsInsecure=true",
+        );
+    }
+    if has_option(uri, "tlsDisableOCSPEndpointCheck") {
+        return Error::config(
+            "invalid connection string: tlsDisableOCSPEndpointCheck is not supported (bsonic's TLS contacts no OCSP \
+             endpoint): leave it out",
+        );
+    }
     let message = match password(uri) {
         Some(password) if !password.is_empty() => message.replace(password, "***"),
         _ => message,
@@ -155,6 +170,14 @@ pub fn check_credential(credential: Option<&Credential>) -> Result<(), Error> {
         ))),
         _ => Ok(()),
     }
+}
+
+/// Whether the options of a connection string include `name` (MongoDB's option names are
+/// case-insensitive).
+fn has_option(uri: &str, name: &str) -> bool {
+    let query = uri.split_once('?').map_or("", |(_, query)| query);
+    let query = query.split_once('#').map_or(query, |(query, _)| query);
+    query.split('&').any(|option| option.split_once('=').map_or(option, |(key, _)| key).eq_ignore_ascii_case(name))
 }
 
 /// The password in the user information of a connection string.
@@ -399,6 +422,24 @@ mod tests {
         assert_eq!(kind(2), ErrorKind::Command);
         let write = Some(ErrorKind::Write { index: Some(3) });
         assert_eq!(from_code(121, None, "invalid".into(), write, None).kind, ErrorKind::Write { index: Some(3) });
+    }
+
+    #[tokio::test]
+    async fn tls_options_rustls_lacks_are_refused_by_name() {
+        for uri in [
+            "mongodb://127.0.0.1/?tls=true&tlsAllowInvalidHostnames=true",
+            "mongodb://127.0.0.1/?TLSALLOWINVALIDHOSTNAMES=false&tls=true",
+        ] {
+            let error = mongodb::options::ClientOptions::parse(uri).await.unwrap_err();
+            let message = configuration(error, uri).to_string();
+            assert!(message.contains("tlsAllowInvalidHostnames is not supported"), "{message}");
+            assert!(!message.contains("tlsallowinvalidcertificates"), "{message}");
+        }
+        let uri = "mongodb://127.0.0.1/?tls=true&tlsDisableOCSPEndpointCheck=true";
+        let error = mongodb::options::ClientOptions::parse(uri).await.unwrap_err();
+        assert!(configuration(error, uri).to_string().contains("tlsDisableOCSPEndpointCheck is not supported"));
+        assert!(!has_option("mongodb://h/?tlsAllowInvalidHostnamesX=1", "tlsAllowInvalidHostnames"));
+        assert!(!has_option("mongodb://h/#tlsAllowInvalidHostnames", "tlsAllowInvalidHostnames"));
     }
 
     #[test]
