@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 use bson::{Bson, Document};
 
 use super::Item;
+use super::stage::Holding;
 use crate::mql::accumulator::{Accumulator, Kind};
 use crate::mql::budget::{self, Held, SERVER_MEMORY_LIMIT, VALUE_BYTES};
 use crate::mql::collation::Collator;
@@ -195,10 +196,10 @@ impl Group {
     /// their first documents arrived.
     ///
     /// What the groups hold (their keys and what their accumulators keep) is held in the
-    /// command's budget until the stage passes them on ([`crate::mql::budget`]). Without `allowDiskUse`, a
+    /// command's budget until the stage passes each on ([`crate::mql::budget`]). Without `allowDiskUse`, a
     /// server refuses to hold more than 100 MiB of groups (as it counts them: about what
     /// [`Size::approximate`] counts); MongoDB 7.0 checks before it reads each document, 8.0 after.
-    pub fn run<'a>(&self, input: impl Iterator<Item = Result<Item<'a>>>, context: &Context) -> Result<Vec<Item<'a>>> {
+    pub fn run<'a>(&self, input: impl Iterator<Item = Result<Item<'a>>>, context: &Context) -> Result<Holding<'a>> {
         let mut groups: Vec<(Key, Vec<Accumulator>)> = Vec::new();
         let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut held = Held::default();
@@ -254,18 +255,22 @@ impl Group {
             }
         }
         // What a group keeps adds up across the stages a document goes through, as what stages
-        // keep for it does ([`budget::MAX_DOCUMENT_BYTES`]).
-        for (key, accumulators) in &groups {
+        // keep for it does ([`budget::MAX_DOCUMENT_BYTES`]). Each group stays held until it goes
+        // on to the next stage: what it holds is what was charged for it above.
+        let mut output = Vec::with_capacity(groups.len());
+        for (key, accumulators) in groups {
             let mut size = key.size();
-            for accumulator in accumulators {
+            for accumulator in &accumulators {
                 size.values += accumulator.kept().values;
                 size.data += accumulator.kept().data;
             }
             if size.footprint() > budget::MAX_DOCUMENT_BYTES {
                 return Err(budget::document_too_large(size.footprint()));
             }
+            let bytes = size.footprint().saturating_add(GROUP_BYTES);
+            output.push((Item::Fields(self.output(key, accumulators)), bytes));
         }
-        Ok(groups.into_iter().map(|(key, accumulators)| Item::Fields(self.output(key, accumulators))).collect())
+        Ok(Holding { items: output.into_iter(), held })
     }
 
     /// A server's refusal of groups that hold more than it holds in memory, without
@@ -579,6 +584,23 @@ mod tests {
         assert!(tests_id_existence(&doc! {"_id": {"$exists": true}}));
         assert!(tests_id_existence(&doc! {"$or": [{"a": 1}, {"_id": {"$not": {"$exists": false}}}]}));
         assert!(!tests_id_existence(&doc! {"_id": 1, "a": {"$exists": true}}));
+    }
+
+    #[test]
+    fn groups_stay_held_until_they_are_passed_on() {
+        let spec = doc! {"_id": "$k", "v": {"$push": "$s"}};
+        let group = Group::parse(Value::Document(Doc::Owned(&spec)), &Options::default()).expect("a group");
+        budget::command(|| {
+            let input = (0..4).map(|n| Ok(Item::Bson(doc! {"k": n % 2, "s": "x".repeat(1000)})));
+            let mut groups = group.run(input, &Context::default()).expect("groups");
+            let held = budget::held_now().expect("a command");
+            assert!(held > 4000, "the groups hold their values: {held}");
+            assert!(groups.next().is_some());
+            let after_one = budget::held_now().expect("a command");
+            assert!(after_one < held && after_one > 2000, "the first group is given back: {after_one}");
+            assert_eq!(groups.count(), 1);
+            assert_eq!(budget::held_now(), Some(0));
+        });
     }
 
     #[test]

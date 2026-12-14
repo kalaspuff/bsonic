@@ -188,6 +188,12 @@ impl Drop for Held {
     }
 }
 
+/// What the running command holds now, `None` outside a command.
+#[cfg(test)]
+pub(crate) fn held_now() -> Option<usize> {
+    HELD.get()
+}
+
 /// The refusal of a command that would hold more than [`MAX_HELD_BYTES`] at once.
 fn too_much_held(what: &str) -> Error {
     Error::not_implemented(format!(

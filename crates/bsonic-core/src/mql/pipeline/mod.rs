@@ -372,11 +372,35 @@ impl Pipeline {
         catalog: &dyn Catalog,
         context: &Context,
     ) -> (Vec<RawDocumentBuf>, Held, Option<Error>) {
+        self.run_raw(documents, catalog, context, Some(MAX_RESULT_BYTES))
+    }
+
+    /// Runs the pipeline of a view as [`Pipeline::run_raw_until_error`] does, for the command
+    /// that reads the view: a server puts the view's pipeline in front of the command's own, so
+    /// its documents are not results, and may take more than a result may until a stage of the
+    /// command makes them small. What the command returns is limited as a result.
+    pub fn run_view_until_error(
+        &self,
+        documents: &[Doc<'_>],
+        catalog: &dyn Catalog,
+        context: &Context,
+    ) -> (Vec<RawDocumentBuf>, Held, Option<Error>) {
+        self.run_raw(documents, catalog, context, None)
+    }
+
+    /// Runs the pipeline, refusing a document of more than `limit` bytes (results) or none.
+    fn run_raw(
+        &self,
+        documents: &[Doc<'_>],
+        catalog: &dyn Catalog,
+        context: &Context,
+        limit: Option<usize>,
+    ) -> (Vec<RawDocumentBuf>, Held, Option<Error>) {
         budget::command(|| {
             let mut results = Vec::new();
             let mut held = Held::default();
             for item in self.stream(documents, catalog, context) {
-                let result = item.and_then(into_raw_result).and_then(|result| {
+                let result = item.and_then(|item| into_raw_result(item, limit)).and_then(|result| {
                     held.add(result.as_bytes().len(), "the results of the pipeline")?;
                     Ok(result)
                 });
@@ -502,33 +526,37 @@ fn into_result(item: Item<'_>) -> Result<Document> {
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024 + 16 * 1024;
 
 /// A document the pipeline returns, as BSON ([`into_result`]): a stored document as it is, and
-/// one a stage built refused, as a server refuses it, when it takes more than
-/// [`MAX_RESULT_BYTES`].
-fn into_raw_result(item: Item<'_>) -> Result<RawDocumentBuf> {
-    if let Item::Stored(Doc::Raw(document)) = &item {
-        return Ok((*document).to_owned());
+/// one a stage built converted; refused, as a server refuses it, when it takes more than `limit`
+/// ([`MAX_RESULT_BYTES`] for a result). A stored document of a collection never does (a write
+/// refuses more than 16 MiB), one of a view may.
+fn into_raw_result(item: Item<'_>, limit: Option<usize>) -> Result<RawDocumentBuf> {
+    let result = match &item {
+        Item::Stored(Doc::Raw(document)) => (*document).to_owned(),
+        _ => RawDocumentBuf::try_from(&into_result(item)?).map_err(|error| not_bson(&error))?,
+    };
+    match limit {
+        Some(limit) if result.as_bytes().len() > limit => Err(result_too_large(&result)),
+        _ => Ok(result),
     }
-    let document = into_result(item)?;
-    let result = RawDocumentBuf::try_from(&document).map_err(|error| not_bson(&error))?;
+}
+
+/// A server's refusal of a result of more than [`MAX_RESULT_BYTES`]. MongoDB 8.0 reports a result
+/// of a pipeline that runs whole in its slot-based engine as it writes the reply ("BSON size
+/// limit hit while building Message"), with the size of the reply.
+fn result_too_large(result: &RawDocumentBuf) -> Error {
     let size = result.as_bytes().len();
-    if size > MAX_RESULT_BYTES {
-        // MongoDB 8.0 reports a result of a pipeline that runs whole in its slot-based engine as
-        // it writes the reply ("BSON size limit hit while building Message"), with the size of
-        // the reply.
-        let first = Doc::Raw(&result)
-            .iter()
-            .next()
-            .map(|(name, value)| display::element(name, value, Length::Short))
-            .unwrap_or_default();
-        return Err(Error::server(
-            codes::BSON_OBJECT_TOO_LARGE,
-            format!(
-                "BSONObj size: {size} (0x{size:X}) is invalid. Size must be between 0 and {MAX_RESULT_BYTES}(16MB) \
-                 First element: {first}"
-            ),
-        ));
-    }
-    Ok(result)
+    let first = Doc::Raw(result)
+        .iter()
+        .next()
+        .map(|(name, value)| display::element(name, value, Length::Short))
+        .unwrap_or_default();
+    Error::server(
+        codes::BSON_OBJECT_TOO_LARGE,
+        format!(
+            "BSONObj size: {size} (0x{size:X}) is invalid. Size must be between 0 and {MAX_RESULT_BYTES}(16MB) \
+             First element: {first}"
+        ),
+    )
 }
 
 /// The refusal of a document the `bson` crate cannot write (such as a field name with a NUL).
@@ -793,10 +821,7 @@ fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalo
             },
             Err(error) => Some(Err(error)),
         })),
-        Stage::Sort(sort) => match sort.run(upstream, &context) {
-            Ok(sorted) => Box::new(sorted),
-            Err(error) => Box::new(std::iter::once(Err(error))),
-        },
+        Stage::Sort(sort) => blocking(sort.run(upstream, &context)),
         Stage::Skip(count) => Box::new(Skip { upstream, remaining: *count }),
         Stage::Limit(count) => Box::new(upstream.take(usize::try_from(*count).unwrap_or(usize::MAX))),
         Stage::Project(projection) | Stage::AddFields(projection) => Box::new(upstream.map(move |item| {
@@ -840,7 +865,8 @@ impl<'a> Iterator for Skip<'a> {
 }
 
 /// What a stage that reads all its documents before it passes any on (`$sort`, `$group`)
-/// passes on.
+/// passes on: each document stays held in the command's budget until it goes on to the next
+/// stage.
 ///
 /// Such a stage runs as the pipeline's stream is built rather than when the stage after it first
 /// reads: the stages before it are then read by its own frame, at the top of the stack, rather
@@ -850,9 +876,9 @@ impl<'a> Iterator for Skip<'a> {
 /// stage after one reads, as on a server: a `$limit` is never 0 there (a `$limit` before a larger
 /// `$skip` leaves the query layer one of 0 only where no `$sort` runs, and `query_layer` drops it
 /// after a `$sort`, whose server still sorts).
-fn blocking<'a>(output: Result<Vec<Item<'a>>>) -> Stream<'a> {
+fn blocking<'a>(output: Result<stage::Holding<'a>>) -> Stream<'a> {
     match output {
-        Ok(items) => Box::new(items.into_iter().map(Ok)),
+        Ok(items) => Box::new(items),
         Err(error) => Box::new(std::iter::once(Err(error))),
     }
 }

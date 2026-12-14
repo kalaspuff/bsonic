@@ -328,7 +328,7 @@ pub(super) fn read(
     let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
     // What the pipeline reads (`$lookup`, `$unionWith`) is a level deeper, as its source is.
     let catalog = StateCatalog { state, database: &namespace.database, reader, options, depth: depth + 1 };
-    match pipeline.run_raw_until_error(&docs, &catalog, &context) {
+    match pipeline.run_view_until_error(&docs, &catalog, &context) {
         (results, held, None) => Ok((results.into_iter().map(Arc::new).collect(), held)),
         (_, _, Some(error)) => Err(mql::projection::context(error, "PlanExecutor error during aggregation")),
     }

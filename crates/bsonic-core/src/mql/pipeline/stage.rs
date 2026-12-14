@@ -92,7 +92,7 @@ impl Sort {
     /// them: a stored document its BSON, one a stage built about what [`size::Size::approximate`]
     /// counts); a sort that took in a limit holds only the documents it keeps, which are counted
     /// once sorted.
-    pub fn run<'a>(&self, input: Stream<'a>, context: &Context) -> Result<Sorted<'a>> {
+    pub fn run<'a>(&self, input: Stream<'a>, context: &Context) -> Result<Holding<'a>> {
         let mut items: Vec<(Item<'a>, usize)> = Vec::new();
         let mut held = Held::default();
         let mut used = 0usize;
@@ -130,7 +130,7 @@ impl Sort {
                 return Err(sort_exceeded());
             }
         }
-        Ok(Sorted { items: sorted.into_iter(), held })
+        Ok(Holding { items: sorted.into_iter(), held })
     }
 }
 
@@ -159,13 +159,14 @@ fn sort_exceeded() -> Error {
     )
 }
 
-/// The documents a `$sort` passes on, each given back to the command's budget as it goes.
-pub(super) struct Sorted<'a> {
-    items: std::vec::IntoIter<(Item<'a>, usize)>,
-    held: Held,
+/// The documents a blocking stage (`$sort`, `$group`) passes on, each with the bytes it holds in
+/// the command's budget, given back as the document goes on to the next stage.
+pub(super) struct Holding<'a> {
+    pub(super) items: std::vec::IntoIter<(Item<'a>, usize)>,
+    pub(super) held: Held,
 }
 
-impl<'a> Iterator for Sorted<'a> {
+impl<'a> Iterator for Holding<'a> {
     type Item = Result<Item<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
