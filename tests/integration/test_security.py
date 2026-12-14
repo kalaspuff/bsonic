@@ -179,7 +179,14 @@ async def test_credentials_in_the_uri_percent_encoded_and_as_keywords(secured: S
     # Keywords override the string's user.
     other = secured.uri("nobody", "wrong", name)
     assert await authenticated_as(other, username=user, password=SECRET, auth_source=name) == expected
-    # Without auth_source, keywords look the user up in admin, whatever database the string names.
+    # The string's authSource names the user's database for keywords too.
+    assert await authenticated_as(secured.uri(authSource=name), username=user, password=SECRET) == expected
+    assert await authenticated_as(secured.uri(authsource=name), username=user, password=SECRET) == expected
+    assert (
+        await authenticated_as(secured.uri(authSource="admin"), username=user, password=SECRET, auth_source=name)
+        == expected
+    )
+    # Without either, keywords look the user up in admin, whatever database the string names.
     await refused(secured.uri(database=name), bsonic.AuthenticationError, username=user, password=SECRET)
     # The root user of the deployment, in admin.
     root = [{"user": secured.root_user, "db": "admin"}]
@@ -421,6 +428,7 @@ async def test_compressors_are_negotiated(
             "proxyHost, proxyPort, proxyUsername and proxyPassword are not supported",
         ),
         ("compressors=zstd", "bsonic supports the compressors snappy and zlib"),
+        ("tlsAllowInvalidHostnames=true", "tlsAllowInvalidHostnames is not supported"),
         (
             "tlsCertificateKeyFile=/client.pem&tlsCertificateKeyFilePassword=" + urllib.parse.quote(SECRET, safe=""),
             "tlsCertificateKeyFilePassword is not supported (bsonic is built without encrypted client keys)",

@@ -112,7 +112,9 @@ class Client:
     string format defines: hosts, TLS, credentials, the replica set, read and write concerns, ...,
     but for the options of features bsonic is built without (``authMechanism=MONGODB-AWS`` and
     ``GSSAPI``, ``MONGODB-OIDC`` in Azure and GCP environments, SOCKS5 proxies,
-    ``tlsCertificateKeyFilePassword``, ``zstd`` compression), which raise ``ConfigurationError``.
+    ``tlsCertificateKeyFilePassword``, ``zstd`` compression, and ``tlsAllowInvalidHostnames`` and
+    ``tlsDisableOCSPEndpointCheck``, which bsonic's TLS has no use for), which raise
+    ``ConfigurationError``.
     The keyword arguments override it when given; ``None`` keeps what it says, else the default.
 
     Args:
@@ -122,7 +124,9 @@ class Client:
         username: The user to authenticate as (instead of the connection string's).
         password: The user's password (never shown by ``repr()`` or in messages).
         auth_source: The database that holds the user's credentials (default: the connection
-            string's database, else ``admin``).
+            string's ``authSource``; else, for a user of the connection string, its database, and
+            for ``username``, ``admin``). The ``authSource`` of a ``mongodb+srv://`` cluster's DNS
+            TXT record applies to a user of the connection string alone.
         connect_timeout: Time limit to establish a connection (seconds or ``timedelta``;
             default 10 s).
         server_selection_timeout: How long an operation waits for a suitable server, such as a

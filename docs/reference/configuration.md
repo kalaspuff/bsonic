@@ -23,7 +23,7 @@ keyword argument given overrides it, `None` keeps what it says (else the default
 | `app_name` | `None` | The application name the server shows in its logs, `currentOp` and the profiler: at most 128 bytes of UTF-8, as MongoDB takes (a longer one, here or as the connection string's `appName`, is refused) |
 | `username` | `None` | The user to authenticate as (instead of the connection string's) |
 | `password` | `None` | The user's password; needs `username`; never shown by `repr()` or in messages |
-| `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's database, else `admin`); needs a username, which is checked at first use |
+| `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's `authSource`, else, for a user of the string, its database, and for `username=`, `admin`; the `authSource` of a `mongodb+srv://` cluster's DNS TXT record applies to a user of the string alone, so a keyword user of another database names it here); needs a username, which is checked at first use |
 | `connect_timeout` | `None` (10 s) | Time limit to establish a connection |
 | `server_selection_timeout` | `None` (30 s) | How long an operation waits for a suitable server (a primary during a failover, say); then `ServerSelectionError` |
 | `timeout` | `None` (no limit) | Time limit of each operation, waiting for a server included (a change stream's read: beyond its `max_await_time`); then `OperationTimeoutError`, or `WriteOutcomeUnknownError` for a write that was sent |
@@ -53,7 +53,9 @@ official Rust driver reads them, except those of features bsonic is built withou
 (Kerberos), `authMechanism=MONGODB-OIDC` in Azure and GCP environments
 (`authMechanismProperties=ENVIRONMENT:azure` or `gcp`; `ENVIRONMENT:k8s` works), SOCKS5 proxies
 (`proxyHost`, `proxyPort`, `proxyUsername`, `proxyPassword`), encrypted client keys
-(`tlsCertificateKeyFilePassword`) and `zstd` compression. TLS is on with
+(`tlsCertificateKeyFilePassword`), `zstd` compression, and `tlsAllowInvalidHostnames` and
+`tlsDisableOCSPEndpointCheck` (bsonic's TLS always checks that the server's certificate names the
+host, and contacts no OCSP endpoint). TLS is on with
 `tls=true`, and with `mongodb+srv://` unless the string says `tls=false`; `tlsInsecure=true` and
 `tlsAllowInvalidCertificates=true` turn the check of the server's certificate off, which only a
 test deployment should do.

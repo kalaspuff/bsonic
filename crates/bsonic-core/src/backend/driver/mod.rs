@@ -22,12 +22,12 @@ use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
 use mongodb::options::ServerAddress;
 use mongodb::options::{
     Acknowledgment as DriverAcknowledgment, AggregateOptions, BulkWriteOptions, ClientOptions, Collation,
-    CollectionOptions, Compressor, CountOptions, DatabaseOptions, DeleteManyModel, DeleteOneModel, DeleteOptions,
-    DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, FindOneOptions,
-    FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference, ReadPreferenceOptions,
-    ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions,
-    TransactionOptions as DriverTransactionOptions, UpdateManyModel, UpdateModifications, UpdateOneModel,
-    UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
+    CollectionOptions, Compressor, CountOptions, Credential, DatabaseOptions, DeleteManyModel, DeleteOneModel,
+    DeleteOptions, DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions,
+    FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference,
+    ReadPreferenceOptions, ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria,
+    SessionOptions as DriverSessionOptions, Tls, TransactionOptions as DriverTransactionOptions, UpdateManyModel,
+    UpdateModifications, UpdateOneModel, UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
 };
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
 use mongodb::results::VerboseBulkWriteResult;
@@ -280,6 +280,64 @@ fn read_preference(config: &ReadPreferenceConfig) -> Result<ReadPreference> {
     })
 }
 
+/// The value of the option `name` of a connection string (option names are case-insensitive),
+/// percent-decoded; `None` when it is not there, or its value is empty or not UTF-8.
+fn uri_option(uri: &str, name: &str) -> Option<String> {
+    let query = uri.split_once('?')?.1;
+    let value = query.split('&').find_map(|option| {
+        let (key, value) = option.split_once('=')?;
+        key.eq_ignore_ascii_case(name).then_some(value)
+    })?;
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|digit| char::from(*digit).to_digit(16));
+        match (bytes[index], hex(index + 1), hex(index + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push(u8::try_from(high * 16 + low).ok()?);
+                index += 3;
+            }
+            (byte, _, _) => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok().filter(|value| !value.is_empty())
+}
+
+/// Refuses a `tlsCertificateKeyFile` or a `tlsCAFile` that cannot be read (missing, a directory,
+/// no permission), naming it. The driver reads them as the client is made: its I/O error for a
+/// client certificate names no file and would be a retryable network error, and it reads a
+/// directory given as `tlsCAFile` as an authority of no certificates, which refuses every server.
+fn check_tls_files(tls: Option<&Tls>) -> Result<()> {
+    let Some(Tls::Enabled(options)) = tls else {
+        return Ok(());
+    };
+    let files = [
+        (
+            "tlsCertificateKeyFile",
+            &options.cert_key_file_path,
+            "the client's certificate and its unencrypted private key",
+        ),
+        ("tlsCAFile", &options.ca_file_path, "the certificates of the authorities that sign the servers'"),
+    ];
+    for (option, path, holding) in files {
+        // read(), not open(): open() takes a directory.
+        if let Some(path) = path
+            && let Err(error) = std::fs::read(path)
+        {
+            return Err(Error::config(format!(
+                "invalid TLS configuration: {option} {} cannot be read ({error}): give it the path of a PEM file with \
+                 {holding}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn client_options(
     config: &ClientConfig,
     events: Arc<EventBus>,
@@ -289,6 +347,7 @@ async fn client_options(
     let mut options =
         ClientOptions::parse(&config.uri).await.map_err(|error| errors::configuration(error, &config.uri))?;
     errors::check_credential(options.credential.as_ref())?;
+    check_tls_files(options.tls.as_ref())?;
     deployment.1.lock().set_name.clone_from(&options.repl_set_name);
     if let Some(name) = &config.app_name {
         options.app_name = Some(name.clone());
@@ -296,7 +355,11 @@ async fn client_options(
         crate::config::check_app_name(name, "the connection string's appName")?;
     }
     if let Some(username) = &config.username {
-        let mut credential = options.credential.take().unwrap_or_default();
+        // The driver keeps the string's authSource only for a user of the string: keywords take it too.
+        let mut credential = options
+            .credential
+            .take()
+            .unwrap_or_else(|| Credential::builder().source(uri_option(&config.uri, "authSource")).build());
         credential.username = Some(username.clone());
         credential.password.clone_from(&config.password);
         options.credential = Some(credential);
@@ -1428,6 +1491,18 @@ mod tests {
         }
         let arrays = crate::mql::depth::nest(&[("a", 0x04); 100_000]);
         assert_eq!(document(&arrays).unwrap_err().kind, ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn options_of_a_connection_string_are_read_by_name() {
+        let uri = "mongodb://h/app?replicaSet=rs0&authsource=my%20db%2Fx&tls=true";
+        assert_eq!(uri_option(uri, "authSource").as_deref(), Some("my db/x"));
+        assert_eq!(uri_option(uri, "replicaSet").as_deref(), Some("rs0"));
+        assert_eq!(uri_option("mongodb://h/?authSource=a%", "authSource").as_deref(), Some("a%"));
+        assert_eq!(uri_option("mongodb://h/?authSource=%ff", "authSource"), None); // not UTF-8
+        assert_eq!(uri_option("mongodb://h/?authSource=", "authSource"), None);
+        assert_eq!(uri_option("mongodb://h/?authSourceX=a", "authSource"), None);
+        assert_eq!(uri_option("mongodb://h/authSource=a", "authSource"), None);
     }
 
     fn state(set_name: Option<&str>, servers: Vec<(&str, ServerType, Option<&str>)>) -> DeploymentState {

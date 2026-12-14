@@ -1813,5 +1813,6 @@ app.include_router(GraphQLRouter(schema, context_getter=get_context), prefix="/g
   Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client certificate keys
   and zstd compression: a connection string that asks for one fails at the first operation with
   `ConfigurationError`, which says what to use instead. TLS uses rustls, which does not
-  take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
+  take `tlsAllowInvalidHostnames` (it always checks the host) or `tlsDisableOCSPEndpointCheck` (it
+  contacts no OCSP endpoint): both are refused by name.
 - No client-side field level encryption or queryable encryption.

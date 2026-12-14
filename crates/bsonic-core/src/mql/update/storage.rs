@@ -174,10 +174,20 @@ fn validate_dollar_prefixed(parent: &Document, field: &str, name: &Name<'_>) -> 
     ))
 }
 
+/// The fewest bytes of a document with an element more than [`MAX_DEPTH`] levels deep: its own
+/// length and end (5), 7 for each of the [`MAX_DEPTH`] documents the element is in (a type, an
+/// empty name, a length and an end; an array's elements have names of a digit or more), and 2 for
+/// the element (a type and an empty name, of a value of no bytes such as null).
+const LEAST_TOO_DEEP: usize = 5 + 7 * MAX_DEPTH as usize + 2;
+
 /// `fixDocumentForInsert`'s check of how deep an inserted document nests: no element more than
 /// [`MAX_DEPTH`] levels deep, its top-level fields being at level 1 (as [`scan`] counts them for
-/// an updated document). The walk goes no deeper than that, whatever the document.
+/// an updated document). The walk goes no deeper than that, whatever the document, and a document
+/// shorter than [`LEAST_TOO_DEEP`] bytes, as nearly every one is, is not walked.
 pub(crate) fn check_insert_depth(document: &RawDocument) -> Result<()> {
+    if document.as_bytes().len() < LEAST_TOO_DEEP {
+        return Ok(());
+    }
     fn too_deep(value: RawBsonRef<'_>, level: u32) -> bool {
         if level > MAX_DEPTH {
             return true;
@@ -270,6 +280,8 @@ pub(crate) fn size(document: &Document) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use bson::RawDocumentBuf;
+
     use super::*;
     use crate::mql::depth;
 
@@ -283,5 +295,29 @@ mod tests {
         assert!(check_insert_depth(&depth::nest(&[("a", 0x04)].repeat(180))).is_err());
         // However deep, without overflowing.
         assert!(check_insert_depth(&depth::nest(&[("a", 0x03)].repeat(100_000))).is_err());
+    }
+
+    /// A document of `levels` documents nested under empty names around a null under an empty name:
+    /// the fewest bytes that put an element `levels + 1` levels deep.
+    fn shortest(levels: usize) -> RawDocumentBuf {
+        let mut bytes = vec![0x0A, 0];
+        for _ in 0..=levels {
+            let length = u32::try_from(bytes.len() + 5).expect("a short document").to_le_bytes();
+            bytes = [&length[..], &bytes, &[0]].concat();
+            bytes = [&[0x03, 0][..], &bytes].concat();
+        }
+        RawDocumentBuf::from_bytes(bytes[2..].to_vec()).expect("a valid document")
+    }
+
+    #[test]
+    fn the_shortest_document_too_deep_is_walked_and_refused() {
+        // The walk is skipped below LEAST_TOO_DEEP bytes: the shortest document with an element
+        // 181 levels deep is exactly that long, and refused; one level less is shorter, and taken.
+        let deepest = shortest(usize::try_from(MAX_DEPTH).expect("a small number"));
+        assert_eq!(deepest.as_bytes().len(), LEAST_TOO_DEEP);
+        assert_eq!(check_insert_depth(&deepest).unwrap_err().code(), Some(codes::OVERFLOW));
+        let taken = shortest(usize::try_from(MAX_DEPTH - 1).expect("a small number"));
+        assert_eq!(taken.as_bytes().len(), LEAST_TOO_DEEP - 7);
+        assert!(check_insert_depth(&taken).is_ok());
     }
 }
