@@ -56,6 +56,20 @@ pub trait Catalog {
     /// Calls `read` with the documents of a collection, in the collection's order; a collection
     /// that does not exist has none.
     fn read(&self, collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> Result<()>) -> Result<()>;
+
+    /// Calls `read` with the documents of a collection that an index finds for the equalities of
+    /// `filter` ([`Filter::lookups`](super::filter::Filter::lookups)), in the collection's order,
+    /// and returns `true`; returns `false` without calling it when no index finds them. `filter`
+    /// still decides which of them match.
+    fn read_indexed(
+        &self,
+        collection: &str,
+        filter: &super::filter::Filter,
+        read: &mut dyn FnMut(&[Doc<'_>]) -> Result<()>,
+    ) -> Result<bool> {
+        let _ = (collection, filter, read);
+        Ok(false)
+    }
 }
 
 /// A database without collections: every `$lookup` finds nothing.

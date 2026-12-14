@@ -1093,6 +1093,25 @@ impl Catalog for StateCatalog<'_> {
         let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
         read(&docs)
     }
+
+    fn read_indexed(
+        &self,
+        collection: &str,
+        filter: &mql::filter::Filter,
+        read: &mut dyn FnMut(&[Doc<'_>]) -> mql::Result<()>,
+    ) -> mql::Result<bool> {
+        // A collection's documents that an index finds, in its order (a view's go through its
+        // pipeline, which no index of its source bounds).
+        let namespace = Namespace::new(self.database, collection);
+        let Some(found) = self.state.collection(&namespace).filter(|found| found.view.is_none()) else {
+            return Ok(false);
+        };
+        let Some(candidates) = found.candidates(&filter.lookups()) else { return Ok(false) };
+        let documents = found.read(&candidates, self.reader);
+        let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
+        read(&docs)?;
+        Ok(true)
+    }
 }
 
 /// An error of the query engine as MongoDB's (or, for what it does not implement,
@@ -3077,6 +3096,46 @@ mod tests {
         assert_eq!(read(bson::doc! {"$or": [{"key": 7}, {"key": 8}]}).0, None);
         let (all, ids) = read(bson::doc! {"plain": {"$in": [7, 8]}});
         assert_eq!((all, ids.len()), (None, 40));
+    }
+
+    /// The `_id`s of the documents of `collection` that a `$lookup` whose join filter is `filter`
+    /// reads through the catalog of database `test`, in the order it reads them.
+    fn joined(state: &State, collection: &str, filter: bson::Document) -> Vec<i32> {
+        let options = mql::Options::new(mql::Version::V8_0);
+        let catalog = StateCatalog { state, database: "test", reader: Reader::Latest, options: &options, depth: 0 };
+        let filter = mql::filter::Filter::parse(&filter, &options).expect("parses");
+        let mut ids = Vec::new();
+        let mut collect = |documents: &[Doc<'_>]| {
+            ids.extend(documents.iter().map(|document| match document.get("_id") {
+                Some(Value::Int32(id)) => id,
+                _ => -1,
+            }));
+            Ok(())
+        };
+        if !catalog.read_indexed(collection, &filter, &mut collect).expect("read") {
+            catalog.read(collection, &mut collect).expect("read");
+        }
+        ids
+    }
+
+    /// A `$lookup` reads the documents that the index of `_id`, or of its `foreignField`, finds
+    /// for the values it joins with, in the collection's order; every document when no index finds
+    /// them (its join filter still decides which match).
+    #[test]
+    fn a_lookup_reads_the_documents_an_index_finds() {
+        let (state, _) = collection_of(2000);
+        let read = |filter: bson::Document| joined(&state, "items", filter);
+        assert_eq!(read(bson::doc! {"_id": {"$eq": 1500}}), vec![1500]);
+        assert_eq!(read(bson::doc! {"_id": {"$in": [1500.0, 3_i64, 99_999]}}), vec![3, 1500]);
+        let keyed = read(bson::doc! {"key": {"$in": [8, 7]}});
+        assert_eq!(keyed.len(), 40);
+        assert!(keyed.is_sorted(), "in the collection's order: {keyed:?}");
+        // No index, or values an index does not find exactly: every document.
+        assert_eq!(read(bson::doc! {"plain": {"$eq": 7}}).len(), 2000);
+        assert_eq!(read(bson::doc! {"key": {"$eq": null}}).len(), 2000);
+        assert_eq!(read(bson::doc! {"key": {"$eq": [7]}}).len(), 2000);
+        assert_eq!(read(bson::doc! {"$or": [{"key": {"$eq": 7}}, {"key": {"$eq": 8}}]}).len(), 2000);
+        assert!(joined(&state, "nothing_here", bson::doc! {"_id": {"$eq": 1}}).is_empty());
     }
 
     /// Dropping every index (`"*"`) of a collection without indexes (a time series collection
