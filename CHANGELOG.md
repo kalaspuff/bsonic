@@ -22,6 +22,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   over 100 MiB (4568, or 146 in 8.0's slot-based engine), checked against MongoDB 7.0 and 8.0.
   Results of an aggregation of stored documents are copied as their BSON, which made an
   aggregation of 10,000 documents about twice as fast.
+- **`$lookup` on the in-memory MongoDB is as fast as in 0.7.3 again**: the bound above on what
+  a `$lookup` matches made its read of the other collection's documents, one loop for each
+  document it joins, 20-30% slower, and with it `join()` and the fetches of `first()`: a `join()`
+  of 100 documents over 2,000 took 17.3 ms of CPU against 13.1 ms before, and takes 13.1 ms again,
+  with the same limits (measured with `--profile dist` wheels on Python 3.13, medians of three
+  alternating runs).
 - **`tlsAllowInvalidHostnames` is refused by name**, as the deployment guide says: the connection
   string failed at the startup `ping()` with the driver's "Unsupported option at offset N ... An
   option with a similar name exists: tlsallowinvalidcertificates", which pointed at the option that
