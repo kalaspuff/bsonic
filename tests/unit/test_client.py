@@ -134,11 +134,14 @@ async def test_options_bsonic_is_built_without_are_refused_with_what_to_do(query
 
 
 @pytest.mark.parametrize("option", ["tlsCertificateKeyFile", "tlsCAFile"])
+@pytest.mark.parametrize("kind", ["missing", "directory"])
 async def test_a_tls_file_that_cannot_be_read_is_a_configuration_error_that_names_it(
-    option: str, tmp_path: Path
+    option: str, kind: str, tmp_path: Path
 ) -> None:
     # Not a NetworkError, which says to retry: no retry reads a file that is not there.
     missing = tmp_path / "missing.pem"
+    if kind == "directory":  # what a bind mount of a missing file makes
+        missing.mkdir()
     with pytest.raises(bsonic.ConfigurationError) as caught:
         async with bsonic.Client(
             f"mongodb://127.0.0.1:1/?tls=true&{option}={missing}", server_selection_timeout=0.2

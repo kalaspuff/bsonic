@@ -280,21 +280,33 @@ fn read_preference(config: &ReadPreferenceConfig) -> Result<ReadPreference> {
     })
 }
 
-/// Refuses a `tlsCertificateKeyFile` that cannot be read, naming it: the driver reads it as the
-/// client is made, and its I/O error, which names no file, would be a retryable network error.
-/// (The driver names a `tlsCAFile` it cannot read in a TLS configuration error of its own.)
+/// Refuses a `tlsCertificateKeyFile` or a `tlsCAFile` that cannot be read (missing, a directory,
+/// no permission), naming it. The driver reads them as the client is made: its I/O error for a
+/// client certificate names no file and would be a retryable network error, and it reads a
+/// directory given as `tlsCAFile` as an authority of no certificates, which refuses every server.
 fn check_tls_files(tls: Option<&Tls>) -> Result<()> {
     let Some(Tls::Enabled(options)) = tls else {
         return Ok(());
     };
-    if let Some(path) = &options.cert_key_file_path
-        && let Err(error) = std::fs::File::open(path)
-    {
-        return Err(Error::config(format!(
-            "invalid TLS configuration: tlsCertificateKeyFile {} cannot be read ({error}): give it the path of a PEM \
-             file with the client's certificate and its unencrypted private key",
-            path.display()
-        )));
+    let files = [
+        (
+            "tlsCertificateKeyFile",
+            &options.cert_key_file_path,
+            "the client's certificate and its unencrypted private key",
+        ),
+        ("tlsCAFile", &options.ca_file_path, "the certificates of the authorities that sign the servers'"),
+    ];
+    for (option, path, holding) in files {
+        // read(), not open(): open() takes a directory.
+        if let Some(path) = path
+            && let Err(error) = std::fs::read(path)
+        {
+            return Err(Error::config(format!(
+                "invalid TLS configuration: {option} {} cannot be read ({error}): give it the path of a PEM file with \
+                 {holding}",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
