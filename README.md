@@ -212,17 +212,17 @@ same server, with documents of 10 fields and an embedded document:
 
 | | bsonic models | bsonic + pydantic | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 79 µs | 80 µs | 136 µs | 137 µs | 140 µs |
-| find 100 | 263 µs | 298 µs | 332 µs | 454 µs | 517 µs |
-| find 10,000 | 20.7 ms | 29.9 ms | 26.0 ms | 41.6 ms | 60.9 ms |
-| find 100,000 | 243 ms | 379 ms | 351 ms | 514 ms | 1,047 ms |
-| update one by id | 89 µs |  | 120 µs |  |  |
-| update one by id, computed | 117 µs |  | 121 µs |  |  |
-| insert one | 82 µs | 87 µs | 124 µs | 143 µs | 134 µs |
-| insert 1,000 in one call | 6.1 ms | 8.1 ms | 3.8 ms | 11.8 ms | 7.4 ms |
+| get one by id | 81 µs | 81 µs | 137 µs | 139 µs | 143 µs |
+| find 100 | 265 µs | 297 µs | 338 µs | 459 µs | 522 µs |
+| find 10,000 | 20.7 ms | 29.8 ms | 26.1 ms | 41.8 ms | 61.2 ms |
+| find 100,000 | 245 ms | 389 ms | 358 ms | 524 ms | 1,069 ms |
+| update one by id | 91 µs |  | 121 µs |  |  |
+| update one by id, computed | 120 µs |  | 122 µs |  |  |
+| insert one | 83 µs | 89 µs | 126 µs | 144 µs | 136 µs |
+| insert 1,000 in one call | 6.2 ms | 8.3 ms | 3.8 ms | 12.0 ms | 7.6 ms |
 
 "bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does
-(those that pydantic validates on reads take 512 ms for 100,000); writes include building the
+(those that pydantic validates on reads take 523 ms for 100,000); writes include building the
 objects, which bsonic's models and pydantic's check as they are made. An update changes one field by
 its id, with `$inc` or with a value MongoDB computes from the document (an update pipeline).
 
@@ -232,13 +232,13 @@ has every row, the versions and how to measure it again):
 
 | | bsonic models | MongoEngine (sync) | Beanie | odmantic |
 | --- | ---: | ---: | ---: | ---: |
-| get one by id | 81 µs | 181 µs | 225 µs | 205 µs |
-| find 100,000 | 234 ms | 3,343 ms | 1,674 ms | 2,073 ms |
-| insert one | 82 µs | 153 µs | 230 µs | 233 µs |
-| insert 1,000 in one call | 6.2 ms | 36.3 ms | 26.9 ms | 165 ms |
-| change a field, save | 96 µs | 145 µs | 311 µs | 221 µs |
+| get one by id | 81 µs | 181 µs | 226 µs | 209 µs |
+| find 100,000 | 239 ms | 3,351 ms | 1,715 ms | 2,103 ms |
+| insert one | 83 µs | 154 µs | 231 µs | 236 µs |
+| insert 1,000 in one call | 6.3 ms | 36.3 ms | 26.7 ms | 171 ms |
+| change a field, save | 100 µs | 148 µs | 316 µs | 229 µs |
 
-Measured on 10 December 2026 with bsonic's main before the 0.6.0 release (after [#471](https://github.com/kalaspuff/bsonic/pull/471) and [#472](https://github.com/kalaspuff/bsonic/pull/472)), PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15,
+Measured on 14 December 2026 with bsonic's main after the 0.7.3 release (after [#650](https://github.com/kalaspuff/bsonic/pull/650), [#652](https://github.com/kalaspuff/bsonic/pull/652) and [#656](https://github.com/kalaspuff/bsonic/pull/656)), PyMongo 4.20.3 and pydantic 2.14.4 on Python 3.15,
 against a standalone MongoDB 9.0.8 on the same machine (a VM on Apple silicon with 4 CPUs), with
 bsonic built as it is published. Your hardware will differ:
 [`scripts/benchmark.py`](https://github.com/kalaspuff/bsonic/blob/main/scripts/benchmark.py)
