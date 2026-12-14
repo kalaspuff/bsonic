@@ -25,6 +25,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   bind mount of a missing file makes) did the same. A `tlsCAFile` that is a directory, which the
   driver read as an authority of no certificates, so that every server was refused as
   `ServerSelectionError`, is refused by name too.
+- **Credentials given as keywords take the connection string's `authSource`**:
+  `Client("mongodb://db.internal/?authSource=app", username=..., password=...)` looked the user
+  up in `admin`, since the driver keeps a string's `authSource` only when the string holds a user,
+  and failed with `AuthenticationError` for a user of `app`. `auth_source=` still overrides it; a
+  string without `authSource` still looks a keyword user up in `admin`, as the deployment guide
+  says (the docstring of `auth_source` and the configuration reference said the string's
+  database, which holds only for a user of the string).
 
 ### Performance
 
