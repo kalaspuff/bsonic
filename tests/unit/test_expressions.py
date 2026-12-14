@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 import inspect
 import re
-import time
+import timeit
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
@@ -548,16 +548,36 @@ def test_no_condition_and_bools_are_refused_with_how_to_match_nothing_or_everyth
                 build(value)  # type: ignore[arg-type,operator]
 
 
-def test_conditions_combined_one_at_a_time_take_linear_time() -> None:
-    # Each & or | copied every part before it: 100,000 terms took 31 s, blocking the event loop.
-    terms = [User.age == number for number in range(50_000)]
-    started = time.perf_counter()
+def _chains(count: int) -> tuple[bsonic.Condition, bsonic.Condition, bsonic.Condition]:
+    terms = [User.age == number for number in range(count)]
     left = right = alternatives = terms[0]
     for term in terms[1:]:
         left = left & term
         right = term & right
         alternatives = alternatives | term
-    assert time.perf_counter() - started < 5  # ~0.1 s (the copies took ~25 s)
+    return left, right, alternatives
+
+
+def _step_cost(left: bsonic.Condition, right: bsonic.Condition, alternatives: bsonic.Condition) -> float:
+    # The fastest of several timings of one more &, & and | onto the chains: a loaded runner only
+    # makes some of them slower.
+    term = User.age == -1
+
+    def step() -> None:
+        left & term
+        term & right
+        alternatives | term
+
+    return min(timeit.repeat(step, number=200, repeat=7))
+
+
+def test_conditions_combined_one_at_a_time_take_linear_time() -> None:
+    # Each & or | copied every part before it: 100,000 terms took 31 s, blocking the event loop.
+    # Linear time means one more & or | costs the same however long the chain before it is
+    # (~1.2 µs each for 100 or 50,000 terms; copying made the longer ~300 times slower), which a
+    # slow runner cannot hide, where a bound on the whole loop failed on one that stalled.
+    left, right, alternatives = _chains(50_000)
+    assert _step_cost(left, right, alternatives) < 10 * _step_cost(*_chains(100))
     expected = [{"age": {"$eq": number}} for number in range(50_000)]
     assert where(left) == {"$and": expected}
     assert where(right) == {"$and": expected[::-1]}
