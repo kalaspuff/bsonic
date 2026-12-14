@@ -199,6 +199,16 @@ pub fn drop_elsewhere<T: Send + 'static>(value: T) {
     drop(handle().spawn_blocking(move || drop(value)));
 }
 
+/// Runs `future` on the runtime with nobody waiting for it (what a method hands over to finish in the
+/// background), or drops it right here once the runtime is shut down.
+pub fn spawn_detached<F: Future<Output = ()> + Send + 'static>(future: F) {
+    if is_shut_down() {
+        return;
+    }
+    // A runtime shut down meanwhile drops the future right here.
+    drop(handle().spawn(future));
+}
+
 /// The runtime's handle for a caller that may be one of its threads: theirs without taking
 /// [`RUNTIME`]'s lock, which a fork() child could find held for good if they took it.
 fn handle_here() -> Handle {
