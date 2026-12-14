@@ -418,8 +418,9 @@ async def _slow_items(client: bsonic.Client) -> bsonic.Collection:
     # matches keep the overrun small, and the whole call, unbounded, at seconds.
     items = client["shop"]["items"]
     await items.insert_many([{"_id": i, "s": "a" * 18 + "!"} for i in range(150)])
-    # One document whose matches alone take seconds: the limit stops them too.
-    await items.insert_one({"_id": "many", "s": ["a" * 18 + "!"] * 150})
+    # One document whose matches alone take seconds (beyond the bounds the tests check): the limit
+    # stops them too.
+    await items.insert_one({"_id": "many", "s": ["a" * 18 + "!"] * 300})
     return items
 
 
