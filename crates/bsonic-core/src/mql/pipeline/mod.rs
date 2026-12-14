@@ -56,6 +56,20 @@ pub trait Catalog {
     /// Calls `read` with the documents of a collection, in the collection's order; a collection
     /// that does not exist has none.
     fn read(&self, collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> Result<()>) -> Result<()>;
+
+    /// Calls `read` with the documents of a collection that an index finds for the equalities of
+    /// `filter` ([`Filter::lookups`](super::filter::Filter::lookups)), in the collection's order,
+    /// and returns `true`; returns `false` without calling it when no index finds them. `filter`
+    /// still decides which of them match.
+    fn read_indexed(
+        &self,
+        collection: &str,
+        filter: &super::filter::Filter,
+        read: &mut dyn FnMut(&[Doc<'_>]) -> Result<()>,
+    ) -> Result<bool> {
+        let _ = (collection, filter, read);
+        Ok(false)
+    }
 }
 
 /// A database without collections: every `$lookup` finds nothing.
@@ -538,6 +552,16 @@ fn into_raw_result(item: Item<'_>, limit: Option<usize>) -> Result<RawDocumentBu
         Some(limit) if result.as_bytes().len() > limit => Err(result_too_large(&result)),
         _ => Ok(result),
     }
+}
+
+/// Refuses a document a read of a view returns that takes more than a result may
+/// ([`MAX_RESULT_BYTES`]), as a server refuses it: a find of a view runs as an aggregation of the
+/// view's source, whose results are limited as [`Pipeline::run_raw_until_error`]'s are.
+pub fn check_result(result: &RawDocumentBuf) -> Result<()> {
+    if result.as_bytes().len() > MAX_RESULT_BYTES {
+        return Err(result_too_large(result));
+    }
+    Ok(())
 }
 
 /// A server's refusal of a result of more than [`MAX_RESULT_BYTES`]. MongoDB 8.0 reports a result

@@ -3,7 +3,7 @@
 
 use bson::{Bson, DateTime, Document, Timestamp, doc};
 
-use crate::filters::{decimal, regex};
+use crate::filters::{date, decimal, regex};
 use crate::harness::{Case, aggregate, aggregate_values, find};
 
 /// Documents with fields of several types.
@@ -1045,7 +1045,7 @@ fn joined(local: &str, foreign: &str, as_path: &str) -> Document {
 pub fn lookups() -> Vec<Case> {
     let docs = orders();
     let with_items = |case: Case| case.with_collection("items", &items());
-    vec![
+    let mut cases = vec![
         lookup("parse/not-an-object", &docs, vec![doc! {"$lookup": 1}]),
         lookup(
             "parse/from-not-a-string",
@@ -1163,6 +1163,175 @@ pub fn lookups() -> Vec<Case> {
             &docs,
             vec![joined("item", "sku", "found"), doc! {"$match": {"found.n": 2}}],
         )),
+    ];
+    cases.extend(through_indexes());
+    cases
+}
+
+/// Documents with values at `a` that an index of `foreignField` finds, or must not be asked
+/// for: numbers of each type, arrays (with duplicates, nested, empty, with null), null and
+/// missing values, a date, a document, a string and a regular expression.
+fn joining() -> Vec<Document> {
+    vec![
+        doc! {"_id": 1, "a": 1},
+        doc! {"_id": 2, "a": 2.0},
+        doc! {"_id": 3, "a": decimal("1")},
+        doc! {"_id": 4, "a": [2, 1]},
+        doc! {"_id": 5, "a": Bson::Null},
+        doc! {"_id": 6},
+        doc! {"_id": 7, "a": date(0)},
+        doc! {"_id": 8, "a": [1, 1]},
+        doc! {"_id": 9, "a": [[1]]},
+        doc! {"_id": 10, "a": {"x": 1}},
+        doc! {"_id": 11, "a": "1"},
+        doc! {"_id": 12, "a": []},
+        doc! {"_id": 13, "a": 3_i64},
+        doc! {"_id": 14, "a": [2, Bson::Null]},
+        doc! {"_id": 15, "a": regex("^1", "")},
+        doc! {"_id": 16, "a": [regex("^1", ""), 2]},
+        doc! {"_id": 17, "a": [{"b": 1}, {"b": [2, 3]}, {"c": 1}]},
+        doc! {"_id": 18, "a": f64::NAN},
+    ]
+}
+
+/// The documents [`joining`] joins with, at `k` and at the nested path `n.k`: a document with
+/// `k` 2 comes first, so that the collection's order differs from the order of the keys.
+fn keyed() -> Vec<Document> {
+    vec![
+        doc! {"_id": 20, "k": 2, "n": {"k": 2}},
+        doc! {"_id": 21, "k": 1, "n": {"k": 1}},
+        doc! {"_id": 22, "k": 1.0, "n": [{"k": 3}, {"k": 1.0}]},
+        doc! {"_id": 23, "k": decimal("1.0"), "n": {"k": decimal("1")}},
+        doc! {"_id": 24, "k": 1_i64},
+        doc! {"_id": 25, "k": "1"},
+        doc! {"_id": 26, "k": [1, 2, 1]},
+        doc! {"_id": 27, "k": Bson::Null, "n": {"k": Bson::Null}},
+        doc! {"_id": 28, "n": {}},
+        doc! {"_id": 29, "k": [[1], 3]},
+        doc! {"_id": 30, "k": date(0)},
+        doc! {"_id": 31, "k": [Bson::Null, 2]},
+        doc! {"_id": 32, "k": {"x": 1}},
+        doc! {"_id": 33, "k": []},
+        doc! {"_id": 34, "k": 3, "n": [{"k": [3, 1]}]},
+        doc! {"_id": 35, "k": regex("^1", "")},
+        doc! {"_id": 36, "k": f64::NAN},
+        doc! {"_id": 37, "k": decimal("NaN")},
+        doc! {"_id": 38, "k": 2_i64, "n": {"k": 2.0}},
+    ]
+}
+
+/// A `$lookup` of `localField` in `keyed`, keeping only the `_id`s of what each document found.
+fn keyed_lookup(local: &str, foreign: &str) -> Vec<Document> {
+    vec![
+        doc! {"$lookup": {"from": "keyed", "localField": local, "foreignField": foreign, "as": "found"}},
+        doc! {"$project": {"found": "$found._id"}},
+    ]
+}
+
+/// [`keyed_lookup`], with one document for each match, sorted: a server that reads through an
+/// index returns the matches of several values in the order it probes the index for them (and
+/// those of one value in the order of the index's keys), where the in-memory MongoDB returns them
+/// in the collection's order, as a server does without an index.
+fn keyed_matches(local: &str, foreign: &str) -> Vec<Document> {
+    vec![
+        doc! {"$lookup": {"from": "keyed", "localField": local, "foreignField": foreign, "as": "found"}},
+        doc! {"$unwind": {"path": "$found", "preserveNullAndEmptyArrays": true}},
+        doc! {"$project": {"found": "$found._id"}},
+        doc! {"$sort": {"_id": 1, "found": 1}},
+    ]
+}
+
+/// `$lookup` in its equality form reads the other collection through the index of `_id`, or one
+/// whose first key is `foreignField`, when one finds the values it joins with exactly (no null,
+/// array or regular expression): it finds the same documents as it does without one, in the
+/// collection's order.
+fn through_indexes() -> Vec<Case> {
+    let docs = joining();
+    let joined = |rule: &str, local: &str, foreign: &str| {
+        lookup(rule, &docs, keyed_matches(local, foreign)).with_collection("keyed", &keyed())
+    };
+    // The documents with one value at `a` (or none), which a server finds through an index of one
+    // key in the collection's order too.
+    let one_value = doc! {"$match": {"a": {"$not": {"$type": "array"}}}};
+    let in_order = |rule: &str, foreign: &str| {
+        let mut stages = vec![one_value.clone()];
+        stages.extend(keyed_lookup("a", foreign));
+        lookup(rule, &docs, stages).with_collection("keyed", &keyed())
+    };
+    let ids: Vec<Document> = joining()
+        .into_iter()
+        .map(|mut document| {
+            let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+            document.insert("_id", Bson::Int32(id.as_i32().unwrap_or(0) + 100));
+            document.insert("ref", document.get("a").cloned().unwrap_or(Bson::Null));
+            document.remove("a");
+            document
+        })
+        .collect();
+    // One document for each value an index of `_id` can hold (no arrays, null or regular
+    // expressions; 1 and 1.0 are the same key), in another order than their keys'.
+    let by_id = vec![
+        doc! {"_id": 2_i64},
+        doc! {"_id": 1.0},
+        doc! {"_id": "1"},
+        doc! {"_id": date(0)},
+        doc! {"_id": {"x": 1}},
+        doc! {"_id": 3},
+        doc! {"_id": f64::NAN},
+    ];
+    vec![
+        lookup("indexed/without-an-index", &docs, keyed_lookup("a", "k"))
+            .with_collection("keyed", &keyed())
+            .in_memory(),
+        in_order("indexed/one-value-in-the-collections-order", "k").with_index_of("keyed", doc! {"k": 1}, doc! {}),
+        in_order("indexed/one-value-of-a-nested-field-in-the-collections-order", "n.k").with_index_of(
+            "keyed",
+            doc! {"n.k": -1},
+            doc! {},
+        ),
+        joined("indexed/foreign-field", "a", "k").with_index_of("keyed", doc! {"k": 1}, doc! {}),
+        joined("indexed/foreign-field-descending", "a", "k").with_index_of("keyed", doc! {"k": -1}, doc! {}),
+        joined("indexed/first-of-a-compound-index", "a", "k").with_index_of("keyed", doc! {"k": 1, "n": 1}, doc! {}),
+        joined("indexed/second-of-a-compound-index", "a", "k").with_index_of("keyed", doc! {"n.k": 1, "k": 1}, doc! {}),
+        joined("indexed/sparse", "a", "k").with_index_of("keyed", doc! {"k": 1}, doc! {"sparse": true}),
+        joined("indexed/partial", "a", "k").with_index_of(
+            "keyed",
+            doc! {"k": 1},
+            doc! {"partialFilterExpression": {"k": {"$gt": 1}}},
+        ),
+        joined("indexed/hidden", "a", "k").with_index_of("keyed", doc! {"k": 1}, doc! {"hidden": true}),
+        joined("indexed/of-another-collation", "a", "k").with_index_of(
+            "keyed",
+            doc! {"k": 1},
+            doc! {"collation": {"locale": "en", "strength": 2}},
+        ),
+        joined("indexed/nested-foreign-field", "a", "n.k").with_index_of("keyed", doc! {"n.k": 1}, doc! {}),
+        joined("indexed/nested-local-field", "a.b", "k").with_index_of("keyed", doc! {"k": 1}, doc! {}),
+        joined("indexed/local-field-by-position", "a.1", "k").with_index_of("keyed", doc! {"k": 1}, doc! {}),
+        joined("indexed/foreign-field-by-position", "a", "k.0").with_index_of("keyed", doc! {"k.0": 1}, doc! {}),
+        lookup(
+            "indexed/of-the-collection-itself",
+            &docs,
+            vec![
+                doc! {"$lookup": {"from": "c", "localField": "a", "foreignField": "a", "as": "found"}},
+                doc! {"$unwind": {"path": "$found", "preserveNullAndEmptyArrays": true}},
+                doc! {"$project": {"found": "$found._id"}},
+                doc! {"$sort": {"_id": 1, "found": 1}},
+            ],
+        )
+        .with_index(doc! {"a": 1}, doc! {}),
+        lookup(
+            "indexed/by-id",
+            &ids,
+            vec![
+                doc! {"$lookup": {"from": "keyed", "localField": "ref", "foreignField": "_id", "as": "found"}},
+                doc! {"$unwind": {"path": "$found", "preserveNullAndEmptyArrays": true}},
+                doc! {"$project": {"found": "$found._id"}},
+                doc! {"$sort": {"_id": 1, "found": 1}},
+            ],
+        )
+        .with_collection("keyed", &by_id)
+        .in_memory(),
     ]
 }
 
@@ -1561,7 +1730,49 @@ pub fn memory() -> Vec<Case> {
         )
         .with_collection("f", &foreign),
     ]);
+    cases.extend(view_results());
     cases.extend(find_sorts());
+    cases
+}
+
+/// What a find of a view returns takes up to 16 MiB and 16 KiB, as the results of an
+/// aggregation do: a server runs it as an aggregation of the view's source, the view's pipeline
+/// first, so only what the find returns counts (its filter, limit and projection may leave out
+/// or make small a document of the view that is larger).
+fn view_results() -> Vec<Case> {
+    let large = vec![doc! {"$set": {"b": vec![Bson::String("$s".to_owned()); 16]}}];
+    let small_first: Vec<Document> = std::iter::once(doc! {"_id": 0, "s": "x", "u": []}).chain(unwinding(1)).collect();
+    let mut cases = vec![
+        find("memory/view/find-refused-past-16-mib", &unwinding(1), doc! {}).on_view(large.clone()),
+        find("memory/view/find-refused-with-the-documents-before", &small_first, doc! {}).on_view(large.clone()),
+        find("memory/view/find-projecting-it-small", &small_first, doc! {})
+            .projection(doc! {"b": 0})
+            .on_view(large.clone()),
+        find("memory/view/find-projecting-it-small-by-inclusion", &small_first, doc! {})
+            .projection(doc! {"u": 1})
+            .on_view(large.clone()),
+        find("memory/view/find-filtering-it-out", &small_first, doc! {"_id": 0}).on_view(large.clone()),
+        find("memory/view/find-limited-before-it", &small_first, doc! {}).limit(1).on_view(large.clone()),
+        find("memory/view/find-sorted-and-limited-before-it", &small_first, doc! {})
+            .sort(doc! {"_id": 1})
+            .limit(1)
+            .on_view(large.clone()),
+        find("memory/view/find-skipping-it", &small_first, doc! {})
+            .sort(doc! {"_id": -1})
+            .skip(1)
+            .on_view(large.clone()),
+        aggregate("memory/view/aggregate-refused-past-16-mib", &unwinding(1), vec![doc! {"$match": {}}]).on_view(large),
+    ];
+    // A result of exactly 16 MiB and 16 KiB, and one byte more (as `memory/result/...`).
+    for (name, extra) in
+        [("memory/view/find-takes-16-mib-and-16-kib", 0), ("memory/view/find-refused-one-byte-past", 1)]
+    {
+        let fill = MIB + 16 * 1024 - 21 + extra;
+        let view = vec![
+            doc! {"$replaceWith": {"b": {"$concat": vec![Bson::String("$s".to_owned()); 15]}, "c": "z".repeat(fill)}},
+        ];
+        cases.push(find(name, &unwinding(1), doc! {}).on_view(view));
+    }
     cases
 }
 

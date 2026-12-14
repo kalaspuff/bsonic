@@ -924,6 +924,25 @@ impl MemoryBackend {
     }
 }
 
+/// What a find of a view returns: its documents up to the first that takes more than a result
+/// may (a server runs the find as an aggregation of the view's source, and refuses it as it
+/// refuses a pipeline's result, 10334), which fails the find when the first batch would hold it,
+/// and the `getMore` that would read it otherwise (the error returned beside the documents).
+fn view_results(mut found: Vec<Stored>, batch_size: Option<u32>) -> Result<(Vec<Stored>, Option<Error>)> {
+    let Some((position, error)) = found
+        .iter()
+        .enumerate()
+        .find_map(|(position, document)| mql::pipeline::check_result(document).err().map(|error| (position, error)))
+    else {
+        return Ok((found, None));
+    };
+    found.truncate(position);
+    if cursor::fails_first_batch(&found, batch_size) {
+        return Err(engine_error(mql::projection::context(error, "PlanExecutor error during aggregation")));
+    }
+    Ok((found, Some(engine_error(mql::projection::context(error, "Executor error during getMore")))))
+}
+
 /// An error of a `findAndModify` as it ran (its query, or its update of the document found or
 /// upserted): "Plan executor error during findAndModify :: caused by :: ...".
 fn find_and_modify_error(error: mql::Error) -> mql::Error {
@@ -1086,6 +1105,25 @@ impl Catalog for StateCatalog<'_> {
         let (documents, _held) = views::read(self.state, &namespace, self.reader, self.options, self.depth)?;
         let docs: Vec<Doc<'_>> = documents.iter().map(|document| Doc::Raw(document)).collect();
         read(&docs)
+    }
+
+    fn read_indexed(
+        &self,
+        collection: &str,
+        filter: &mql::filter::Filter,
+        read: &mut dyn FnMut(&[Doc<'_>]) -> mql::Result<()>,
+    ) -> mql::Result<bool> {
+        // A collection's documents that an index finds, in its order (a view's go through its
+        // pipeline, which no index of its source bounds).
+        let namespace = Namespace::new(self.database, collection);
+        let Some(found) = self.state.collection(&namespace).filter(|found| found.view.is_none()) else {
+            return Ok(false);
+        };
+        let Some(candidates) = found.candidates(&filter.lookups()) else { return Ok(false) };
+        let documents = found.read(&candidates, self.reader);
+        let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
+        read(&docs)?;
+        Ok(true)
     }
 }
 
@@ -2179,11 +2217,19 @@ impl Backend for MemoryBackend {
                     Err(error) => return Step::Done(Err(error)),
                 };
                 let found = self.select(state, namespace, find, request.options.hint.as_ref(), reader, Query::Find);
-                Step::Done(found.and_then(|found| {
+                let found = found.and_then(|found| {
                     self.project(find, namespace, found.into_iter().map(|(_, document)| document).collect())
-                }))
+                });
+                Step::Done(match found {
+                    Ok(found) if state.view(namespace).is_some() => view_results(found, request.batch_size),
+                    found => found.map(|found| (found, None)),
+                })
             })
             .await?;
+        let (found, error) = found;
+        if let Some(error) = error {
+            return Ok(cursor::page(self, namespace, found, request.batch_size, Some(error)));
+        }
         let batch_size = if single_batch { None } else { request.batch_size };
         if single_batch {
             let mut array = RawArrayBuf::new();
@@ -3086,6 +3132,46 @@ mod tests {
         assert!(!compound.may_give_order(&[("n.k", true), ("x", true)]));
         assert!(index(bson::rawdoc! {"k": "hashed"}).may_give_order(&[("x", true)]));
         assert!(!index(bson::rawdoc! {"_id": 1}).may_give_order(&[("_id", true), ("k", true)]));
+    }
+
+    /// The `_id`s of the documents of `collection` that a `$lookup` whose join filter is `filter`
+    /// reads through the catalog of database `test`, in the order it reads them.
+    fn joined(state: &State, collection: &str, filter: bson::Document) -> Vec<i32> {
+        let options = mql::Options::new(mql::Version::V8_0);
+        let catalog = StateCatalog { state, database: "test", reader: Reader::Latest, options: &options, depth: 0 };
+        let filter = mql::filter::Filter::parse(&filter, &options).expect("parses");
+        let mut ids = Vec::new();
+        let mut collect = |documents: &[Doc<'_>]| {
+            ids.extend(documents.iter().map(|document| match document.get("_id") {
+                Some(Value::Int32(id)) => id,
+                _ => -1,
+            }));
+            Ok(())
+        };
+        if !catalog.read_indexed(collection, &filter, &mut collect).expect("read") {
+            catalog.read(collection, &mut collect).expect("read");
+        }
+        ids
+    }
+
+    /// A `$lookup` reads the documents that the index of `_id`, or of its `foreignField`, finds
+    /// for the values it joins with, in the collection's order; every document when no index finds
+    /// them (its join filter still decides which match).
+    #[test]
+    fn a_lookup_reads_the_documents_an_index_finds() {
+        let (state, _) = collection_of(2000);
+        let read = |filter: bson::Document| joined(&state, "items", filter);
+        assert_eq!(read(bson::doc! {"_id": {"$eq": 1500}}), vec![1500]);
+        assert_eq!(read(bson::doc! {"_id": {"$in": [1500.0, 3_i64, 99_999]}}), vec![3, 1500]);
+        let keyed = read(bson::doc! {"key": {"$in": [8, 7]}});
+        assert_eq!(keyed.len(), 40);
+        assert!(keyed.is_sorted(), "in the collection's order: {keyed:?}");
+        // No index, or values an index does not find exactly: every document.
+        assert_eq!(read(bson::doc! {"plain": {"$eq": 7}}).len(), 2000);
+        assert_eq!(read(bson::doc! {"key": {"$eq": null}}).len(), 2000);
+        assert_eq!(read(bson::doc! {"key": {"$eq": [7]}}).len(), 2000);
+        assert_eq!(read(bson::doc! {"$or": [{"key": {"$eq": 7}}, {"key": {"$eq": 8}}]}).len(), 2000);
+        assert!(joined(&state, "nothing_here", bson::doc! {"_id": {"$eq": 1}}).is_empty());
     }
 
     /// Dropping every index (`"*"`) of a collection without indexes (a time series collection
