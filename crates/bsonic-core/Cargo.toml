@@ -24,10 +24,6 @@ parking_lot.workspace = true
 serde.workspace = true
 tokio.workspace = true
 
-# For its `prebuilt-nasm` feature only (the workspace's Cargo.toml says why).
-[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-aws-lc-rs.workspace = true
-
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # The differential tests of the query engine (tests/mql_differential) ask a real mongod through
