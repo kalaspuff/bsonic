@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **A `tlsCertificateKeyFile` that cannot be read is a `ConfigurationError` that names it**: a
+  missing or unreadable client certificate raised `NetworkError: network error: No such file or
+  directory (os error 2)`, which names no file and says to retry (`retryable` is true for network
+  errors), as an application's retry loop then did for nothing. A `tlsCAFile` that cannot be read
+  was already a `ConfigurationError` that names it.
+
 ## [0.7.3] - 2026-12-13
 
 bsonic 0.7.3 is a release of fixes, from two trials of 0.7.2 (a web backend on a replica set, with

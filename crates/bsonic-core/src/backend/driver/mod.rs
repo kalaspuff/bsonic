@@ -25,7 +25,7 @@ use mongodb::options::{
     CollectionOptions, Compressor, CountOptions, DatabaseOptions, DeleteManyModel, DeleteOneModel, DeleteOptions,
     DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, FindOneOptions,
     FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference, ReadPreferenceOptions,
-    ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions,
+    ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions, Tls,
     TransactionOptions as DriverTransactionOptions, UpdateManyModel, UpdateModifications, UpdateOneModel,
     UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
 };
@@ -280,6 +280,25 @@ fn read_preference(config: &ReadPreferenceConfig) -> Result<ReadPreference> {
     })
 }
 
+/// Refuses a `tlsCertificateKeyFile` that cannot be read, naming it: the driver reads it as the
+/// client is made, and its I/O error, which names no file, would be a retryable network error.
+/// (The driver names a `tlsCAFile` it cannot read in a TLS configuration error of its own.)
+fn check_tls_files(tls: Option<&Tls>) -> Result<()> {
+    let Some(Tls::Enabled(options)) = tls else {
+        return Ok(());
+    };
+    if let Some(path) = &options.cert_key_file_path
+        && let Err(error) = std::fs::File::open(path)
+    {
+        return Err(Error::config(format!(
+            "invalid TLS configuration: tlsCertificateKeyFile {} cannot be read ({error}): give it the path of a PEM \
+             file with the client's certificate and its unencrypted private key",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 async fn client_options(
     config: &ClientConfig,
     events: Arc<EventBus>,
@@ -289,6 +308,7 @@ async fn client_options(
     let mut options =
         ClientOptions::parse(&config.uri).await.map_err(|error| errors::configuration(error, &config.uri))?;
     errors::check_credential(options.credential.as_ref())?;
+    check_tls_files(options.tls.as_ref())?;
     deployment.1.lock().set_name.clone_from(&options.repl_set_name);
     if let Some(name) = &config.app_name {
         options.app_name = Some(name.clone());
