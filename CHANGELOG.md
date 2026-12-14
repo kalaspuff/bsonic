@@ -18,6 +18,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   certificate, or `tlsInsecure=true` for a test deployment only. `tlsDisableOCSPEndpointCheck`,
   which failed as an "Unsupported option at offset N" without its name, is refused by name too
   (bsonic's TLS contacts no OCSP endpoint: leave it out).
+- **A `tlsCertificateKeyFile` that cannot be read is a `ConfigurationError` that names it**: a
+  missing or unreadable client certificate raised `NetworkError: network error: No such file or
+  directory (os error 2)`, which names no file and says to retry (`retryable` is true for network
+  errors), as an application's retry loop then did for nothing; a directory in its place (what a
+  bind mount of a missing file makes) did the same. A `tlsCAFile` that is a directory, which the
+  driver read as an authority of no certificates, so that every server was refused as
+  `ServerSelectionError`, is refused by name too.
 
 ### Performance
 

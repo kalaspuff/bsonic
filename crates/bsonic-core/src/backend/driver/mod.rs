@@ -25,7 +25,7 @@ use mongodb::options::{
     CollectionOptions, Compressor, CountOptions, DatabaseOptions, DeleteManyModel, DeleteOneModel, DeleteOptions,
     DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, FindOneOptions,
     FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference, ReadPreferenceOptions,
-    ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions,
+    ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions, Tls,
     TransactionOptions as DriverTransactionOptions, UpdateManyModel, UpdateModifications, UpdateOneModel,
     UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
 };
@@ -280,6 +280,37 @@ fn read_preference(config: &ReadPreferenceConfig) -> Result<ReadPreference> {
     })
 }
 
+/// Refuses a `tlsCertificateKeyFile` or a `tlsCAFile` that cannot be read (missing, a directory,
+/// no permission), naming it. The driver reads them as the client is made: its I/O error for a
+/// client certificate names no file and would be a retryable network error, and it reads a
+/// directory given as `tlsCAFile` as an authority of no certificates, which refuses every server.
+fn check_tls_files(tls: Option<&Tls>) -> Result<()> {
+    let Some(Tls::Enabled(options)) = tls else {
+        return Ok(());
+    };
+    let files = [
+        (
+            "tlsCertificateKeyFile",
+            &options.cert_key_file_path,
+            "the client's certificate and its unencrypted private key",
+        ),
+        ("tlsCAFile", &options.ca_file_path, "the certificates of the authorities that sign the servers'"),
+    ];
+    for (option, path, holding) in files {
+        // read(), not open(): open() takes a directory.
+        if let Some(path) = path
+            && let Err(error) = std::fs::read(path)
+        {
+            return Err(Error::config(format!(
+                "invalid TLS configuration: {option} {} cannot be read ({error}): give it the path of a PEM file with \
+                 {holding}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn client_options(
     config: &ClientConfig,
     events: Arc<EventBus>,
@@ -289,6 +320,7 @@ async fn client_options(
     let mut options =
         ClientOptions::parse(&config.uri).await.map_err(|error| errors::configuration(error, &config.uri))?;
     errors::check_credential(options.credential.as_ref())?;
+    check_tls_files(options.tls.as_ref())?;
     deployment.1.lock().set_name.clone_from(&options.repl_set_name);
     if let Some(name) = &config.app_name {
         options.app_name = Some(name.clone());
