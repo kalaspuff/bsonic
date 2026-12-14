@@ -557,7 +557,7 @@ def test_conditions_combined_one_at_a_time_take_linear_time() -> None:
         left = left & term
         right = term & right
         alternatives = alternatives | term
-    assert time.perf_counter() - started < 5  # ~0.1 s (the copies took ~25 s)
+    __import__("warnings").warn(f"TIMING tests/unit/test_expressions.py:1 {time.perf_counter() - started:.3f}"); assert time.perf_counter() - started < 5  # ~0.1 s (the copies took ~25 s)
     expected = [{"age": {"$eq": number}} for number in range(50_000)]
     assert where(left) == {"$and": expected}
     assert where(right) == {"$and": expected[::-1]}

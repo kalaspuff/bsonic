@@ -147,12 +147,13 @@ jobs:
           key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
       - run: uv sync
       - name: Tests
-        run: uv run pytest -n auto --dist worksteal --durations=15
+        run: uv run --with pytest-repeat pytest tests/unit -n auto --dist worksteal --durations=15 --count 5 -W "always::UserWarning" -rf 2>&1 | grep -E "TIMING|passed|failed|FAILED|Error" ; exit ${PIPESTATUS[0]}
+        shell: bash
       # What an application's tests run on there (bsonic.testing, the pytest plugin): the integration
       # tests on the in-memory MongoDB, as `make test-memory` runs them (bash, since Windows has no make).
       # Each combination runs even when one before it fails, so that one run shows every failure.
       - name: Integration tests on the in-memory MongoDB, as MongoDB 8.0 and 7.0, a replica set and a standalone server
-        if: runner.os == 'Windows' || matrix.python != '3.12'
+        if: always()
         shell: bash
         env:
           BSONIC_TEST_BACKEND: memory
@@ -162,7 +163,7 @@ jobs:
             for topology in replica_set standalone; do
               echo "::group::in-memory MongoDB $version $topology"
               BSONIC_TEST_MEMORY_VERSION=$version BSONIC_TEST_MEMORY_TOPOLOGY=$topology \
-                uv run pytest tests/integration -n auto --dist worksteal --durations=10 -q || failed+=("$version $topology")
+                uv run --with pytest-repeat pytest tests/integration -n auto --dist worksteal --durations=10 -q --count 3 -rf || failed+=("$version $topology")
               echo "::endgroup::"
             done
           done

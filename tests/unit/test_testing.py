@@ -432,11 +432,11 @@ async def test_a_command_stops_at_its_time_limit_with_the_servers_code() -> None
         with pytest.raises(bsonic.OperationTimeoutError, match="operation exceeded time limit") as caught:
             await items.find(_SLOW, max_time=0.05).to_list()
         assert (caught.value.code, caught.value.code_name) == (50, "MaxTimeMSExpired")
-        assert time.perf_counter() - started < 2.5
+        __import__("warnings").warn(f"TIMING tests/unit/test_testing.py:1 {time.perf_counter() - started:.3f}"); assert time.perf_counter() - started < 2.5
         started = time.perf_counter()
         with pytest.raises(bsonic.OperationTimeoutError):
             await items.find({"_id": "many", **_SLOW}, max_time=0.05).to_list()
-        assert time.perf_counter() - started < 2.5
+        __import__("warnings").warn(f"TIMING tests/unit/test_testing.py:2 {time.perf_counter() - started:.3f}"); assert time.perf_counter() - started < 2.5
         async with client.start_session() as session:
             await session.start_transaction()
             with pytest.raises(bsonic.OperationTimeoutError):
@@ -460,11 +460,11 @@ async def test_a_command_stops_at_the_clients_timeout() -> None:
             started = time.perf_counter()
             with pytest.raises(bsonic.OperationTimeoutError, match="client's timeout"):
                 await call()
-            assert time.perf_counter() - started < 2.5
+            __import__("warnings").warn(f"TIMING tests/unit/test_testing.py:3 {time.perf_counter() - started:.3f}"); assert time.perf_counter() - started < 2.5
         started = time.perf_counter()
         with pytest.raises(bsonic.WriteOutcomeUnknownError):
             await items.update_many(_SLOW, {"$set": {"seen": True}})
-        assert time.perf_counter() - started < 2.5
+        __import__("warnings").warn(f"TIMING tests/unit/test_testing.py:4 {time.perf_counter() - started:.3f}"); assert time.perf_counter() - started < 2.5
         assert await items.count_documents({"seen": True}) == 0
 
 
