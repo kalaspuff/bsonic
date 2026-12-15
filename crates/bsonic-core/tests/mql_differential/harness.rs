@@ -38,6 +38,10 @@ pub struct Find {
     pub skip: Option<i64>,
     pub limit: Option<i64>,
     pub collation: Option<Document>,
+    /// `allowDiskUse` (the server's default, which lets a sort use the disk, when `None`).
+    pub allow_disk_use: Option<bool>,
+    /// The index to read through: its name, or `{$natural: 1}`.
+    pub hint: Option<Bson>,
 }
 
 /// One statement of an `update` command.
@@ -221,11 +225,18 @@ impl Case {
         self
     }
 
-    /// An `aggregate` case with `allowDiskUse: false`.
+    /// A `find` case that reads through an index (its name) or scans (`{$natural: 1}`).
+    pub fn hint(mut self, hint: impl Into<Bson>) -> Self {
+        self.find_mut().hint = Some(hint.into());
+        self
+    }
+
+    /// An `aggregate` or `find` case with `allowDiskUse: false`.
     pub fn without_disk_use(mut self) -> Self {
         match &mut self.request {
             Request::Aggregate { allow_disk_use, .. } => *allow_disk_use = Some(false),
-            _ => panic!("{} is not an aggregate case", self.name),
+            Request::Find(find) => find.allow_disk_use = Some(false),
+            _ => panic!("{} is neither an aggregate nor a find case", self.name),
         }
         self
     }
@@ -522,6 +533,12 @@ pub fn describe_request(request: &Request) -> String {
             if let Some(collation) = &find.collation {
                 let _ = write!(out, ", collation: {}", shell_document(collation));
             }
+            if let Some(hint) = &find.hint {
+                let _ = write!(out, ", hint: {}", shell(hint));
+            }
+            if let Some(allow) = find.allow_disk_use {
+                let _ = write!(out, ", allowDiskUse: {allow}");
+            }
             out.push_str(" }");
             out
         }
@@ -794,6 +811,12 @@ fn server_answer(database: &Database, case: &Case) -> Answer {
             if let Some(collation) = &find.collation {
                 request.insert("collation", collation.clone());
             }
+            if let Some(allow) = find.allow_disk_use {
+                request.insert("allowDiskUse", allow);
+            }
+            if let Some(hint) = &find.hint {
+                request.insert("hint", hint.clone());
+            }
             request.insert("batchSize", 100_000);
             // A server refuses `singleBatch` in a find of a view (168), which it runs as an
             // aggregation; a batch of 16 MiB may not hold its documents either.
@@ -913,7 +936,7 @@ pub fn run_on_engine(case: &Case, version: mql::Version, database: &str) -> Answ
             .unwrap_or_else(Answer::from);
     }
     match &case.request {
-        Request::Find(find) => engine_find(&case.documents, find, &options).unwrap_or_else(Answer::from),
+        Request::Find(find) => engine_find(case, find, &options).unwrap_or_else(Answer::from),
         Request::Update(update) => engine_update(&case.documents, update, &options),
         Request::Aggregate { pipeline, collation, variables, allow_disk_use } => {
             if collation.is_some() {
@@ -1005,7 +1028,16 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
                 skip: find.skip.map(|skip| u64::try_from(skip).expect("a skip of at least 0")),
                 limit: find.limit,
                 batch_size: Some(100_000),
-                options: QueryOptions { collation: find.collation.as_ref().map(raw), ..QueryOptions::default() },
+                allow_disk_use: find.allow_disk_use,
+                options: QueryOptions {
+                    collation: find.collation.as_ref().map(raw),
+                    hint: find.hint.as_ref().map(|hint| match hint {
+                        Bson::String(name) => bsonic_core::backend::Hint::Name(name.clone()),
+                        Bson::Document(keys) => bsonic_core::backend::Hint::Keys(raw(keys)),
+                        other => panic!("a hint of {other}"),
+                    }),
+                    ..QueryOptions::default()
+                },
                 ..FindRequest::default()
             };
             // Documents of a view may fill a batch of 16 MiB: read the batches after it too.
@@ -1171,7 +1203,8 @@ fn in_id_order(documents: &mut [mql::value::Doc<'_>]) {
         .sort_by(|a, b| mql::compare::compare(a.get("_id").unwrap_or(null), b.get("_id").unwrap_or(null), &simple));
 }
 
-fn engine_find(documents: &[Document], find: &Find, options: &mql::Options) -> Result<Answer, mql::Error> {
+fn engine_find(case: &Case, find: &Find, options: &mql::Options) -> Result<Answer, mql::Error> {
+    let documents = &case.documents;
     if find.collation.is_some() {
         return Ok(Answer::NotImplemented("collations".to_owned()));
     }
@@ -1182,12 +1215,32 @@ fn engine_find(documents: &[Document], find: &Find, options: &mql::Options) -> R
         skip: find.skip.map(|skip| u64::try_from(skip).expect("a skip of at least 0")),
         limit: find.limit.map(|limit| u64::try_from(limit).expect("a limit of at least 0")),
     };
-    let parsed = mql::find::Find::parse(spec, options)?;
+    let mut parsed = mql::find::Find::parse(spec, options)?;
+    if find.allow_disk_use == Some(false) {
+        parsed = parsed.without_disk_use();
+    }
     let mut docs: Vec<mql::value::Doc<'_>> = documents.iter().map(Into::into).collect();
     if parsed.reads_id_index() {
         in_id_order(&mut docs);
     }
-    let found = parsed.select(&docs, NAMESPACE)?;
+    // The server sorts in memory unless an index gives the order: that of `_id` for a sort by
+    // `_id`, or of the case's indexes one whose first key is the sort's first path (the in-memory
+    // MongoDB decides it in full); with a hint, the hinted one.
+    let first = parsed.sort_pattern().first().map(|(path, _)| (*path).to_owned());
+    let gives = |spec: &Document| {
+        spec.get_document("key").ok().and_then(|key| key.keys().next()).is_some_and(|key| Some(key) == first.as_ref())
+    };
+    let indexed = match &find.hint {
+        None => parsed.sorts_by_id() || case.indexes.iter().any(gives),
+        Some(Bson::String(name)) if name == "_id_" => parsed.sorts_by_id(),
+        Some(Bson::String(name)) => {
+            case.indexes.iter().any(|spec| spec.get_str("name").ok() == Some(name.as_str()) && gives(spec))
+        }
+        Some(_) => false,
+    };
+    let version = options.version;
+    let found =
+        parsed.select_sorting(&docs, &|error| mql::find::executor_error(error, NAMESPACE, version), !indexed)?;
     let context = mql::expression::Context::default();
     let projected: Result<Vec<Document>, mql::Error> =
         found.into_iter().map(|index| parsed.project(docs[index], &context, NAMESPACE)).collect();
