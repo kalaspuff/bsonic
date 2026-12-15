@@ -31,9 +31,9 @@ refused as servers refuse them. There is no new API.
 - **The in-memory MongoDB refuses two finds that servers refuse**: a find of a view that would
   return a document over 16 MiB and 16 KiB (`CommandError` 10334, in the batch that would hold
   it), and a find with `allow_disk_use=False` whose sort holds more than 100 MiB of the documents
-  it matches, when no index gives the sort's order (292). It answered both: a find that sorts that much
-  needs `allow_disk_use` left unset or `True`, on a server as now in memory. Servers are
-  unchanged.
+  it matches, when no index gives the sort's order (292). The in-memory MongoDB answered both
+  before: a find that sorts that much needs `allow_disk_use` left unset or `True`, as it does on a
+  server. Servers are unchanged.
 
 ### Dependencies
 
