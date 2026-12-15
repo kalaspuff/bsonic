@@ -50,7 +50,8 @@ source of each page are run and type-checked in CI (`scripts/check_guides.py`).
 bsonic is alpha: the API may change in 0.x minor versions, and the
 [changelog](../CHANGELOG.md) says what changed. Known limits of this release:
 
-- Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
+- Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509 (with no user named: the server takes it
+  from the client certificate), PLAIN (LDAP) or MONGODB-OIDC on
   Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
   Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client keys and zstd
   compression: a connection string that asks for one fails at first use with

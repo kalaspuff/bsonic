@@ -8,6 +8,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **MONGODB-X509 with a user named is refused with what to do**: a client of
+  `authMechanism=MONGODB-X509` that named its user, in the connection string or as `username=`,
+  failed each connection with `AuthenticationError: ... Authentication failed`, even for the
+  certificate's own subject, because the MongoDB driver (mongodb 3.10 and 3.11) sends the user to
+  the server's `authenticate` as `username`, a field the server refuses (it takes `user`). Such a
+  client now fails at first use with a `ConfigurationError` that says to leave the user out: the
+  server then authenticates it as the subject of its certificate. The user is refused rather than
+  dropped, so that a client naming one user never authenticates as another (#672).
+
 ### The in-memory MongoDB
 
 - **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
