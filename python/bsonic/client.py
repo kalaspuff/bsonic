@@ -121,12 +121,14 @@ class Client:
         uri: The connection string.
         app_name: The application name the server shows in its logs and ``currentOp`` (at most
             128 bytes of UTF-8).
-        username: The user to authenticate as (instead of the connection string's).
+        username: The user to authenticate as (instead of the connection string's), with the
+            connection string's ``authMechanism`` and ``authMechanismProperties``.
         password: The user's password (never shown by ``repr()`` or in messages).
         auth_source: The database that holds the user's credentials (default: the connection
             string's ``authSource``; else, for a user of the connection string, its database, and
-            for ``username``, ``admin``). The ``authSource`` of a ``mongodb+srv://`` cluster's DNS
-            TXT record applies to a user of the connection string alone.
+            for ``username``, ``admin``, or ``$external`` with the string's ``authMechanism=PLAIN``,
+            ``MONGODB-X509`` or ``MONGODB-OIDC``). The ``authSource`` of a ``mongodb+srv://``
+            cluster's DNS TXT record applies to a user of the connection string alone.
         connect_timeout: Time limit to establish a connection (seconds or ``timedelta``;
             default 10 s).
         server_selection_timeout: How long an operation waits for a suitable server, such as a

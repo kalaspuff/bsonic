@@ -48,6 +48,12 @@ field, regular expressions in `$in`, symbols, collations) have to hold exactly.
   as its latest or not at all, and the indexes hold its keys. A read by `_id` or through an index in
   a transaction therefore reads the records found and those changed since the oldest open snapshot,
   rather than scan the collection as it did.
+* **`$lookup` reads the same way** (added for [issue #667](https://github.com/kalaspuff/bsonic/issues/667)).
+  The filter a `$lookup` builds for each document (`$eq` of the value at `localField`, `$in` of
+  several) goes to the other collection's indexes as a find's does, through the catalog the
+  pipeline reads (`Catalog::read_indexed`); a view, a value the index cannot find exactly, or no
+  index of `foreignField` reads every document, in the same loop as before. The matches come in
+  the collection's order either way.
 * **Held to the server.** The differential tests run cases with indexes on the in-memory MongoDB
   too (`index/...`), on 7.0 and 8.0, for each rule above, and the cases of `$in` on the engine.
 
@@ -68,3 +74,7 @@ field, regular expressions in `$in`, symbols, collations) have to hold exactly.
   would fail on one of them no longer fails the query, as on a server that reads through the index.
   The documents still come in the collection's order, not the index's (the parity notes list that
   difference).
+* A `join()` of 100 documents over a collection of 2,000 took 13.5 ms of CPU and takes 0.71 ms,
+  and one whose `$lookup` runs for all 2,000 took 262 ms and takes 5.0 ms (`--profile dist` wheels,
+  Python 3.15); a `$lookup` no index serves reads as fast as before, which keeping its loop where
+  it was, rather than passing it through the new read, was needed for (that form was 35% slower).

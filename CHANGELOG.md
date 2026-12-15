@@ -8,6 +8,106 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### The in-memory MongoDB
+
+- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
+  view as an aggregation of the view's source, and refuses a document it would return that takes
+  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
+  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
+  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
+  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
+  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
+  "Serializing Document failed").
+
+## [0.7.4] - 2026-12-15
+
+bsonic 0.7.4 is a release of fixes, most of them found by running bsonic for the first time
+against deployments that need users and take only TLS, as production deployments do (CI now runs
+the whole integration suite on such a replica set). Credentials given as keywords take the
+connection string's `authSource` and `authMechanism`, a refused authentication says what to check,
+and TLS options and files that bsonic cannot use are refused by name with a `ConfigurationError`
+rather than a retried `NetworkError`. Closing a cursor while its next batch comes gives its
+connection back, the in-memory MongoDB refuses a command that would hold too much with an error
+rather than abort the test process, and reads its indexes in a `$lookup`, which makes a
+`join()` of 100 documents there 19 times faster. A few hot paths are faster too. There is no new API.
+
+**Upgrading from 0.7.3.** Nothing needs changing for code that works as it should; check these
+(details below):
+
+- **Credentials given as keywords take the connection string's `authSource`**: with
+  `Client("mongodb://db.internal/?authSource=app", username=..., password=...)` the user is looked
+  up in `app`, where 0.7.3 looked it up in `admin`. A client whose user is in `admin` and whose
+  string names another `authSource` now fails with `AuthenticationError`: take `authSource` out of
+  the string, or pass `auth_source="admin"`. A string without `authSource` still looks a keyword
+  user up in `admin`, and `auth_source=` still overrides the string. A string's `authMechanism`
+  (with `authMechanismProperties`) now applies to keyword users too, where SCRAM and PLAIN were
+  refused with `ConfigurationError` ("No username provided").
+- **A TLS file that cannot be read is a `ConfigurationError` that names it**, raised by the
+  startup `ping()` and not retryable: a missing or unreadable `tlsCertificateKeyFile`, or a
+  directory in its place, raised a retryable `NetworkError` ("No such file or directory"), which
+  retry loops retried; a `tlsCAFile` that is a directory refused every server, a
+  `ServerSelectionError` after `server_selection_timeout`. A missing `tlsCAFile` was a
+  `ConfigurationError` already.
+- **Messages**: a refused authentication's `AuthenticationError` says what to check (the user
+  name, its password and the database that holds the user; `authMechanism=SCRAM-SHA-1` for a user
+  of SCRAM-SHA-1 alone on MongoDB 9.0; the subject of a client certificate for `$external`), and
+  `tlsAllowInvalidHostnames` and `tlsDisableOCSPEndpointCheck`, refused as before with a
+  `ConfigurationError`, are named in it rather than reported as "Unsupported option at offset N".
+  Tests that match on message text need to follow.
+- **The in-memory MongoDB refuses what servers refuse, and what would exhaust memory**: a
+  document of an aggregation's results over 16 MiB and 16 KiB (`CommandError` 10334), a `$sort`
+  or `$group` over 100 MiB with `allow_disk_use=False` (292), a `$push` or `$addToSet` over 100 MiB (146) and
+  `$lookup` matches of one document over 100 MiB (4568, or 146 as 8.0's slot-based engine
+  answers), which it used to answer; and one command that holds more than 1 GiB of documents at
+  once, or a document over 512 MiB between two stages, is `UnsupportedFeatureError`, where it
+  answered or aborted the process. A test that needs such a command answered needs a server, as
+  production does. Servers are unchanged.
+
+### Connecting to production deployments
+
+- **Credentials given as keywords take the connection string's `authSource`**:
+  `Client("mongodb://db.internal/?authSource=app", username=..., password=...)` looked the user
+  up in `admin`, since the driver keeps a string's `authSource` only when the string holds a user,
+  and failed with `AuthenticationError` for a user of `app`. `auth_source=` still overrides it; a
+  string without `authSource` still looks a keyword user up in `admin`, as the deployment guide
+  says; the docstring of `auth_source` and the configuration reference, which said the string's
+  database, say which holds for which user ([#653](https://github.com/kalaspuff/bsonic/pull/653)).
+- **Credentials given as keywords take the connection string's `authMechanism`**:
+  `Client("mongodb://db.internal/?authMechanism=SCRAM-SHA-1&authSource=app", username=...,
+  password=...)` failed with `ConfigurationError: ... No username provided for SCRAM
+  authentication`, since the driver checks a string's mechanism while it parses the string,
+  before the keyword user is there, which left keyword users no way to name a mechanism (the hint
+  above for a user of SCRAM-SHA-1 alone on MongoDB 9.0 failed for them). A keyword user now
+  takes the string's `authMechanism` and `authMechanismProperties`, with the string's
+  `authSource` or else `admin` for SCRAM (`$external` for PLAIN); a string with a user of its
+  own is read as before ([#671](https://github.com/kalaspuff/bsonic/pull/671), [#668](https://github.com/kalaspuff/bsonic/issues/668)).
+- **A refused authentication says what to check**: on MongoDB 9.0, a user of a database other
+  than `admin` whose credentials are SCRAM-SHA-1 alone failed with "Unable to use SCRAM-SHA-256
+  based authentication for user without any SCRAM-SHA-256 credentials registered", although the
+  deployment guide said the mechanism is negotiated: the driver asks the server for the mechanisms
+  of the user of that name in `admin`, whatever database holds the user, which 9.0 answers with
+  both SCRAM mechanisms for a name it does not know (7.0 and 8.0 with none, and the driver then
+  takes SCRAM-SHA-1), and the driver picks SCRAM-SHA-256. The `AuthenticationError` now says to
+  set `authMechanism=SCRAM-SHA-1` (or give the user SCRAM-SHA-256 credentials), and the guide says
+  where negotiation holds. Wrong credentials say to check the user
+  name, its password and the database that holds the user, and a refused client certificate that
+  a user of `$external` must be named as its subject ([#655](https://github.com/kalaspuff/bsonic/pull/655), [#654](https://github.com/kalaspuff/bsonic/issues/654)).
+- **`tlsAllowInvalidHostnames` is refused by name**, as the deployment guide says: the connection
+  string failed at the startup `ping()` with the driver's "Unsupported option at offset N ... An
+  option with a similar name exists: tlsallowinvalidcertificates", which pointed at the option that
+  turns off every check of the server's certificate. bsonic's TLS (rustls) always checks that the
+  certificate names the host; the `ConfigurationError` now says to give the server such a
+  certificate, or `tlsInsecure=true` for a test deployment only. `tlsDisableOCSPEndpointCheck`,
+  which failed as an "Unsupported option at offset N" without its name, is refused by name too
+  (bsonic's TLS contacts no OCSP endpoint: leave it out) ([#649](https://github.com/kalaspuff/bsonic/pull/649)).
+- **A `tlsCertificateKeyFile` that cannot be read is a `ConfigurationError` that names it**: a
+  missing or unreadable client certificate raised `NetworkError: network error: No such file or
+  directory (os error 2)`, which names no file and says to retry (`retryable` is true for network
+  errors), as an application's retry loop then did for nothing; a directory in its place (what a
+  bind mount of a missing file makes) did the same. A `tlsCAFile` that is a directory, which the
+  driver read as an authority of no certificates, so that every server was refused as
+  `ServerSelectionError`, is refused by name too ([#651](https://github.com/kalaspuff/bsonic/pull/651)).
+
 ### Bug fixes
 
 - **Closing a cursor while its next batch comes gives its connection back**: `close()` (or
@@ -17,7 +117,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   open on the server and its connection checked out for as long as anything referenced the
   cursor, and the client's `close()` then waited its whole 5 s for the driver to stop and gave up
   (`client.close_timed_out`), leaving the driver's tasks and connections behind. The cursor is now
-  closed as soon as the cancelled batch ends; change streams take the same path.
+  closed as soon as the cancelled batch ends; change streams take the same path ([#661](https://github.com/kalaspuff/bsonic/pull/661)).
+
+### The in-memory MongoDB
+
 - **The in-memory MongoDB refuses a command that would hold too much, rather than end the
   process**: a pipeline whose results, `$sort`, `$group` or `$lookup` matches took more memory than
   the test process had made it abort ("memory allocation failed"), taking the whole test run down.
@@ -29,65 +132,46 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `allow_disk_use=False` (292), a `$push` or `$addToSet` over 100 MiB (146), and `$lookup` matches
   over 100 MiB (4568, or 146 in 8.0's slot-based engine), checked against MongoDB 7.0 and 8.0.
   Results of an aggregation of stored documents are copied as their BSON, which made an
-  aggregation of 10,000 documents about twice as fast.
-- **`$lookup` on the in-memory MongoDB is as fast as in 0.7.3 again**: the bound above on what
-  a `$lookup` matches made its read of the other collection's documents, one loop for each
-  document it joins, 20-30% slower, and with it `join()` and the fetches of `first()`: a `join()`
-  of 100 documents over 2,000 took 17.3 ms of CPU against 13.1 ms before, and takes 13.1 ms again,
-  with the same limits (measured with `--profile dist` wheels on Python 3.13, medians of three
-  alternating runs).
-- **`tlsAllowInvalidHostnames` is refused by name**, as the deployment guide says: the connection
-  string failed at the startup `ping()` with the driver's "Unsupported option at offset N ... An
-  option with a similar name exists: tlsallowinvalidcertificates", which pointed at the option that
-  turns off every check of the server's certificate. bsonic's TLS (rustls) always checks that the
-  certificate names the host; the `ConfigurationError` now says to give the server such a
-  certificate, or `tlsInsecure=true` for a test deployment only. `tlsDisableOCSPEndpointCheck`,
-  which failed as an "Unsupported option at offset N" without its name, is refused by name too
-  (bsonic's TLS contacts no OCSP endpoint: leave it out).
-- **A `tlsCertificateKeyFile` that cannot be read is a `ConfigurationError` that names it**: a
-  missing or unreadable client certificate raised `NetworkError: network error: No such file or
-  directory (os error 2)`, which names no file and says to retry (`retryable` is true for network
-  errors), as an application's retry loop then did for nothing; a directory in its place (what a
-  bind mount of a missing file makes) did the same. A `tlsCAFile` that is a directory, which the
-  driver read as an authority of no certificates, so that every server was refused as
-  `ServerSelectionError`, is refused by name too.
-- **Credentials given as keywords take the connection string's `authSource`**:
-  `Client("mongodb://db.internal/?authSource=app", username=..., password=...)` looked the user
-  up in `admin`, since the driver keeps a string's `authSource` only when the string holds a user,
-  and failed with `AuthenticationError` for a user of `app`. `auth_source=` still overrides it; a
-  string without `authSource` still looks a keyword user up in `admin`, as the deployment guide
-  says (the docstring of `auth_source` and the configuration reference said the string's
-  database, which holds only for a user of the string).
-- **A refused authentication says what to check**: on MongoDB 9.0, a user of a database other
-  than `admin` whose credentials are SCRAM-SHA-1 alone failed with "Unable to use SCRAM-SHA-256
-  based authentication for user without any SCRAM-SHA-256 credentials registered", although the
-  deployment guide said the mechanism is negotiated: the driver asks the server for the mechanisms
-  of the user of that name in `admin`, whatever database holds the user, which 9.0 answers with
-  both SCRAM mechanisms for a name it does not know (7.0 and 8.0 with none, and the driver then
-  takes SCRAM-SHA-1), and the driver picks SCRAM-SHA-256. The
-  `AuthenticationError` now says to set `authMechanism=SCRAM-SHA-1` (or give the user SCRAM-SHA-256
-  credentials), and the guide says where negotiation holds. Wrong credentials say to check the user
-  name, its password and the database that holds the user, and a refused client certificate that
-  a user of `$external` must be named as its subject.
+  aggregation of 10,000 documents about twice as fast, while `$lookup`, and with it `join()` and
+  the fetches of `first()`, loses none of the speed it had in 0.7.3 ([#659](https://github.com/kalaspuff/bsonic/pull/659), [#664](https://github.com/kalaspuff/bsonic/pull/664), [#581](https://github.com/kalaspuff/bsonic/issues/581)).
 
 ### Performance
 
+- **`$lookup` on the in-memory MongoDB reads the documents an index finds**: it read every
+  document of the other collection for each document it joined, even by `_id`, so `join()`, the
+  fetches of `first()` and a test suite's lookups grew with the product of the two collections.
+  An equality join now reads through the index of `_id`, or one whose first key is `foreignField`,
+  as finds do, when one finds the values exactly (no null, array or regular expression), and
+  returns the same documents in the same order (the collection's). Of 2,000 houses with 2,000
+  owners, a `join()` of 100 houses takes 0.71 ms of CPU rather than 13.5 ms, and one whose
+  condition on the owner makes the `$lookup` run for every house 5.0 ms rather than 262 ms; a
+  `$lookup` that no index serves is as fast as before (measured with `--profile dist` wheels on
+  Python 3.15) ([#675](https://github.com/kalaspuff/bsonic/pull/675), [#667](https://github.com/kalaspuff/bsonic/issues/667)).
 - **A `bsonic.PydanticModel`'s constructor and `model_validate()` check their input for less**:
   the check that refuses `_id`, the fields bsonic sets and `None` where a codec's type takes none
   reads the class's own attributes once rather than twice, 385 to 315 ns per call (timed in one
   process, Python 3.13), about half of what the constructor gained between 0.6.0 and 0.7.3 (2.6
-  to 2.75 µs).
+  to 2.75 µs) ([#650](https://github.com/kalaspuff/bsonic/pull/650)).
 - **Updates and filters ask whether a path names elements in a loop**: a path's check for
   `each()` and `where()` segments, which each update and each condition a filter compiles runs,
   used `any()` of a generator: building and compiling a `find()` of four conditions takes 478 ns
   less (9.0 to 8.5 µs), and an update by id about 0.1 to 0.2 µs less (timed in one process,
-  Python 3.13).
+  Python 3.13) ([#652](https://github.com/kalaspuff/bsonic/pull/652)).
 - **The in-memory MongoDB inserts nearly as fast as in 0.7.0 again**: the check of 0.7.2 that refuses
   an inserted document with an element more than 180 levels deep walked every document; it now
   skips those too short to nest that deep (under 1,267 bytes), as the check of 200 levels beside
   it does. An `insert_many()` of 1,000 documents of 10 fields took 3.36 ms of CPU in 0.7.3 against
   2.65 ms in 0.7.0, and takes 2.84 ms; a `batch_create()` of 1,000 models 7.60 ms, now 7.09 ms
-  (6.82 ms in 0.7.0).
+  (6.82 ms in 0.7.0) ([#656](https://github.com/kalaspuff/bsonic/pull/656)).
+
+### Documentation
+
+- **The performance tables are measured again** on the code of 0.7.4: the README's,
+  `docs/guides/performance.md`'s and `docs/guides/pydantic.md`'s. Every CPU figure is within 3% of
+  the one it replaces, and the ratios the guides state still hold; "change a field, save" of a
+  model validated on reads costs 115 µs where it cost 106, about 5 µs of which come from 0.7.0's
+  save of what a validated read's validators changed, which the guide now says
+  ([#658](https://github.com/kalaspuff/bsonic/pull/658)).
 
 ### Dependencies
 
