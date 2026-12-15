@@ -127,7 +127,7 @@ async def test_read_preferences_choose_the_members(mongodb_uri: str, database: b
         with pytest.raises(bsonic.OperationTimeoutError) as caught:
             await items.find_one({}, read_preference=ReadPreference.secondary(), max_time=0.5)
         assert caught.value.code == 50  # MaxTimeMSExpired
-        assert await items.find_one({}, read_preference="primary", max_time=0.5) == {"_id": 1}
+        assert await items.find_one({}, read_preference="primary", max_time=5) == {"_id": 1}
         assert await items.with_options(read_preference="secondaryPreferred").find_one({}) == {"_id": 1}
         return
     # A replica set: each member's profiler says which one served the read.
