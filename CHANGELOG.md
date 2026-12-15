@@ -8,26 +8,32 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
-### The in-memory MongoDB
+## [0.7.5] - 2026-12-15
 
-- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
-  view as an aggregation of the view's source, and refuses a document it would return that takes
-  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
-  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
-  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
-  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
-  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
-  "Serializing Document failed").
-- **A find's sort past 100 MiB without disk use is refused as servers refuse it**: a find with
-  `allow_disk_use=False` sorted any number of documents, where a server refuses a sort in memory
-  that holds more than 100 MiB (292, "Sort exceeded memory limit of 104857600 bytes, but did not
-  opt in to external sorting."), so a test passed in memory that failed on a server. It is now
-  refused the same way when no index gives the sort's order: past 100 MiB of the documents the
-  filter matches, or with a limit of those it keeps (with the server's added "Aborting operation.
-  Pass allowDiskUse:true to opt in."), counting documents as projected when the server projects
-  them before it sorts. Checked against MongoDB 7.0 and 8.0 (9.0 by hand). It counts documents as
-  their BSON, a little less than a server does, so a sort just under the limit may be refused by
-  a server only.
+bsonic 0.7.5 moves to mongodb 3.11, the MongoDB driver's last planned 3.x release, whose
+fixes of critical bugs and security issues come as 3.11.x: its TLS does its cryptography with
+aws-lc-rs where it used ring. It also brings two answers of the in-memory MongoDB in line with
+servers, so that a test that passes in memory no longer fails on a server: a find of a view that
+would return a document over 16 MiB, and a find's sort of more than 100 MiB without disk use, are
+refused as servers refuse them. There is no new API.
+
+**Upgrading from 0.7.4.** Nothing needs changing for code that works as it should; check these
+(details below):
+
+- **TLS on aws-lc-rs**: the driver's TLS (rustls) now uses AWS's libcrypto rather than ring.
+  Connections, certificates and the options bsonic takes work as before, and a TLS handshake
+  costs the same; each wheel is about 0.5 to 0.8 MB larger, and a build from the sdist compiles
+  AWS-LC's C code.
+- **The driver's handshake names an AI coding agent**: when the process runs under one whose
+  environment says so (`CLAUDECODE`, `CURSOR_AGENT` and the like, or `AI_AGENT`), each connection's
+  handshake carries `client.env.agent`, which servers log for each connection. The driver has no
+  option to leave it out: unset those variables before connecting where it must not be sent.
+- **The in-memory MongoDB refuses two finds that servers refuse**: a find of a view that would
+  return a document over 16 MiB and 16 KiB (`CommandError` 10334, in the batch that would hold
+  it), and a find with `allow_disk_use=False` whose sort holds more than 100 MiB of the documents
+  it matches, when no index gives the sort's order (292). It answered both: a find that sorts that much
+  needs `allow_disk_use` left unset or `True`, on a server as now in memory. Servers are
+  unchanged.
 
 ### Dependencies
 
@@ -40,8 +46,28 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   under, when its environment says so, as `client.env.agent` in the metadata that servers log for
   each connection: `claude_code` for `CLAUDECODE`, `cursor` for `CURSOR_AGENT` and the like, or
   the value of `AI_AGENT` (lowercased, at most 64 characters). The driver has no option to leave
-  it out: an application that must not send it unsets those variables before it connects.
+  it out: an application that must not send it unsets those variables before it connects ([#670](https://github.com/kalaspuff/bsonic/pull/670)).
 
+### The in-memory MongoDB
+
+- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
+  view as an aggregation of the view's source, and refuses a document it would return that takes
+  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
+  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
+  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
+  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
+  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
+  "Serializing Document failed") ([#676](https://github.com/kalaspuff/bsonic/pull/676), [#666](https://github.com/kalaspuff/bsonic/issues/666)).
+- **A find's sort past 100 MiB without disk use is refused as servers refuse it**: a find with
+  `allow_disk_use=False` sorted any number of documents, where a server refuses a sort in memory
+  that holds more than 100 MiB (292, "Sort exceeded memory limit of 104857600 bytes, but did not
+  opt in to external sorting."), so a test passed in memory that failed on a server. It is now
+  refused the same way when no index gives the sort's order: past 100 MiB of the documents the
+  filter matches, or with a limit of those it keeps (with the server's added "Aborting operation.
+  Pass allowDiskUse:true to opt in."), counting documents as projected when the server projects
+  them before it sorts. Checked against MongoDB 7.0 and 8.0 (9.0 by hand). It counts documents as
+  their BSON, a little less than a server does, so a sort just under the limit may be refused by
+  a server only ([#677](https://github.com/kalaspuff/bsonic/pull/677), [#660](https://github.com/kalaspuff/bsonic/issues/660)).
 ## [0.7.4] - 2026-12-15
 
 bsonic 0.7.4 is a release of fixes, most of them found by running bsonic for the first time
