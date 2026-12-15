@@ -34,8 +34,11 @@ changed; an eighth what 0.7.1 fixes (``typing.get_type_hints()`` of a native mod
 document nested too deep, a resume token without MongoDB's shape, an error message that quoted the text it refused, a
 document nested too deep that an insert gave the in-memory MongoDB); a tenth what 0.7.3 fixes
 (``or_()`` of no conditions, the problem of a ``DocumentTooLargeError`` in ``.errors``, the in-memory
-MongoDB's refusals of invalid UTF-8 and of an unknown stage after one it does not run); and that
-``bsonic guide`` prints a shipped guide.
+MongoDB's refusals of invalid UTF-8 and of an unknown stage after one it does not run); an eleventh
+what 0.7.4 fixes (TLS options and files refused by name, keyword credentials that take the connection
+string's ``authMechanism``, both against a port of 127.0.0.1 where nothing listens, and the in-memory
+MongoDB's refusals of a result over 16 MiB, a sort of 100 MiB without disk use and a ``$push`` of
+100 MiB, as servers refuse them); and that ``bsonic guide`` prints a shipped guide.
 """
 
 from __future__ import annotations
@@ -808,6 +811,56 @@ async def fixed_in_0_7_3() -> None:
         assert code == 40324, code
 
 
+async def refused_connecting(uri: str, username: str | None = None, password: str | None = None) -> bsonic.BsonicError:
+    """The error of a client of `uri` that pings no server: nothing listens on port 1."""
+    try:
+        async with bsonic.Client(uri, username=username, password=password, server_selection_timeout=0.2) as client:
+            await client.ping()
+    except bsonic.BsonicError as error:
+        return error
+    raise AssertionError(f"a client of {uri} answered a ping")
+
+
+async def fixed_in_0_7_4() -> None:
+    """Touches what 0.7.4 fixes in 0.7.3: TLS options and files, keyword credentials, the in-memory MongoDB's bounds."""
+    # TLS options bsonic's TLS has no use for are refused by name (the driver's message named another option).
+    for option in ("tlsAllowInvalidHostnames", "tlsDisableOCSPEndpointCheck"):
+        error = await refused_connecting(f"mongodb://127.0.0.1:1/?tls=true&{option}=true")
+        assert isinstance(error, bsonic.ConfigurationError), error
+        assert f"{option} is not supported" in str(error), error
+    # A TLS file that cannot be read is a ConfigurationError that names it: a missing client certificate was a
+    # retryable NetworkError, and a directory as tlsCAFile refused every server.
+    with tempfile.TemporaryDirectory() as directory:
+        for option, path in (("tlsCertificateKeyFile", Path(directory, "missing.pem")), ("tlsCAFile", Path(directory))):
+            error = await refused_connecting(f"mongodb://127.0.0.1:1/?tls=true&{option}={path}")
+            assert isinstance(error, bsonic.ConfigurationError), error
+            assert not error.retryable, error
+            assert str(path) in str(error), error
+    # Credentials given as keywords take the string's authMechanism (it was refused: "No username provided").
+    error = await refused_connecting(
+        "mongodb://127.0.0.1:1/?authMechanism=SCRAM-SHA-1&authSource=app", username="ada", password="s3cret"
+    )
+    assert isinstance(error, bsonic.ServerSelectionError), error
+    assert "s3cret" not in str(error), error
+    # The in-memory MongoDB refuses as servers do what it answered, and what would have aborted the process.
+    mib = 1024 * 1024
+    async with bsonic.testing.memory_client() as client:
+        pages = client.collection("pages")
+        await pages.insert_many([{"_id": n, "text": "x" * mib} for n in range(110)])
+        for pipeline, allow_disk_use, code in (
+            ([{"$match": {"_id": 0}}, {"$project": {"copies": ["$text"] * 17}}], None, 10334),  # a result over 16 MiB
+            ([{"$sort": {"_id": -1}}, {"$project": {"_id": 1}}], False, 292),  # 110 MiB to sort without disk use
+            ([{"$group": {"_id": None, "texts": {"$push": "$text"}}}], None, 146),  # a $push of 110 MiB
+        ):
+            refused = None
+            try:
+                await pages.aggregate(pipeline, allow_disk_use=allow_disk_use).to_list()
+            except bsonic.CommandError as error:
+                refused = error.code
+            assert refused == code, (pipeline, refused)
+        assert len(await pages.aggregate([{"$sort": {"_id": -1}}, {"$project": {"_id": 1}}]).to_list()) == 110
+
+
 async def validated_read_is_saved() -> None:
     """A validator that changes a value on a read: save() writes it, and bsonic.changed() lists it."""
     from pydantic import field_validator
@@ -946,6 +999,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(fixed_in_0_7_1())
     asyncio.run(fixed_in_0_7_2())
     asyncio.run(fixed_in_0_7_3())
+    asyncio.run(fixed_in_0_7_4())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
     if free_threaded and sys.version_info >= (3, 13):
