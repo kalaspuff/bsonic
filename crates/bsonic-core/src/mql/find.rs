@@ -152,6 +152,12 @@ impl Find {
         self
     }
 
+    /// Whether a sort of the find may write to disk (`allowDiskUse` unset or true): only a find
+    /// without disk use asks whether the server sorts in memory ([`Find::select_sorting`]).
+    pub fn allows_disk_use(&self) -> bool {
+        self.disk_use
+    }
+
     /// The paths of the find's sort, with whether each is ascending; none without a sort (or
     /// with a `$natural` one, which scans the collection).
     pub fn sort_pattern(&self) -> Vec<(&str, bool)> {
@@ -208,7 +214,7 @@ impl Find {
     /// `findAndModify`'s, a `count`'s): as [`Find::select`], with the errors of running it
     /// (of `$expr`, of a sort) as `report` gives them.
     pub fn select_with(&self, documents: &[Doc<'_>], report: &dyn Fn(Error) -> Error) -> Result<Vec<usize>> {
-        self.select_sorting(documents, report, !self.sorts_by_id())
+        self.select_sorting(documents, report, !self.disk_use && !self.sorts_by_id())
     }
 
     /// Whether the find sorts by `_id` alone, an order the index of `_id` gives (`{_id: 1}` or

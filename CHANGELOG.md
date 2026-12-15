@@ -18,6 +18,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   client now fails at first use with a `ConfigurationError` that says to leave the user out: the
   server then authenticates it as the subject of its certificate. The user is refused rather than
   dropped, so that a client naming one user never authenticates as another (#672).
+- **In-memory finds are as fast as in 0.7.4 again**: the in-memory MongoDB's refusal of a sort
+  past 100 MiB without disk use (#677) looked through the collection's indexes for one that gives
+  the sort's order on every find, though only a find with `allow_disk_use=False` needs to know:
+  a sorted find took about 4% longer on a collection with six indexes, and others 1-2%. Only a
+  find without disk use looks now.
 
 ### The in-memory MongoDB
 
