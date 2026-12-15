@@ -185,7 +185,7 @@ a keyword given to `Client(...)` overrides what the string says.
 | Mechanism | Supported | Notes |
 | --- | --- | --- |
 | SCRAM-SHA-256, SCRAM-SHA-1 | yes | The default of `username` and `password`; negotiated with the server; on MongoDB 9.0, a user of a database other than `admin` whose credentials are SCRAM-SHA-1 alone needs `authMechanism=SCRAM-SHA-1` in the string, also for `username=` (its error says so) |
-| MONGODB-X509 | yes | `authMechanism=MONGODB-X509` with `tlsCertificateKeyFile` |
+| MONGODB-X509 | yes | `authMechanism=MONGODB-X509` with `tlsCertificateKeyFile`, and no user: the server takes it from the certificate's subject; a user named in the string or as `username=` is refused (see below) |
 | PLAIN (LDAP) | yes | `authMechanism=PLAIN`, over TLS |
 | MONGODB-OIDC | on Kubernetes | `authMechanismProperties=ENVIRONMENT:k8s`; Azure and GCP environments are refused |
 | MONGODB-AWS | no | The build has no AWS authentication |
@@ -196,7 +196,11 @@ for example `authMechanism=MONGODB-AWS is not supported (bsonic is built without
 authentication): use SCRAM-SHA-256 or MONGODB-X509`: not at the first request of a customer, but at
 the startup `ping()`. The same goes for SOCKS5 proxies (`proxyHost`...), `zstd` compression
 (`compressors=snappy` or `zlib` work), and `tlsAllowInvalidHostnames` (bsonic always checks that the
-certificate names the host). Wrong credentials raise
+certificate names the host). So does MONGODB-X509 with a user named, in the string or as
+`username=`, even the certificate's own subject: the MongoDB driver bsonic is built on sends the
+user in a field the server refuses, so each connection would fail to authenticate; leave the user
+out, and the server authenticates the client as the subject of its certificate (a user of
+`$external` of that name). Wrong credentials raise
 `AuthenticationError`. A deployment that only offers an unsupported mechanism (Atlas IAM users, a
 Kerberos realm) needs a database user of another kind for the application: see the
 [configuration reference](../reference/configuration.md).
