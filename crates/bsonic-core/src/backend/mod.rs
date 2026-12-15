@@ -317,13 +317,31 @@ pub(crate) fn parse_collation(raw: Option<&RawDocumentBuf>) -> Result<Option<mon
         }
         let document = bson::Document::try_from(raw.as_ref())
             .map_err(|error| Error::invalid_argument(format!("invalid BSON document: {error}")))?;
-        bson::deserialize_from_document(document).map_err(|error| {
-            Error::invalid_argument(format!(
-                "invalid collation (a document such as {{\"locale\": \"en\", \"strength\": 2}}): {error}"
-            ))
-        })
+        // Since mongodb 3.11 a `Collation` deserializes only as a field of the driver's options:
+        // read it as the collation of a delete's, by the driver's own rules.
+        bson::deserialize_from_document::<mongodb::options::DeleteOptions>(bson::doc! {"collation": document})
+            .map(|options| options.collation)
+            .map_err(|error| {
+                Error::invalid_argument(format!(
+                    "invalid collation (a document such as {{\"locale\": \"en\", \"strength\": 2}}): {error}"
+                ))
+            })
     })
     .transpose()
+    .map(Option::flatten)
+}
+
+/// The document the driver sends for `collation`: like reading one (`parse_collation`), writing
+/// one goes through the driver's options since mongodb 3.11.
+pub(crate) fn collation_document(collation: &mongodb::options::Collation) -> Result<RawDocumentBuf> {
+    let mut options = mongodb::options::DeleteOptions::default();
+    options.collation = Some(collation.clone());
+    let invalid = |error: &dyn std::fmt::Display| Error::invalid_argument(format!("invalid collation: {error}"));
+    let options = bson::serialize_to_raw_document_buf(&options).map_err(|error| invalid(&error))?;
+    match options.get_document("collation") {
+        Ok(document) => Ok(document.to_owned()),
+        Err(error) => Err(invalid(&error)),
+    }
 }
 
 /// The outcome of an update or a replacement.
@@ -895,6 +913,40 @@ mod tests {
         }
         let collation = rawdoc! {"locale": "en", "strength": 2};
         assert!(parse_collation(Some(&collation)).expect("a collation").is_some());
+    }
+
+    #[test]
+    fn collations_are_read_by_the_drivers_rules() {
+        let collation = rawdoc! {
+            "locale": "fr", "strength": 3, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true,
+            "alternate": "shifted", "maxVariable": "space", "normalization": false, "backwards": true,
+        };
+        let found = parse_collation(Some(&collation)).expect("a collation").expect("some");
+        // Written back as it was read.
+        assert_eq!(collation_document(&found).expect("a document"), collation);
+        assert_eq!(found.locale, "fr");
+        assert_eq!(found.strength.map(|strength| strength.to_string()), Some("3".into()));
+        assert_eq!(found.case_level, Some(true));
+        assert_eq!(found.case_first.map(|first| first.as_str()), Some("upper"));
+        assert_eq!(found.numeric_ordering, Some(true));
+        assert_eq!(found.alternate.map(|alternate| alternate.as_str()), Some("shifted"));
+        assert_eq!(found.max_variable.map(|max| max.as_str()), Some("space"));
+        assert_eq!(found.normalization, Some(false));
+        assert_eq!(found.backwards, Some(true));
+        // Unknown fields are left out, as the driver leaves them out.
+        assert!(parse_collation(Some(&rawdoc! {"locale": "en", "unknown": 1})).expect("a collation").is_some());
+        assert!(parse_collation(None).expect("none").is_none());
+        for invalid in [
+            rawdoc! {},
+            rawdoc! {"locale": 1},
+            rawdoc! {"locale": "en", "strength": 9},
+            rawdoc! {"locale": "en", "caseFirst": "sideways"},
+            rawdoc! {"locale": "en", "backwards": "yes"},
+        ] {
+            let error = parse_collation(Some(&invalid)).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert!(error.message.starts_with("invalid collation (a document such as"), "{}", error.message);
+        }
     }
 
     #[test]

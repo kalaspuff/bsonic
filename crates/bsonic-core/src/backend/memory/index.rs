@@ -307,10 +307,7 @@ impl Index {
         // nothing the in-memory backend answers unless the index is unique, or a TTL index with a
         // partial filter (which compare strings by it), and those it refuses.
         let collation = match crate::backend::parse_collation(spec.collation.as_ref())? {
-            Some(collation) if collation.locale != "simple" => Some(
-                bson::serialize_to_raw_document_buf(&collation)
-                    .map_err(|error| Error::invalid_argument(format!("invalid collation: {error}")))?,
-            ),
+            Some(collation) if collation.locale != "simple" => Some(crate::backend::collation_document(&collation)?),
             _ => None,
         };
         let unique = spec.unique == Some(true);

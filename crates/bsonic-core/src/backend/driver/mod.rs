@@ -1563,7 +1563,8 @@ impl Backend for DriverBackend {
     /// channel of the monitors' updates so that they stop waiting for it to take them. An update
     /// sent while that channel is being dropped (the monitor sends one after each heartbeat, and
     /// its first heartbeat comes as the client is created) is left in it, never taken, and the
-    /// monitor waits for it to be (mongodb 3.10.2).
+    /// monitor waits for it to be (mongodb 3.10.2, and 3.11.0, whose topology and monitors are the
+    /// same).
     async fn shutdown(&self) {
         self.client.clone().shutdown().immediate(true).await;
     }

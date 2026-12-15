@@ -20,10 +20,13 @@ bson = { version = "3.1", default-features = false, features = ["compat-3-0-0", 
 fancy-regex = { version = "0.21", default-features = false, features = ["std", "unicode", "perf"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
-# The official MongoDB driver: connection strings, SRV, TLS (rustls with ring), authentication,
-# server selection, pooling, sessions, retryable reads and writes. Its default features select
-# bson 2; `bson-3` and `compat-3-3-0` select bson 3 instead.
-mongodb = { version = "3.10", default-features = false, features = [
+# The official MongoDB driver: connection strings, SRV, TLS, authentication, server selection,
+# pooling, sessions, retryable reads and writes. Since 3.11 its rustls's cryptography is
+# aws-lc-rs (it was ring), whose aws-lc-sys compiles AWS-LC's C code with the C compiler, and its
+# assembly on Windows x64 with NASM or, where NASM is missing, from the prebuilt objects it ships
+# (rustls turns on aws-lc-rs's `prebuilt-nasm`). Its default features select bson 2; `bson-3` and
+# `compat-3-3-0` select bson 3 instead.
+mongodb = { version = "3.11", default-features = false, features = [
     "compat-3-3-0",
     "bson-3",
     "rustls-tls",
