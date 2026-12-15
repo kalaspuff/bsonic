@@ -7,6 +7,7 @@ conftest.py), limited to the test client's ``appName``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import pickle
 import re
@@ -316,9 +317,19 @@ async def test_the_client_timeout_leaves_a_sent_write_unknown(
     mongodb_uri: str, app_name: str, fail_points: FailPoints, database: bsonic.Database
 ) -> None:
     await database["items"].insert_one({"_id": 1})
-    async with bsonic.Client(mongodb_uri, app_name=app_name, timeout=0.2) as client:
+    async with bsonic.Client(mongodb_uri, app_name=app_name, timeout=0.5) as client:
         collection = client[database.name]["items"]
-        async with fail_points.fail(["update"], blockConnection=True, blockTimeMS=600):
+        # Connected first: a new client's first call (discovering the server, opening a connection)
+        # may outlast the timeout on a loaded machine, before the write is sent, and so may this read,
+        # which the client's discovery outlives: it is read again. The block outlasts the timeout by a
+        # second, which a stalled runner cannot make up.
+        for _ in range(20):
+            with contextlib.suppress(bsonic.OperationTimeoutError):
+                assert await collection.find_one({"_id": 1}) == {"_id": 1}
+                break
+        else:
+            pytest.fail("the client did not connect within 20 attempts")
+        async with fail_points.fail(["update"], blockConnection=True, blockTimeMS=1500):
             with pytest.raises(bsonic.WriteOutcomeUnknownError, match="the client's timeout expired") as caught:
                 await collection.update_one({"_id": 1}, {"$inc": {"n": 1}})
         cause = caught.value.__cause__
@@ -334,7 +345,8 @@ async def test_a_cancelled_write_that_was_sent_finishes_and_reports_its_outcome(
         reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
         client.on("operation.cancelled", reported.put_nowait)
         collection = client[database.name]["items"]
-        async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=400):
+        # Long enough that the cancellation comes while the server holds the write, on a loaded machine too.
+        async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=1000):
             await cancel_once_held(collection.insert_one({"_id": 1}), fail_points)
             event = await cancelled_event(reported)
         assert event.fields["outcome"] == "applied"
@@ -448,7 +460,9 @@ async def test_a_cursor_whose_first_read_was_cancelled_runs_the_query_again(
 ) -> None:
     await collection.insert_many([{"n": n} for n in range(3)])
     cursor = collection.find({}, sort={"n": 1})
-    async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=300):
+    # The block outlasts the wait by 0.75 s: a stalled event loop could otherwise hand the answer
+    # over before the expired wait cancels the read.
+    async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=800):
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(cursor.to_list(), timeout=0.05)
     assert [document["n"] for document in await cursor.to_list()] == [0, 1, 2]
