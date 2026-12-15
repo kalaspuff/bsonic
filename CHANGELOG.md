@@ -19,6 +19,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
   "Serializing Document failed").
 
+### Dependencies
+
+- **The MongoDB driver is mongodb 3.11** (it was 3.10.2): the driver's last planned 3.x release,
+  whose fixes of critical bugs and security issues come as 3.11.x. Its TLS (rustls) now does its
+  cryptography with aws-lc-rs, AWS's libcrypto, where it used ring: bsonic's TLS works as before
+  (the smoke test of every wheel now completes a TLS handshake with it), each wheel is about 0.6
+  MB larger, and building from the sdist compiles AWS-LC's C code too, as it compiled ring's. The
+  driver's handshake with each server now also names the AI coding agent the process runs
+  under, when its environment says so, as `client.env.agent` in the metadata that servers log for
+  each connection: `claude_code` for `CLAUDECODE`, `cursor` for `CURSOR_AGENT` and the like, or
+  the value of `AI_AGENT` (lowercased, at most 64 characters). The driver has no option to leave
+  it out: an application that must not send it unsets those variables before it connects.
+
 ## [0.7.4] - 2026-12-15
 
 bsonic 0.7.4 is a release of fixes, most of them found by running bsonic for the first time
@@ -172,19 +185,6 @@ rather than abort the test process, and reads its indexes in a `$lookup`, which 
   model validated on reads costs 115 µs where it cost 106, about 5 µs of which come from 0.7.0's
   save of what a validated read's validators changed, which the guide now says
   ([#658](https://github.com/kalaspuff/bsonic/pull/658)).
-
-### Dependencies
-
-- **The MongoDB driver is mongodb 3.11** (it was 3.10.2): the driver's last planned 3.x release,
-  whose fixes of critical bugs and security issues come as 3.11.x. Its TLS (rustls) now does its
-  cryptography with aws-lc-rs, AWS's libcrypto, where it used ring: bsonic's TLS works as before
-  (the smoke test of every wheel now completes a TLS handshake with it), each wheel is about 0.6
-  MB larger, and building from the sdist compiles AWS-LC's C code too, as it compiled ring's. The
-  driver's handshake with each server now also names the AI coding agent the process runs
-  under, when its environment says so, as `client.env.agent` in the metadata that servers log for
-  each connection: `claude_code` for `CLAUDECODE`, `cursor` for `CURSOR_AGENT` and the like, or
-  the value of `AI_AGENT` (lowercased, at most 64 characters). The driver has no option to leave
-  it out: an application that must not send it unsets those variables before it connects.
 
 ## [0.7.3] - 2026-12-13
 
