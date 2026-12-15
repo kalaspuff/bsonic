@@ -38,7 +38,9 @@ MongoDB's refusals of invalid UTF-8 and of an unknown stage after one it does no
 what 0.7.4 fixes (TLS options and files refused by name, keyword credentials that take the connection
 string's ``authMechanism``, both against a port of 127.0.0.1 where nothing listens, and the in-memory
 MongoDB's refusals of a result over 16 MiB, a sort of 100 MiB without disk use and a ``$push`` of
-100 MiB, as servers refuse them); that the client's TLS completes a handshake, on the crypto
+100 MiB, as servers refuse them); a twelfth what 0.7.5 fixes (the in-memory MongoDB's refusals of a
+find's sort of 100 MiB without disk use and of a find of a view that would return a document over
+16 MiB, as servers refuse them); that the client's TLS completes a handshake, on the crypto
 provider the wheel builds in, with a server of its own on the loopback interface that answers
 MongoDB's handshake (``ping`` goes through, and a certificate that another CA signed is refused);
 and that ``bsonic guide`` prints a shipped guide.
@@ -869,6 +871,35 @@ async def fixed_in_0_7_4() -> None:
         assert len(await pages.aggregate([{"$sort": {"_id": -1}}, {"$project": {"_id": 1}}]).to_list()) == 110
 
 
+async def fixed_in_0_7_5() -> None:
+    """Touches what 0.7.5 fixes in 0.7.4: finds the in-memory MongoDB answered where servers refuse them."""
+    mib = 1024 * 1024
+    async with bsonic.testing.memory_client() as client:
+        database = client.database("smoke")
+        pages = database.collection("pages")
+        await pages.insert_many([{"_id": n, "n": -n, "text": "x" * mib} for n in range(110)])
+        # A find whose sort holds more than 100 MiB without disk use is refused (it sorted them all).
+        refused = None
+        try:
+            await pages.find({}, allow_disk_use=False).sort("text").to_list()
+        except bsonic.CommandError as error:
+            refused = error.code
+        assert refused == 292, refused
+        # ... unless what it keeps is under 100 MiB, or an index gives the order, as on a server.
+        assert len(await pages.find({}, allow_disk_use=False).sort("text").limit(5).to_list()) == 5
+        await pages.create_index("n")
+        assert len(await pages.find({}, allow_disk_use=False).sort("n").to_list()) == 110
+        # A find of a view that would return a document over 16 MiB is refused (it returned it).
+        view = [{"$match": {"_id": 0}}, {"$set": {"copies": ["$text"] * 17}}]
+        await database.command({"create": "copies", "viewOn": "pages", "pipeline": view})
+        refused = None
+        try:
+            await database.collection("copies").find({}).to_list()
+        except bsonic.CommandError as error:
+            refused = error.code
+        assert refused == 10334, refused
+
+
 # The TLS check's certificates (ECDSA P-256, valid 2025-2125; made with openssl for this test only,
 # never used anywhere else): a CA, the server's certificate for 127.0.0.1 and localhost that it
 # signed, the server's key, and another CA that signed nothing here.
@@ -1181,6 +1212,7 @@ def main(argv: list[str]) -> None:
     asyncio.run(fixed_in_0_7_2())
     asyncio.run(fixed_in_0_7_3())
     asyncio.run(fixed_in_0_7_4())
+    asyncio.run(fixed_in_0_7_5())
     asyncio.run(tls_on_the_bundled_crypto_provider())
     asyncio.run(ensure_indexes_command())
     ensure_indexes_line()
