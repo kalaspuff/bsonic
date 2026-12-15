@@ -853,14 +853,17 @@ impl MemoryBackend {
         let documents = Self::documents(collection, reader, &order, candidates.as_deref());
         let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
         // The server sorts in memory unless an index it may read through gives the sort's order
-        // (the hinted one, if any).
-        let pattern = find.sort_pattern();
-        let gives = |index: &Index| index.may_give_order(&pattern);
-        let in_memory = match (&order, hint) {
-            (_, None) => !collection.indexes.iter().any(|index| !index.hidden() && gives(index)),
-            (ReadOrder::Index(name), Some(_)) => !collection.index(name).is_some_and(gives),
-            (ReadOrder::Id, Some(_)) => !collection.index("_id_").is_some_and(gives),
-            (ReadOrder::Natural { .. }, Some(_)) => true,
+        // (the hinted one, if any). Only a find without disk use asks: the others (nearly every
+        // find) skip looking through the indexes.
+        let in_memory = !find.allows_disk_use() && {
+            let pattern = find.sort_pattern();
+            let gives = |index: &Index| index.may_give_order(&pattern);
+            match (&order, hint) {
+                (_, None) => !collection.indexes.iter().any(|index| !index.hidden() && gives(index)),
+                (ReadOrder::Index(name), Some(_)) => !collection.index(name).is_some_and(gives),
+                (ReadOrder::Id, Some(_)) => !collection.index("_id_").is_some_and(gives),
+                (ReadOrder::Natural { .. }, Some(_)) => true,
+            }
         };
         let positions = find
             .select_sorting(&docs, &|error| self.query_error(error, query, namespace), in_memory)
@@ -3132,6 +3135,18 @@ mod tests {
         assert!(!compound.may_give_order(&[("n.k", true), ("x", true)]));
         assert!(index(bson::rawdoc! {"k": "hashed"}).may_give_order(&[("x", true)]));
         assert!(!index(bson::rawdoc! {"_id": 1}).may_give_order(&[("_id", true), ("k", true)]));
+    }
+
+    /// Only a find without disk use asks whether an index gives its sort's order: the others (the
+    /// default) never look through the collection's indexes for it.
+    #[test]
+    fn only_finds_without_disk_use_look_for_an_index_of_their_sort() {
+        let options = mql::Options::new(mql::Version::V8_0);
+        let sort = bson::doc! {"k": 1};
+        let spec = || FindSpec { sort: Some(Doc::Owned(&sort)), ..Default::default() };
+        let find = Find::parse(spec(), &options).expect("a find");
+        assert!(find.allows_disk_use());
+        assert!(!find.without_disk_use().allows_disk_use());
     }
 
     /// The `_id`s of the documents of `collection` that a `$lookup` whose join filter is `filter`

@@ -84,7 +84,8 @@ connection could authenticate, is refused at once with what to do. There is no n
   Pass allowDiskUse:true to opt in."), counting documents as projected when the server projects
   them before it sorts. Checked against MongoDB 7.0 and 8.0 (9.0 by hand). It counts documents as
   their BSON, a little less than a server does, so a sort just under the limit may be refused by
-  a server only ([#677](https://github.com/kalaspuff/bsonic/pull/677), [#660](https://github.com/kalaspuff/bsonic/issues/660)).
+  a server only. Only a find without disk use looks for an index that gives its order, so other
+  finds take no longer than in 0.7.4 ([#677](https://github.com/kalaspuff/bsonic/pull/677), [#683](https://github.com/kalaspuff/bsonic/pull/683), [#660](https://github.com/kalaspuff/bsonic/issues/660)).
 ## [0.7.4] - 2026-12-15
 
 bsonic 0.7.4 is a release of fixes, most of them found by running bsonic for the first time

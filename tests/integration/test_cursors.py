@@ -183,7 +183,8 @@ async def test_closing_a_cursor_while_its_batch_comes_gives_its_connection_back(
     assert len(await cursor.to_list(10)) == 10  # the first batch: the next read fetches one
     assert len((await anext(raw)).decode()) == 10
     for reading in (cursor, raw):
-        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+        # Long enough that the close comes while the server holds the getMore, on a loaded machine too.
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=1000):
             read = asyncio.create_task(anext(reading))
             await fail_points.entered()  # the server holds the getMore, and the read its connection
             assert in_use() == 1
