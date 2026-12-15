@@ -38,9 +38,10 @@ MongoDB's refusals of invalid UTF-8 and of an unknown stage after one it does no
 what 0.7.4 fixes (TLS options and files refused by name, keyword credentials that take the connection
 string's ``authMechanism``, both against a port of 127.0.0.1 where nothing listens, and the in-memory
 MongoDB's refusals of a result over 16 MiB, a sort of 100 MiB without disk use and a ``$push`` of
-100 MiB, as servers refuse them); a twelfth what 0.7.5 fixes (the in-memory MongoDB's refusals of a
-find's sort of 100 MiB without disk use and of a find of a view that would return a document over
-16 MiB, as servers refuse them); that the client's TLS completes a handshake, on the crypto
+100 MiB, as servers refuse them); a twelfth what 0.7.5 fixes (MONGODB-X509 with a user named,
+refused with what to do, and the in-memory MongoDB's refusals of a find's sort of 100 MiB without
+disk use and of a find of a view that would return a document over 16 MiB, as servers refuse
+them); that the client's TLS completes a handshake, on the crypto
 provider the wheel builds in, with a server of its own on the loopback interface that answers
 MongoDB's handshake (``ping`` goes through, and a certificate that another CA signed is refused);
 and that ``bsonic guide`` prints a shipped guide.
@@ -872,7 +873,11 @@ async def fixed_in_0_7_4() -> None:
 
 
 async def fixed_in_0_7_5() -> None:
-    """Touches what 0.7.5 fixes in 0.7.4: finds the in-memory MongoDB answered where servers refuse them."""
+    """Touches what 0.7.5 fixes in 0.7.4: MONGODB-X509 with a user named, finds servers refuse."""
+    # MONGODB-X509 with a user named is refused with what to do (each connection failed to authenticate).
+    error = await refused_connecting("mongodb://127.0.0.1:1/?authMechanism=MONGODB-X509&tls=true", username="CN=a")
+    assert isinstance(error, bsonic.ConfigurationError), error
+    assert "leave the user out" in str(error), error
     mib = 1024 * 1024
     async with bsonic.testing.memory_client() as client:
         database = client.database("smoke")
