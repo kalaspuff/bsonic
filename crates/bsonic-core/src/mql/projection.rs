@@ -293,6 +293,17 @@ impl Projection {
         self.kind == Kind::Exclusion
     }
 
+    /// The paths the projection includes or excludes (not those it computes).
+    pub fn projected_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.root.visit(&mut Vec::new(), &mut |path, leaf| {
+            if let Leaf::Projected = leaf {
+                out.push(path.to_owned());
+            }
+        });
+        out
+    }
+
     /// The expressions of the computed fields, in order.
     pub fn expressions(&self) -> Vec<&Expression> {
         let mut out = Vec::new();

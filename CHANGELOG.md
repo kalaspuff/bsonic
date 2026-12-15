@@ -18,6 +18,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
   against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
   "Serializing Document failed").
+- **A find's sort past 100 MiB without disk use is refused as servers refuse it**: a find with
+  `allow_disk_use=False` sorted any number of documents, where a server refuses a sort in memory
+  that holds more than 100 MiB (292, "Sort exceeded memory limit of 104857600 bytes, but did not
+  opt in to external sorting."), so a test passed in memory that failed on a server. It is now
+  refused the same way when no index gives the sort's order: past 100 MiB of the documents the
+  filter matches, or with a limit of those it keeps (with the server's added "Aborting operation.
+  Pass allowDiskUse:true to opt in."), counting documents as projected when the server projects
+  them before it sorts. Checked against MongoDB 7.0 and 8.0 (9.0 by hand). It counts documents as
+  their BSON, a little less than a server does, so a sort just under the limit may be refused by
+  a server only.
 
 ### Dependencies
 

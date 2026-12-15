@@ -424,6 +424,39 @@ impl Index {
         })
     }
 
+    /// Whether the index may give documents in the order of a sort (`pattern`: paths, and
+    /// whether each is ascending), so that a server reading through it sorts nothing: its keys
+    /// hold the sort's paths one after the other, all in the sort's directions or all reversed
+    /// (keys before them may be bound by equalities of the filter, which the planner may use).
+    /// Errs towards yes: a key that is not a direction (hashed, text, a wildcard) may give any
+    /// order, and partial, sparse or collated indexes count too.
+    pub(super) fn may_give_order(&self, pattern: &[(&str, bool)]) -> bool {
+        let keys: Vec<(String, Option<bool>)> = self
+            .keys
+            .iter()
+            .filter_map(Result::ok)
+            .map(|(field, value)| {
+                let ascending = match value {
+                    RawBsonRef::Int32(value) => Some(value >= 0),
+                    RawBsonRef::Int64(value) => Some(value >= 0),
+                    RawBsonRef::Double(value) => Some(value >= 0.0),
+                    _ => None,
+                };
+                (field.as_str().to_owned(), ascending)
+            })
+            .collect();
+        if pattern.is_empty() || keys.iter().any(|(field, ascending)| ascending.is_none() || field.contains("$**")) {
+            return true;
+        }
+        keys.windows(pattern.len()).any(|window| {
+            let same = window.iter().zip(pattern).all(|((field, _), (path, _))| field == path);
+            let directions = |reversed: bool| {
+                window.iter().zip(pattern).all(|((_, key), (_, ascending))| *key == Some(*ascending != reversed))
+            };
+            same && (directions(false) || directions(true))
+        })
+    }
+
     /// Whether the index is a text or a geospatial one, which keeps no entries.
     pub(super) fn is_plugin(&self) -> bool {
         self.plugin.is_some()
