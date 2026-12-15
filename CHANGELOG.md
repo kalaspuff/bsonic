@@ -8,6 +8,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### The in-memory MongoDB
+
+- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
+  view as an aggregation of the view's source, and refuses a document it would return that takes
+  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
+  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
+  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
+  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
+  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
+  "Serializing Document failed").
+- **A find's sort past 100 MiB without disk use is refused as servers refuse it**: a find with
+  `allow_disk_use=False` sorted any number of documents, where a server refuses a sort in memory
+  that holds more than 100 MiB (292, "Sort exceeded memory limit of 104857600 bytes, but did not
+  opt in to external sorting."), so a test passed in memory that failed on a server. It is now
+  refused the same way when no index gives the sort's order: past 100 MiB of the documents the
+  filter matches, or with a limit of those it keeps (with the server's added "Aborting operation.
+  Pass allowDiskUse:true to opt in."), counting documents as projected when the server projects
+  them before it sorts. Checked against MongoDB 7.0 and 8.0 (9.0 by hand). It counts documents as
+  their BSON, a little less than a server does, so a sort just under the limit may be refused by
+  a server only.
+
 ## [0.7.4] - 2026-12-15
 
 bsonic 0.7.4 is a release of fixes, most of them found by running bsonic for the first time
@@ -123,17 +144,6 @@ rather than abort the test process, and reads its indexes in a `$lookup`, which 
   Results of an aggregation of stored documents are copied as their BSON, which made an
   aggregation of 10,000 documents about twice as fast, while `$lookup`, and with it `join()` and
   the fetches of `first()`, loses none of the speed it had in 0.7.3 ([#659](https://github.com/kalaspuff/bsonic/pull/659), [#664](https://github.com/kalaspuff/bsonic/pull/664), [#581](https://github.com/kalaspuff/bsonic/issues/581)).
-
-### The in-memory MongoDB
-
-- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
-  view as an aggregation of the view's source, and refuses a document it would return that takes
-  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
-  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
-  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
-  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
-  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
-  "Serializing Document failed").
 
 ### Performance
 

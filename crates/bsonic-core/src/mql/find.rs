@@ -12,14 +12,16 @@
 
 use bson::Document;
 
+use super::budget;
 use super::collation::Collator;
 use super::compare::compare;
 use super::depth;
-use super::error::{Error, Result};
+use super::error::{Error, Result, codes};
 use super::expression::Context;
 use super::filter::Filter;
 use super::order::{SortSource, SortSpec};
 use super::projection::{Policy, Projection};
+use super::size;
 use super::value::{Doc, Value};
 use super::{Options, Version};
 
@@ -51,6 +53,9 @@ pub struct Find {
     id_lookup: bool,
     /// The server reads the documents through the index of `_id` (see [`reads_id_index`]).
     id_index: bool,
+    /// The find lets a sort write to disk (`allowDiskUse`, the server's default): see
+    /// [`Find::without_disk_use`].
+    disk_use: bool,
     version: Version,
 }
 
@@ -133,8 +138,27 @@ impl Find {
             limit: spec.limit.filter(|limit| *limit > 0),
             id_lookup,
             id_index,
+            disk_use: true,
             version: options.version,
         })
+    }
+
+    /// The find with `allowDiskUse: false`: a sort the server runs in memory (no index gives the
+    /// order) is refused when what it holds takes more than 100 MiB (292), as
+    /// [`Find::select_sorting`] says.
+    #[must_use]
+    pub fn without_disk_use(mut self) -> Find {
+        self.disk_use = false;
+        self
+    }
+
+    /// The paths of the find's sort, with whether each is ascending; none without a sort (or
+    /// with a `$natural` one, which scans the collection).
+    pub fn sort_pattern(&self) -> Vec<(&str, bool)> {
+        match &self.order {
+            Order::Sort(sort) => sort.pattern().collect(),
+            Order::Natural { .. } => Vec::new(),
+        }
     }
 
     /// The filter.
@@ -184,6 +208,32 @@ impl Find {
     /// `findAndModify`'s, a `count`'s): as [`Find::select`], with the errors of running it
     /// (of `$expr`, of a sort) as `report` gives them.
     pub fn select_with(&self, documents: &[Doc<'_>], report: &dyn Fn(Error) -> Error) -> Result<Vec<usize>> {
+        self.select_sorting(documents, report, !self.sorts_by_id())
+    }
+
+    /// Whether the find sorts by `_id` alone, an order the index of `_id` gives (`{_id: 1}` or
+    /// `{_id: -1}`): without a hint of another index, the server sorts nothing.
+    pub fn sorts_by_id(&self) -> bool {
+        matches!(self.sort_pattern().as_slice(), [("_id", _)])
+    }
+
+    /// Runs the find as [`Find::select_with`] does, where `in_memory` says whether the server
+    /// sorts the documents in memory: no index it reads through gives the sort's order.
+    ///
+    /// Without `allowDiskUse` ([`Find::without_disk_use`]), a server refuses a sort in memory
+    /// that holds more than 100 MiB (292): of the documents the filter matches, as they come, or
+    /// with a limit, of the documents it keeps (limit and skip), with the words "Aborting
+    /// operation. Pass allowDiskUse:true to opt in." added. It holds the documents as they are
+    /// stored, or as projected when the projection only includes or excludes fields and keeps
+    /// the sort's paths (the server projects before it sorts then). It counts a little more of
+    /// each document than its BSON (about 1% of a document of 1 MiB); this counts the BSON, so
+    /// what it refuses a server refuses too.
+    pub fn select_sorting(
+        &self,
+        documents: &[Doc<'_>],
+        report: &dyn Fn(Error) -> Error,
+        in_memory: bool,
+    ) -> Result<Vec<usize>> {
         let skip = usize::try_from(self.skip).unwrap_or(usize::MAX);
         let limit = self.limit.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
         // The documents the find skips count towards its limit.
@@ -195,12 +245,71 @@ impl Find {
             Order::Natural { forward: true } => self.matching(documents, 0..documents.len(), keep, report)?,
             Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len(), keep, report)?,
             Order::Sort(sort) => {
-                let matched = self.matching(documents, 0..documents.len(), None, report)?;
+                let held = (!self.disk_use && in_memory).then(|| self.held_bytes(sort));
+                let matched = match &held {
+                    Some(held) if keep.is_none() => self.matching_held(documents, sort, held, report)?,
+                    _ => self.matching(documents, 0..documents.len(), None, report)?,
+                };
                 let order = sort.order(&matched, keep, |index| documents[*index]).map_err(report)?;
+                if let Some(held) = &held
+                    && keep.is_some()
+                {
+                    let mut bytes = 0usize;
+                    for position in &order {
+                        bytes = bytes.saturating_add(held(documents[matched[*position]])?);
+                    }
+                    if bytes > budget::SERVER_MEMORY_LIMIT {
+                        return Err(report(sort_exceeded(true)));
+                    }
+                }
                 order.into_iter().map(|position| matched[position]).collect()
             }
         };
         Ok(found.into_iter().skip(skip).take(limit.unwrap_or(usize::MAX)).collect())
+    }
+
+    /// What a server's sort holds of a document (see [`Find::select_sorting`]): its BSON, or that
+    /// of its projection when the server projects before it sorts.
+    fn held_bytes<'s>(&'s self, sort: &SortSpec) -> Box<dyn Fn(Doc<'_>) -> Result<usize> + 's> {
+        match &self.projection {
+            Some(projection) if projects_before_sort(projection, sort) => Box::new(|document| {
+                let projected = projection.apply_find(document, &Context::default())?;
+                Ok(size::bson_document(Doc::Owned(&projected)))
+            }),
+            _ => Box::new(|document| Ok(size::bson_document(document))),
+        }
+    }
+
+    /// The positions of the documents the filter matches, in the collection's order, refusing
+    /// them as a server's sort refuses what it holds past 100 MiB, at the document that takes it
+    /// past (after the error of reading the sort key of one before it, which the server makes as
+    /// each document arrives).
+    fn matching_held(
+        &self,
+        documents: &[Doc<'_>],
+        sort: &SortSpec,
+        held: &dyn Fn(Doc<'_>) -> Result<usize>,
+        report: &dyn Fn(Error) -> Error,
+    ) -> Result<Vec<usize>> {
+        let mut found = Vec::new();
+        let mut bytes = 0usize;
+        for (read, position) in (0..documents.len()).enumerate() {
+            if read % 16 == 0 {
+                super::deadline::check()?;
+            }
+            if !self.filter.matches(documents[position]).map_err(report)? {
+                continue;
+            }
+            found.push(position);
+            bytes = bytes.saturating_add(held(documents[position]).map_err(report)?);
+            if bytes > budget::SERVER_MEMORY_LIMIT {
+                for position in &found {
+                    sort.key(documents[*position]).map_err(report)?;
+                }
+                return Err(report(sort_exceeded(false)));
+            }
+        }
+        Ok(found)
     }
 
     /// The positions of the documents the filter matches, in the order given, up to `keep` of
@@ -227,6 +336,43 @@ impl Find {
         }
         Ok(found)
     }
+}
+
+/// Whether the server projects the documents before it sorts them
+/// (`QueryPlannerAnalysis::analyzeProjection`): when the projection only includes or excludes
+/// fields and keeps every path of the sort whole: an inclusion including the path or a part of
+/// it on the way (`n` for `n.k`, but not `n.k` for `n`), an exclusion excluding neither, nor a
+/// path inside it.
+fn projects_before_sort(projection: &Projection, sort: &SortSpec) -> bool {
+    if !projection.is_plain() {
+        return false;
+    }
+    let paths = projection.projected_paths();
+    // Whether `inner` is `outer` or a path inside it.
+    let within = |inner: &str, outer: &str| {
+        inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    sort.pattern().all(|(sorted, _)| {
+        // An inclusion keeps `_id` unless it excludes it: its paths name `_id` then.
+        if projection.is_inclusion() {
+            paths.iter().any(|path| within(sorted, path))
+        } else {
+            !paths.iter().any(|path| within(sorted, path) || within(path, sorted))
+        }
+    })
+}
+
+/// A server's refusal of a sort that holds more than 100 MiB without `allowDiskUse`; a sort with
+/// a limit (a top-k sort) adds what to do.
+fn sort_exceeded(limited: bool) -> Error {
+    let suffix = if limited { " Aborting operation. Pass allowDiskUse:true to opt in." } else { "" };
+    Error::server(
+        codes::NO_DISK_USE_ALLOWED,
+        format!(
+            "Sort exceeded memory limit of {} bytes, but did not opt in to external sorting.{suffix}",
+            budget::SERVER_MEMORY_LIMIT
+        ),
+    )
 }
 
 /// The direction of a `{$natural: 1}` or `{$natural: -1}` sort; anything else with `$natural`
