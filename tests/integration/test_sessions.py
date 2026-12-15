@@ -48,9 +48,9 @@ async def test_a_session_runs_one_operation_at_a_time(
     async with client.start_session() as session:
         await collection.insert_one({"_id": 1}, session=session)
         # The first count holds the session while the server keeps it waiting; the second is refused at once.
-        async with fail_points.fail(["aggregate"], blockConnection=True, blockTimeMS=200):
+        async with fail_points.fail(["aggregate"], blockConnection=True, blockTimeMS=800):
             first = asyncio.ensure_future(collection.count_documents({}, session=session))
-            await asyncio.sleep(0.05)
+            await fail_points.entered()  # the server holds the first count
             with pytest.raises(bsonic.ValidationError) as caught:
                 await collection.count_documents({}, session=session)
             assert not first.done()
@@ -76,7 +76,8 @@ async def test_a_cancelled_read_leaves_its_batch_and_the_session_waits_for_it(
             (10, lambda: other.to_list(5)),  # another cursor's batch
         ):
             # The server keeps the batch waiting; the read is cancelled meanwhile.
-            async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=200):
+            # The block outlasts the read's 50 ms by 0.75 s, which a stalled event loop cannot make up.
+            async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=800):
                 with pytest.raises(TimeoutError):
                     async with asyncio.timeout(0.05):
                         await anext(cursor)

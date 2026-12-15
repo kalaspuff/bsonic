@@ -407,14 +407,17 @@ async def test_close_waits_for_async_hooks_for_a_bounded_time(monkeypatch: pytes
 
 
 async def test_the_hooks_of_client_closed_get_a_wait_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(bsonic.client, "_HOOKS_WAIT", 1.0, raising=False)
+    # Each hook takes well under the wait (0.7 s to spare for a stalled runner), and both together
+    # take longer than it: had the hook of client.closed only what the first wait left, it would
+    # time out whatever the machine's speed.
+    monkeypatch.setattr(bsonic.client, "_HOOKS_WAIT", 1.6, raising=False)
     finished: list[str] = []
     warnings: list[bsonic.Event] = []
     client = bsonic.Client(UNREACHABLE)
     client.on("client.hooks_timed_out", warnings.append)
 
     async def slow(event: bsonic.Event) -> None:
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.9)
         finished.append(event.kind)
 
     client.on("client.connected", slow)

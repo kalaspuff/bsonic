@@ -588,7 +588,7 @@ async def test_a_cancelled_batch_finishes_what_it_sent_and_its_instances_remembe
     commands = 1 if await models.server_version() >= (8, 0) else 2  # known before the batch
     new = [Account(owner="grace"), Account(owner="alan")]
     async with fail_points.fail(
-        ["bulkWrite", "insert", "update"], times=commands, blockConnection=True, blockTimeMS=400
+        ["bulkWrite", "insert", "update"], times=commands, blockConnection=True, blockTimeMS=1000
     ):
         batch = models.batch_writer()
         for account in new:
@@ -627,7 +627,8 @@ async def test_a_cancelled_batch_never_sends_the_commands_it_had_not_sent(
         carts = [Cart(items=["book"])]
         # Inserts into two collections: two insert commands on every version, sent concurrently; the first
         # holds the pool's only connection, and the second waits for it.
-        async with fail_points.fail(["insert"], times=2, blockConnection=True, blockTimeMS=400):
+        # Long enough that the cancellation comes while the first is held, on a loaded machine too.
+        async with fail_points.fail(["insert"], times=2, blockConnection=True, blockTimeMS=1000):
             batch = client.batch_writer()
             for instance in [*accounts, *carts]:
                 batch.create(instance)
