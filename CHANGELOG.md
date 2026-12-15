@@ -8,42 +8,38 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
-### Bug fixes
+## [0.7.5] - 2026-12-15
 
-- **MONGODB-X509 with a user named is refused with what to do**: a client of
-  `authMechanism=MONGODB-X509` that named its user, in the connection string or as `username=`,
-  failed each connection with `AuthenticationError: ... Authentication failed`, even for the
-  certificate's own subject, because the MongoDB driver (mongodb 3.10 and 3.11) sends the user to
-  the server's `authenticate` as `username`, a field the server refuses (it takes `user`). Such a
-  client now fails at first use with a `ConfigurationError` that says to leave the user out: the
-  server then authenticates it as the subject of its certificate. The user is refused rather than
-  dropped, so that a client naming one user never authenticates as another (#672).
-- **In-memory finds are as fast as in 0.7.4 again**: the in-memory MongoDB's refusal of a sort
-  past 100 MiB without disk use (#677) looked through the collection's indexes for one that gives
-  the sort's order on every find, though only a find with `allow_disk_use=False` needs to know:
-  a sorted find took about 4% longer on a collection with six indexes, and others 1-2%. Only a
-  find without disk use looks now.
+bsonic 0.7.5 moves to mongodb 3.11, the MongoDB driver's last planned 3.x release, whose
+fixes of critical bugs and security issues come as 3.11.x: its TLS does its cryptography with
+aws-lc-rs where it used ring. It also brings two answers of the in-memory MongoDB in line with
+servers, so that a test that passes in memory no longer fails on a server: a find of a view that
+would return a document over 16 MiB, and a find's sort of more than 100 MiB without disk use, are
+refused as servers refuse them. A client of MONGODB-X509 that names its user, which no
+connection could authenticate, is refused at once with what to do. There is no new API.
 
-### The in-memory MongoDB
+**Upgrading from 0.7.4.** Nothing needs changing for code that works as it should; check these
+(details below):
 
-- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
-  view as an aggregation of the view's source, and refuses a document it would return that takes
-  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
-  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
-  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
-  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
-  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
-  "Serializing Document failed").
-- **A find's sort past 100 MiB without disk use is refused as servers refuse it**: a find with
-  `allow_disk_use=False` sorted any number of documents, where a server refuses a sort in memory
-  that holds more than 100 MiB (292, "Sort exceeded memory limit of 104857600 bytes, but did not
-  opt in to external sorting."), so a test passed in memory that failed on a server. It is now
-  refused the same way when no index gives the sort's order: past 100 MiB of the documents the
-  filter matches, or with a limit of those it keeps (with the server's added "Aborting operation.
-  Pass allowDiskUse:true to opt in."), counting documents as projected when the server projects
-  them before it sorts. Checked against MongoDB 7.0 and 8.0 (9.0 by hand). It counts documents as
-  their BSON, a little less than a server does, so a sort just under the limit may be refused by
-  a server only.
+- **TLS on aws-lc-rs**: the driver's TLS (rustls) now uses AWS's libcrypto rather than ring.
+  Connections, certificates and the options bsonic takes work as before, and a TLS handshake
+  costs the same; each wheel is about 0.5 to 0.8 MB larger, and a build from the sdist compiles
+  AWS-LC's C code.
+- **The driver's handshake names an AI coding agent**: when the process runs under one whose
+  environment says so (`CLAUDECODE`, `CURSOR_AGENT` and the like, or `AI_AGENT`), each connection's
+  handshake carries `client.env.agent`, which servers log for each connection. The driver has no
+  option to leave it out: unset those variables before connecting where it must not be sent.
+- **MONGODB-X509 with a user named is a `ConfigurationError`**: a client of
+  `authMechanism=MONGODB-X509` that names its user, in the connection string or as `username=`,
+  fails at the startup `ping()` with a `ConfigurationError`, not retryable, where each connection
+  failed with `AuthenticationError` (the driver sends the user in a field servers refuse). Leave
+  the user out: the server authenticates the client as the subject of its certificate.
+- **The in-memory MongoDB refuses two finds that servers refuse**: a find of a view that would
+  return a document over 16 MiB and 16 KiB (`CommandError` 10334, in the batch that would hold
+  it), and a find with `allow_disk_use=False` whose sort holds more than 100 MiB of the documents
+  it matches, when no index gives the sort's order (292). The in-memory MongoDB answered both
+  before: a find that sorts that much needs `allow_disk_use` left unset or `True`, as it does on a
+  server. Servers are unchanged.
 
 ### Dependencies
 
@@ -56,8 +52,40 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   under, when its environment says so, as `client.env.agent` in the metadata that servers log for
   each connection: `claude_code` for `CLAUDECODE`, `cursor` for `CURSOR_AGENT` and the like, or
   the value of `AI_AGENT` (lowercased, at most 64 characters). The driver has no option to leave
-  it out: an application that must not send it unsets those variables before it connects.
+  it out: an application that must not send it unsets those variables before it connects ([#670](https://github.com/kalaspuff/bsonic/pull/670)).
 
+### Bug fixes
+
+- **MONGODB-X509 with a user named is refused with what to do**: a client of
+  `authMechanism=MONGODB-X509` that named its user, in the connection string or as `username=`,
+  failed each connection with `AuthenticationError: ... Authentication failed`, even for the
+  certificate's own subject, because the MongoDB driver (mongodb 3.10 and 3.11) sends the user to
+  the server's `authenticate` as `username`, a field the server refuses (it takes `user`). Such a
+  client now fails at first use with a `ConfigurationError` that says to leave the user out: the
+  server then authenticates it as the subject of its certificate. The user is refused rather than
+  dropped, so that a client naming one user never authenticates as another ([#681](https://github.com/kalaspuff/bsonic/pull/681), [#672](https://github.com/kalaspuff/bsonic/issues/672)).
+
+### The in-memory MongoDB
+
+- **A find of a view refuses a document over 16 MiB as servers do**: a server runs a find of a
+  view as an aggregation of the view's source, and refuses a document it would return that takes
+  more than 16 MiB and 16 KiB (10334, "PlanExecutor error during aggregation :: caused by ::
+  BSONObj size: ..."), in the batch that would hold it (a later one fails its `getMore`); the
+  in-memory MongoDB returned it, so a test of such a view passed in memory and failed on a server.
+  It now refuses it the same way, as it already did for an `aggregate()` of the view; checked
+  against MongoDB 7.0 and 8.0 (9.0 refuses at the same points with the same code, worded
+  "Serializing Document failed") ([#676](https://github.com/kalaspuff/bsonic/pull/676), [#666](https://github.com/kalaspuff/bsonic/issues/666)).
+- **A find's sort past 100 MiB without disk use is refused as servers refuse it**: a find with
+  `allow_disk_use=False` sorted any number of documents, where a server refuses a sort in memory
+  that holds more than 100 MiB (292, "Sort exceeded memory limit of 104857600 bytes, but did not
+  opt in to external sorting."), so a test passed in memory that failed on a server. It is now
+  refused the same way when no index gives the sort's order: past 100 MiB of the documents the
+  filter matches, or with a limit of those it keeps (with the server's added "Aborting operation.
+  Pass allowDiskUse:true to opt in."), counting documents as projected when the server projects
+  them before it sorts. Checked against MongoDB 7.0 and 8.0 (9.0 by hand). It counts documents as
+  their BSON, a little less than a server does, so a sort just under the limit may be refused by
+  a server only. Only a find without disk use looks for an index that gives its order, so other
+  finds take no longer than in 0.7.4 ([#677](https://github.com/kalaspuff/bsonic/pull/677), [#683](https://github.com/kalaspuff/bsonic/pull/683), [#660](https://github.com/kalaspuff/bsonic/issues/660)).
 ## [0.7.4] - 2026-12-15
 
 bsonic 0.7.4 is a release of fixes, most of them found by running bsonic for the first time
