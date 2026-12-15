@@ -7,6 +7,7 @@ conftest.py), limited to the test client's ``appName``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import pickle
 import re
@@ -319,9 +320,15 @@ async def test_the_client_timeout_leaves_a_sent_write_unknown(
     async with bsonic.Client(mongodb_uri, app_name=app_name, timeout=0.5) as client:
         collection = client[database.name]["items"]
         # Connected first: a new client's first call (discovering the server, opening a connection)
-        # may outlast the timeout on a loaded machine, before the write is sent. The block outlasts
-        # the timeout by a second, which a stalled runner cannot make up.
-        assert await collection.find_one({"_id": 1}) == {"_id": 1}
+        # may outlast the timeout on a loaded machine, before the write is sent, and so may this read,
+        # which the client's discovery outlives: it is read again. The block outlasts the timeout by a
+        # second, which a stalled runner cannot make up.
+        for _ in range(20):
+            with contextlib.suppress(bsonic.OperationTimeoutError):
+                assert await collection.find_one({"_id": 1}) == {"_id": 1}
+                break
+        else:
+            pytest.fail("the client did not connect within 20 attempts")
         async with fail_points.fail(["update"], blockConnection=True, blockTimeMS=1500):
             with pytest.raises(bsonic.WriteOutcomeUnknownError, match="the client's timeout expired") as caught:
                 await collection.update_one({"_id": 1}, {"$inc": {"n": 1}})
