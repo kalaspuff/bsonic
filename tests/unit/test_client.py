@@ -165,6 +165,25 @@ async def test_oidc_in_environments_bsonic_is_built_without_is_refused_with_what
     assert "feature" not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    ("uri", "username"),
+    [
+        ("mongodb://CN%3Dclient%2COU%3Dclients@127.0.0.1:1/?authMechanism=MONGODB-X509&tls=true", None),
+        ("mongodb://127.0.0.1:1/?authMechanism=MONGODB-X509&tls=true", "CN=client,OU=clients"),
+    ],
+)
+async def test_x509_with_a_user_named_is_refused_with_what_to_do(uri: str, username: str | None) -> None:
+    # The driver sends the user to the server as a field it refuses, and every handshake would fail
+    # with "Authentication failed"; leaving the user out would skip the server's check that it is
+    # the certificate's subject.
+    with pytest.raises(bsonic.ConfigurationError, match="MONGODB-X509 with a user named") as caught:
+        async with bsonic.Client(uri, username=username, server_selection_timeout=0.2) as client:
+            await client.ping()
+    assert "leave the user out" in str(caught.value)
+    assert "CN=client" not in str(caught.value)
+    assert not caught.value.retryable
+
+
 async def test_an_app_name_in_the_connection_string_too_long_for_the_server_is_refused() -> None:
     # The server would refuse every handshake: the client would wait for server selection, then
     # say that no server was found.

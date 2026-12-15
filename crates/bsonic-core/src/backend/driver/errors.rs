@@ -171,13 +171,29 @@ fn unsupported(message: &str) -> Option<&'static str> {
     message.contains("feature").then_some(text)
 }
 
-/// Refuses what a parsed connection string asks for that bsonic is built without where the
-/// driver would refuse it only as it authenticates, with a message that names a Cargo feature:
-/// `MONGODB-OIDC` in Azure and GCP environments.
+/// Refuses a credential that would fail each handshake with a message that does not say why:
+/// `MONGODB-OIDC` in Azure and GCP environments, which bsonic is built without (the driver's
+/// message names a Cargo feature), and `MONGODB-X509` with a user named, in the connection string
+/// or as `username=`.
+///
+/// The driver (mongodb 3.10 and 3.11, `client/auth/x509.rs`) sends that user to the server's
+/// `authenticate` as `username`, a field the server refuses (40415, "BSON field
+/// 'authenticate.username' is an unknown field"; it takes `user`), and reports that as
+/// "Authentication failed". Leaving the user out instead would authenticate a client that names
+/// one user as the certificate's subject, without the server's check that the two match: it is
+/// refused, with what to change.
 pub fn check_credential(credential: Option<&Credential>) -> Result<(), Error> {
     let Some(credential) = credential else {
         return Ok(());
     };
+    if credential.mechanism == Some(AuthMechanism::MongoDbX509) && credential.username.is_some() {
+        return Err(Error::config(
+            "invalid connection string: authMechanism=MONGODB-X509 with a user named (in the connection string or \
+             as username=) is not supported (bsonic's driver sends the user in a field the server refuses): leave \
+             the user out, and the server authenticates the client as the subject of its certificate \
+             (tlsCertificateKeyFile)",
+        ));
+    }
     if credential.mechanism != Some(AuthMechanism::MongoDbOidc) {
         return Ok(());
     }
@@ -369,6 +385,29 @@ mod tests {
         ] {
             check_credential(parse(uri).await.credential.as_ref()).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn x509_with_a_user_named_is_refused() {
+        // The driver would send the user as `username`, which every server refuses as an unknown
+        // field of `authenticate`, and report "Authentication failed".
+        let parse = |uri: &'static str| async move { mongodb::options::ClientOptions::parse(uri).await.unwrap() };
+        let subject = "CN%3Dclient%2COU%3Dclients%2CO%3Dexample";
+        let named = format!("mongodb://{subject}@127.0.0.1/?authMechanism=MONGODB-X509&tls=true");
+        let options = mongodb::options::ClientOptions::parse(&named).await.unwrap();
+        let mut keyword = parse("mongodb://127.0.0.1/?authMechanism=MONGODB-X509&tls=true").await.credential.unwrap();
+        keyword.username = Some("CN=client,OU=clients,O=example".to_owned());
+        for credential in [options.credential.as_ref().unwrap(), &keyword] {
+            let error = check_credential(Some(credential)).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Configuration);
+            let message = error.to_string();
+            assert!(message.contains("MONGODB-X509 with a user named"), "{message}");
+            assert!(message.contains("leave the user out"), "{message}");
+            assert!(!message.contains("CN=client"), "{message}");
+        }
+        // Without a user, the server takes it from the certificate.
+        check_credential(parse("mongodb://127.0.0.1/?authMechanism=MONGODB-X509&tls=true").await.credential.as_ref())
+            .unwrap();
     }
 
     #[test]

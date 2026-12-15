@@ -15,7 +15,8 @@ fixes of critical bugs and security issues come as 3.11.x: its TLS does its cryp
 aws-lc-rs where it used ring. It also brings two answers of the in-memory MongoDB in line with
 servers, so that a test that passes in memory no longer fails on a server: a find of a view that
 would return a document over 16 MiB, and a find's sort of more than 100 MiB without disk use, are
-refused as servers refuse them. There is no new API.
+refused as servers refuse them. A client of MONGODB-X509 that names its user, which no
+connection could authenticate, is refused at once with what to do. There is no new API.
 
 **Upgrading from 0.7.4.** Nothing needs changing for code that works as it should; check these
 (details below):
@@ -28,6 +29,11 @@ refused as servers refuse them. There is no new API.
   environment says so (`CLAUDECODE`, `CURSOR_AGENT` and the like, or `AI_AGENT`), each connection's
   handshake carries `client.env.agent`, which servers log for each connection. The driver has no
   option to leave it out: unset those variables before connecting where it must not be sent.
+- **MONGODB-X509 with a user named is a `ConfigurationError`**: a client of
+  `authMechanism=MONGODB-X509` that names its user, in the connection string or as `username=`,
+  fails at the startup `ping()` with a `ConfigurationError`, not retryable, where each connection
+  failed with `AuthenticationError` (the driver sends the user in a field servers refuse). Leave
+  the user out: the server authenticates the client as the subject of its certificate.
 - **The in-memory MongoDB refuses two finds that servers refuse**: a find of a view that would
   return a document over 16 MiB and 16 KiB (`CommandError` 10334, in the batch that would hold
   it), and a find with `allow_disk_use=False` whose sort holds more than 100 MiB of the documents
@@ -47,6 +53,17 @@ refused as servers refuse them. There is no new API.
   each connection: `claude_code` for `CLAUDECODE`, `cursor` for `CURSOR_AGENT` and the like, or
   the value of `AI_AGENT` (lowercased, at most 64 characters). The driver has no option to leave
   it out: an application that must not send it unsets those variables before it connects ([#670](https://github.com/kalaspuff/bsonic/pull/670)).
+
+### Bug fixes
+
+- **MONGODB-X509 with a user named is refused with what to do**: a client of
+  `authMechanism=MONGODB-X509` that named its user, in the connection string or as `username=`,
+  failed each connection with `AuthenticationError: ... Authentication failed`, even for the
+  certificate's own subject, because the MongoDB driver (mongodb 3.10 and 3.11) sends the user to
+  the server's `authenticate` as `username`, a field the server refuses (it takes `user`). Such a
+  client now fails at first use with a `ConfigurationError` that says to leave the user out: the
+  server then authenticates it as the subject of its certificate. The user is refused rather than
+  dropped, so that a client naming one user never authenticates as another ([#681](https://github.com/kalaspuff/bsonic/pull/681), [#672](https://github.com/kalaspuff/bsonic/issues/672)).
 
 ### The in-memory MongoDB
 
