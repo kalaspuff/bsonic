@@ -406,6 +406,25 @@ async def test_x509_authentication_with_a_client_certificate(
         assert "MONGODB-X509" in str(error)
 
 
+async def test_x509_with_a_user_named_is_refused(secured: Secured, certificates: Path, x509_user: str) -> None:
+    # The driver sends a named user to authenticate as "username", which the server refuses, so the
+    # user is refused as the client starts, even the certificate's own subject: the server takes it
+    # from the certificate. Leaving it out instead would authenticate a client that names another
+    # user as the certificate's subject.
+    options = {"authMechanism": "MONGODB-X509", "tlsCertificateKeyFile": str(certificates / "client.pem")}
+    for uri, username in [
+        (secured.uri(x509_user, **options), None),
+        (secured.uri(**options), x509_user),
+        (secured.uri("CN=someone-else", **options), None),
+        (secured.uri(**options), "CN=someone-else"),
+    ]:
+        error = await refused(uri, bsonic.ConfigurationError, username=username)
+        assert "MONGODB-X509 with a user named" in str(error)
+        assert "leave the user out" in str(error)
+    # Without it, the client is the certificate's subject.
+    assert await authenticated_as(secured.uri(**options)) == [{"user": x509_user, "db": "$external"}]
+
+
 # ---- compression and refusals (every server) ---------------------------------------------------
 
 
