@@ -4804,17 +4804,15 @@ def _changed_fields(document: RawDocument, as_read: bytes, kind: _Kind) -> list[
     """The top-level fields (by attribute name; a key that is no field by itself) that differ in ``document``."""
     changes, removals = _core.diff_documents(document, as_read)
     by_stored = kind.schema.by_stored
-    names: list[str] = []
+    names: dict[str, None] = {}  # (each once, in order: any number of them, where the keys are data)
     for changed in (changes, removals):
         if changed is None:
             continue
         for key in changed.decode():
             top = key.partition(".")[0]
             spec = by_stored.get(top)
-            name = spec.name if spec is not None else top
-            if name not in names:
-                names.append(name)
-    return names
+            names[spec.name if spec is not None else top] = None
+    return list(names)
 
 
 def _was_read(instance: Any) -> bool:

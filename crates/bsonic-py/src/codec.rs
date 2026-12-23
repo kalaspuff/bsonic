@@ -421,6 +421,7 @@ pub(crate) enum Check {
     /// Everywhere: a document stored whole.
     All,
     /// Where these paths (keys, from the top of the document) meet: what a save sets or unsets.
+    /// Sorted ([`Check::paths`]).
     Paths(Vec<Vec<String>>),
 }
 
@@ -428,14 +429,25 @@ pub(crate) enum Check {
 pub(crate) const ELEMENTS: &str = "\0";
 
 impl Check {
+    /// A check where `paths` meet. They are sorted, so that each union looks its own up: a save may
+    /// change any number of keys (the extra values of a pydantic model are data) of a document with
+    /// any number of unions.
+    pub(crate) fn paths(mut paths: Vec<Vec<String>>) -> Self {
+        paths.sort_unstable();
+        Self::Paths(paths)
+    }
+
     /// Whether a union at `path` is checked: a changed path leads to it, or into it.
     pub(crate) fn covers(&self, path: &[String]) -> bool {
         match self {
             Self::All => true,
-            Self::Paths(paths) => paths.iter().any(|changed| {
-                let shared = changed.len().min(path.len());
-                changed[..shared] == path[..shared]
-            }),
+            Self::Paths(paths) => {
+                // The paths into it follow it in the order; one that leads to it is a start of it.
+                let from = paths.partition_point(|changed| changed.as_slice() < path);
+                paths.get(from).is_some_and(|changed| changed.starts_with(path))
+                    || (0..path.len())
+                        .any(|length| paths.binary_search_by(|changed| changed.as_slice().cmp(&path[..length])).is_ok())
+            }
         }
     }
 }

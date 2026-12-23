@@ -1264,7 +1264,7 @@ pub fn encode_model<'py>(
     encoder.check = match checked {
         None => None,
         Some(paths) => match paths.cast::<PyList>() {
-            Ok(paths) => Some(crate::codec::Check::Paths(
+            Ok(paths) => Some(crate::codec::Check::paths(
                 paths
                     .iter()
                     .map(|path| Ok(path.extract::<String>()?.split('.').map(str::to_owned).collect()))

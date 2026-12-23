@@ -1,10 +1,10 @@
 """Keys chosen to be slow: documents whose keys come from user input cost what others of their size do.
 
-A decoder keeps the key strings it made (in a hash map), and ``save()`` looks up the keys of the
-document it read. Whoever picks a document's keys (the labels of a dict field, the extra values of
-a pydantic model) must not be able to make those lookups slow: they run on the event loop's
-thread. The tests time hostile keys against ordinary ones of the same length in the same process,
-so that a slow machine slows both.
+A decoder keeps the key strings it made (in a hash map), and ``save()``, ``update()`` and
+``changed()`` look up the keys of the document that was read. Whoever picks a document's keys (the
+labels of a dict field, the extra values of a pydantic model) must not be able to make those lookups
+slow: they run on the event loop's thread. The tests time hostile keys against ordinary ones of the
+same length in the same process, or many keys against few, so that a slow machine slows both.
 """
 
 from __future__ import annotations
@@ -12,13 +12,15 @@ from __future__ import annotations
 import itertools
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import BaseModel, ConfigDict, Discriminator, Tag
 
 import bsonic
 from bsonic import _core
 from bsonic._schema import schema_of
+from bsonic.testing import memory_client
 
 MASK = 2**64 - 1
 LETTERS = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
@@ -33,6 +35,35 @@ class Labelled(bsonic.Model, collection="hostile_keys"):
 
     id: bsonic.Attr[int] = bsonic.id_field()
     many: bsonic.Attr[list[dict[str, bool]]] = bsonic.field(default_factory=list)
+
+
+class Open(bsonic.PydanticModel, collection="hostile_extra_values"):
+    """A model whose extra values are data, their keys too."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: Annotated[int, bsonic.id_field()]
+    visits: int = 0
+
+
+class Grid(BaseModel):
+    columns: int = 1
+
+
+class Rows(BaseModel):
+    rows: int = 1
+
+
+def shape(value: Any) -> str:
+    """The member of a union: of a stored document (a dict) or of an instance."""
+    return "grid" if isinstance(value, Grid) or (isinstance(value, dict) and "columns" in value) else "rows"
+
+
+class Page(bsonic.PydanticModel, collection="hostile_unions"):
+    """A model with any number of unions, whose members a function tells apart."""
+
+    id: Annotated[int, bsonic.id_field()]
+    blocks: list[Annotated[Annotated[Grid, Tag("grid")] | Annotated[Rows, Tag("rows")], Discriminator(shape)]]
 
 
 def _fx_keys(count: int) -> list[str]:
@@ -152,3 +183,34 @@ def test_a_diff_of_other_keys_takes_time_in_proportion_to_them(keys: str) -> Non
 
     # Sixteen times the keys: 16 times the time in proportion, 256 times when quadratic.
     assert seconds(16_000) < 64 * seconds(1_000)
+
+
+async def test_changed_fields_take_time_in_proportion_to_them() -> None:
+    async with memory_client() as client:
+        repository = client.model(Open)
+
+        async def seconds(count: int) -> float:
+            before = {f"a{index:07}": index for index in range(count)}
+            after = {f"b{index:07}": index for index in range(count)}
+            instance = Open.model_validate({"id": count, **before})
+            await repository.create(instance)
+            assert instance.model_extra is not None
+            instance.model_extra.clear()
+            instance.model_extra.update(after)
+            assert bsonic.changed(instance) == {*before, *after}
+            with pytest.raises(ValueError, match=r"unsaved changes \(b0000000, b0000001, "):  # in their order
+                await instance.update(Open.visits.set(1))
+            return _seconds(lambda: bsonic.changed(instance))
+
+        assert await seconds(8_000) < 64 * await seconds(500)
+
+
+def test_unions_are_checked_in_time_in_proportion_to_them_and_the_changes() -> None:
+    plan = schema_of(Page).plan
+
+    def seconds(count: int) -> float:
+        page = Page(id=1, blocks=[Grid()] * count)
+        paths = [f"b{index:07}" for index in range(count)]  # what a save changed, none of them the unions
+        return _seconds(lambda: _core.encode_model(plan, page, None, False, paths))
+
+    assert seconds(8_000) < 64 * seconds(500)
