@@ -477,6 +477,10 @@ These are relied upon across layers; tests cover each of them.
    levels) and the key cache of a batch (4096 keys) have limits; overflow is reported
    (`events.dropped`, `client.hooks_timed_out` for hooks still running, and
    `client.close_timed_out` for a backend still stopping), never silent.
+   Time is bounded too: the keys of documents are data, which users may choose, so what looks
+   them up hashes them with a random key (std's `RandomState`; `plan::FxMap` is for names that code
+   declares) and compares them whole, and takes time in proportion to the document
+   (`tests/unit/test_hostile_keys.py`).
 5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported. A write
    that was sent and got no answer (a broken connection, the client's `timeout`, a retry that
    failed too) raises `WriteOutcomeUnknownError`, and bsonic never sends it again by itself

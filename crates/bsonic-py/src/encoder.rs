@@ -9,6 +9,8 @@
 //! [`diff`] compares a document as encoded now with the document as it was read, and gives the
 //! `$set` and `$unset` that turn one into the other: only what changed is sent.
 
+use std::collections::HashMap;
+
 use crate::once::Cache;
 use crate::once::intern;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
@@ -1380,6 +1382,68 @@ fn path(prefix: &[u8], key: &[u8]) -> Vec<u8> {
     path
 }
 
+/// The elements of the old document of a [`diff`] that no element of the new one took yet.
+struct OldElements<'a> {
+    elements: Vec<Option<Element<'a>>>,
+    /// Where the element after the last one taken is: documents keep their order mostly.
+    next: usize,
+    /// Where the elements of each key are, the first one last: made when a key is not at `next` in
+    /// a document of more than [`SCANNED`] elements.
+    places: Option<HashMap<&'a [u8], Vec<usize>>>,
+}
+
+/// The most elements looked through one by one for a key, which is quicker than hashing so few.
+/// Documents may have any number (the extra values of a pydantic model are data), and a look
+/// through all of them for each key would take time in proportion to their square.
+const SCANNED: usize = 32;
+
+impl<'a> OldElements<'a> {
+    fn read(document: &'a [u8]) -> Result<Self, DiffError> {
+        let mut found = Vec::new();
+        let mut elements = Elements::new(document);
+        while let Some(element) = elements.next()? {
+            found.push(Some(element));
+        }
+        Ok(Self { elements: found, next: 0, places: None })
+    }
+
+    /// Takes the first element of `key` that is left.
+    fn take(&mut self, key: &[u8]) -> Option<Element<'a>> {
+        let is_key = |element: &Option<Element<'_>>| element.as_ref().is_some_and(|element| element.key == key);
+        let place = if self.elements.get(self.next).is_some_and(is_key) {
+            self.next
+        } else if self.elements.len() <= SCANNED {
+            self.elements.iter().position(is_key)?
+        } else {
+            let elements = &self.elements;
+            let places = self.places.get_or_insert_with(|| {
+                let mut places: HashMap<_, Vec<_>> = HashMap::with_capacity(elements.len());
+                for (place, element) in elements.iter().enumerate().rev() {
+                    if let Some(element) = element {
+                        places.entry(element.key).or_default().push(place);
+                    }
+                }
+                places
+            });
+            // Those taken since at `next` are passed over, each once.
+            let places = places.get_mut(key)?;
+            loop {
+                let place = places.pop()?;
+                if elements[place].is_some() {
+                    break place;
+                }
+            }
+        };
+        self.next = place + 1;
+        self.elements[place].take()
+    }
+
+    /// The elements left, in their order.
+    fn left(self) -> impl Iterator<Item = Element<'a>> {
+        self.elements.into_iter().flatten()
+    }
+}
+
 fn diff(
     prefix: &mut Vec<u8>,
     new: &[u8],
@@ -1388,25 +1452,10 @@ fn diff(
     unset: &mut DocWriter,
     top: bool,
 ) -> Result<(), DiffError> {
-    let mut old_elements: Vec<Option<Element<'_>>> = Vec::new();
-    let mut elements = Elements::new(old);
-    while let Some(element) = elements.next()? {
-        old_elements.push(Some(element));
-    }
+    let mut old_elements = OldElements::read(old)?;
     let mut elements = Elements::new(new);
-    let mut position = 0;
     while let Some(element) = elements.next()? {
-        // Documents keep their order mostly: look where the last match was first.
-        let found = if old_elements.get(position).and_then(|old| old.as_ref()).is_some_and(|old| old.key == element.key)
-        {
-            Some(position)
-        } else {
-            old_elements.iter().position(|old| old.as_ref().is_some_and(|old| old.key == element.key))
-        };
-        let old = found.and_then(|index| old_elements[index].take());
-        if let Some(index) = found {
-            position = index + 1;
-        }
+        let old = old_elements.take(element.key);
         if let Some(old) = &old
             && old.tag == element.tag
             && old.value == element.value
@@ -1434,7 +1483,7 @@ fn diff(
         }
         set.element(&path(prefix, element.key), element.tag, element.value);
     }
-    for old in old_elements.into_iter().flatten() {
+    for old in old_elements.left() {
         if top && old.key == b"_id" {
             return Err(DiffError::Id);
         }
