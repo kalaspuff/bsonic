@@ -100,14 +100,17 @@ def _ordinary(like: list[str]) -> list[str]:
 
 
 def _seconds(call: Callable[[], object]) -> float:
-    """The CPU time of ``call``: the least of a few runs."""
+    """How long ``call`` takes: the least of several runs, which a stall of the machine leaves out.
+
+    (Not the thread's CPU time, which Windows counts in steps of 15 ms.)
+    """
 
     def once() -> float:
-        start = time.thread_time()
+        start = time.perf_counter()
         call()
-        return time.thread_time() - start
+        return time.perf_counter() - start
 
-    return min(once() for _ in range(5))
+    return min(once() for _ in range(10))
 
 
 @pytest.mark.parametrize("make", [_fx_keys, _fnv_keys], ids=["fx", "fnv"])
