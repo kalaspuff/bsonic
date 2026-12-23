@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-23
+
 ### Fixed
 
 - **Keys chosen to be slow no longer hold up the event loop.** Where users choose the keys of
@@ -19,6 +21,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   apart by a function (or by `field(chosen_by=...)`) grew the same way with the keys that changed.
   All now take time in proportion to the document. No value was ever read under another key: the
   cache compares whole keys.
+
+### Bug fixes
+
+- Keys chosen to be slow no longer hold up reads and saves (#687)
+
+### Tests
+
+- The smoke test touches what 0.7.5 fixes (#680)
 
 ## [0.7.5] - 2026-12-15
 

@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "bsonic-core"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "async-trait",
  "bson",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "bsonic-py"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "bsonic-core",
  "futures-util",
