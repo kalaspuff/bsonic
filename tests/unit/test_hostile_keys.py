@@ -199,7 +199,7 @@ async def test_changed_fields_take_time_in_proportion_to_them() -> None:
             instance.model_extra.update(after)
             assert bsonic.changed(instance) == {*before, *after}
             with pytest.raises(ValueError, match=r"unsaved changes \(b0000000, b0000001, "):  # in their order
-                await instance.update(Open.visits.set(1))
+                await instance.update(bsonic.attr(Open.visits).set(1))
             return _seconds(lambda: bsonic.changed(instance))
 
         assert await seconds(8_000) < 64 * await seconds(500)
