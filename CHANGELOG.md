@@ -8,6 +8,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Fixed
+
+- **Keys chosen to be slow no longer hold up the event loop.** Where users choose the keys of
+  stored documents (the labels of a dict field, the extra values of a pydantic model with
+  `extra="allow"`), they could choose keys that made reads and `save()` slow: a document of 1.9 MB
+  whose keys collide in the decoder's cache of key strings took over a second to read instead of
+  about 10 ms, and a `save()` that replaced 40,000 top-level keys took 4 s to work out what changed.
+  `bsonic.changed()`, an `update()` refused for unsaved changes, and a `save()` of many unions told
+  apart by a function (or by `field(chosen_by=...)`) grew the same way with the keys that changed.
+  All now take time in proportion to the document. No value was ever read under another key: the
+  cache compares whole keys.
+
 ## [0.7.5] - 2026-12-15
 
 bsonic 0.7.5 moves to mongodb 3.11, the MongoDB driver's last planned 3.x release, whose

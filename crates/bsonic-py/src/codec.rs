@@ -34,7 +34,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -422,6 +421,7 @@ pub(crate) enum Check {
     /// Everywhere: a document stored whole.
     All,
     /// Where these paths (keys, from the top of the document) meet: what a save sets or unsets.
+    /// Sorted ([`Check::paths`]).
     Paths(Vec<Vec<String>>),
 }
 
@@ -429,14 +429,25 @@ pub(crate) enum Check {
 pub(crate) const ELEMENTS: &str = "\0";
 
 impl Check {
+    /// A check where `paths` meet. They are sorted, so that each union looks its own up: a save may
+    /// change any number of keys (the extra values of a pydantic model are data) of a document with
+    /// any number of unions.
+    pub(crate) fn paths(mut paths: Vec<Vec<String>>) -> Self {
+        paths.sort_unstable();
+        Self::Paths(paths)
+    }
+
     /// Whether a union at `path` is checked: a changed path leads to it, or into it.
     pub(crate) fn covers(&self, path: &[String]) -> bool {
         match self {
             Self::All => true,
-            Self::Paths(paths) => paths.iter().any(|changed| {
-                let shared = changed.len().min(path.len());
-                changed[..shared] == path[..shared]
-            }),
+            Self::Paths(paths) => {
+                // The paths into it follow it in the order; one that leads to it is a start of it.
+                let from = paths.partition_point(|changed| changed.as_slice() < path);
+                paths.get(from).is_some_and(|changed| changed.starts_with(path))
+                    || (0..path.len())
+                        .any(|length| paths.binary_search_by(|changed| changed.as_slice().cmp(&path[..length])).is_ok())
+            }
         }
     }
 }
@@ -1039,32 +1050,14 @@ fn write_index(buffer: &mut Vec<u8>, index: usize) {
 
 // ---- decoding -------------------------------------------------------------------------------
 
-/// FNV-1a: a fast hash for the short keys of [`Decoder`]'s cache.
-struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Hasher for Fnv {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-}
-
-/// Key strings created so far.
-type Keys = HashMap<Box<str>, Py<PyString>, BuildHasherDefault<Fnv>>;
+/// Key strings created so far, by the bytes of the key: the caches of the two decoders (this one
+/// and the models' [`crate::decoder::Decoder`]). Keys are data, which users may choose (the labels
+/// of a dict field), so they are hashed with std's randomly keyed hash: with a fixed one, keys
+/// made to collide have each lookup compare with every key kept, for seconds per document.
+pub(crate) type Keys = HashMap<Box<[u8]>, Py<PyString>>;
 
 /// The most keys a decoder keeps (documents with ever new keys do not grow it without bound).
-const MAX_CACHED_KEYS: usize = 4096;
+pub(crate) const MAX_CACHED_KEYS: usize = 4096;
 
 fn invalid(error: impl fmt::Display) -> PyErr {
     InvalidResponseError::new_err(format!("invalid BSON from the server: {error}"))
@@ -1094,12 +1087,12 @@ impl<'py> Decoder<'py, '_> {
         let Some(keys) = self.keys.as_deref_mut() else {
             return PyString::new(self.py, key);
         };
-        if let Some(cached) = keys.get(key) {
+        if let Some(cached) = keys.get(key.as_bytes()) {
             return cached.bind(self.py).clone();
         }
         let created = PyString::new(self.py, key);
         if keys.len() < MAX_CACHED_KEYS {
-            keys.insert(key.into(), created.clone().unbind());
+            keys.insert(key.as_bytes().into(), created.clone().unbind());
         }
         created
     }

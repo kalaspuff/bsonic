@@ -22,7 +22,7 @@ use pyo3::types::{
     PyTuple, PyTzInfo,
 };
 
-use crate::codec::{Types, types};
+use crate::codec::{Keys, MAX_CACHED_KEYS, Types, types};
 use crate::errors::InvalidResponseError;
 use crate::instance::Builder;
 use crate::plan::{Body, DocumentPlan, Kind, Missing, Pydantic, Tag, Undeclared};
@@ -32,8 +32,6 @@ use crate::types::PyObjectId;
 
 /// How deep documents and arrays may nest (MongoDB's own limit is 100 levels).
 const MAX_DEPTH: usize = 100;
-/// The most key strings a decoder keeps for the dicts it builds.
-const MAX_CACHED_KEYS: usize = 4096;
 /// Integers a double holds exactly (2^53).
 const EXACT_DOUBLE: i64 = 1 << 53;
 
@@ -263,7 +261,7 @@ pub struct Decoder<'py> {
     types: &'static Types,
     utc: Bound<'py, PyTzInfo>,
     builder: Builder<'py>,
-    keys: crate::plan::FxMap<Box<[u8]>, Py<PyString>>,
+    keys: Keys,
     /// Field values of the documents being decoded (a stack shared by nested documents).
     values: Vec<Option<Bound<'py, PyAny>>>,
     /// Whether the document being read validates what it builds (its model's
@@ -298,7 +296,7 @@ impl<'py> Decoder<'py> {
             types: types(py)?,
             utc: PyTzInfo::utc(py)?.to_owned(),
             builder: Builder::new(py)?,
-            keys: crate::plan::FxMap::default(),
+            keys: Keys::default(),
             values: Vec::with_capacity(64),
             validating: false,
             constructing: false,

@@ -25,7 +25,8 @@ use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple, PyType};
 
 use crate::reader;
 
-/// FxHash (rustc's): fast for the short keys of documents.
+/// FxHash (rustc's): fast for the short keys of documents. Keys that collide are easy to make, so
+/// it is only for maps whose keys are code (a model's fields, tags and entities), never data.
 #[derive(Default, Clone, Copy)]
 pub struct Fx(u64);
 
@@ -53,7 +54,7 @@ impl Hasher for Fx {
     }
 }
 
-/// A hash map with [`Fx`] hashing.
+/// A hash map with [`Fx`] hashing, for keys that the application's code declares (see [`Fx`]).
 pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 /// A value an enum member, a literal or a discriminator is stored as.
